@@ -281,7 +281,7 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   pull request shows both runs (`dotnet test --project tests/LeanWorker.Harness --filter "FullyQualifiedName~<case>"`
   on each commit). (D19) `doc` (review)
 - **H5** The whole battery runs in the nightly, which first has #173 fixed. A case id is the test's name
-  (`HX-<req>-<slug>` → `HX_<req>_<slug>`). (D19)
+  (`HX-<req>-<slug>` → `HX_<req>_<slug>Async`; the analyzers require the suffix, and `FullyQualifiedName~HX_<req>_<slug>` still selects it). (D19)
 
 Case ids in use, by phase: phase 1: `HX-H2-v1-untouched`, `HX-H3-contract`, `HX-S3-info`, `HX-S5-fresh-db`,
 `HX-S6-restart-in-flight`, `HX-L3-client-dies`, `HX-T3-states`, the succession primitives of `HX-R3-succession`
