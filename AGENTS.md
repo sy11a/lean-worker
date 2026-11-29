@@ -29,6 +29,12 @@ Never commit to `master` directly and never force-push it.
   the test sandbox, `dotnet tool run sy11a-test check --affected --base origin/master --tiers small,medium --no-build tests/LeanWorker.Tests/LeanWorker.Tests.csproj`,
   exit code in the report, run from a detached unit, not a session shell
 - `dotnet tool run sy11a-test check --affected --base origin/master tests/LeanWorker.Tests/LeanWorker.Tests.csproj`
+- A change under `tests/LeanWorker.Harness/`, or one that ports an opencode 2 behaviour (spec H4): the harness, with
+  the binary fetched once (`sh tests/harness/fetch-opencode.sh 2.4.2`) and the v1 files mounted read-only as a
+  second belt: `bwrap --dev-bind / / --ro-bind ~/.local/share/opencode ~/.local/share/opencode --ro-bind
+  ~/.config/opencode ~/.config/opencode --ro-bind ~/.opencode ~/.opencode -- dotnet test --project
+  tests/LeanWorker.Harness -c Release`. A port PR shows its new case red on the base and green on the head. Never
+  start an opencode 2 binary outside the harness.
 - The build restores the private `Sy11a.Analyzers` policy package from
   `https://nuget.pkg.github.com/sy11a/index.json`: a classic PAT with `read:packages`, stored in the
   user NuGet config as `NuGetPackageSourceCredentials_github="Username=<you>;Password=<token>"`,
