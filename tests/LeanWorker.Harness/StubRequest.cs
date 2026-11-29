@@ -1,0 +1,139 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace LeanWorker.Harness;
+
+/// <summary>
+/// One chat completion request to the <see cref="StubModel"/> and the answer it gets: a tool call when the last user
+/// message asks for one and no tool result came back yet, else <see cref="StubModel.AnswerText"/>; usage unless
+/// <c>NO_USAGE</c>.
+/// </summary>
+internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id)
+{
+    /// <summary>
+    /// Reads a request body; null when it is not a JSON object.
+    /// </summary>
+    public static StubRequest? Parse(string body, int call)
+    {
+        JsonObject? request;
+        try
+        {
+            request = JsonNode.Parse(body) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (request is null)
+        {
+            return null;
+        }
+
+        JsonArray messages = request["messages"] as JsonArray ?? [];
+        JsonNode? lastUser = messages.LastOrDefault(message => StringOf(message?["role"]) is "user");
+        StubMarkers markers = StubMarkers.Parse(TextOf(lastUser?["content"]));
+        bool afterTool = StringOf(messages.LastOrDefault()?["role"]) is "tool";
+        bool stream = request["stream"] is JsonValue s && s.TryGetValue(out bool streamed) && streamed;
+        return new StubRequest(
+            markers,
+            CallTool: markers.ToolName is not null && !afterTool,
+            stream,
+            StringOf(request["model"]) ?? HarnessHome.StubModelId,
+            "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
+    /// The non-streaming answer (<c>chat.completion</c>).
+    /// </summary>
+    public JsonObject Completion()
+    {
+        JsonObject message = CallTool
+            ? new JsonObject { ["role"] = "assistant", ["content"] = null, ["tool_calls"] = new JsonArray(ToolCall()) }
+            : new JsonObject { ["role"] = "assistant", ["content"] = StubModel.AnswerText };
+        JsonObject completion = Envelope("chat.completion");
+        completion["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = Finish });
+        if (!Markers.NoUsage)
+        {
+            completion["usage"] = Usage();
+        }
+
+        return completion;
+    }
+
+    /// <summary>
+    /// The streamed answer (<c>chat.completion.chunk</c> events, without the closing <c>[DONE]</c>).
+    /// </summary>
+    public IEnumerable<JsonObject> Chunks()
+    {
+        yield return Chunk(new JsonObject { ["role"] = "assistant", ["content"] = string.Empty }, finish: null);
+        yield return CallTool
+            ? Chunk(new JsonObject { ["tool_calls"] = new JsonArray(ToolCall()) }, finish: null)
+            : Chunk(new JsonObject { ["content"] = StubModel.AnswerText }, finish: null);
+        yield return Chunk([], Finish);
+        if (Markers.NoUsage)
+        {
+            yield break;
+        }
+
+        JsonObject usage = Envelope("chat.completion.chunk");
+        usage["choices"] = new JsonArray();
+        usage["usage"] = Usage();
+        yield return usage;
+    }
+
+    private string Finish => CallTool ? "tool_calls" : "stop";
+
+    private static string? StringOf(JsonNode? node) => node is JsonValue value && value.TryGetValue(out string? text) ? text : null;
+
+    private static string TextOf(JsonNode? content)
+    {
+        return content switch
+        {
+            JsonValue => StringOf(content) ?? string.Empty,
+            JsonArray parts => string.Join('\n', parts.Select(part => StringOf(part?["text"]) ?? string.Empty)),
+            _ => string.Empty,
+        };
+    }
+
+    private JsonObject Envelope(string kind)
+    {
+        return new JsonObject
+        {
+            ["id"] = Id,
+            ["object"] = kind,
+            ["created"] = TimeProvider.System.GetUtcNow().ToUnixTimeSeconds(),
+            ["model"] = Model,
+        };
+    }
+
+    private JsonObject Chunk(JsonObject delta, string? finish)
+    {
+        JsonObject chunk = Envelope("chat.completion.chunk");
+        chunk["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["delta"] = delta, ["finish_reason"] = finish });
+        return chunk;
+    }
+
+    private JsonObject Usage()
+    {
+        return new JsonObject
+        {
+            ["prompt_tokens"] = Markers.PromptTokens,
+            ["completion_tokens"] = StubModel.CompletionTokens,
+            ["total_tokens"] = Markers.PromptTokens + StubModel.CompletionTokens,
+            ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = Markers.CachedTokens },
+        };
+    }
+
+    private JsonObject ToolCall()
+    {
+        return new JsonObject
+        {
+            ["index"] = 0,
+            ["id"] = "call_stub_1",
+            ["type"] = "function",
+            ["function"] = new JsonObject { ["name"] = Markers.ToolName, ["arguments"] = Markers.ToolArguments },
+        };
+    }
+}
