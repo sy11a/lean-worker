@@ -6,14 +6,33 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// The behaviour markers of one stub request, read from its last user message (spec H1): <c>PROMPT_TOKENS=&lt;n&gt;</c>,
-/// <c>CACHED=&lt;n&gt;</c>, <c>SLOW=&lt;s&gt;</c>, <c>USE_TOOL=&lt;name&gt;:&lt;json&gt;</c>, <c>NO_USAGE</c>, <c>HANG</c>.
+/// <c>CACHED=&lt;n&gt;</c>, <c>SLOW=&lt;s&gt;</c>, <c>USE_TOOL=&lt;name&gt;:&lt;json&gt;</c>, <c>NO_USAGE</c>, <c>HANG</c>, and
+/// a provider failure (issue #186): <c>FAIL_STATUS=&lt;code&gt;</c> (100-599) with an optional
+/// <c>FAIL_BODY=&lt;json&gt;</c>, <c>FAIL_TIMES=&lt;n&gt;</c> (fail the first n requests of the same message and kind,
+/// then answer; absent: fail every one) and <c>RETRY_AFTER=&lt;s&gt;</c> (the <c>Retry-After</c> header).
 /// </summary>
-internal sealed record StubMarkers(int PromptTokens, int CachedTokens, double SlowSeconds, string? ToolName, string? ToolArguments, bool NoUsage, bool Hang)
+internal sealed record StubMarkers(
+    int PromptTokens,
+    int CachedTokens,
+    double SlowSeconds,
+    string? ToolName,
+    string? ToolArguments,
+    bool NoUsage,
+    bool Hang,
+    int? FailStatus = null,
+    string? FailBody = null,
+    int? FailTimes = null,
+    int? RetryAfterSeconds = null)
 {
     /// <summary>
     /// The prompt tokens reported when the message has no PROMPT_TOKENS marker.
     /// </summary>
     public const int DefaultPromptTokens = 10;
+
+    /// <summary>
+    /// The body of a failure when the message has no FAIL_BODY marker (or one that is not JSON).
+    /// </summary>
+    public const string DefaultFailBody = "{\"error\":{\"message\":\"stub failure\",\"type\":\"stub_error\"}}";
 
     /// <summary>
     /// Parses the markers out of <paramref name="text"/>; absent markers keep their defaults.
@@ -33,7 +52,22 @@ internal sealed record StubMarkers(int PromptTokens, int CachedTokens, double Sl
             tool,
             arguments,
             NoUsage: words.Contains("NO_USAGE", StringComparer.Ordinal),
-            Hang: words.Contains("HANG", StringComparer.Ordinal));
+            Hang: words.Contains("HANG", StringComparer.Ordinal),
+            FailStatus: IntAfter(text, "FAIL_STATUS=") is int status and >= 100 and <= 599 ? status : null,
+            FailBody: JsonAfter(text, "FAIL_BODY="),
+            FailTimes: IntAfter(text, "FAIL_TIMES="),
+            RetryAfterSeconds: IntAfter(text, "RETRY_AFTER="));
+    }
+
+    /// <summary>
+    /// Whether a request with these markers fails, given how many requests of the same message and kind failed before.
+    /// </summary>
+    public bool FailsAfter(int failedBefore) => FailStatus is not null && (FailTimes is not int times || failedBefore < times);
+
+    private static string? JsonAfter(string text, string marker)
+    {
+        int at = text.IndexOf(marker, StringComparison.Ordinal);
+        return at < 0 ? null : FirstJsonValue(Encoding.UTF8.GetBytes(text[(at + marker.Length)..]));
     }
 
     private static string? TokenAfter(string text, string marker)

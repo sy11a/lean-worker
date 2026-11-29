@@ -9,8 +9,8 @@ namespace LeanWorker.Harness;
 /// HX-H3-contract (spec H3, L2): records, from the real binary of each version against the stub model, the shapes the
 /// launcher and the plugins read, and compares them field by field with <c>fixtures/&lt;version&gt;/</c>. The runs:
 /// a plain text answer, one shell tool call, one answer with 30000 prompt tokens of which 20000 cached, one shell call
-/// the permission floor denies; opencode 2 also one it asks for (the run client rejects it) and one hung model call
-/// interrupted through the API. Opencode 2 runs them through <c>run --server</c> while <c>GET /api/event</c> is read,
+/// the permission floor denies; opencode 2 also one it asks for (the run client rejects it), a 429 retried once, a
+/// usage limit (issue #186) and one hung model call interrupted through the API. Opencode 2 runs them through <c>run --server</c> while <c>GET /api/event</c> is read,
 /// then reads the bodies of the endpoints the launcher uses; opencode 1 runs <c>run --format json</c> alone with its
 /// v1 config. Every case ends with the v1 sentinel and the real-home listing.
 /// </summary>
@@ -102,7 +102,10 @@ public sealed class ContractCases : IAsyncDisposable
     /// </summary>
     private static string V1ToolPrompt(string word) => "USE_TOOL=bash:{\"command\":\"echo\\u0020" + word + "\",\"description\":\"Print\\u0020a\\u0020word\"}";
 
-    private static string? SessionIdOf(JsonNode? node)
+    /// <summary>
+    /// The first <c>sessionID</c> found in <paramref name="node"/>, depth first; null when there is none.
+    /// </summary>
+    internal static string? SessionIdOf(JsonNode? node)
     {
         if (node is JsonObject obj)
         {
@@ -196,6 +199,11 @@ public sealed class ContractCases : IAsyncDisposable
         IReadOnlyList<JsonObject> usage = await RunAsync(binary, ["run", "--server", url, "--format", "json", "PROMPT_TOKENS=30000 CACHED=20000 hi"]);
         _ = await RunAsync(binary, ["run", "--server", url, "--format", "json", ToolPrompt("shell", "denied")]);
         _ = await RunAsync(binary, ["run", "--server", url, "--format", "json", ToolPrompt("shell", "asked")]);
+
+        // Issue #186: a 429 the stub answers once with Retry-After (a retry line, session.retry.scheduled), and a
+        // usage limit with z.ai's body (an error line, session.step.failed, session.execution.failed).
+        _ = await RunAsync(binary, ["run", "--server", url, "--format", "json", "FAIL_STATUS=429 RETRY_AFTER=1 FAIL_TIMES=1 retried"]);
+        _ = await RunAsync(binary, ["run", "--server", url, "--format", "json", "FAIL_STATUS=429 FAIL_BODY=" + LimitCases.ZaiUsageLimitBody + " usage limit"], requireSuccess: false);
         await RecordInterruptAsync(binary, url);
         await _events.WaitQuietAsync(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(15), cancel);
 

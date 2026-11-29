@@ -1,6 +1,6 @@
 # What opencode 2.4.2 does: measured by the harness (issue #181)
 
-Measured by `MeasureCases.cs` with the 2.4.2 binary in a guarded temp home against the in-process stub model
+Measured by `MeasureCases.cs` (and, for issue #186, `LimitCases.cs` and `UsageLimitCases.cs`) with the 2.4.2 binary in a guarded temp home against the in-process stub model
 (spec section 11). Each section below lists what the case runs and what it saw; the case asserts each of these
 observations, so a later version that behaves differently turns the case red. The spec is not edited here; S1's
 mode, L3 and K5 are decided from these notes in the pull requests that port them. Each case writes what it saw to
@@ -108,6 +108,64 @@ Run: `POST /api/session/<id>/synthetic {id: "msg_lw" + 24 hex, text, delivery: "
 So a wake that reaches the predecessor after the handoff is not refused. It runs the archived predecessor's agent
 unseen, which is why K3 never sends to an archived session. A retry with the same id never doubles a turn, and on a
 changed target it gets a 409.
+
+## HX-M6-model-limits (open item 6, issue #186)
+
+Run (`LimitCases.cs`): the machine's provider blocks reproduced without keys, every `baseURL` at the stub: the
+built-in `zai-coding-plan` (`options.baseURL`, models `glm-5.3` and `glm-5.3-flash` with `name` and `headers`) and
+`minimax-coding-plan` (`options.baseURL` only), and the custom `bailian-cli` (`npm: "@ai-sdk/openai-compatible"`,
+models `glm-5.2` and `deepseek-v4-pro` with `name` only). No `limit` anywhere, `OPENCODE_DISABLE_MODELS_FETCH` set
+(the harness default). Then `GET /api/model?location[directory]=<work>` is read until it settles.
+- The catalog fills in stages: right after the start the answer is `{data: []}`, then the `opencode` models alone,
+  and about 2 s later every configured provider (plus `ollama`). A reader that takes the first 200 sees no model.
+- **(a) As configured:** `glm-5.3` and `glm-5.3-flash` report `limit: {context: 1000000, output: 131072}`, no
+  `input`. These come from a models snapshot bundled in the binary (package
+  `@opencode/ai/providers/zai-coding-plan/chat`, a release time, costs), not from the config, the network or a
+  cache file. `minimax-coding-plan/MiniMax-M3` is **not listed**: the provider is, but its bundled models do not
+  include `MiniMax-M3` and the config names no models for it.
+- The same with a placeholder `options.apiKey` reports the same values. Without any key a run on
+  `zai-coding-plan/glm-5.3` fails before a model call: `error: {type: "provider.auth", message: "ZAI_API_KEY is not
+  set"}`, exit 1, `outcome: "failed"`. With the placeholder it reaches the stub as model `glm-5.3`.
+- **(b) With a `limit` block per model:** the config wins, field by field: `glm-5.3` `{context: 222222, input:
+  200000, output: 22222}`, `glm-5.3-flash` `{context: 233333, output: 23333}` (no `input` when the config has none),
+  and `MiniMax-M3`, once the config names it, `{context: 111111, output: 11111}`.
+- **(c) The custom provider without `limit`:** both models report `{context: 200000, output: 32000}`. This is a
+  default, not 0 and not absent: a reader cannot tell it from a configured limit.
+- **(d) A seeded `$XDG_CACHE_HOME/opencode/models.json`** (models.dev shape, other limits and names) is not read: the
+  values are those of (a) and the file is left unchanged. No run writes a `models.json`; the cache folder gets only
+  `bin/`. The network fetch was not enabled.
+- Control: the harness's own stub config (`limit: {context: 200000, output: 8192}`) reports exactly that.
+
+Consequence for C1/C5: the GLM limits on 2.4.2 come from the bundled snapshot unless the config gives `limit`;
+`MiniMax-M3` has no limit at all (C5 refuses it unless the config names it with a `limit` or `context-line.json`
+has a `window`); a custom provider's model always reports 200000/32000, so a missing limit there is not visible as 0.
+
+## HX-M6-usage-limit (open item 6, issue #186)
+
+Run (`UsageLimitCases.cs`): the stub model fails the calls of one session (markers `FAIL_STATUS`, `FAIL_BODY`,
+`FAIL_TIMES`, `RETRY_AFTER`) while `GET /api/event` is read; the session runs through `run --server -s <id> --format
+json`.
+- **z.ai's usage limit** (429, `{"error":{"code":"1308","message":"Usage limit reached for 5 hour. Your limit will
+  reset at <time>"}}`, every call): **no retry**. One agent call, then `session.step.failed` and
+  `session.execution.failed`, both with `data.error = {type: "provider.quota", message: <the provider's message>,
+  status: 429, response: {body: <the raw body>}}`. The client prints `step_start` and one `error` line with the same
+  `error` object and exits 1. `outcome: "failed"`. No `session.retry.*` event, no `retry` line.
+- **Any other 429** (no body code, or code 1308 with another message, so the message decides, not the code) is
+  `provider.rate-limit` and is **retried**: each failed call gives a `session.retry.scheduled` (`data.{attempt,
+  at, assistantMessageID, error}`, attempt 2, 3, ...) and a `retry` line (`attempt`, `nextRetryAt`, `messageID`,
+  `error`); the step is started again under the same assistant message; no step fails. After the failures stop the
+  session ends `succeeded`, client exit 0.
+- The delay is a backoff of about 2 s, then 4 s, then about 10 s for every later attempt (seen: 1.6-2.3, 3.5-4.8,
+  8.6-11.1 s). `Retry-After` is reported as `error.retryAfterMs`; a shorter one (1 s) does not shorten the backoff, a
+  longer one (20 s) is waited out exactly. Without the header the field is absent.
+- **A 429 on every call** is retried **without end**: after 45 s the session is still `running` with no outcome
+  (6 agent calls). An interrupt then ends it `outcome: "interrupted"` with `session.execution.interrupted`
+  (`reason: "user"`) and no failed step; the client prints `error: {type: "aborted"}` and exits 1.
+- The side call (the title request) fails once in every scenario and is never retried.
+
+Consequence: a usage limit shows as `session.execution.failed` with `error.type: "provider.quota"` (the event to
+read, together with `outcome: "failed"`); a rate limit shows only as `session.retry.scheduled` while the session
+stays `running`, and does not end by itself.
 
 ## Measuring on a live machine
 

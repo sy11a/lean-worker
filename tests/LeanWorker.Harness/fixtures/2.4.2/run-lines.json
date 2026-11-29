@@ -2,8 +2,29 @@
   "error": {
     "error": {
       "message": "string",
+      "response": {
+        "body": "string"
+      },
+      "status": "number",
       "type": "string"
     },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "retry": {
+    "attempt": "number",
+    "error": {
+      "message": "string",
+      "response": {
+        "body": "string"
+      },
+      "retryAfterMs": "number",
+      "status": "number",
+      "type": "string"
+    },
+    "messageID": "string",
+    "nextRetryAt": "number",
     "sessionID": "string",
     "timestamp": "number",
     "type": "string"

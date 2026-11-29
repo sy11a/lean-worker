@@ -59,6 +59,27 @@
     },
     "type": "string"
   },
+  "session.execution.failed": {
+    "created": "number",
+    "data": {
+      "error": {
+        "message": "string",
+        "response": {
+          "body": "string"
+        },
+        "status": "number",
+        "type": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "type": "string"
+  },
   "session.execution.interrupted": {
     "created": "number",
     "data": {
@@ -185,6 +206,34 @@
     },
     "type": "string"
   },
+  "session.retry.scheduled": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "at": "number",
+      "attempt": "number",
+      "error": {
+        "message": "string",
+        "response": {
+          "body": "string"
+        },
+        "retryAfterMs": "number",
+        "status": "number",
+        "type": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
   "session.step.ended": {
     "created": "number",
     "data": {
@@ -220,6 +269,10 @@
       "assistantMessageID": "string",
       "error": {
         "message": "string",
+        "response": {
+          "body": "string"
+        },
+        "status": "number",
         "type": "string"
       },
       "sessionID": "string"

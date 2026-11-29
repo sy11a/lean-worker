@@ -597,6 +597,98 @@ public sealed class HarnessSelfTests : IDisposable
         Assert.Equal("{}", twice.ToolArguments);
     }
 
+    /// <summary>
+    /// The failure markers alone and together: FAIL_STATUS with a JSON FAIL_BODY that holds spaces, FAIL_TIMES and
+    /// RETRY_AFTER; without FAIL_STATUS nothing fails.
+    /// </summary>
+    [Fact]
+    public void Markers_failure_markers()
+    {
+        Assert.Null(StubMarkers.Parse("just a question").FailStatus);
+        Assert.False(StubMarkers.Parse("FAIL_TIMES=2 RETRY_AFTER=1 FAIL_BODY={}").FailsAfter(0));
+        Assert.Equal(429, StubMarkers.Parse("FAIL_STATUS=429").FailStatus);
+        Assert.Equal(3, StubMarkers.Parse("x FAIL_TIMES=3").FailTimes);
+        Assert.Equal(20, StubMarkers.Parse("RETRY_AFTER=20 y").RetryAfterSeconds);
+
+        StubMarkers all = StubMarkers.Parse("FAIL_STATUS=429 FAIL_BODY={\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}} FAIL_TIMES=2 RETRY_AFTER=1 PROMPT_TOKENS=4");
+        Assert.Equal(new StubMarkers(4, 0, 0, ToolName: null, ToolArguments: null, NoUsage: false, Hang: false, FailStatus: 429, FailBody: "{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 5 hour\"}}", FailTimes: 2, RetryAfterSeconds: 1), all);
+    }
+
+    /// <summary>
+    /// A malformed failure marker keeps its default: a status outside 100-599 or not a number does not fail, a body that
+    /// is not JSON is no body, a malformed FAIL_TIMES or RETRY_AFTER is absent.
+    /// </summary>
+    [Theory]
+    [InlineData("FAIL_STATUS=99")]
+    [InlineData("FAIL_STATUS=600")]
+    [InlineData("FAIL_STATUS=-429")]
+    [InlineData("FAIL_STATUS=abc")]
+    [InlineData("FAIL_STATUS=")]
+    public void Markers_malformed_fail_status_does_not_fail(string text) => Assert.False(StubMarkers.Parse(text).FailsAfter(0));
+
+    /// <summary>
+    /// The malformed body, count and Retry-After variants.
+    /// </summary>
+    [Fact]
+    public void Markers_malformed_fail_body_times_and_retry_after()
+    {
+        StubMarkers markers = StubMarkers.Parse("FAIL_STATUS=500 FAIL_BODY={\"open\": FAIL_TIMES=x RETRY_AFTER=1.5");
+        Assert.Equal(500, markers.FailStatus);
+        Assert.Null(markers.FailBody);
+        Assert.Null(markers.FailTimes);
+        Assert.Null(markers.RetryAfterSeconds);
+        Assert.True(markers.FailsAfter(1000));
+    }
+
+    /// <summary>
+    /// FAIL_TIMES counts the failures before: n fail, the next one does not; without FAIL_TIMES every one fails, and
+    /// FAIL_TIMES=0 none.
+    /// </summary>
+    [Fact]
+    public void Markers_fail_times_counts_the_failures_before()
+    {
+        StubMarkers twice = StubMarkers.Parse("FAIL_STATUS=429 FAIL_TIMES=2");
+        Assert.True(twice.FailsAfter(0));
+        Assert.True(twice.FailsAfter(1));
+        Assert.False(twice.FailsAfter(2));
+        Assert.True(StubMarkers.Parse("FAIL_STATUS=429").FailsAfter(int.MaxValue));
+        Assert.False(StubMarkers.Parse("FAIL_STATUS=429 FAIL_TIMES=0").FailsAfter(0));
+    }
+
+    /// <summary>
+    /// The stub answers a FAIL_STATUS request with the status, the FAIL_BODY (or the default body) as JSON and the
+    /// Retry-After header; FAIL_TIMES counts per message and kind (an agent turn and a side call apart), then the stub
+    /// answers normally; every request is counted and kept.
+    /// </summary>
+    [Fact]
+    public async Task Stub_fails_with_status_body_and_retry_afterAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        const string Limited = "FAIL_STATUS=429 FAIL_TIMES=2 RETRY_AFTER=7 FAIL_BODY={\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached\"}}";
+
+        (int status1, string body1, string? retry1) = await PostRawAsync(stub, Body(stream: true, tools: true, ("user", Limited)));
+        (int sideStatus, _, _) = await PostRawAsync(stub, Body(stream: false, tools: false, ("user", Limited)));
+        (int status2, _, _) = await PostRawAsync(stub, Body(stream: true, tools: true, ("user", Limited)));
+        (int status3, string body3, string? retry3) = await PostRawAsync(stub, Body(stream: false, tools: true, ("user", Limited)));
+        (int plain, string plainBody, string? plainRetry) = await PostRawAsync(stub, Body(stream: false, tools: false, ("user", "FAIL_STATUS=503")));
+
+        Assert.Equal(429, status1);
+        Assert.Equal("{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached\"}}", body1);
+        Assert.Equal("7", retry1);
+        Assert.Equal(429, sideStatus);
+        Assert.Equal(429, status2);
+        Assert.Equal(200, status3);
+        Assert.Equal(StubModel.AnswerText, (string)JsonNode.Parse(body3)!["choices"]![0]!["message"]!["content"]!);
+        Assert.Null(retry3);
+        Assert.Equal(503, plain);
+        Assert.Equal(StubMarkers.DefaultFailBody, plainBody);
+        Assert.Null(plainRetry);
+        Assert.Equal(5, stub.Calls);
+        Assert.Equal(4, stub.Failures);
+        Assert.Equal(5, stub.Arrivals.Count);
+        Assert.True(stub.Arrivals.Zip(stub.Arrivals.Skip(1)).All(pair => pair.First <= pair.Second));
+    }
+
     // ---- V1ReadOnlyBelt ----
 
     /// <summary>
@@ -827,6 +919,17 @@ public sealed class HarnessSelfTests : IDisposable
         using StringContent content = new(body, Encoding.UTF8, "application/json");
         using HttpResponseMessage response = await client.PostAsync(new Uri(stub.BaseUrl, "/v1/chat/completions"), content, bound.Token);
         return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(bound.Token));
+    }
+
+    private static async Task<(int Status, string Text, string? RetryAfter)> PostRawAsync(StubModel stub, string body)
+    {
+        using HttpClient client = new();
+        using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(_bound);
+        using StringContent content = new(body, Encoding.UTF8, "application/json");
+        using HttpResponseMessage response = await client.PostAsync(new Uri(stub.BaseUrl, "/v1/chat/completions"), content, bound.Token);
+        string? retryAfter = response.Headers.TryGetValues("Retry-After", out IEnumerable<string>? values) ? string.Join(',', values) : null;
+        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(bound.Token), retryAfter);
     }
 
     private static async Task<(int Status, string Text)> GetAsync(StubModel stub, string path)
