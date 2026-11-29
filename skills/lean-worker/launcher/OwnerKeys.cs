@@ -32,6 +32,27 @@ internal static class OwnerKeys
     /// </summary>
     public const string RunPrefix = "run:";
 
+    /// <summary>
+    /// The key of an owner track (spec I1): <c>track:&lt;repo&gt;</c> or <c>track:&lt;repo&gt;/&lt;name&gt;</c>.
+    /// Its longest form (6 + 64 + 1 + 64 characters) passes <see cref="Valid"/>.
+    /// </summary>
+    public const string TrackPrefix = "track:";
+
+    /// <summary>
+    /// The owner track of a launch when no --owner-track is given (spec I5).
+    /// </summary>
+    public const string TrackVariable = "LEAN_WORKER_TRACK";
+
+    /// <summary>
+    /// The longest part of a track name.
+    /// </summary>
+    public const int TrackPartLength = 64;
+
+    /// <summary>
+    /// The warning of a launch without an owner track (v1 goes on; spec I5).
+    /// </summary>
+    public const string NoTrackWarning = "WARNING: no owner track: pass --owner-track or set " + TrackVariable;
+
     public const string SourceOption = "option";
     public const string SourceOwnerEnv = "owner-env";
     public const string SourceParentRun = "parent-run";
@@ -110,6 +131,81 @@ internal static class OwnerKeys
 
         return new RunOwner([.. keys.Distinct(StringComparer.Ordinal)], [.. inherited.Distinct(StringComparer.Ordinal)],
             source ?? SourceNone, session.Runtime, RelayName(env), parent);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="track"/> is a track name (spec I1): <c>&lt;repo&gt;</c> or
+    /// <c>&lt;repo&gt;/&lt;name&gt;</c>, each part 1 to <see cref="TrackPartLength"/> characters of
+    /// <c>[A-Za-z0-9._-]</c>.
+    /// </summary>
+    public static bool ValidTrack(string? track)
+    {
+        if (track is null)
+        {
+            return false;
+        }
+
+        string[] parts = track.Split('/');
+        return parts.Length is 1 or 2 && parts.All(part => TrackPart(part));
+    }
+
+    /// <summary>
+    /// <see cref="TrackAtLaunch"/> for this process: its environment, /proc, the name of the
+    /// repository <paramref name="root"/> is in (looked up only when the option and the variable
+    /// give no track) and the warnings written to <paramref name="warnings"/>.
+    /// </summary>
+    public static async Task<string?> TrackAtLaunchAsync(string? option, string? ownerOption, string root, TextWriter warnings)
+    {
+        static string? Env(string variable) => Environment.GetEnvironmentVariable(variable);
+        string? repoName = option is null && !ValidTrack(Env(TrackVariable)) && root.Length > 0
+            ? await Git.RepositoryNameAsync(root).ConfigureAwait(false)
+            : null;
+        List<string> found = [];
+        RunOwner owner = AtLaunch(ownerOption, variable => Env(variable), ProcFs.Host);
+        string? track = TrackAtLaunch(option, variable => Env(variable), owner, repoName, warning => found.Add(warning));
+        foreach (string warning in found)
+        {
+            await warnings.WriteLineAsync(warning).ConfigureAwait(false);
+        }
+
+        return track;
+    }
+
+    private static bool TrackPart(string part) =>
+        part is { Length: > 0 and <= TrackPartLength } && part.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
+    /// <summary>
+    /// The owner track of a launch (spec I5, on v1): the --owner-track value (checked when the
+    /// options were read), else <see cref="TrackVariable"/> (an invalid value is ignored with a
+    /// warning), else, when the launch has a calling session (session keys found, or a parent run),
+    /// the repository's name <paramref name="repoName"/> when it is a track name. Null when none
+    /// gives one: the launch goes on with <see cref="NoTrackWarning"/>. Every warning goes to
+    /// <paramref name="warn"/>.
+    /// </summary>
+    public static string? TrackAtLaunch(string? option, Func<string, string?> env, RunOwner owner, string? repoName, Action<string> warn)
+    {
+        if (ValidTrack(option))
+        {
+            return option;
+        }
+
+        if (Value(env, TrackVariable) is { } fromEnv)
+        {
+            if (ValidTrack(fromEnv))
+            {
+                return fromEnv;
+            }
+
+            warn($"WARNING: {TrackVariable} is not a track name (<repo> or <repo>/<name>); ignored");
+        }
+
+        if ((owner.ParentRun is not null || owner.Runtime is not null) && ValidTrack(repoName))
+        {
+            return repoName;
+        }
+
+        warn(NoTrackWarning);
+        return null;
     }
 
     /// <summary>

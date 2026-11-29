@@ -70,10 +70,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   where `role` is `worker`, `owner` the launching orchestrator's track and `generation` 1, or the continued run's
   plus one (W4). It is `POST /api/session` with `metadata` (opaque, inherited by child sessions) and a
   launcher-chosen `id` (`ses` + the run's hash, as K2). (D6, D18) `HX-I4-worker-metadata`
-- **I5** The owner track of a worker launch comes from `--owner <track>`, else `LEAN_WORKER_TRACK` in the
-  environment (set by the orchestrator's start: T5 for Claude, the session metadata for opencode). None: refused on
-  v2 (exit 2); on v1 the launch goes on with a `WARNING: no owner track` on stderr and `owner: null` in the run
-  record. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
+- **I5** The owner track of a worker launch comes from `--owner-track <track>`, else `LEAN_WORKER_TRACK` in the
+  environment (set by the orchestrator's start: T5 for Claude, the session metadata for opencode), else, when the
+  launch has a calling session (session keys found, or a parent run), the repository name (I2). None: refused on
+  v2 (exit 2); on v1 the launch goes on with `WARNING: no owner track: pass --owner-track or set LEAN_WORKER_TRACK`
+  on stderr and `owner_track: null` in `status.json` and `summary.json`. The owner keys gain `track:<name>`, so
+  `status --owner track:<name>` finds the run. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
 - **I6** A successor session inherits track and owner and has `generation + 1` and `predecessor: <session id>`,
   all inside `metadata`. (D11) `HX-R3-succession`
 - **I7** Sessions of a track are found by paging `GET /api/session?parentID=null&archived=false` (50 a page,
