@@ -59,6 +59,9 @@ internal sealed class Options
                                      enclosing lean-worker run, else the calling session); pass
                                      "$(lean-worker status --whoami --key)" from a launch that does not inherit
                                      the session's environment
+          --owner-track <track>      the owner track of the run, <repo> or <repo>/<name> (default:
+                                     LEAN_WORKER_TRACK, else the repository's name when the launch has a
+                                     calling session); `status --owner track:<track>` lists the run
 
         Other commands:
           hook --run-dir <dir>       the worker's pre-tool hook (installed by the launcher)
@@ -130,6 +133,12 @@ internal sealed class Options
     // The owner key the run records for `status` (--owner), already checked.
     public string? Owner;
 
+    // The owner track of the run: --owner-track (already checked) until ResolveOwnerTrackAsync, the
+    // track resolved for the launch after it (null: none).
+    public string? OwnerTrack;
+
+    private bool _ownerTrackResolved;
+
     // The worktree the run owns (--worktree): the branch and the ref it is branched from.
     public string? Worktree;
     public string? WorktreeBase;
@@ -147,8 +156,36 @@ internal sealed class Options
     /// --owner: the owner key the run records (section 4.4 of docs/research/live-status/README.md),
     /// checked here, so a key the index could not hold is a usage error before anything starts.
     /// </summary>
+    /// <summary>
+    /// Resolves <see cref="OwnerTrack"/> once for the launch (spec I5, on v1), in the repository
+    /// <paramref name="root"/>; a gate chain's later rounds keep it, and its warnings are not repeated.
+    /// </summary>
+    internal async Task ResolveOwnerTrackAsync(string root)
+    {
+        if (_ownerTrackResolved)
+        {
+            return;
+        }
+
+        OwnerTrack = await OwnerKeys.TrackAtLaunchAsync(OwnerTrack, Owner, root, Console.Error).ConfigureAwait(false);
+        _ownerTrackResolved = true;
+    }
+
     private bool TrySetOwner(string arg, Func<string> next)
     {
+        if (arg is "--owner-track")
+        {
+            string track = next();
+            if (!OwnerKeys.ValidTrack(track))
+            {
+                throw new LaunchException("--owner-track needs a track <repo> or <repo>/<name>, each part 1 to " +
+                                          $"{OwnerKeys.TrackPartLength} characters of A-Z, a-z, 0-9 and ._-");
+            }
+
+            OwnerTrack = track;
+            return true;
+        }
+
         if (arg is not "--owner")
         {
             return false;

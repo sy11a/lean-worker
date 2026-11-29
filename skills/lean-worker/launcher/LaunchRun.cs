@@ -274,6 +274,8 @@ internal sealed class LaunchRun
             ResolveMode();
             await SnapshotTrustAsync().ConfigureAwait(false);
             await PrepareTaskAsync().ConfigureAwait(false);
+            // The repository the launcher was called in (round 1 resolves it for the whole chain).
+            await _o.ResolveOwnerTrackAsync(GitLabelBase()).ConfigureAwait(false);
             OpenStatus();
             await WriteSystemAsync().ConfigureAwait(false);
             await ExecuteAsync().ConfigureAwait(false);
@@ -1049,7 +1051,7 @@ internal sealed class LaunchRun
     private void OpenStatus()
     {
         _live = RunStatus.Open(RunDir, _name, ChainId, Round, _profileName, _runtimeName, _provider, _model,
-            _budget, _wrapUp ? _budget * _wrapUpAt : null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner);
+            _budget, _wrapUp ? _budget * _wrapUpAt : null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack);
     }
 
     /// <summary>
@@ -2456,12 +2458,17 @@ internal sealed class LaunchRun
             ["quota_used_pct"] = Launcher.QuotaDelta(_quotaBefore, _quotaAfter),
             ["notes"] = new JsonArray([.. _notes.Select(n => (JsonNode)n)]),
         };
-        AddModelRequested();
+        AddRequested();
         AddGitMetadataVerified();
     }
 
-    private void AddModelRequested()
+    /// <summary>
+    /// What the launch asked for beside its settings: the owner track (spec I5, null for none) and,
+    /// when an alias was resolved, the model requested.
+    /// </summary>
+    private void AddRequested()
     {
+        _summary["owner_track"] = _o.OwnerTrack;
         if (!AliasResolved) { return; }
         _summary["model_requested"] = _model;
     }

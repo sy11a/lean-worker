@@ -23,6 +23,27 @@ internal sealed record RunOwner(
     public static RunOwner None { get; } = new([], [], OwnerKeys.SourceNone, Runtime: null, RelayName: null, ParentRun: null);
 
     /// <summary>
+    /// The owner track of the run (spec I5): null when the launch had none.
+    /// </summary>
+    public string? Track { get; init; }
+
+    /// <summary>
+    /// This owner with the owner track <paramref name="track"/>, whose key
+    /// (<see cref="OwnerKeys.TrackPrefix"/> and the track) is one more key a reader matches;
+    /// unchanged for none.
+    /// </summary>
+    public RunOwner WithTrack(string? track)
+    {
+        if (track is null)
+        {
+            return this;
+        }
+
+        string key = OwnerKeys.TrackPrefix + track;
+        return this with { Track = track, Keys = [.. Keys.Append(key).Distinct(StringComparer.Ordinal)] };
+    }
+
+    /// <summary>
     /// The <c>owner</c> object of status.json.
     /// </summary>
     public JsonObject ToJson()

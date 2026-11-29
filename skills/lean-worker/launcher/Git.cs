@@ -40,6 +40,34 @@ internal static class Git
         Out(await RunResultAsync(dir, args).ConfigureAwait(false));
 
     /// <summary>
+    /// The name of the repository <paramref name="dir"/> is in (spec I2): the directory name of the
+    /// main worktree, the same from a linked worktree (both share the common git dir
+    /// <c>&lt;main&gt;/.git</c>); for a bare repository its directory name without a <c>.git</c>
+    /// suffix. Null outside a repository, or when git cannot be run.
+    /// </summary>
+    internal static async Task<string?> RepositoryNameAsync(string dir)
+    {
+        string? common = (await RunAsync(dir, "rev-parse", "--git-common-dir").ConfigureAwait(false))?.Trim();
+        if (string.IsNullOrEmpty(common))
+        {
+            return null;
+        }
+
+        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(dir, common)));
+        string name = Path.GetFileName(full);
+        if (name is ".git")
+        {
+            name = Path.GetFileName(Path.GetDirectoryName(full) ?? string.Empty);
+        }
+        else if (name.EndsWith(".git", StringComparison.Ordinal))
+        {
+            name = name[..^".git".Length];
+        }
+
+        return name.Length > 0 ? name : null;
+    }
+
+    /// <summary>
     /// The standard output of a call that succeeded: null when the call did not run at all or when
     /// it failed.
     /// </summary>

@@ -155,24 +155,26 @@ internal sealed class RunStatus
     /// <see cref="KillSwitch"/> is off. The first write (<c>phase: starting</c>) happens here,
     /// right after the run dir exists, then the pointer in the per-user index; from here until
     /// the run's last status write, SIGTERM, SIGINT and SIGHUP are recorded. <paramref name="owner"/>
-    /// is the launch's --owner key (already checked), if any.
+    /// is the launch's --owner key (already checked), if any; <paramref name="ownerTrack"/> the
+    /// launch's owner track (resolved by the launch), if any.
     /// </summary>
     public static RunStatus? Open(string runDir, string name, string chainId, int round, string? profile, string runtime,
         string provider, string model, decimal budgetUsd, decimal? wrapUpUsd, int timeoutMinutes, DateTimeOffset startedAt, string? worktree,
-        string? owner = null)
+        string? owner = null, string? ownerTrack = null)
     {
         RunStatusSpec spec = new(runDir, name, chainId, round, profile, runtime, provider, model, budgetUsd, wrapUpUsd,
             timeoutMinutes, startedAt, worktree);
-        return Open(spec, owner, variable => Environment.GetEnvironmentVariable(variable), ProcFs.Host, TimeProvider.System, Environment.ProcessId, handleSignals: true);
+        return Open(spec, owner, variable => Environment.GetEnvironmentVariable(variable), ProcFs.Host, TimeProvider.System, Environment.ProcessId,
+            handleSignals: true, ownerTrack);
     }
 
     /// <summary>
-    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?)"/>
+    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?, string?)"/>
     /// with its inputs: the environment (the kill switch, the owner variables, the index folder),
     /// /proc, the clock, the launcher's pid and whether the signal handler is registered.
     /// </summary>
     internal static RunStatus? Open(RunStatusSpec spec, string? owner, Func<string, string?> env, ProcFs proc, TimeProvider clock,
-        int launcherPid, bool handleSignals)
+        int launcherPid, bool handleSignals, string? ownerTrack = null)
     {
         if (!Enabled(env(KillSwitch)))
         {
@@ -180,7 +182,7 @@ internal sealed class RunStatus
         }
 
         RunStatus status = new(spec, proc, clock, launcherPid);
-        status.BestEffort(() => status.Own(OwnerKeys.AtLaunch(owner, env, proc)));
+        status.BestEffort(() => status.Own(OwnerKeys.AtLaunch(owner, env, proc).WithTrack(ownerTrack)));
         status.Phase(RunPhase.Starting);
         status.WritePointer(StatusIndex.Folder(env));
         if (handleSignals)
@@ -821,6 +823,7 @@ internal sealed class RunStatus
             ["launcher"] = _launcher.DeepClone(),
             ["worker"] = _worker?.DeepClone(),
             ["owner"] = _owner?.ToJson(),
+            ["owner_track"] = _owner?.Track,
             ["spec"] = SpecJson(),
             ["phase"] = signalled ? RunPhase.Failed : _phase,
             ["live"] = live,
