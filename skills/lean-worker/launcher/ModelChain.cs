@@ -56,9 +56,9 @@ internal sealed class ModelChain
     /// <summary>
     /// Picks the model of <paramref name="chain"/>. In a chain of more than one, a model with no known limit is
     /// skipped like one it cannot use, before its quota is read; when no model has a limit, the launch is refused
-    /// (exit 2) for the first. A single model is never skipped: its unknown limit is refused by
-    /// <see cref="Gauge"/>. A model over its quota threshold is skipped; when every model with a limit is over
-    /// it, the last of them is used. The skip notes go to <paramref name="notes"/>.
+    /// (exit 2) for the first. A single model is never skipped: its unknown limit is refused (exit 2, C5) before
+    /// its quota is read. A model over its quota threshold is skipped; when every model with a limit is over
+    /// it, the last of them is used and the note names it. The skip notes go to <paramref name="notes"/>.
     /// </summary>
     public void Pick(IReadOnlyList<string> chain, PriceBook prices, bool hasKey, List<string> notes)
     {
@@ -66,15 +66,19 @@ internal sealed class ModelChain
         Candidate? overQuota = null;
         string? overQuotaWhy = null;
         string? pendingSkip = null;
+        bool skippedNoLimit = false;
         for (int i = 0; i < chain.Count && chosen is null; i++)
         {
             (string prov, string mdl) = PriceBook.Split(chain[i]);
             Provider info = prices.Provider(prov);
             (string runtimeName, IRuntime runtime, bool defaulted) = _policy.For(info);
             string id = prices.ResolveAlias(prov, mdl);
-            if (chain.Count > 1 && !FillGauge.LimitFor(_line, runtimeName, prov, id).IsKnown)
+            if (!FillGauge.LimitFor(_line, runtimeName, prov, id).IsKnown)
             {
+                // A single model is refused here (C5), before its quota is read.
+                _ = chain.Count > 1 ? true : throw FillGauge.UnknownLimit(FillGauge.Key(prov, id));
                 notes.Add($"skipped {FillGauge.Key(prov, id)}: no context limit (add a window entry to {ContextLine.FileName})");
+                skippedNoLimit = true;
                 continue;
             }
 
@@ -95,7 +99,9 @@ internal sealed class ModelChain
 
         if (chosen is null && overQuota is not null)
         {
-            notes.Add($"every model in the chain is over its quota threshold; using the last ({overQuotaWhy})");
+            notes.Add(skippedNoLimit
+                ? $"every model in the chain with a context limit is over its quota threshold; using {FillGauge.Key(overQuota.Provider, prices.ResolveAlias(overQuota.Provider, overQuota.Model))} ({overQuotaWhy})"
+                : $"every model in the chain is over its quota threshold; using the last ({overQuotaWhy})");
             chosen = overQuota;
         }
 
