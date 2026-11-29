@@ -107,6 +107,50 @@ public class RuntimeByProviderTests
         Assert.Contains(RunAsyncGolden.Notes_(s), n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
     }
 
+    // A model no window names (spec C5): a chain skips it.
+    private const string NoLimitNote = "skipped anthropic/claude-nolimit-0-0: no context limit (add a window entry to context-line.json)";
+
+    [Fact]
+    public async Task A_chain_skips_a_model_with_no_limit_then_one_over_its_quota_and_runs_the_thirdAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["anthropic/claude-nolimit-0-0","mmx/m1","anthropic/claude-haiku-4-5"]
+            """, quotaRemaining: 0);
+
+        Assert.Equal("anthropic", Json.Str(s, "provider"));
+        Assert.Equal("claude-haiku-4-5", Json.Str(s, "model"));
+        string[] notes = RunAsyncGolden.Notes_(s);
+        int noLimit = Array.IndexOf(notes, NoLimitNote);
+        int quota = Array.FindIndex(notes, n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
+        Assert.True(noLimit >= 0 && quota > noLimit, string.Join(" | ", notes));
+    }
+
+    [Fact]
+    public async Task A_chain_whose_model_with_headroom_has_no_limit_skips_it_and_runs_the_next_with_quotaAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["anthropic/claude-nolimit-0-0","mmx/m1"]
+            """, quotaRemaining: 80);
+
+        Assert.Equal("mmx", Json.Str(s, "provider"));
+        Assert.Contains(NoLimitNote, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
+        Assert.NotNull(s["quota_before"]);
+    }
+
+    [Fact]
+    public async Task When_the_only_model_after_an_over_quota_one_has_no_limit_the_over_quota_one_is_used_as_the_lastAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["mmx/m1","anthropic/claude-nolimit-0-0"]
+            """, quotaRemaining: 0);
+
+        Assert.Equal("mmx", Json.Str(s, "provider"));
+        string[] notes = RunAsyncGolden.Notes_(s);
+        Assert.Contains(NoLimitNote, notes, StringComparer.Ordinal);
+        Assert.Contains(notes, n => n.StartsWith("every model in the chain is over its quota threshold; using the last (", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task The_map_beats_the_profiles_runtime_for_the_providers_it_names_and_the_profile_holds_for_the_restAsync()
     {

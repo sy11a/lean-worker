@@ -64,10 +64,12 @@ public sealed class StatusTableTests
     [InlineData(143, true, "STATE NAME OWNER PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
     [InlineData(142, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
     [InlineData(129, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
-    [InlineData(128, true, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(128, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(129, false, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
-    [InlineData(128, false, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
-    [InlineData(114, false, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(128, false, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
+    [InlineData(121, false, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
+    [InlineData(120, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
+    [InlineData(114, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(113, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(106, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(105, false, "STATE NAME RT MODEL CALLS COST BUDG ELAPSED LAST")]
@@ -80,7 +82,7 @@ public sealed class StatusTableTests
     [InlineData(68, false, "STATE NAME CALLS COST ELAPSED LAST")]
     [InlineData(67, false, "STATE NAME CALLS COST ELAPSED")]
     [InlineData(54, false, "STATE NAME CALLS COST ELAPSED")]
-    public void Columns_are_dropped_in_the_order_owner_profile_fill_in_out_model_rt_budget_last_as_the_window_narrows(int width, bool owner, string titles)
+    public void Columns_are_dropped_in_the_order_owner_fill_profile_in_out_model_rt_budget_last_as_the_window_narrows(int width, bool owner, string titles)
     {
         StatusRow row = StatusTableRows.Running() with { OwnerKey = "claude-session:0f3e9a12-0000" };
 
@@ -98,7 +100,9 @@ public sealed class StatusTableTests
     [InlineData(70, 18)]
     [InlineData(80, 18)]
     [InlineData(100, 23)]
-    [InlineData(120, 22)]
+    [InlineData(120, 28)]
+    [InlineData(121, 16)]
+    [InlineData(129, 16)]
     [InlineData(160, 28)]
     public void The_name_takes_what_is_left_from_16_to_28_columns_and_a_longer_name_is_cut_with_a_tilde(int width, int nameWidth)
     {
@@ -279,7 +283,7 @@ public sealed class StatusTableTests
             d["spec"]!["budget_usd"] = 0m;
         });
 
-        List<string> frame = StatusTableRows.Frame(StatusTableRows.Data([row]), 121);
+        List<string> frame = StatusTableRows.Frame(StatusTableRows.Data([row]), 129);
 
         // IN/OUT, COST, FILL (no fill in this row) and BUDG.
         Assert.Contains("-" + new string(' ', 4) + "$0.41" + new string(' ', 7) + "-" + new string(' ', 5) + "-", frame[2], StringComparison.Ordinal);

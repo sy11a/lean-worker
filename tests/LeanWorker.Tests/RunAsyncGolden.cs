@@ -146,15 +146,24 @@ internal static partial class RunAsyncGolden
             Directory.SetCurrentDirectory(oldCwd);
             Environment.SetEnvironmentVariable("PATH", oldPath);
             Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", oldKey);
-            try
-            {
-                Directory.Delete(cleanCwd, recursive: true);
-                Directory.Delete(configDir, recursive: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // A leftover temp directory must not fail the test that already finished.
-            }
+            // Each folder in its own try: a cwd that cannot be deleted must not leak the config dir too.
+            DeleteTempDir(cleanCwd);
+            DeleteTempDir(configDir);
+        }
+    }
+
+    /// <summary>
+    /// Deletes a temp folder of a call; a leftover must not fail the test that already finished.
+    /// </summary>
+    internal static void DeleteTempDir(string dir)
+    {
+        try
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A leftover temp directory must not fail the test that already finished.
         }
     }
 

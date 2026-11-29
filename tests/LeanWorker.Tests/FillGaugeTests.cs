@@ -126,6 +126,27 @@ public sealed class FillGaugeTests
     }
 
     [Fact]
+    public void A_no_usage_run_is_only_flagged_and_does_not_end_the_run()
+    {
+        const bool EndRun = NoUsageRule.EndRun;
+
+        Assert.False(EndRun);
+    }
+
+    [Fact]
+    public void Every_step_counts_in_the_step_count_one_with_numbers_or_without()
+    {
+        FillGauge gauge = Gauge();
+        Assert.Equal(0, gauge.Steps);
+
+        _ = gauge.Step(Tokens(1000));
+        _ = gauge.Step(tokens: null);
+        _ = gauge.Step(new StepTokens(0, 0, 0, 0, 0));
+
+        Assert.Equal(3, gauge.Steps);
+    }
+
+    [Fact]
     public void The_property_views_match_the_reading()
     {
         FillGauge gauge = Gauge();

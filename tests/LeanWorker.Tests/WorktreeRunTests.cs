@@ -496,6 +496,48 @@ public sealed partial class WorktreeRunTests : IAsyncLifetime
         Assert.False(await BranchExistsAsync(Branch));
     }
 
+    // ---- C3 and C5 refuse before the worktree (#183 M2) ----
+
+    // C3: an invalid user context-line.json, the model has a window; C5: the test windows, a model with none anywhere.
+    [Theory]
+    [InlineData("c3", "not json at all", "anthropic/claude-haiku-4-5")]
+    [InlineData("c5", null, "anthropic/claude-nolimit-0-0")]
+    public async Task A_worktree_launch_refused_by_C3_or_C5_exits_2_and_leaves_no_worktree_branch_run_dir_or_index_entryAsync(string rule, string? contextLine, string model)
+    {
+        WriteFile(_setup, "task.md", "do nothing");
+        string state = _dirs.Create("lw-wt-fill-state");
+        (string, string?)[] environment = [];
+        if (contextLine is not null)
+        {
+            string config = _dirs.Create("lw-wt-fill-config");
+            WriteFile(config, ContextLine.FileName, contextLine);
+            environment = [(ConfigDir.OverrideVariable, config)];
+        }
+
+        string workerMarker = Path.Combine(_root, "worker-ran");
+
+        // A LaunchException is exit 2 (Program).
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(_setup, Success("touch '" + workerMarker + "'"), o =>
+        {
+            o.Name = RunName;
+            o.Worktree = Branch;
+            o.Model = model;
+        }, stateDir: state, environment: environment));
+
+        Assert.Contains(ContextLine.FileName, ex.Message, StringComparison.Ordinal);
+        Assert.True(rule is "c3" || ex.Message.StartsWith("no context limit for " + model, StringComparison.Ordinal), ex.Message);
+        Assert.False(File.Exists(workerMarker), "the worker must not run");
+        Assert.False(Directory.Exists(WorktreePath), "a worktree exists at " + WorktreePath);
+        Assert.False(Directory.Exists(Path.Combine(_root, ".worktrees")), "a worktree folder exists");
+        Assert.DoesNotContain(WorktreePath, await GitAsync(_repo, "worktree", "list", "--porcelain"), StringComparison.Ordinal);
+        Assert.False(await BranchExistsAsync(Branch));
+        string runs = Path.Combine(_setup, "runs");
+        Assert.True(!Directory.Exists(runs) || !Directory.EnumerateFileSystemEntries(runs).Any(), "a run dir exists in " + runs);
+        Assert.False(File.Exists(Path.Combine(_setup, "runs.jsonl")));
+        string index = Path.Combine(state, "runs");
+        Assert.True(!Directory.Exists(index) || !Directory.EnumerateFileSystemEntries(index).Any(), "an index entry exists in " + index);
+    }
+
     // ---- symlinks in the cleanup (lean-worker#113) ----
 
     private static void SkipWithoutSymlinks() => Assert.SkipWhen(OperatingSystem.IsWindows(), "the symlink tests need a Unix file system");

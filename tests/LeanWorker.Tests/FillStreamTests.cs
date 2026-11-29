@@ -121,6 +121,23 @@ public sealed class FillStreamTests : IDisposable
     }
 
     [Fact]
+    public void A_step_without_tokens_writes_the_stale_mark_and_the_streak_at_once_without_a_later_line()
+    {
+        _rig.Feed(StepFinish);
+        Assert.False(_rig.Live()["fill_stale"]!.GetValue<bool>());
+
+        _rig.Feed(StepFinishNoTokens);
+
+        JsonObject live = _rig.Live();
+        Assert.True(live["fill_stale"]!.GetValue<bool>());
+        Assert.Equal(1, live["no_usage_steps"]!.GetValue<int>());
+
+        _rig.Feed(StepFinishNoTokens.Replace("p2", "p2b", StringComparison.Ordinal));
+
+        Assert.Equal(2, _rig.Live()["no_usage_steps"]!.GetValue<int>());
+    }
+
+    [Fact]
     public void The_meter_gives_the_summary_keys_fill_max_and_the_longest_streak()
     {
         _rig.Feed(StepFinish);
@@ -279,6 +296,43 @@ public sealed class FillStreamTests : IDisposable
         Assert.Null(gauge.Last);
         Assert.Equal(0, gauge.NoUsageSteps);
         Assert.False(gauge.Stale);
+    }
+
+    private static string Synthetic(string id, JsonObject usage)
+    {
+        JsonObject message = new() { ["id"] = id, ["model"] = ClaudeRuntime.SyntheticModel, ["usage"] = usage };
+        return new JsonObject { ["type"] = "assistant", ["parent_tool_use_id"] = null, ["message"] = message }.ToJsonString();
+    }
+
+    [Fact]
+    public void A_synthetic_assistant_message_is_no_step_it_marks_nothing_stale_and_starts_no_streak()
+    {
+        FillGauge gauge = ClaudeGauge();
+        Outcome outcome = new() { Fill = gauge };
+
+        Feed(new ClaudeRuntime(), outcome, Synthetic("syn0", Counts(0, 0, 0, 0)));
+        Assert.Equal(0, gauge.Steps);
+        Assert.False(gauge.Stale);
+        Assert.Null(gauge.Last);
+
+        Feed(new ClaudeRuntime(), outcome, Assistant("m1", Counts(1000, 100, 8900, 0)), Synthetic("syn1", Counts(0, 0, 0, 0)));
+
+        Assert.Equal(1, gauge.Steps);
+        Assert.False(gauge.Stale);
+        Assert.Equal(0, gauge.NoUsageSteps);
+        Assert.Equal(0, gauge.Reading.NoUsageStepsMax);
+        Assert.Equal(10000, gauge.Last!.Fill!.Tokens);
+    }
+
+    [Fact]
+    public void A_synthetic_assistant_messages_usage_is_still_returned_for_pricing()
+    {
+        Outcome outcome = new() { Fill = ClaudeGauge() };
+
+        Usage? usage = new ClaudeRuntime().Parse(L(Synthetic("syn1", Counts(7, 0, 0, 0))), outcome);
+
+        Assert.Equal(7, usage!.Input);
+        Assert.Equal(0, outcome.Fill!.Steps);
     }
 
     [Fact]

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -362,5 +363,42 @@ public class RunAsyncCharacterizationTests
             "OAuth or the keychain. With a subscription login (e.g. Enterprise), use --mode lean or leave --mode auto.",
             ex.Message);
         Assert.False(Directory.Exists(Path.Combine(root, "runs")));
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task The_golden_runs_config_dir_is_deleted_even_when_its_working_directory_cannot_beAsync()
+    {
+        Assert.SkipWhen(Environment.UserName is "root", "root deletes from a read-only folder");
+        string root = RunAsyncGolden.NewRoot();
+        string? cwd = null;
+        string? config = null;
+
+        (int code, _) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, _ =>
+        {
+            cwd = Directory.GetCurrentDirectory();
+            config = Environment.GetEnvironmentVariable(ConfigDir.OverrideVariable);
+            // A file in a read-only folder: the recursive delete of the working directory fails.
+            File.WriteAllText(Path.Combine(cwd, "pinned"), "x");
+            File.SetUnixFileMode(cwd, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        });
+
+        try
+        {
+            Assert.Equal(0, code);
+            Assert.True(Directory.Exists(cwd), "the working directory's delete was meant to fail");
+            Assert.NotNull(config);
+            Assert.False(Directory.Exists(config), "the config dir leaked: " + config);
+        }
+        finally
+        {
+            if (cwd is not null)
+            {
+                File.SetUnixFileMode(cwd, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                RunAsyncGolden.DeleteTempDir(cwd);
+            }
+
+            RunAsyncGolden.DeleteTempDir(root);
+        }
     }
 }

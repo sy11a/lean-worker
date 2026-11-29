@@ -159,6 +159,13 @@ public sealed class FillLaunchTests : IDisposable
         AssertNoRunDir(root);
     }
 
+    // A model no shipped or test window names (spec C5 refuses it).
+    private const string NoLimit = "anthropic/claude-nolimit-0-0";
+
+    private const string NoLimit2 = "anthropic/claude-nolimit-0-1";
+
+    private const string NoLimitNote = "skipped " + NoLimit + ": no context limit (add a window entry to context-line.json)";
+
     [Fact]
     public async Task C5_a_model_with_no_context_limit_refuses_the_launch_naming_the_model_before_a_run_dir_existsAsync()
     {
@@ -166,21 +173,190 @@ public sealed class FillLaunchTests : IDisposable
         string config = ConfigWith("""{"schema": 1, "models": {"other/model": {"window": 100000}}}""");
 
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
-            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, o => o.Model = "anthropic/claude-fable-5-1", environment: [(ConfigDir.OverrideVariable, config)]));
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, o => o.Model = NoLimit, environment: [(ConfigDir.OverrideVariable, config)]));
 
-        Assert.StartsWith("no context limit for anthropic/claude-fable-5-1", ex.Message, StringComparison.Ordinal);
+        Assert.StartsWith("no context limit for " + NoLimit, ex.Message, StringComparison.Ordinal);
         Assert.Contains(ContextLine.FileName, ex.Message, StringComparison.Ordinal);
         AssertNoRunDir(root);
+    }
+
+    // ---- a model chain and the limit (C5)
+
+    private (string Root, Action<Options> Configure) ChainLaunch(params string[] chain)
+    {
+        string root = _dirs.NewRoot();
+        RunAsyncGolden.WriteProfile(root, "chain", new JsonObject { ["model"] = new JsonArray([.. chain.Select(m => (JsonNode)m)]) });
+        return (root, _useChainProfile);
+    }
+
+    private static readonly Action<Options> _useChainProfile = o =>
+    {
+        o.Model = null;
+        o.Profile = "chain";
+    };
+
+    [Fact]
+    public async Task C5_a_chain_skips_a_first_model_with_no_limit_with_a_note_and_runs_the_nextAsync()
+    {
+        (string root, Action<Options> configure) = ChainLaunch(NoLimit, "anthropic/claude-haiku-4-5");
+        string script = Print(Start("m1", Counts(20000, 0, 0)), Delta(OutputOnly(0)), Result);
+
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, configure);
+
+        Assert.Equal(0, code);
+        JsonObject summary = RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout));
+        Assert.Equal("anthropic", summary["provider"]!.GetValue<string>());
+        Assert.Equal("claude-haiku-4-5", summary["model"]!.GetValue<string>());
+        Assert.Equal("next in chain", summary["model_reason"]!.GetValue<string>());
+        Assert.Contains(NoLimitNote, RunAsyncGolden.Notes_(summary), StringComparer.Ordinal);
+        Assert.Equal(200000, summary["fill"]!["divisor"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task C5_a_chain_in_which_no_model_has_a_limit_refuses_the_launch_for_the_first_modelAsync()
+    {
+        (string root, Action<Options> configure) = ChainLaunch(NoLimit, NoLimit2);
+
+        // A LaunchException is exit 2 (Program).
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, configure));
+
+        Assert.Equal("no context limit for " + NoLimit + ": add a window entry to context-line.json (see lean-worker context-line)", ex.Message);
+        AssertNoRunDir(root);
+    }
+
+    [Fact]
+    public async Task C5_a_chain_of_one_model_with_no_limit_is_not_skipped_and_refuses_the_launchAsync()
+    {
+        (string root, Action<Options> configure) = ChainLaunch(NoLimit);
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, configure));
+
+        Assert.StartsWith("no context limit for " + NoLimit + ":", ex.Message, StringComparison.Ordinal);
+        AssertNoRunDir(root);
+    }
+
+    // ---- the shipped windows (#183 M1)
+
+    private static string RepoRoot()
+    {
+        DirectoryInfo? d = new(AppContext.BaseDirectory);
+        while (d is not null && !File.Exists(Path.Combine(d.FullName, "skills", "lean-worker", "launcher", "prices.json")))
+        {
+            d = d.Parent;
+        }
+
+        return d?.FullName ?? throw new InvalidOperationException("no repository root above " + AppContext.BaseDirectory);
+    }
+
+    private static JsonObject ShippedBookJson() => JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "prices.json")))!.AsObject();
+
+    // The runtimes a provider's model can run on: opencode always, claude for anthropic and an Anthropic-compatible endpoint.
+    private static string[] RuntimesOf(Provider p) => Launcher.DefaultRuntime(p) is "claude" ? ["claude", "opencode"] : ["opencode"];
+
+    // The shipped context-line.json alone: no user file, and no user opencode config (XDG_CONFIG_HOME is empty).
+    private EnvScope ShippedOnly() => new((ConfigDir.OverrideVariable, ConfigWith(json: null)), ("XDG_CONFIG_HOME", _dirs.Create("lw-fill-xdg")));
+
+    // The models whose windows are missing for a runtime, under the key the launch looks up (provider + alias-resolved id).
+    private static List<string> WithoutWindow(IEnumerable<string> ids, PriceBook book, ContextLine line)
+    {
+        List<string> missing = [];
+        foreach (string id in ids)
+        {
+            (string provider, string model) = PriceBook.Split(id);
+            string resolved = book.ResolveAlias(provider, model);
+            missing.AddRange(RuntimesOf(book.Provider(provider))
+                .Where(rt => !FillGauge.LimitFor(line, rt, provider, resolved).IsKnown)
+                .Select(rt => $"{FillGauge.Key(provider, resolved)} ({id}) on {rt}"));
+        }
+
+        return missing;
+    }
+
+    [Fact]
+    public void Every_model_of_the_shipped_price_book_has_a_shipped_window_on_each_runtime_it_runs_on()
+    {
+        using EnvScope env = ShippedOnly();
+        ContextLine line = ContextLine.Load(ConfigDir.FromEnvironment());
+        JsonObject json = ShippedBookJson();
+        PriceBook book = PriceBook.FromJson(json);
+        string[] models = [.. json["models"]!.AsObject().Select(kv => kv.Key)];
+
+        Assert.False(line.UserFilePresent);
+        Assert.NotEmpty(models);
+        Assert.Empty(WithoutWindow(models, book, line));
+    }
+
+    // A profile's models as the launch reads them: a chain, one model, or "sonnet" without the key.
+    private static IEnumerable<string> ModelsOf(JsonNode? profile)
+    {
+        return profile?["model"] switch
+        {
+            JsonArray chain => [.. chain.Select(m => m!.GetValue<string>())],
+            JsonValue one => [one.GetValue<string>()],
+            _ => ["sonnet"],
+        };
+    }
+
+    [Fact]
+    public void Every_model_of_the_repositorys_profiles_has_a_shipped_window_on_each_runtime_it_runs_on()
+    {
+        string profiles = Path.Combine(RepoRoot(), ".lean-worker", "profiles.json");
+        Assert.SkipUnless(File.Exists(profiles), "no .lean-worker/profiles.json (the folder is not tracked)");
+        using EnvScope env = ShippedOnly();
+        ContextLine line = ContextLine.Load(ConfigDir.FromEnvironment());
+        PriceBook book = PriceBook.FromJson(ShippedBookJson());
+        string[] models =
+        [
+            .. JsonNode.Parse(File.ReadAllText(profiles))!["profiles"]!.AsObject().SelectMany(kv => ModelsOf(kv.Value)),
+        ];
+
+        Assert.NotEmpty(models);
+        Assert.Empty(WithoutWindow(models, book, line));
+    }
+
+    [Theory]
+    [InlineData("minimax-coding-plan/MiniMax-M3", "opencode", 1000000)]
+    [InlineData("minimax-coding-plan/MiniMax-M3", "claude", 1000000)]
+    [InlineData("zai-coding-plan/glm-5.4", "opencode", 1000000)]
+    [InlineData("zai-coding-plan/glm-5.3-flash", "opencode", 1000000)]
+    [InlineData("minimax/MiniMax-M2.7", "claude", 204800)]
+    [InlineData("minimax/MiniMax-M2.7", "opencode", 204800)]
+    [InlineData("anthropic/claude-haiku-4-5", "claude", 200000)]
+    [InlineData("anthropic/claude-fable-5-1", "claude", 1000000)]
+    [InlineData("deepseek/deepseek-v4-pro", "claude", 1048576)]
+    [InlineData("zai/glm-5.1", "opencode", 200000)]
+    [InlineData("sonnet", "claude", 1000000)]
+    [InlineData("opus", "claude", 1000000)]
+    public void A_launch_of_a_shipped_model_resolves_its_shipped_window_under_the_launch_key(string id, string runtime, long window)
+    {
+        using EnvScope env = ShippedOnly();
+        PriceBook book = PriceBook.FromJson(ShippedBookJson());
+        (string provider, string model) = PriceBook.Split(id);
+
+        FillGauge gauge = FillGauge.ForLaunch(runtime, provider, book.ResolveAlias(provider, model));
+
+        Assert.Equal(window, gauge.Limit.Divisor);
+        Assert.Equal("context-line.json window (shipped)", gauge.Limit.Source);
+    }
+
+    [Fact]
+    public void A_model_with_no_shipped_window_has_no_limit_and_a_launch_of_it_is_refused()
+    {
+        using EnvScope env = ShippedOnly();
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => FillGauge.ForLaunch("opencode", "zai-coding-plan", "glm-5.1"));
+
+        Assert.StartsWith("no context limit for zai-coding-plan/glm-5.1:", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task C5_a_window_in_the_users_context_line_json_makes_the_same_model_launchAsync()
     {
         string root = _dirs.NewRoot();
-        string config = ConfigWith("""{"schema": 1, "models": {"anthropic/claude-fable-5-1": {"window": 500000}}}""");
+        string config = ConfigWith("""{"schema": 1, "models": {"anthropic/claude-nolimit-0-0": {"window": 500000}}}""");
         string script = Print(Start("m1", Counts(100000, 0, 0)), Delta(OutputOnly(0)), Result);
 
-        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o => o.Model = "anthropic/claude-fable-5-1", environment: [(ConfigDir.OverrideVariable, config)]);
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o => o.Model = NoLimit, environment: [(ConfigDir.OverrideVariable, config)]);
 
         Assert.Equal(0, code);
         JsonObject summary = RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout));
