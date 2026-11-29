@@ -158,6 +158,81 @@ public sealed class ContextLineCommandTests : IDisposable
         Assert.Contains("error", JsonNode.Parse(output)!.AsObject().Select(kv => kv.Key), StringComparer.Ordinal);
     }
 
+    private static void NoRawControl(string text) =>
+        Assert.DoesNotContain(text, c => c is not ('\n' or '\r') && ContextLine.Refused(c));
+
+    [Fact]
+    public void A_lone_surrogate_in_reason_under_json_prints_an_error_object_and_exits_2()
+    {
+        _ = _files.WriteUser(/*lang=json,strict*/ """{"schema":1,"models":{"a/b":{"line":0.3,"reason":"\ud800"}}}""");
+
+        (int code, string output, string err) = Run("--json");
+
+        Assert.Equal(2, code);
+        Assert.Equal(string.Empty, err);
+        JsonObject doc = JsonNode.Parse(output)!.AsObject();
+        Assert.Equal(["error"], doc.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Contains(_files.UserFile, (string)doc["error"]!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_refused_character_in_the_file_gives_an_escaped_error_on_stderr()
+    {
+        _ = _files.WriteUser(/*lang=json,strict*/ """{"schema":1,"models":{"a/b":{"line":0.3,"reason":"x\u001b[31my"}}}""");
+
+        (int code, string output, string err) = Run();
+
+        Assert.Equal(2, code);
+        Assert.Equal(string.Empty, output);
+        Assert.Contains("\\u001B", err, StringComparison.Ordinal);
+        NoRawControl(err);
+    }
+
+    [Fact]
+    public void A_model_name_with_control_characters_is_escaped_in_plain_output()
+    {
+        (int code, string output, string err) = Run("--model", "a\u0007b" + (char)0x202E + "c\u0085");
+
+        Assert.Equal(0, code);
+        Assert.Contains("a\\u0007b\\u202Ec\\u0085", output, StringComparison.Ordinal);
+        NoRawControl(output);
+        NoRawControl(err);
+    }
+
+    [Fact]
+    public void A_signed_line_just_above_040_prints_as_is()
+    {
+        _ = _files.WriteUser(/*lang=json,strict*/ """{"schema":1,"models":{"a/b":{"line":0.4000000001,"reason":"r","signedBy":"operator","date":"2026-11-01"}}}""");
+
+        (int code, string output, _) = Run("--model", "a/b");
+
+        Assert.Equal(0, code);
+        Assert.Contains("line 0.4000000001 (user)", output, StringComparison.Ordinal);
+        Assert.Contains("a/b: line 0.4000000001 (user)", output, StringComparison.Ordinal);
+        NoRawControl(output);
+    }
+
+    [Fact]
+    public void A_line_of_04_prints_as_040()
+    {
+        _ = _files.WriteUser(/*lang=json,strict*/ """{"schema":1,"models":{"a/b":{"line":0.4}}}""");
+
+        (_, string output, _) = Run("--model", "a/b");
+
+        Assert.Contains("a/b: line 0.40 (user)", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_user_file_that_is_a_directory_exits_2_naming_the_file()
+    {
+        _ = Directory.CreateDirectory(_files.UserFile);
+
+        (int code, _, string err) = Run();
+
+        Assert.Equal(2, code);
+        Assert.Contains(_files.UserFile, err, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_unknown_option_is_a_launch_failure_which_the_program_reports_as_exit_2()
     {
