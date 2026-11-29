@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="LeanWorker.Tests" />
+    <InternalsVisibleTo Include="LeanWorker.Harness" />
   </ItemGroup>
 
   <ItemGroup>

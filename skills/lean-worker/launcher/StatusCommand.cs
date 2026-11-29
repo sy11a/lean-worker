@@ -118,23 +118,31 @@ internal static class StatusCommand
             return 2;
         }
 
+        // An invalid context-line.json (spec C3) is one error line under the header; the runs are listed as ever.
+        string? contextLineError = env.ContextLineError() is { } reason ? ContextLineErrorLine(reason) : null;
         if (host is not null && (a.Wait || a.Watch))
         {
             // Every later read of --wait and --watch reaps nothing.
             async Task<StatusScope.Listing?> ReadAgainAsync() =>
                 await StatusScope.ReadAsync(a, cwd, reader, env, reader.Clock.GetUtcNow(), since, reap: false).ConfigureAwait(false);
-            return await RepeatAsync(a, listing, async () => await ReadAgainAsync().ConfigureAwait(false), new Inputs(output, reader, env, host)).ConfigureAwait(false);
+            return await RepeatAsync(a, listing, async () => await ReadAgainAsync().ConfigureAwait(false), new Inputs(output, reader, env, host, contextLineError)).ConfigureAwait(false);
         }
 
         StatusListing.Shown shown = StatusListing.Select(listing, reader, now, a.StartedAfter);
-        await StatusListing.PrintAsync(output, a.Json, listing, shown, now, a.Since ?? "24h").ConfigureAwait(false);
+        await StatusListing.PrintAsync(output, a.Json, listing, shown, now, a.Since ?? "24h", contextLineError).ConfigureAwait(false);
         return 0;
     }
 
     /// <summary>
+    /// The header's error line for an invalid <c>context-line.json</c>, cleaned for the terminal.
+    /// </summary>
+    internal static string ContextLineErrorLine(string reason) =>
+        $"{ContextLine.FileName} invalid: {TerminalText.Clean(reason, MessageLimit)}";
+
+    /// <summary>
     /// What --wait and --watch run with.
     /// </summary>
-    private sealed record Inputs(TextWriter Output, StatusReader Reader, StatusEnvironment Env, StatusHost Host);
+    private sealed record Inputs(TextWriter Output, StatusReader Reader, StatusEnvironment Env, StatusHost Host, string? ContextLineError);
 
     /// <summary>
     /// --wait (StatusWait) or --watch (StatusWatch) from the first read of the scope.
@@ -148,7 +156,10 @@ internal static class StatusCommand
             return await new StatusWait(inputs.Reader, inputs.Host, inputs.Output, wait).RunAsync(first, read).ConfigureAwait(false);
         }
 
-        StatusWatch.Settings watch = new(interval, a.StartedAfter, a.Bell, Color: string.IsNullOrEmpty(inputs.Env.Variable("NO_COLOR")));
+        StatusWatch.Settings watch = new(interval, a.StartedAfter, a.Bell, Color: string.IsNullOrEmpty(inputs.Env.Variable("NO_COLOR")))
+        {
+            ContextLineError = inputs.ContextLineError,
+        };
         return await new StatusWatch(inputs.Reader, inputs.Host, inputs.Output, watch).RunAsync(first, read).ConfigureAwait(false);
     }
 

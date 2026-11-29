@@ -70,7 +70,10 @@ internal sealed class LaunchRun
     // Model / runtime resolution
     private Provider? _providerInfo;
     private IRuntime? _runtime;
-    private ModelTraits? _traits;
+    private string? _traitsKey;
+
+    // ResolveFillLimit: the chosen model's fill gauge, with its context limit and line (spec C1, C3, C5).
+    private FillGauge? _fill;
 
     // ResolveMode
     private string _mode = string.Empty;
@@ -270,6 +273,7 @@ internal sealed class LaunchRun
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
             ApplyModelTraits();
+            ResolveFillLimit();
             await ResolveRepoTokenAsync().ConfigureAwait(false);
             ResolveMode();
             await SnapshotTrustAsync().ConfigureAwait(false);
@@ -929,23 +933,14 @@ internal sealed class LaunchRun
             _notes.Add($"model alias {_model} -> {priced} (price book)");
         }
         // What the model needs, whichever provider serves it: extra pre-approved commands and a note.
-        ModelTraits? traits = prices.Traits(priced);
-        if (traits is not null)
+        (string? traitsKey, List<string> allowed, string? traitsNote) = prices.ApplyTraits(priced, _allowed, _tools);
+        _allowed = allowed;
+        if (traitsNote is not null)
         {
-            List<string> added = new([.. traits.AllowedTools.Where(t => !_allowed.Contains(t))]);
-            if (added.Count > 0 && _tools.Contains("Bash", StringComparer.OrdinalIgnoreCase))
-            {
-                _allowed = new List<string>([.. _allowed, .. added]);
-            }
-            else
-            {
-                added.Clear();
-            }
-
-            _notes.Add($"model traits {traits.Key}: {(added.Count > 0 ? $"+{added.Count} allowed command pattern(s)" : "no allowlist change")}" +
-                      (traits.Note is { Length: > 0 } tn ? $"; {tn}" : string.Empty));
+            _notes.Add(traitsNote);
         }
-        _traits = traits;
+
+        _traitsKey = traitsKey;
         _ = prices.Resolve(_provider, priced, out string? priceNote); // fails early under unknownModel: "error"
         if (priceNote is null)
         {
@@ -953,6 +948,17 @@ internal sealed class LaunchRun
         }
 
         _notes.Add(priceNote);
+    }
+
+    /// <summary>
+    /// The chosen model's fill gauge, its context limit resolved once before the worker starts
+    /// (<see cref="FillGauge.ForLaunch"/>): an invalid context-line.json (C3) and an unknown limit (C5)
+    /// refuse the launch with exit 2.
+    /// </summary>
+    private void ResolveFillLimit()
+    {
+        _fill = FillGauge.ForLaunch(_runtimeName, _provider, NonNull(_prices).ResolveAlias(_provider, _model));
+        _outcome.Fill = _fill;
     }
 
     private async Task ResolveRepoTokenAsync()
@@ -1152,7 +1158,7 @@ internal sealed class LaunchRun
             !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot);
         Prepared prepared = runtime.Prepare(spec);
         // Locals declared before the try: needed by code after the try and the lambda inside.
-        _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp ? _wrapUpAt : null, Meter.HandoffInstruction);
+        _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp ? _wrapUpAt : null, Meter.HandoffInstruction, NonNull(_fill));
         Meter meter = _meter;
         string streamPath = Path.Combine(RunDir, "stream.jsonl");
         _stderrPath = Path.Combine(RunDir, "stderr.txt");
@@ -2442,7 +2448,7 @@ internal sealed class LaunchRun
             ["escalate_to"] = _next,
             ["worktree"] = BuildWorktreeSection(),
             ["gate"] = BuildGateSection(),
-            ["model_traits"] = _traits?.Key,
+            ["model_traits"] = _traitsKey,
             ["tokens"] = _tok,
             ["context_first_call"] = _first,
             ["first_call_cache_read"] = JsonValue.Create(_firstCall?.CacheRead),
@@ -2458,8 +2464,18 @@ internal sealed class LaunchRun
             ["quota_used_pct"] = Launcher.QuotaDelta(_quotaBefore, _quotaAfter),
             ["notes"] = new JsonArray([.. _notes.Select(n => (JsonNode)n)]),
         };
+        AddRecordTail();
+    }
+
+    /// <summary>
+    /// The summary's fields after the fixed ones: what the launch asked for, the git metadata verdict and the
+    /// context fill (spec C1, C6).
+    /// </summary>
+    private void AddRecordTail()
+    {
         AddRequested();
         AddGitMetadataVerified();
+        NonNull(_meter).AddFillTo(_summary);
     }
 
     /// <summary>

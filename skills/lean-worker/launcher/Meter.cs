@@ -1,17 +1,43 @@
 // Live spend meter. The launcher feeds it every usage record the worker streams; it prices each API call with
 // the price book, writes <run>/wrapup.json once spend passes the wrap-up threshold (the runtime's pre-tool
 // hook then denies every tool call), and reports when the hard cap is reached so the launcher can stop the worker.
+// It also owns the run's context fill gauge (spec C1, C6), which the runtime feeds one finished step at a time.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Meter(PriceBook prices, string provider, string runDir, decimal budget, decimal? wrapUpAt, string handoffText)
+internal sealed class Meter(PriceBook prices, string provider, string runDir, decimal budget, decimal? wrapUpAt, string handoffText, FillGauge? fill = null)
 {
     private readonly object _lock = new();
     private readonly Dictionary<string, (Usage Usage, decimal Cost)> _calls = [];
     private readonly List<string> _order = [];
+
+    /// <summary>
+    /// The run's context fill gauge (locked on its own); null for a meter built without one.
+    /// </summary>
+    public FillGauge? Fill { get; } = fill;
+
+    /// <summary>
+    /// The gauge's current reading, or <see cref="FillReading.None"/> without a gauge.
+    /// </summary>
+    public FillReading FillReading => Fill?.Reading ?? FillReading.None;
+
+    /// <summary>
+    /// The run's line recorded with each fill (the built-in default without a gauge).
+    /// </summary>
+    public double FillLine => Fill?.Line ?? ContextLine.BuiltInDefault;
+
+    /// <summary>
+    /// The live fill keys of status.json (<see cref="FillReading.AddLive"/>).
+    /// </summary>
+    public void AddLiveFillTo(JsonObject live) => FillReading.AddLive(live, FillLine);
+
+    /// <summary>
+    /// The fill keys of summary.json and the ledger (<see cref="FillReading.AddSummary"/>).
+    /// </summary>
+    public void AddFillTo(JsonObject summary) => FillReading.AddSummary(summary, FillLine);
 
     public decimal Spent { get; private set; }
     public bool WrappedUp { get; private set; }

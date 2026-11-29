@@ -8,7 +8,7 @@ namespace LeanWorker.Tests;
 /// inputs: the columns and their widths, the order in which columns are dropped as the window narrows, the frame
 /// below the minimum width, rows cut to the window's height, the colours and the bold of unacknowledged rows.
 /// Expected lines are written out from the design's widths (STATE 11, NAME 16 to 28, PROFILE 13, RT 2, MODEL 13,
-/// CALLS 5, IN/OUT 11, COST 7, BUDG 4, ELAPSED 7, LAST 12, two spaces between columns).
+/// CALLS 5, IN/OUT 11, COST 7, FILL 6, BUDG 4, ELAPSED 7, LAST 12, two spaces between columns).
 /// </summary>
 public sealed class StatusTableTests
 {
@@ -21,18 +21,18 @@ public sealed class StatusTableTests
         StatusTableRows.Frame(StatusTableRows.Data([StatusTableRows.Running(), StatusTableRows.Ended("docs-install-w1")]), width, height);
 
     [Fact]
-    public void At_121_columns_every_column_is_shown_with_the_widths_of_the_design()
+    public void At_129_columns_every_column_is_shown_with_the_widths_of_the_design()
     {
-        List<string> frame = TwoRows(121);
+        List<string> frame = TwoRows(129);
 
         Assert.Equal(4, frame.Count);
-        Assert.Equal(Header.PadRight(121), frame[0]);
+        Assert.Equal(Header.PadRight(129), frame[0]);
         Assert.Equal(Row(("STATE", 11, false), ("NAME", 16, false), ("PROFILE", 13, false), ("RT", 2, false), ("MODEL", 13, false), ("CALLS", 5, true),
-            ("IN/OUT", 11, true), ("COST", 7, true), ("BUDG", 4, true), ("ELAPSED", 7, true), ("LAST", 12, false)), frame[1]);
+            ("IN/OUT", 11, true), ("COST", 7, true), ("FILL", 6, true), ("BUDG", 4, true), ("ELAPSED", 7, true), ("LAST", 12, false)), frame[1]);
         Assert.Equal(Row(("running", 11, false), ("fix-save-w1", 16, false), ("code-minimax", 13, false), ("oc", 2, false), ("MiniMax-M3", 13, false),
-            ("12", 5, true), ("402k/9.9k", 11, true), ("$0.41", 7, true), ("14%", 4, true), ("3m41s", 7, true), ("bash 4s", 12, false)), frame[2]);
+            ("12", 5, true), ("402k/9.9k", 11, true), ("$0.41", 7, true), ("-", 6, true), ("14%", 4, true), ("3m41s", 7, true), ("bash 4s", 12, false)), frame[2]);
         Assert.Equal(Row(("success", 11, false), ("docs-install-w1", 16, false), ("code-minimax", 13, false), ("oc", 2, false), ("MiniMax-M3", 13, false),
-            ("12", 5, true), ("402k/9.9k", 11, true), ("$0.41", 7, true), ("14%", 4, true), ("3m41s", 7, true), ("-", 12, false)), frame[3]);
+            ("12", 5, true), ("402k/9.9k", 11, true), ("$0.41", 7, true), ("-", 6, true), ("14%", 4, true), ("3m41s", 7, true), ("-", 12, false)), frame[3]);
     }
 
     [Fact]
@@ -61,12 +61,14 @@ public sealed class StatusTableTests
     }
 
     [Theory]
-    [InlineData(135, true, "STATE NAME OWNER PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
-    [InlineData(134, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
-    [InlineData(121, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
-    [InlineData(120, true, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
-    [InlineData(121, false, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
-    [InlineData(120, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
+    [InlineData(143, true, "STATE NAME OWNER PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(142, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(129, true, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(128, true, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(129, false, "STATE NAME PROFILE RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(128, false, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(114, false, "STATE NAME RT MODEL CALLS IN/OUT COST FILL BUDG ELAPSED LAST")]
+    [InlineData(113, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(106, false, "STATE NAME RT MODEL CALLS IN/OUT COST BUDG ELAPSED LAST")]
     [InlineData(105, false, "STATE NAME RT MODEL CALLS COST BUDG ELAPSED LAST")]
     [InlineData(93, false, "STATE NAME RT MODEL CALLS COST BUDG ELAPSED LAST")]
@@ -78,7 +80,7 @@ public sealed class StatusTableTests
     [InlineData(68, false, "STATE NAME CALLS COST ELAPSED LAST")]
     [InlineData(67, false, "STATE NAME CALLS COST ELAPSED")]
     [InlineData(54, false, "STATE NAME CALLS COST ELAPSED")]
-    public void Columns_are_dropped_in_the_order_owner_profile_in_out_model_rt_budget_last_as_the_window_narrows(int width, bool owner, string titles)
+    public void Columns_are_dropped_in_the_order_owner_profile_fill_in_out_model_rt_budget_last_as_the_window_narrows(int width, bool owner, string titles)
     {
         StatusRow row = StatusTableRows.Running() with { OwnerKey = "claude-session:0f3e9a12-0000" };
 
@@ -96,7 +98,7 @@ public sealed class StatusTableTests
     [InlineData(70, 18)]
     [InlineData(80, 18)]
     [InlineData(100, 23)]
-    [InlineData(120, 28)]
+    [InlineData(120, 22)]
     [InlineData(160, 28)]
     public void The_name_takes_what_is_left_from_16_to_28_columns_and_a_longer_name_is_cut_with_a_tilde(int width, int nameWidth)
     {
@@ -262,10 +264,10 @@ public sealed class StatusTableTests
     {
         StatusRow row = new("/runs/x", "no-status", StatusStates.Unreadable, Liveness.Unknown, Status: null, Detail: "status.json: torn", StartedAt: null, EndedAt: null, Attention: true, Quiet: null);
 
-        List<string> frame = StatusTableRows.Frame(StatusTableRows.Data([row]), 121);
+        List<string> frame = StatusTableRows.Frame(StatusTableRows.Data([row]), 129);
 
         Assert.Equal(Row(("unreadable", 11, false), ("no-status", 16, false), ("-", 13, false), ("-", 2, false), ("-", 13, false), ("-", 5, true), ("-", 11, true),
-            ("-", 7, true), ("-", 4, true), ("-", 7, true), ("status.json~", 12, false)), frame[2]);
+            ("-", 7, true), ("-", 6, true), ("-", 4, true), ("-", 7, true), ("status.json~", 12, false)), frame[2]);
     }
 
     [Fact]
@@ -279,7 +281,8 @@ public sealed class StatusTableTests
 
         List<string> frame = StatusTableRows.Frame(StatusTableRows.Data([row]), 121);
 
-        Assert.Contains("-" + new string(' ', 4) + "$0.41" + new string(' ', 5) + "-", frame[2], StringComparison.Ordinal);
+        // IN/OUT, COST, FILL (no fill in this row) and BUDG.
+        Assert.Contains("-" + new string(' ', 4) + "$0.41" + new string(' ', 7) + "-" + new string(' ', 5) + "-", frame[2], StringComparison.Ordinal);
     }
 
     [Theory]

@@ -1,1 +1,11 @@
-{"schema": 1, "default": 0.40, "models": {}}
+{"schema": 1, "default": 0.40, "models": {
+  "anthropic/claude-opus-5-5": {"window": 1000000},
+  "anthropic/claude-sonnet-5-5": {"window": 1000000},
+  "anthropic/claude-haiku-5-5": {"window": 1000000},
+  "anthropic/claude-fable-5-2": {"window": 1000000},
+  "anthropic/claude-opus-5": {"window": 1000000},
+  "anthropic/claude-sonnet-5": {"window": 1000000},
+  "anthropic/claude-haiku-4-5": {"window": 200000},
+  "zai-coding-plan/glm-5.3": {"window": 1000000},
+  "zai-coding-plan/glm-5.3-flash": {"window": 1000000}
+}}

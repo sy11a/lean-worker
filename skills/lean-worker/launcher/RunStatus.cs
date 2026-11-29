@@ -784,7 +784,7 @@ internal sealed class RunStatus
     {
         List<Usage> calls = _meter?.Calls() ?? [];
         long? turns = _outcome is not null && _runtime is not null ? _runtime.LiveTurns(_outcome) : null;
-        return new JsonObject
+        JsonObject counters = new()
         {
             ["api_calls"] = calls.Count,
             ["turns"] = turns,
@@ -793,6 +793,23 @@ internal sealed class RunStatus
             ["wrapped_up"] = _meter?.WrappedUp ?? false,
             ["last_tool"] = _lastTool?.ToJson(),
         };
+        AddFill(counters);
+        return counters;
+    }
+
+    /// <summary>
+    /// The context fill keys of <c>live</c> (spec C1, C6): added keys, so the schema stays lean-worker.status/1
+    /// (the reader ignores keys it does not know). Before the meter exists there is no fill yet.
+    /// </summary>
+    private void AddFill(JsonObject live)
+    {
+        if (_meter is { } meter)
+        {
+            meter.AddLiveFillTo(live);
+            return;
+        }
+
+        FillReading.None.AddLive(live, ContextLine.BuiltInDefault);
     }
 
     private JsonObject Build(JsonObject live)

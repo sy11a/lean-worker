@@ -41,7 +41,7 @@ internal static partial class RunAsyncGolden
         "duration_ms", "total_cost_usd", "reported_cost_usd", "budget_usd", "wrap_up_usd", "wrapped_up", "hook_checks",
         "continued_from", "escalate_to", "worktree", "gate", "model_traits", "tokens", "context_first_call", "first_call_cache_read",
         "first_call_cache_read_share", "context_peak", "permission_denials", "write_scope", "changed_files", "out_of_scope",
-        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "owner_track", "evidence_lines",
+        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "owner_track", "fill", "fill_max", "no_usage_steps_max", "evidence_lines",
     ];
 
     /// <summary>
@@ -57,6 +57,14 @@ internal static partial class RunAsyncGolden
         Convert.ToHexString(SHA256.HashData(new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content)), 0, 6).ToLowerInvariant();
 
     public static string SystemPath(string root) => Path.Combine(root, "system", $"{Sha12(Notes)}.md");
+
+    /// <summary>
+    /// The user context-line.json of every launch through <see cref="RunAsync"/> (in a config dir of the call's own,
+    /// so the machine's own file never reaches a test): windows for the fictional models the tests run, which the
+    /// shipped file does not list (spec C5 refuses a launch without a known limit).
+    /// </summary>
+    private const string TestWindows =
+        """{"schema": 1, "models": {"anthropic/claude-sonnet-9-9": {"window": 200000}, "minimax/MiniMax-M3": {"window": 200000}, "mmx/m1": {"window": 200000}, "plain/p1": {"window": 200000}}}""";
 
     private static string Stub(string script, string name = "claude")
     {
@@ -109,6 +117,9 @@ internal static partial class RunAsyncGolden
         GateContext? gateContext = null, string? stateDir = null, (string Name, string? Value)[]? environment = null, string stubName = "claude")
     {
         using StateDirScope state = new(stateDir);
+        string configDir = Directory.CreateTempSubdirectory("lw-config").FullName;
+        await File.WriteAllTextAsync(Path.Combine(configDir, ContextLine.FileName), TestWindows, TestContext.Current.CancellationToken);
+        using EnvScope config = new((ConfigDir.OverrideVariable, configDir));
         using EnvScope extra = new(environment ?? []);
         string? oldPath = Environment.GetEnvironmentVariable("PATH");
         string? oldKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
@@ -138,6 +149,7 @@ internal static partial class RunAsyncGolden
             try
             {
                 Directory.Delete(cleanCwd, recursive: true);
+                Directory.Delete(configDir, recursive: true);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {

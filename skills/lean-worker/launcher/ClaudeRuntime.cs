@@ -223,27 +223,116 @@ internal sealed class ClaudeRuntime : IRuntime
         return _calls[u.Id] = u;
     }
 
+    // The context fill (spec C1) of the main chain only: a line with a non-null parent_tool_use_id is a
+    // subagent's. Each main-chain call's step tokens are merged the way Merge merges its usage (the largest
+    // value of each field), and the call feeds the gauge once, when it finishes: at its message_delta, or at its
+    // first assistant event when the call was never streamed.
+    private readonly Dictionary<string, StepTokens?> _steps = [];
+    private readonly HashSet<string> _streamedSteps = [];
+    private readonly HashSet<string> _finishedSteps = [];
+    private string? _streamingMain;
+
+    private static bool MainChain(JsonObject line) => line["parent_tool_use_id"] is null;
+
+    private void MergeStep(string id, JsonObject usage)
+    {
+        StepTokens? t = StepTokens.FromClaudeUsage(usage);
+        _steps[id] = _steps.TryGetValue(id, out StepTokens? p) ? Larger(p, t) : t;
+    }
+
+    private static StepTokens? Larger(StepTokens? a, StepTokens? b)
+    {
+        if (a is null || b is null)
+        {
+            return a ?? b;
+        }
+
+        return new StepTokens(Math.Max(a.Input, b.Input), Math.Max(a.Output, b.Output), Math.Max(a.Reasoning, b.Reasoning),
+            Math.Max(a.CacheRead, b.CacheRead), Math.Max(a.CacheWrite, b.CacheWrite));
+    }
+
+    private void FinishStep(string id, Outcome o)
+    {
+        if (o.Fill is not { } gauge || !_finishedSteps.Add(id))
+        {
+            return;
+        }
+
+        _ = gauge.Step(_steps.GetValueOrDefault(id));
+    }
+
+    // A main-chain message_start opens the call the next main-chain message_delta finishes.
+    private void StartStep(JsonObject line, string id, JsonObject usage)
+    {
+        if (!MainChain(line))
+        {
+            return;
+        }
+
+        _streamingMain = id;
+        _ = _streamedSteps.Add(id);
+        MergeStep(id, usage);
+    }
+
+    private void DeltaStep(JsonObject line, JsonObject ev, Outcome o)
+    {
+        if (!MainChain(line) || _streamingMain is not { } id || ev["usage"] is not JsonObject usage)
+        {
+            return;
+        }
+
+        MergeStep(id, usage);
+        FinishStep(id, o);
+    }
+
+    // An assistant event of a call that was never streamed finishes it at once.
+    private void AssistantStep(JsonObject line, string id, JsonObject usage, Outcome o)
+    {
+        if (!MainChain(line))
+        {
+            return;
+        }
+
+        MergeStep(id, usage);
+        if (_streamedSteps.Contains(id))
+        {
+            return;
+        }
+
+        FinishStep(id, o);
+    }
+
+    private Usage? ParseStreamEvent(JsonObject line, JsonObject ev, Outcome o)
+    {
+        string? evType = Json.Str(ev, "type");
+        if (evType is "message_start" && ev["message"] is JsonObject start && start["usage"] is JsonObject su)
+        {
+            _streaming = Json.Str(start, "id") ?? Guid.NewGuid().ToString();
+            StartStep(line, _streaming, su);
+            return Merge(FromApiUsage(_streaming, Json.Str(start, "model") ?? string.Empty, su));
+        }
+
+        if (evType is not "message_delta")
+        {
+            return null;
+        }
+
+        DeltaStep(line, ev, o);
+        return _streaming is not null && ev["usage"] is JsonObject du ? Merge(FromApiUsage(_streaming, string.Empty, du)) : null;
+    }
+
     public Usage? Parse(JsonObject line, Outcome o)
     {
         string? type = Json.Str(line, "type");
         if (type is "stream_event" && line["event"] is JsonObject ev)
         {
-            string? evType = Json.Str(ev, "type");
-            if (evType is "message_start" && ev["message"] is JsonObject start && start["usage"] is JsonObject su)
-            {
-                _streaming = Json.Str(start, "id") ?? Guid.NewGuid().ToString();
-                return Merge(FromApiUsage(_streaming, Json.Str(start, "model") ?? string.Empty, su));
-            }
-            if (evType is "message_delta" && _streaming is not null && ev["usage"] is JsonObject du)
-            {
-                return Merge(FromApiUsage(_streaming, string.Empty, du));
-            }
-
-            return null;
+            return ParseStreamEvent(line, ev, o);
         }
         if (type is "assistant" && line["message"] is JsonObject msg && msg["usage"] is JsonObject u)
         {
-            return Merge(FromApiUsage(Json.Str(msg, "id") ?? Guid.NewGuid().ToString(), Json.Str(msg, "model") ?? string.Empty, u));
+            string id = Json.Str(msg, "id") ?? Guid.NewGuid().ToString();
+            AssistantStep(line, id, u, o);
+            return Merge(FromApiUsage(id, Json.Str(msg, "model") ?? string.Empty, u));
         }
 
         if (type is not "result")

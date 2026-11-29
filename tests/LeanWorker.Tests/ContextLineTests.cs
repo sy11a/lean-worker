@@ -51,12 +51,14 @@ public sealed class ContextLineTests : IDisposable
     // ---- the shipped file alone
 
     [Fact]
-    public void The_real_shipped_file_alone_defaults_to_040_with_no_models()
+    public void The_real_shipped_file_alone_defaults_to_040_with_windows_and_no_lines()
     {
         ContextLine line = ContextLine.Load(_files.Config, ContextLine.ShippedPath());
 
         Assert.Equal(0.40, line.Default);
-        Assert.Empty(line.Models);
+        Assert.NotEmpty(line.Models);
+        Assert.All(line.Models.Values, m => Assert.Null(m.Entry.Line));
+        Assert.All(line.Models.Values, m => Assert.NotNull(m.Entry.Window));
         Assert.False(line.UserFilePresent);
         Assert.Equal("default (shipped)", line.DefaultSource);
     }

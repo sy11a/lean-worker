@@ -53,9 +53,11 @@ internal static class StatusListing
         (first.StartedAt ?? first.PointerCreatedAt ?? reader.Stamp(first.RunId)) is not { } s || s >= t;
 
     /// <summary>
-    /// The listing: the header and one line per shown row (plain), or the --json document.
+    /// The listing: the header (with <paramref name="headerError"/> on a line of its own after it, when
+    /// there is one) and one line per shown row (plain), or the --json document.
     /// </summary>
-    public static async Task PrintAsync(TextWriter output, bool json, StatusScope.Listing listing, Shown shown, DateTimeOffset now, string sinceText)
+    public static async Task PrintAsync(TextWriter output, bool json, StatusScope.Listing listing, Shown shown, DateTimeOffset now, string sinceText,
+        string? headerError = null)
     {
         List<(StatusRow Row, int Depth)> nested = StatusLayout.Nest(StatusText.Order(shown.Rows), shown.View.ByRunId);
         if (json)
@@ -68,6 +70,11 @@ internal static class StatusListing
 
         string header = StatusText.Header(listing.Scope, shown.Rows, shown.Hidden, sinceText);
         await output.WriteLineAsync(listing.Note is { } note ? header + ", " + note : header).ConfigureAwait(false);
+        if (headerError is not null)
+        {
+            await output.WriteLineAsync(headerError).ConfigureAwait(false);
+        }
+
         await PrintLinesAsync(output, [.. nested.Select(n => n.Row with { Depth = n.Depth })], now, listing.OwnerColumn).ConfigureAwait(false);
     }
 
