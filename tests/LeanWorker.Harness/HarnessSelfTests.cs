@@ -1,0 +1,837 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using Xunit;
+using Xunit.Sdk;
+
+namespace LeanWorker.Harness;
+
+/// <summary>
+/// Tests of the harness's own parts (spec H1, H2): the guard, the start info, the stub model, the marker parser and
+/// the real-home sentinels. None of them starts an opencode binary; the stub model is reached over real loopback HTTP.
+/// </summary>
+public sealed class HarnessSelfTests : IDisposable
+{
+    private const string NothingStarted = "nothing is started";
+
+    private static readonly TimeSpan _bound = TimeSpan.FromSeconds(30);
+
+    private readonly string _base = Directory.CreateTempSubdirectory("lw-self-").FullName;
+
+    /// <summary>
+    /// Every variable the guard checks, one theory row each.
+    /// </summary>
+    public static TheoryData<string> Variables => [.. HarnessHome.IsolatedVariables];
+
+    /// <summary>
+    /// Deletes the fake homes of the test.
+    /// </summary>
+    public void Dispose() => Directory.Delete(_base, recursive: true);
+
+    // ---- HarnessHome.Guard ----
+
+    /// <summary>
+    /// The environment <see cref="HarnessHome.Create"/> builds passes its own guard, with the real home and with a fake one.
+    /// </summary>
+    [Fact]
+    public void Guard_passes_for_the_environment_Create_builds()
+    {
+        using HarnessHome home = HarnessHome.Create();
+
+        HarnessHome.Guard(home.Environment, home.Root, home.RealHome);
+        HarnessHome.Guard(home.Environment, home.Root, FakeRealHome());
+
+        foreach (string name in HarnessHome.IsolatedVariables)
+        {
+            Assert.StartsWith(home.Root + Path.DirectorySeparatorChar, home.Environment[name], StringComparison.Ordinal);
+        }
+    }
+
+    /// <summary>
+    /// A variable that is missing fails the guard.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_throws_when_a_variable_is_missing(string name)
+    {
+        string root = Root();
+        Dictionary<string, string> env = Environment(root);
+        _ = env.Remove(name);
+
+        AssertRefused(env, root, FakeRealHome(), name);
+    }
+
+    /// <summary>
+    /// A relative variable fails the guard.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_throws_when_a_variable_is_relative(string name)
+    {
+        string root = Root();
+        Dictionary<string, string> env = Environment(root);
+        env[name] = "home/.local";
+
+        AssertRefused(env, root, FakeRealHome(), name);
+    }
+
+    /// <summary>
+    /// A variable outside the root fails the guard (the real home itself, and an unrelated directory).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_throws_when_a_variable_is_outside_the_root(string name)
+    {
+        string root = Root();
+        string realHome = FakeRealHome();
+        Dictionary<string, string> env = Environment(root);
+
+        env[name] = realHome;
+        AssertRefused(env, root, realHome, name);
+
+        env[name] = Path.Combine(_base, "elsewhere");
+        AssertRefused(env, root, realHome, name);
+    }
+
+    /// <summary>
+    /// A sibling whose name has the root as a string prefix is not under the root.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_throws_when_a_variable_is_a_sibling_with_the_root_as_prefix(string name)
+    {
+        string root = Root();
+        Dictionary<string, string> env = Environment(root);
+        env[name] = Path.Combine(root + "b", "home");
+
+        AssertRefused(env, root, FakeRealHome(), name);
+    }
+
+    /// <summary>
+    /// A path with <c>..</c> that leaves the root fails; one that stays inside passes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_resolves_dot_dot_before_checking_the_root(string name)
+    {
+        string root = Root();
+        string realHome = FakeRealHome();
+        Dictionary<string, string> env = Environment(root);
+
+        env[name] = Path.Combine(root, "home", "..", "..", "outside");
+        AssertRefused(env, root, realHome, name);
+
+        env[name] = Path.Combine(root, "home", "..", "..", Path.GetFileName(root) + "b");
+        AssertRefused(env, root, realHome, name);
+
+        env[name] = Path.Combine(root, "home", "..", "home", "inside");
+        HarnessHome.Guard(env, root, realHome);
+    }
+
+    /// <summary>
+    /// A relative root, or a relative real home, fails the guard.
+    /// </summary>
+    [Fact]
+    public void Guard_throws_when_the_root_or_the_real_home_is_relative()
+    {
+        string root = Root();
+        Dictionary<string, string> env = Environment(root);
+
+        AssertRefused(env, "relative/root", FakeRealHome());
+        AssertRefused(env, root, "relative/home");
+    }
+
+    /// <summary>
+    /// A root that is, or contains, the real home fails the guard.
+    /// </summary>
+    [Fact]
+    public void Guard_throws_when_the_root_contains_the_real_home()
+    {
+        string root = Root();
+        Dictionary<string, string> env = Environment(root);
+
+        AssertRefused(env, root, root);
+        AssertRefused(env, root, Path.Combine(root, "home"));
+        AssertRefused(env, root, Path.Combine(root, "home") + Path.DirectorySeparatorChar);
+    }
+
+    /// <summary>
+    /// A root under the real home's .local, .config, .cache or .opencode (or one of them) fails the guard.
+    /// </summary>
+    [Theory]
+    [InlineData(".local")]
+    [InlineData(".config")]
+    [InlineData(".cache")]
+    [InlineData(".opencode")]
+    public void Guard_throws_when_the_root_is_under_a_protected_folder_of_the_real_home(string folder)
+    {
+        string realHome = FakeRealHome();
+        string protectedDir = Path.Combine(realHome, folder);
+
+        foreach (string root in new[] { protectedDir, Path.Combine(protectedDir, "share", "lw-x") })
+        {
+            AssertRefused(Environment(root), root, realHome);
+        }
+    }
+
+    /// <summary>
+    /// A root under the real home but outside the protected folders, or beside a folder whose name merely starts with
+    /// a protected one, passes.
+    /// </summary>
+    [Fact]
+    public void Guard_passes_for_a_root_in_the_real_home_outside_the_protected_folders()
+    {
+        string realHome = FakeRealHome();
+
+        foreach (string root in new[] { Path.Combine(realHome, "scratch"), Path.Combine(realHome, ".localish", "x") })
+        {
+            HarnessHome.Guard(Environment(root), root, realHome);
+        }
+    }
+
+    // ---- HarnessHome.StartInfo ----
+
+    /// <summary>
+    /// The start info's environment is exactly the home's dictionary: no variable of the test process comes through.
+    /// </summary>
+    [Fact]
+    public void StartInfo_environment_is_exactly_the_homes_dictionary()
+    {
+        using HarnessHome home = HarnessHome.Create();
+
+        System.Diagnostics.ProcessStartInfo psi = home.StartInfo("/bin/true", ["--one", "two words"], home.Work);
+
+        Assert.Equal(home.Environment.Count, psi.Environment.Count);
+        foreach ((string name, string value) in home.Environment)
+        {
+            Assert.Equal(value, psi.Environment[name]);
+        }
+
+        Assert.Equal(HarnessHome.ExplicitPath, psi.Environment["PATH"]);
+        foreach (System.Collections.DictionaryEntry variable in System.Environment.GetEnvironmentVariables())
+        {
+            string name = (string)variable.Key;
+            if (!home.Environment.ContainsKey(name))
+            {
+                Assert.False(psi.Environment.ContainsKey(name), name + " of the test process leaked into the start info");
+            }
+        }
+
+        Assert.False(psi.UseShellExecute);
+        Assert.Equal(home.Work, psi.WorkingDirectory);
+        Assert.Equal(["--one", "two words"], psi.ArgumentList);
+    }
+
+    /// <summary>
+    /// A failing guard means no start info: the call throws before it builds one.
+    /// </summary>
+    [Fact]
+    public void StartInfo_throws_when_the_guard_fails()
+    {
+        using HarnessHome home = HarnessHome.Create();
+        Dictionary<string, string> env = Assert.IsType<Dictionary<string, string>>(home.Environment);
+        env["XDG_CACHE_HOME"] = FakeRealHome();
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => home.StartInfo("/bin/true", [], home.Work));
+
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("XDG_CACHE_HOME", ex.Message, StringComparison.Ordinal);
+    }
+
+    // ---- StubModel over loopback HTTP ----
+
+    /// <summary>
+    /// PROMPT_TOKENS and CACHED give the usage the code promises, non-streamed.
+    /// </summary>
+    [Fact]
+    public async Task Stub_reports_the_marked_usage_in_a_plain_answerAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (int status, string text) = await PostAsync(stub, Body(stream: false, tools: false, ("user", "hi PROMPT_TOKENS=123 CACHED=45")));
+
+        Assert.Equal(200, status);
+        JsonNode answer = JsonNode.Parse(text)!;
+        Assert.Equal(StubModel.AnswerText, (string)answer["choices"]![0]!["message"]!["content"]!);
+        Assert.Equal("stop", (string)answer["choices"]![0]!["finish_reason"]!);
+        JsonNode usage = answer["usage"]!;
+        Assert.Equal(123, (int)usage["prompt_tokens"]!);
+        Assert.Equal(StubModel.CompletionTokens, (int)usage["completion_tokens"]!);
+        Assert.Equal(123 + StubModel.CompletionTokens, (int)usage["total_tokens"]!);
+        Assert.Equal(45, (int)usage["prompt_tokens_details"]!["cached_tokens"]!);
+    }
+
+    /// <summary>
+    /// Streamed: the text chunks carry no usage and the usage chunk (empty choices) comes last, before [DONE].
+    /// </summary>
+    [Fact]
+    public async Task Stub_streams_the_usage_in_a_last_chunkAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (int status, string text) = await PostAsync(stub, Body(stream: true, tools: false, ("user", "PROMPT_TOKENS=200 CACHED=150")));
+
+        Assert.Equal(200, status);
+        List<JsonObject> chunks = Chunks(text);
+        JsonObject last = chunks[^1];
+        Assert.Empty(last["choices"]!.AsArray());
+        Assert.Equal(200, (int)last["usage"]!["prompt_tokens"]!);
+        Assert.Equal(150, (int)last["usage"]!["prompt_tokens_details"]!["cached_tokens"]!);
+        Assert.Equal(StubModel.CompletionTokens, (int)last["usage"]!["completion_tokens"]!);
+        Assert.All(chunks[..^1], chunk => Assert.Null(chunk["usage"]));
+        Assert.Contains(chunks, chunk => chunk["choices"]!.AsArray().Count > 0 && (string?)chunk["choices"]![0]!["delta"]?["content"] == StubModel.AnswerText);
+        Assert.Equal("stop", (string)chunks[^2]["choices"]![0]!["finish_reason"]!);
+    }
+
+    /// <summary>
+    /// Without markers the usage is the default prompt tokens, nothing cached.
+    /// </summary>
+    [Fact]
+    public async Task Stub_reports_default_usage_without_markersAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (_, string text) = await PostAsync(stub, Body(stream: false, tools: false, ("system", "PROMPT_TOKENS=999"), ("user", "hello")));
+
+        JsonNode usage = JsonNode.Parse(text)!["usage"]!;
+        Assert.Equal(StubMarkers.DefaultPromptTokens, (int)usage["prompt_tokens"]!);
+        Assert.Equal(0, (int)usage["prompt_tokens_details"]!["cached_tokens"]!);
+    }
+
+    /// <summary>
+    /// The markers are read from the last user message only.
+    /// </summary>
+    [Fact]
+    public async Task Stub_reads_the_last_user_messageAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (_, string text) = await PostAsync(stub, Body(stream: false, tools: false, ("user", "PROMPT_TOKENS=1"), ("assistant", "ok"), ("user", "PROMPT_TOKENS=77"), ("assistant", "PROMPT_TOKENS=5")));
+
+        Assert.Equal(77, (int)JsonNode.Parse(text)!["usage"]!["prompt_tokens"]!);
+    }
+
+    /// <summary>
+    /// USE_TOOL gives one tool call, then text on the next request (the one that carries the tool result), plain.
+    /// </summary>
+    [Fact]
+    public async Task Stub_calls_the_tool_once_then_answers_with_textAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        const string User = "run USE_TOOL=read:{\"path\":\"a b.txt\"} now";
+
+        (_, string first) = await PostAsync(stub, Body(stream: false, tools: true, ("user", User)));
+        (_, string second) = await PostAsync(stub, Body(stream: false, tools: true, ("user", User), ("assistant", "calling"), ("tool", "file text")));
+
+        JsonNode call = JsonNode.Parse(first)!["choices"]![0]!;
+        Assert.Equal("tool_calls", (string)call["finish_reason"]!);
+        JsonNode function = call["message"]!["tool_calls"]![0]!["function"]!;
+        Assert.Equal("read", (string)function["name"]!);
+        Assert.Equal("{\"path\":\"a b.txt\"}", (string)function["arguments"]!);
+        JsonNode answer = JsonNode.Parse(second)!["choices"]![0]!;
+        Assert.Equal("stop", (string)answer["finish_reason"]!);
+        Assert.Equal(StubModel.AnswerText, (string)answer["message"]!["content"]!);
+        Assert.Null(answer["message"]!["tool_calls"]);
+    }
+
+    /// <summary>
+    /// The same, streamed: a tool call chunk, finish reason tool_calls, then text after the tool result.
+    /// </summary>
+    [Fact]
+    public async Task Stub_streams_the_tool_call_then_textAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        const string User = "USE_TOOL=bash:{\"command\":\"ls\"}";
+
+        (_, string first) = await PostAsync(stub, Body(stream: true, tools: true, ("user", User)));
+        (_, string second) = await PostAsync(stub, Body(stream: true, tools: true, ("user", User), ("assistant", "calling"), ("tool", "out")));
+
+        List<JsonObject> calling = Chunks(first);
+        JsonNode function = calling.Single(chunk => chunk["choices"]!.AsArray().Count > 0 && chunk["choices"]![0]!["delta"]!["tool_calls"] is not null)["choices"]![0]!["delta"]!["tool_calls"]![0]!["function"]!;
+        Assert.Equal("bash", (string)function["name"]!);
+        Assert.Equal("{\"command\":\"ls\"}", (string)function["arguments"]!);
+        Assert.Contains(calling, chunk => chunk["choices"]!.AsArray().Count > 0 && (string?)chunk["choices"]![0]!["finish_reason"] is "tool_calls");
+        List<JsonObject> answering = Chunks(second);
+        Assert.DoesNotContain(answering, chunk => chunk["choices"]!.AsArray().Count > 0 && chunk["choices"]![0]!["delta"]!["tool_calls"] is not null);
+        Assert.Contains(answering, chunk => chunk["choices"]!.AsArray().Count > 0 && (string?)chunk["choices"]![0]!["delta"]!["content"] == StubModel.AnswerText);
+    }
+
+    /// <summary>
+    /// A USE_TOOL without an argument object calls the tool with <c>{}</c>.
+    /// </summary>
+    [Fact]
+    public async Task Stub_calls_the_tool_with_empty_arguments_when_the_json_is_missingAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (_, string text) = await PostAsync(stub, Body(stream: false, tools: true, ("user", "USE_TOOL=todo:")));
+
+        Assert.Equal("{}", (string)JsonNode.Parse(text)!["choices"]![0]!["message"]!["tool_calls"]![0]!["function"]!["arguments"]!);
+    }
+
+    /// <summary>
+    /// NO_USAGE gives no usage, plain or streamed.
+    /// </summary>
+    [Fact]
+    public async Task Stub_gives_no_usage_with_NO_USAGEAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        (_, string plain) = await PostAsync(stub, Body(stream: false, tools: false, ("user", "NO_USAGE PROMPT_TOKENS=50")));
+        (_, string streamed) = await PostAsync(stub, Body(stream: true, tools: false, ("user", "NO_USAGE PROMPT_TOKENS=50")));
+
+        Assert.Null(JsonNode.Parse(plain)!["usage"]);
+        Assert.Equal(StubModel.AnswerText, (string)JsonNode.Parse(plain)!["choices"]![0]!["message"]!["content"]!);
+        List<JsonObject> chunks = Chunks(streamed);
+        Assert.All(chunks, chunk => Assert.Null(chunk["usage"]));
+        Assert.Contains(chunks, chunk => chunk["choices"]!.AsArray().Count > 0 && (string?)chunk["choices"]![0]!["delta"]?["content"] == StubModel.AnswerText);
+    }
+
+    /// <summary>
+    /// HANG does not answer, even while other requests are answered, until the stub is disposed; then it ends aborted.
+    /// </summary>
+    [Fact]
+    public async Task Stub_does_not_answer_HANG_until_disposedAsync()
+    {
+        StubModel stub = StubModel.Start();
+        bool disposed = false;
+        try
+        {
+            Task<(int Status, string Text)> hanging = PostAsync(stub, Body(stream: false, tools: false, ("user", "HANG")));
+
+            (int status, _) = await PostAsync(stub, Body(stream: false, tools: false, ("user", "plain")));
+
+            Assert.Equal(200, status);
+            Assert.False(hanging.IsCompleted, "the HANG request was answered");
+
+            await stub.DisposeAsync();
+            disposed = true;
+            string ended = string.Empty;
+            try
+            {
+                ended = (await hanging).Text;
+            }
+            catch (HttpRequestException)
+            {
+                // Either way the request ended without a stub answer; an aborted response reaches the client as an
+                // empty body on this platform and as a failed request on others.
+            }
+
+            Assert.DoesNotContain(StubModel.AnswerText, ended, StringComparison.Ordinal);
+            Assert.True(hanging.IsCompleted);
+        }
+        finally
+        {
+            if (!disposed)
+            {
+                await stub.DisposeAsync();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Calls and bodies count every chat completion request in arrival order; AgentBodies keeps the ones with tools;
+    /// another path is a 404 and not counted; a body that is not a JSON object is a 400 but is counted and kept.
+    /// </summary>
+    [Fact]
+    public async Task Stub_counts_calls_and_keeps_bodiesAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        Assert.Equal(0, stub.Calls);
+        Assert.Empty(stub.Bodies);
+
+        string title = Body(stream: false, tools: false, ("user", "title please"));
+        string turn = Body(stream: false, tools: true, ("user", "do it"));
+        _ = await PostAsync(stub, title);
+        _ = await PostAsync(stub, turn);
+        (int notFound, _) = await GetAsync(stub, "/v1/models");
+        (int bad, _) = await PostAsync(stub, "not json");
+
+        Assert.Equal(404, notFound);
+        Assert.Equal(400, bad);
+        Assert.Equal(3, stub.Calls);
+        Assert.Equal([title, turn, "not json"], stub.Bodies);
+        Assert.Equal([turn], stub.AgentBodies);
+    }
+
+    /// <summary>
+    /// The base URL is on the loopback port the stub reports and ends in /v1.
+    /// </summary>
+    [Fact]
+    public async Task Stub_listens_on_loopback_at_its_base_urlAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+
+        Assert.Equal("127.0.0.1", stub.BaseUrl.Host);
+        Assert.Equal(stub.Port, stub.BaseUrl.Port);
+        Assert.Equal("/v1", stub.BaseUrl.AbsolutePath);
+    }
+
+    // ---- StubMarkers ----
+
+    /// <summary>
+    /// A message without markers keeps every default.
+    /// </summary>
+    [Fact]
+    public void Markers_default_without_markers()
+    {
+        Assert.Equal(new StubMarkers(PromptTokens: StubMarkers.DefaultPromptTokens, CachedTokens: 0, SlowSeconds: 0, ToolName: null, ToolArguments: null, NoUsage: false, Hang: false), StubMarkers.Parse("just a question"));
+        Assert.Equal(StubMarkers.Parse(string.Empty), StubMarkers.Parse("just a question"));
+        _ = Assert.Throws<ArgumentNullException>(() => StubMarkers.Parse(null!));
+    }
+
+    /// <summary>
+    /// Each marker alone.
+    /// </summary>
+    [Fact]
+    public void Markers_each_marker_alone()
+    {
+        Assert.Equal(321, StubMarkers.Parse("PROMPT_TOKENS=321").PromptTokens);
+        Assert.Equal(0, StubMarkers.Parse("PROMPT_TOKENS=0").PromptTokens);
+        Assert.Equal(40, StubMarkers.Parse("x CACHED=40 y").CachedTokens);
+        Assert.Equal(2.5, StubMarkers.Parse("SLOW=2.5").SlowSeconds);
+        Assert.Equal(3, StubMarkers.Parse("SLOW=3").SlowSeconds);
+        Assert.True(StubMarkers.Parse("please NO_USAGE now").NoUsage);
+        Assert.True(StubMarkers.Parse("HANG").Hang);
+        StubMarkers tool = StubMarkers.Parse("USE_TOOL=read:{\"a\":{\"b\":[1,2]},\"c\":\"}\"} and more");
+        Assert.Equal("read", tool.ToolName);
+        Assert.Equal("{\"a\":{\"b\":[1,2]},\"c\":\"}\"}", tool.ToolArguments);
+        Assert.Equal("[1,2]", StubMarkers.Parse("USE_TOOL=t:[1,2] x").ToolArguments);
+        Assert.Equal("42", StubMarkers.Parse("USE_TOOL=t:42").ToolArguments);
+    }
+
+    /// <summary>
+    /// Malformed numbers fall back to the defaults.
+    /// </summary>
+    [Theory]
+    [InlineData("PROMPT_TOKENS=abc")]
+    [InlineData("PROMPT_TOKENS=")]
+    [InlineData("PROMPT_TOKENS=-5")]
+    [InlineData("PROMPT_TOKENS=+5")]
+    [InlineData("PROMPT_TOKENS=1.5")]
+    [InlineData("PROMPT_TOKENS=99999999999")]
+    [InlineData("PROMPT_TOKENS=abc PROMPT_TOKENS=5")]
+    public void Markers_malformed_prompt_tokens_keep_the_default(string text)
+        => Assert.Equal(StubMarkers.DefaultPromptTokens, StubMarkers.Parse(text).PromptTokens);
+
+    /// <summary>
+    /// Malformed cached and slow values fall back to 0.
+    /// </summary>
+    [Theory]
+    [InlineData("CACHED=x", "SLOW=x")]
+    [InlineData("CACHED=-1", "SLOW=-1")]
+    [InlineData("CACHED=1.5", "SLOW=1e3")]
+    [InlineData("CACHED=", "SLOW=")]
+    public void Markers_malformed_cached_and_slow_keep_zero(string cached, string slow)
+    {
+        StubMarkers markers = StubMarkers.Parse(cached + " " + slow);
+
+        Assert.Equal(0, markers.CachedTokens);
+        Assert.Equal(0, markers.SlowSeconds);
+    }
+
+    /// <summary>
+    /// NO_USAGE and HANG count only as whole words.
+    /// </summary>
+    [Theory]
+    [InlineData("xNO_USAGE")]
+    [InlineData("NO_USAGES")]
+    [InlineData("NO_USAGE,")]
+    [InlineData("no_usage")]
+    public void Markers_flags_need_the_whole_word(string text)
+    {
+        Assert.False(StubMarkers.Parse(text).NoUsage);
+        Assert.False(StubMarkers.Parse(text.Replace("NO_USAGE", "HANG", StringComparison.Ordinal)).Hang);
+    }
+
+    /// <summary>
+    /// A malformed USE_TOOL: no colon or no name means no tool; a missing, broken or cut-off JSON value means
+    /// <c>{}</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("USE_TOOL=bash", null, null)]
+    [InlineData("USE_TOOL=", null, null)]
+    [InlineData("USE_TOOL=:{}", null, null)]
+    [InlineData("USE_TOOL=bash:", "bash", "{}")]
+    [InlineData("USE_TOOL=bash:nope", "bash", "{}")]
+    [InlineData("USE_TOOL=bash:{\"a\":", "bash", "{}")]
+    [InlineData("USE_TOOL=bash:{\"a\":1", "bash", "{}")]
+    public void Markers_malformed_use_tool(string text, string? name, string? arguments)
+    {
+        StubMarkers markers = StubMarkers.Parse(text);
+
+        Assert.Equal(name, markers.ToolName);
+        Assert.Equal(arguments, markers.ToolArguments);
+    }
+
+    /// <summary>
+    /// The name runs to the first colon after the marker, whitespace included, so a USE_TOOL with no colon of its own
+    /// takes a later colon of the message. This pins what the code does.
+    /// </summary>
+    [Fact]
+    public void Markers_use_tool_name_runs_to_the_next_colon_even_across_words()
+    {
+        StubMarkers markers = StubMarkers.Parse("USE_TOOL=bash and then: {}");
+
+        Assert.Equal("bash and then", markers.ToolName);
+        Assert.Equal(" {}", markers.ToolArguments);
+        Assert.Equal(" {\"a\":1}", StubMarkers.Parse("USE_TOOL=read: {\"a\":1}").ToolArguments);
+    }
+
+    /// <summary>
+    /// Several markers in one message are all read; of a repeated one the first counts.
+    /// </summary>
+    [Fact]
+    public void Markers_two_or_more_in_one_message()
+    {
+        StubMarkers all = StubMarkers.Parse("PROMPT_TOKENS=7 CACHED=3 SLOW=0.5\nUSE_TOOL=read:{\"p\":1} NO_USAGE HANG");
+        Assert.Equal(new StubMarkers(7, 3, 0.5, "read", "{\"p\":1}", NoUsage: true, Hang: true), all);
+
+        StubMarkers afterTool = StubMarkers.Parse("USE_TOOL=read:{\"p\":1} PROMPT_TOKENS=9 CACHED=2");
+        Assert.Equal("{\"p\":1}", afterTool.ToolArguments);
+        Assert.Equal(9, afterTool.PromptTokens);
+        Assert.Equal(2, afterTool.CachedTokens);
+
+        StubMarkers twice = StubMarkers.Parse("PROMPT_TOKENS=11 PROMPT_TOKENS=22 USE_TOOL=a:{} USE_TOOL=b:{\"x\":1}");
+        Assert.Equal(11, twice.PromptTokens);
+        Assert.Equal("a", twice.ToolName);
+        Assert.Equal("{}", twice.ToolArguments);
+    }
+
+    // ---- V1Sentinel ----
+
+    /// <summary>
+    /// Nothing changed, an unrelated new file, and a changing existing -wal all pass.
+    /// </summary>
+    [Fact]
+    public void Sentinel_passes_when_unchanged_or_only_unrelated_things_change()
+    {
+        string home = FakeV1Home();
+        V1Sentinel sentinel = new(home);
+        sentinel.AssertUnchanged();
+
+        File.WriteAllText(Path.Combine(home, ".claude.json.lock"), "lock");
+        File.WriteAllText(Path.Combine(home, ".local", "share", "opencode", "other.txt"), "x");
+        sentinel.AssertUnchanged();
+    }
+
+    /// <summary>
+    /// A changed database size fails (mtime restored, so only the size differs).
+    /// </summary>
+    [Fact]
+    public void Sentinel_fails_when_the_database_size_changes()
+    {
+        string home = FakeV1Home();
+        string db = Database(home);
+        DateTime mtime = File.GetLastWriteTimeUtc(db);
+        V1Sentinel sentinel = new(home);
+
+        File.WriteAllBytes(db, new byte[2048]);
+        File.SetLastWriteTimeUtc(db, mtime);
+
+        XunitException ex = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+        Assert.Contains("changed", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A changed database mtime fails (same size).
+    /// </summary>
+    [Fact]
+    public void Sentinel_fails_when_the_database_mtime_changes()
+    {
+        string home = FakeV1Home();
+        string db = Database(home);
+        V1Sentinel sentinel = new(home);
+
+        File.SetLastWriteTimeUtc(db, File.GetLastWriteTimeUtc(db).AddMinutes(5));
+
+        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+    }
+
+    /// <summary>
+    /// A database that appears, or disappears, fails.
+    /// </summary>
+    [Fact]
+    public void Sentinel_fails_when_the_database_appears_or_disappears()
+    {
+        string home = FakeV1Home();
+        string db = Database(home);
+        V1Sentinel present = new(home);
+        File.Delete(db);
+        _ = Assert.ThrowsAny<XunitException>(() => present.AssertUnchanged());
+
+        V1Sentinel absent = new(home);
+        absent.AssertUnchanged();
+        File.WriteAllBytes(db, new byte[16]);
+        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+    }
+
+    /// <summary>
+    /// A new, or a removed, plugin file fails.
+    /// </summary>
+    [Fact]
+    public void Sentinel_fails_when_the_plugins_listing_changes()
+    {
+        string home = FakeV1Home();
+        string plugins = Path.Combine(home, ".config", "opencode", "plugins");
+        V1Sentinel sentinel = new(home);
+
+        File.WriteAllText(Path.Combine(plugins, "new.js"), "x");
+        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+
+        V1Sentinel again = new(home);
+        again.AssertUnchanged();
+        File.Delete(Path.Combine(plugins, "old.js"));
+        _ = Assert.ThrowsAny<XunitException>(() => again.AssertUnchanged());
+    }
+
+    /// <summary>
+    /// A plugins folder that did not exist and now does fails.
+    /// </summary>
+    [Fact]
+    public void Sentinel_fails_when_the_plugins_folder_appears()
+    {
+        string home = Path.Combine(_base, "bare-home");
+        _ = Directory.CreateDirectory(home);
+        V1Sentinel sentinel = new(home);
+        sentinel.AssertUnchanged();
+
+        _ = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode", "plugins"));
+
+        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+    }
+
+    /// <summary>
+    /// An existing -wal (and -shm) that changes passes; one that was absent and appears fails.
+    /// </summary>
+    [Fact]
+    public void Sentinel_lets_an_existing_wal_change_but_not_a_new_one_appear()
+    {
+        string home = FakeV1Home();
+        string wal = Database(home) + "-wal";
+        string shm = Database(home) + "-shm";
+        V1Sentinel absent = new(home);
+
+        File.WriteAllBytes(wal, new byte[8]);
+        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+        File.Delete(wal);
+        absent.AssertUnchanged();
+        File.WriteAllBytes(shm, new byte[8]);
+        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+        File.Delete(shm);
+
+        File.WriteAllBytes(wal, new byte[8]);
+        File.WriteAllBytes(shm, new byte[8]);
+        V1Sentinel present = new(home);
+        File.WriteAllBytes(wal, new byte[4096]);
+        File.SetLastWriteTimeUtc(wal, File.GetLastWriteTimeUtc(wal).AddMinutes(9));
+        File.WriteAllBytes(shm, new byte[64]);
+        present.AssertUnchanged();
+    }
+
+    // ---- RealHomeListing ----
+
+    /// <summary>
+    /// <see cref="RealHomeListing"/> reads the process's own HOME and has no way to be given another, so a fake home
+    /// cannot be used and only the unchanged case is tested here (read-only, against the real home): a listing taken
+    /// and checked at once passes. The new-entry cases are not tested: they would have to create entries in the real
+    /// home, or change the process HOME under the other tests.
+    /// </summary>
+    [Fact]
+    public void RealHomeListing_passes_when_nothing_is_created()
+    {
+        RealHomeListing listing = new();
+
+        listing.AssertNothingCreated();
+    }
+
+    // ---- helpers ----
+
+    private static async Task<(int Status, string Text)> PostAsync(StubModel stub, string body)
+    {
+        using HttpClient client = new();
+        using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(_bound);
+        using StringContent content = new(body, Encoding.UTF8, "application/json");
+        using HttpResponseMessage response = await client.PostAsync(new Uri(stub.BaseUrl, "/v1/chat/completions"), content, bound.Token);
+        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(bound.Token));
+    }
+
+    private static async Task<(int Status, string Text)> GetAsync(StubModel stub, string path)
+    {
+        using HttpClient client = new();
+        using CancellationTokenSource bound = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        bound.CancelAfter(_bound);
+        using HttpResponseMessage response = await client.GetAsync(new Uri(stub.BaseUrl, path), bound.Token);
+        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(bound.Token));
+    }
+
+    private static string Body(bool stream, bool tools, params (string Role, string Content)[] messages)
+    {
+        JsonArray list = [];
+        foreach ((string role, string content) in messages)
+        {
+            list.Add(new JsonObject { ["role"] = role, ["content"] = content });
+        }
+
+        JsonObject body = new() { ["model"] = HarnessHome.StubModelId, ["stream"] = stream, ["messages"] = list };
+        if (tools)
+        {
+            body["tools"] = new JsonArray(new JsonObject { ["type"] = "function", ["function"] = new JsonObject { ["name"] = "read" } });
+        }
+
+        return body.ToJsonString();
+    }
+
+    private static List<JsonObject> Chunks(string sse)
+    {
+        string[] events = sse.Split("\n\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("data: [DONE]", events[^1]);
+        List<JsonObject> chunks = [];
+        foreach (string entry in events[..^1])
+        {
+            Assert.StartsWith("data: ", entry, StringComparison.Ordinal);
+            chunks.Add(JsonNode.Parse(entry["data: ".Length..])!.AsObject());
+        }
+
+        return chunks;
+    }
+
+    private static Dictionary<string, string> Environment(string root)
+    {
+        string home = Path.Combine(root, "home");
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["PATH"] = HarnessHome.ExplicitPath,
+            ["HOME"] = home,
+            ["XDG_DATA_HOME"] = Path.Combine(home, ".local", "share"),
+            ["XDG_STATE_HOME"] = Path.Combine(home, ".local", "state"),
+            ["XDG_CONFIG_HOME"] = Path.Combine(home, ".config"),
+            ["XDG_CACHE_HOME"] = Path.Combine(home, ".cache"),
+        };
+    }
+
+    private static void AssertRefused(IReadOnlyDictionary<string, string> env, string root, string realHome, string? mentions = null)
+    {
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => HarnessHome.Guard(env, root, realHome));
+
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        Assert.Contains(mentions ?? NothingStarted, ex.Message, StringComparison.Ordinal);
+    }
+
+    private static string Database(string home) => Path.Combine(home, ".local", "share", "opencode", "opencode.db");
+
+    private string Root() => Path.Combine(_base, "root");
+
+    private string FakeRealHome() => Path.Combine(_base, "real-home");
+
+    private string FakeV1Home()
+    {
+        string home = Path.Combine(_base, "v1-home");
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(Database(home))!);
+        File.WriteAllBytes(Database(home), new byte[1024]);
+        string plugins = Path.Combine(home, ".config", "opencode", "plugins");
+        _ = Directory.CreateDirectory(plugins);
+        File.WriteAllText(Path.Combine(plugins, "old.js"), "x");
+        return home;
+    }
+}

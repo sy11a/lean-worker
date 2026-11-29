@@ -1,0 +1,263 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json.Nodes;
+
+namespace LeanWorker.Harness;
+
+/// <summary>
+/// A fresh temp directory that is the whole world of every opencode process a case starts (spec 0.3, H2): HOME and
+/// the four XDG directories inside it, autoupdate off, a random server password. The environment of a started process
+/// is built from an empty dictionary plus an explicit PATH; nothing of the test process's environment is inherited.
+/// Every start goes through <see cref="StartInfo"/>, which runs <see cref="Guard"/> first.
+/// </summary>
+internal sealed class HarnessHome : IDisposable
+{
+    /// <summary>
+    /// The variables that must point into the temp directory before any start (spec 0.3).
+    /// </summary>
+    public static readonly string[] IsolatedVariables = ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"];
+
+    /// <summary>
+    /// The real home's folders a temp directory must never sit under (spec 0.2, 0.3).
+    /// </summary>
+    public static readonly string[] ProtectedHomeFolders = [".local", ".config", ".cache", ".opencode"];
+
+    /// <summary>
+    /// The PATH of every started process: system folders only (the binary itself is started by its full path).
+    /// </summary>
+    public const string ExplicitPath = "/usr/local/bin:/usr/bin:/bin";
+
+    /// <summary>
+    /// The provider id and model id of the stub model in the written config.
+    /// </summary>
+    public const string StubProvider = "stub";
+
+    /// <summary>
+    /// The model id of the stub model in the written config.
+    /// </summary>
+    public const string StubModelId = "stub-model";
+
+    private readonly Dictionary<string, string> _environment;
+
+    private HarnessHome(string root, string realHome)
+    {
+        Root = root;
+        RealHome = realHome;
+        Home = Path.Combine(root, "home");
+        Work = Path.Combine(root, "work");
+        Password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        _environment = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["PATH"] = ExplicitPath,
+            ["HOME"] = Home,
+            ["XDG_DATA_HOME"] = Path.Combine(Home, ".local", "share"),
+            ["XDG_STATE_HOME"] = Path.Combine(Home, ".local", "state"),
+            ["XDG_CONFIG_HOME"] = Path.Combine(Home, ".config"),
+            ["XDG_CACHE_HOME"] = Path.Combine(Home, ".cache"),
+            ["TMPDIR"] = Path.Combine(root, "tmp"),
+            ["OPENCODE_DISABLE_AUTOUPDATE"] = "true",
+            ["OPENCODE_DISABLE_MODELS_FETCH"] = "true",
+            ["OPENCODE_PASSWORD"] = Password,
+        };
+        foreach (string dir in new[] { Work, _environment["TMPDIR"], DataHome, _environment["XDG_STATE_HOME"], _environment["XDG_CONFIG_HOME"], _environment["XDG_CACHE_HOME"] })
+        {
+            _ = Directory.CreateDirectory(dir);
+        }
+    }
+
+    /// <summary>
+    /// The temp directory; everything of the case lives under it.
+    /// </summary>
+    public string Root { get; }
+
+    /// <summary>
+    /// The test process's own HOME (the home the guard and the sentinel protect).
+    /// </summary>
+    public string RealHome { get; }
+
+    /// <summary>
+    /// HOME of every started process.
+    /// </summary>
+    public string Home { get; }
+
+    /// <summary>
+    /// The working directory of the cases' client runs.
+    /// </summary>
+    public string Work { get; }
+
+    /// <summary>
+    /// The server password (HTTP Basic, user opencode).
+    /// </summary>
+    public string Password { get; }
+
+    /// <summary>
+    /// XDG_DATA_HOME of every started process (opencode's database lives in its opencode folder).
+    /// </summary>
+    public string DataHome => _environment["XDG_DATA_HOME"];
+
+    /// <summary>
+    /// The v2 global config file.
+    /// </summary>
+    public string ConfigFile => Path.Combine(_environment["XDG_CONFIG_HOME"], "opencode", "opencode.json");
+
+    /// <summary>
+    /// A read-only view of the environment every started process gets.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Environment => _environment;
+
+    /// <summary>
+    /// Makes a fresh temp directory and its environment. The real home is the test process's HOME.
+    /// </summary>
+    public static HarnessHome Create()
+    {
+        string realHome = RealHomeOf();
+        string root = Directory.CreateTempSubdirectory("lw-harness-").FullName;
+        HarnessHome home = new(root, realHome);
+        Guard(home._environment, root, realHome);
+        return home;
+    }
+
+    /// <summary>
+    /// The test process's HOME, absolute; throws when it is missing.
+    /// </summary>
+    public static string RealHomeOf()
+    {
+        string? home = System.Environment.GetEnvironmentVariable("HOME");
+        if (home is not { Length: > 0 } || !Path.IsPathFullyQualified(home))
+        {
+            throw new InvalidOperationException("harness guard: HOME of the test process is not an absolute path; nothing is started");
+        }
+
+        return Path.GetFullPath(home);
+    }
+
+    /// <summary>
+    /// Spec 0.3 / H2: every isolated variable is an absolute path under <paramref name="root"/>; <paramref name="root"/>
+    /// is absolute, does not contain the real home and is not under the real home's .local, .config, .cache or
+    /// .opencode. Throws <see cref="InvalidOperationException"/> otherwise.
+    /// </summary>
+    public static void Guard(IReadOnlyDictionary<string, string> environment, string root, string realHome)
+    {
+        if (!Path.IsPathFullyQualified(root) || !Path.IsPathFullyQualified(realHome))
+        {
+            throw new InvalidOperationException("harness guard: the temp directory and the real home must be absolute paths; nothing is started");
+        }
+
+        string fullRoot = Path.GetFullPath(root);
+        string fullRealHome = Path.GetFullPath(realHome);
+        if (IsUnder(fullRealHome, fullRoot))
+        {
+            throw new InvalidOperationException("harness guard: the temp directory " + fullRoot + " contains the real home; nothing is started");
+        }
+
+        foreach (string folder in ProtectedHomeFolders)
+        {
+            string protectedDir = Path.Combine(fullRealHome, folder);
+            if (IsUnder(fullRoot, protectedDir))
+            {
+                throw new InvalidOperationException("harness guard: the temp directory " + fullRoot + " is under " + protectedDir + "; nothing is started");
+            }
+        }
+
+        foreach (string name in IsolatedVariables)
+        {
+            if (!environment.TryGetValue(name, out string? value) || !Path.IsPathFullyQualified(value))
+            {
+                throw new InvalidOperationException("harness guard: " + name + " is not an absolute path; nothing is started");
+            }
+
+            if (!IsUnder(Path.GetFullPath(value), fullRoot))
+            {
+                throw new InvalidOperationException("harness guard: " + name + "=" + value + " is not under the temp directory " + fullRoot + "; nothing is started");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writes the v2 global config: updates off and the stub model as the only provider and the default model.
+    /// </summary>
+    public void WriteConfig(Uri stubBaseUrl)
+    {
+        ArgumentNullException.ThrowIfNull(stubBaseUrl);
+        JsonObject config = new()
+        {
+            ["update"] = "disable",
+            ["model"] = StubProvider + "/" + StubModelId,
+            ["provider"] = new JsonObject
+            {
+                [StubProvider] = new JsonObject
+                {
+                    ["npm"] = "@ai-sdk/openai-compatible",
+                    ["name"] = "Harness stub",
+                    ["options"] = new JsonObject
+                    {
+                        ["baseURL"] = stubBaseUrl.ToString().TrimEnd('/'),
+                        ["apiKey"] = "harness-stub",
+                    },
+                    ["models"] = new JsonObject
+                    {
+                        [StubModelId] = new JsonObject
+                        {
+                            ["name"] = StubModelId,
+                            ["limit"] = new JsonObject { ["context"] = 200000, ["output"] = 8192 },
+                        },
+                    },
+                },
+            },
+        };
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(ConfigFile)!);
+        File.WriteAllText(ConfigFile, config.ToJsonString());
+    }
+
+    /// <summary>
+    /// A start info for <paramref name="fileName"/> with exactly this home's environment. Runs <see cref="Guard"/>
+    /// first: when it throws, nothing is started.
+    /// </summary>
+    public ProcessStartInfo StartInfo(string fileName, IEnumerable<string> args, string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        Guard(_environment, Root, RealHome);
+        ProcessStartInfo psi = new(fileName)
+        {
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = workingDirectory,
+        };
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        psi.Environment.Clear();
+        foreach ((string name, string value) in _environment)
+        {
+            psi.Environment[name] = value;
+        }
+
+        return psi;
+    }
+
+    /// <summary>
+    /// Deletes the temp directory, best effort.
+    /// </summary>
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(Root, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A leftover temp directory must not fail the case that already finished.
+        }
+    }
+
+    private static bool IsUnder(string path, string dir)
+    {
+        string trimmed = Path.TrimEndingDirectorySeparator(dir);
+        return string.Equals(path, trimmed, StringComparison.Ordinal)
+            || path.StartsWith(trimmed + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+    }
+}
