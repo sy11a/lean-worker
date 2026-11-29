@@ -147,26 +147,8 @@ internal sealed class ContextLine
     /// </summary>
     internal static (double? Default, Dictionary<string, ContextLineEntry> Models) Parse(string text, string file)
     {
-        JsonObject doc;
-        List<KeyValuePair<string, JsonNode?>> top;
-        try
-        {
-            JsonNode? node = JsonNode.Parse(text);
-            if (node is not JsonObject o)
-            {
-                throw new LaunchException($"{file}: the document must be a JSON object, got {Kind(node)}");
-            }
-
-            doc = o;
-            // Enumerating builds the object, which is where a duplicate key is found.
-            top = [.. doc];
-        }
-        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
-        {
-            throw new LaunchException($"{file} is not valid JSON: {ex.Message}");
-        }
-
-        RejectUnknown(top.Select(kv => kv.Key), _topKeys, file, "top level");
+        JsonObject doc = Document(text, file);
+        RejectUnknown(doc.Select(kv => kv.Key), _topKeys, file, "top level");
         if (!doc.ContainsKey("schema"))
         {
             throw new LaunchException($"{file}: schema is required and must be 1");
@@ -204,6 +186,93 @@ internal sealed class ContextLine
         }
 
         return (def, models);
+    }
+
+    /// <summary>
+    /// The text as a JSON object, with a duplicate key at any depth refused first: a JsonObject finds a duplicate
+    /// only when it is first enumerated, which for a nested object would be outside this method's try.
+    /// </summary>
+    private static JsonObject Document(string text, string file)
+    {
+        try
+        {
+            if (DuplicateKey(text) is { } dup)
+            {
+                throw new LaunchException($"{file} is not valid JSON: duplicate key \"{dup.Key}\" at {dup.Where}");
+            }
+
+            JsonNode? node = JsonNode.Parse(text);
+            return node as JsonObject ?? throw new LaunchException($"{file}: the document must be a JSON object, got {Kind(node)}");
+        }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        {
+            throw new LaunchException($"{file} is not valid JSON: {ex.Message}");
+        }
+    }
+
+    private sealed class Container(string path, HashSet<string>? keys)
+    {
+        public string Path { get; } = path;
+
+        /// <summary>
+        /// The keys seen so far in an object; null for an array.
+        /// </summary>
+        public HashSet<string>? Keys { get; } = keys;
+
+        public string? Property { get; set; }
+
+        public int Index { get; set; }
+    }
+
+    /// <summary>
+    /// The first key that appears twice in one object, at any depth, with the object's path ("top level",
+    /// "models", "models[\"a/b\"]"); null when every object's keys are distinct. Malformed text throws
+    /// JsonException; the caller reports it as invalid JSON.
+    /// </summary>
+    private static (string Key, string Where)? DuplicateKey(string text)
+    {
+        Utf8JsonReader reader = new(System.Text.Encoding.UTF8.GetBytes(text));
+        Stack<Container> open = new();
+        while (reader.Read())
+        {
+            JsonTokenType t = reader.TokenType;
+            if (t is JsonTokenType.PropertyName)
+            {
+                Container obj = open.Peek();
+                string key = reader.GetString()!;
+                if (!obj.Keys!.Add(key))
+                {
+                    return (key, obj.Path.Length is 0 ? "top level" : obj.Path);
+                }
+
+                obj.Property = key;
+            }
+            else if (t is JsonTokenType.StartObject or JsonTokenType.StartArray)
+            {
+                string path = open.Count is 0 ? string.Empty : ChildPath(open.Peek());
+                open.Push(new Container(path, t is JsonTokenType.StartObject ? new HashSet<string>(StringComparer.Ordinal) : null));
+            }
+            else if (t is JsonTokenType.EndObject or JsonTokenType.EndArray)
+            {
+                _ = open.Pop();
+            }
+            else if (open.Count > 0 && open.Peek().Keys is null)
+            {
+                open.Peek().Index++;
+            }
+        }
+
+        return null;
+    }
+
+    private static string ChildPath(Container parent)
+    {
+        if (parent.Keys is null)
+        {
+            return $"{parent.Path}[{parent.Index++.ToString(CultureInfo.InvariantCulture)}]";
+        }
+
+        return parent.Path.Length is 0 ? parent.Property! : $"{parent.Path}[\"{parent.Property}\"]";
     }
 
     private static ContextLineEntry Entry(string key, JsonNode? value, string file)
