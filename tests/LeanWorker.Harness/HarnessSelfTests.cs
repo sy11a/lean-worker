@@ -597,135 +597,208 @@ public sealed class HarnessSelfTests : IDisposable
         Assert.Equal("{}", twice.ToolArguments);
     }
 
-    // ---- V1Sentinel ----
+    // ---- V1ReadOnlyBelt ----
 
     /// <summary>
-    /// Nothing changed, an unrelated new file, and a changing existing -wal all pass.
+    /// A v1 folder that exists and accepts a new file is refused (the message names it and run.sh), and the probe
+    /// file is deleted again.
     /// </summary>
-    [Fact]
-    public void Sentinel_passes_when_unchanged_or_only_unrelated_things_change()
+    [Theory]
+    [InlineData(".local/share/opencode")]
+    [InlineData(".config/opencode")]
+    [InlineData(".opencode")]
+    public void Belt_throws_for_a_writable_v1_folder_and_leaves_no_probe(string folder)
     {
-        string home = FakeV1Home();
-        V1Sentinel sentinel = new(home);
-        sentinel.AssertUnchanged();
+        string home = Path.Combine(_base, "belt-home");
+        string dir = Path.GetFullPath(Path.Combine(home, folder));
+        _ = Directory.CreateDirectory(dir);
 
-        File.WriteAllText(Path.Combine(home, ".claude.json.lock"), "lock");
-        File.WriteAllText(Path.Combine(home, ".local", "share", "opencode", "other.txt"), "x");
-        sentinel.AssertUnchanged();
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home));
+
+        Assert.Contains(dir + " is writable", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("tests/harness/run.sh", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(dir, V1ReadOnlyBelt.ProbePrefix + "*"));
     }
 
     /// <summary>
-    /// A changed database size fails (mtime restored, so only the size differs).
+    /// A home without any v1 folder passes: a missing folder is skipped (and nothing is created in its place).
     /// </summary>
     [Fact]
-    public void Sentinel_fails_when_the_database_size_changes()
+    public void Belt_skips_missing_v1_folders()
+    {
+        string home = Path.Combine(_base, "belt-bare-home");
+        _ = Directory.CreateDirectory(home);
+
+        V1ReadOnlyBelt.Require(home);
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(home));
+    }
+
+    /// <summary>
+    /// The refusals a read-only folder gives (EROFS, access denied) pass; any other failure of the probe is refused
+    /// (fail closed). The probe is created through an injected function, since a test cannot make a folder read-only
+    /// without root.
+    /// </summary>
+    [Fact]
+    public void Belt_classifies_the_probe_failures()
+    {
+        string home = Path.Combine(_base, "belt-fake-ro");
+        _ = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode"));
+
+        V1ReadOnlyBelt.Require(home, _ => throw new IOException("Read-only file system", V1ReadOnlyBelt.Erofs));
+        V1ReadOnlyBelt.Require(home, _ => throw new UnauthorizedAccessException("denied"));
+
+        InvalidOperationException other = Assert.Throws<InvalidOperationException>(
+            () => V1ReadOnlyBelt.Require(home, _ => throw new IOException("No space left on device", 28)));
+        Assert.Contains(NothingStarted, other.Message, StringComparison.Ordinal);
+        _ = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home, _ => throw new IOException("plain")));
+
+        Assert.True(V1ReadOnlyBelt.IsReadOnlyRefusal(new IOException("x", 30)));
+        Assert.True(V1ReadOnlyBelt.IsReadOnlyRefusal(new UnauthorizedAccessException()));
+        Assert.False(V1ReadOnlyBelt.IsReadOnlyRefusal(new IOException("x", 13)));
+        Assert.False(V1ReadOnlyBelt.IsReadOnlyRefusal(new InvalidOperationException()));
+    }
+
+    // ---- V1Sentinel ----
+
+    /// <summary>
+    /// Nothing changed and unrelated new files report nothing.
+    /// </summary>
+    [Fact]
+    public void Sentinel_reports_nothing_when_unchanged_or_only_unrelated_things_change()
+    {
+        string home = FakeV1Home();
+        V1Sentinel sentinel = new(home, ReportFile());
+        Assert.Null(sentinel.Report());
+
+        File.WriteAllText(Path.Combine(home, ".claude.json.lock"), "lock");
+        File.WriteAllText(Path.Combine(home, ".local", "share", "opencode", "other.txt"), "x");
+        Assert.Null(sentinel.Report());
+        Assert.False(File.Exists(ReportFile()));
+    }
+
+    /// <summary>
+    /// A changed database size is reported, appended to the report file, and does not fail (mtime restored, so only
+    /// the size differs).
+    /// </summary>
+    [Fact]
+    public void Sentinel_reports_a_database_size_change_without_failing()
     {
         string home = FakeV1Home();
         string db = Database(home);
         DateTime mtime = File.GetLastWriteTimeUtc(db);
-        V1Sentinel sentinel = new(home);
+        V1Sentinel sentinel = new(home, ReportFile());
 
         File.WriteAllBytes(db, new byte[2048]);
         File.SetLastWriteTimeUtc(db, mtime);
 
-        XunitException ex = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
-        Assert.Contains("changed", ex.Message, StringComparison.Ordinal);
+        string? report = sentinel.Report();
+        Assert.NotNull(report);
+        Assert.Contains("size=1024", report, StringComparison.Ordinal);
+        Assert.Contains("size=2048", report, StringComparison.Ordinal);
+        _ = sentinel.Report();
+        string written = File.ReadAllText(ReportFile());
+        Assert.Contains("size=2048", written, StringComparison.Ordinal);
+        Assert.Equal(2, written.Split("v1 sentinel:").Length - 1);
     }
 
     /// <summary>
-    /// A changed database mtime fails (same size).
+    /// A changed database mtime (same size) is reported, not failed.
     /// </summary>
     [Fact]
-    public void Sentinel_fails_when_the_database_mtime_changes()
+    public void Sentinel_reports_a_database_mtime_change_without_failing()
     {
         string home = FakeV1Home();
         string db = Database(home);
-        V1Sentinel sentinel = new(home);
+        V1Sentinel sentinel = new(home, ReportFile());
 
         File.SetLastWriteTimeUtc(db, File.GetLastWriteTimeUtc(db).AddMinutes(5));
 
-        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+        Assert.NotNull(sentinel.Report());
     }
 
     /// <summary>
-    /// A database that appears, or disappears, fails.
+    /// A database that appears, or disappears, is reported, not failed.
     /// </summary>
     [Fact]
-    public void Sentinel_fails_when_the_database_appears_or_disappears()
+    public void Sentinel_reports_a_database_that_appears_or_disappears()
     {
         string home = FakeV1Home();
         string db = Database(home);
-        V1Sentinel present = new(home);
+        V1Sentinel present = new(home, ReportFile());
         File.Delete(db);
-        _ = Assert.ThrowsAny<XunitException>(() => present.AssertUnchanged());
+        Assert.Contains("absent", present.Report(), StringComparison.Ordinal);
 
-        V1Sentinel absent = new(home);
-        absent.AssertUnchanged();
+        V1Sentinel absent = new(home, ReportFile());
+        Assert.Null(absent.Report());
         File.WriteAllBytes(db, new byte[16]);
-        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+        Assert.Contains("size=16", absent.Report(), StringComparison.Ordinal);
     }
 
     /// <summary>
-    /// A new, or a removed, plugin file fails.
+    /// A new, or a removed, plugin file fails while the plugins folder is writable (as a fake home's is).
     /// </summary>
     [Fact]
-    public void Sentinel_fails_when_the_plugins_listing_changes()
+    public void Sentinel_fails_when_the_plugins_listing_changes_in_a_writable_folder()
     {
         string home = FakeV1Home();
         string plugins = Path.Combine(home, ".config", "opencode", "plugins");
-        V1Sentinel sentinel = new(home);
+        V1Sentinel sentinel = new(home, ReportFile());
 
         File.WriteAllText(Path.Combine(plugins, "new.js"), "x");
-        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+        XunitException ex = Assert.ThrowsAny<XunitException>(() => sentinel.Report());
+        Assert.Contains("not read-only", ex.Message, StringComparison.Ordinal);
 
-        V1Sentinel again = new(home);
-        again.AssertUnchanged();
+        V1Sentinel again = new(home, ReportFile());
+        Assert.Null(again.Report());
         File.Delete(Path.Combine(plugins, "old.js"));
-        _ = Assert.ThrowsAny<XunitException>(() => again.AssertUnchanged());
+        _ = Assert.ThrowsAny<XunitException>(() => again.Report());
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(home, ".config", "opencode"), V1ReadOnlyBelt.ProbePrefix + "*"));
     }
 
     /// <summary>
-    /// A plugins folder that did not exist and now does fails.
+    /// A plugins folder that did not exist (nor its .config/opencode) and now does fails.
     /// </summary>
     [Fact]
     public void Sentinel_fails_when_the_plugins_folder_appears()
     {
         string home = Path.Combine(_base, "bare-home");
         _ = Directory.CreateDirectory(home);
-        V1Sentinel sentinel = new(home);
-        sentinel.AssertUnchanged();
+        V1Sentinel sentinel = new(home, ReportFile());
+        Assert.Null(sentinel.Report());
 
         _ = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode", "plugins"));
 
-        _ = Assert.ThrowsAny<XunitException>(() => sentinel.AssertUnchanged());
+        _ = Assert.ThrowsAny<XunitException>(() => sentinel.Report());
     }
 
     /// <summary>
-    /// An existing -wal (and -shm) that changes passes; one that was absent and appears fails.
+    /// A -wal or -shm that appears, and an existing one that changes, are reported, not failed.
     /// </summary>
     [Fact]
-    public void Sentinel_lets_an_existing_wal_change_but_not_a_new_one_appear()
+    public void Sentinel_reports_wal_and_shm_changes_without_failing()
     {
         string home = FakeV1Home();
         string wal = Database(home) + "-wal";
         string shm = Database(home) + "-shm";
-        V1Sentinel absent = new(home);
+        V1Sentinel absent = new(home, ReportFile());
 
         File.WriteAllBytes(wal, new byte[8]);
-        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+        Assert.Contains("-wal size=8", absent.Report(), StringComparison.Ordinal);
         File.Delete(wal);
-        absent.AssertUnchanged();
+        Assert.Null(absent.Report());
         File.WriteAllBytes(shm, new byte[8]);
-        _ = Assert.ThrowsAny<XunitException>(() => absent.AssertUnchanged());
+        Assert.Contains("-shm size=8", absent.Report(), StringComparison.Ordinal);
         File.Delete(shm);
 
         File.WriteAllBytes(wal, new byte[8]);
         File.WriteAllBytes(shm, new byte[8]);
-        V1Sentinel present = new(home);
+        V1Sentinel present = new(home, ReportFile());
         File.WriteAllBytes(wal, new byte[4096]);
         File.SetLastWriteTimeUtc(wal, File.GetLastWriteTimeUtc(wal).AddMinutes(9));
         File.WriteAllBytes(shm, new byte[64]);
-        present.AssertUnchanged();
+        Assert.Contains("-wal size=4096", present.Report(), StringComparison.Ordinal);
     }
 
     // ---- RealHomeListing ----
@@ -733,15 +806,15 @@ public sealed class HarnessSelfTests : IDisposable
     /// <summary>
     /// <see cref="RealHomeListing"/> reads the process's own HOME and has no way to be given another, so a fake home
     /// cannot be used and only the unchanged case is tested here (read-only, against the real home): a listing taken
-    /// and checked at once passes. The new-entry cases are not tested: they would have to create entries in the real
-    /// home, or change the process HOME under the other tests.
+    /// and checked at once reports nothing. The new-entry cases are not tested: they would have to create entries in
+    /// the real home, or change the process HOME under the other tests.
     /// </summary>
     [Fact]
-    public void RealHomeListing_passes_when_nothing_is_created()
+    public void RealHomeListing_reports_nothing_when_nothing_is_created()
     {
-        RealHomeListing listing = new();
+        RealHomeListing listing = new(ReportFile());
 
-        listing.AssertNothingCreated();
+        Assert.Null(listing.Report());
     }
 
     // ---- helpers ----
@@ -819,6 +892,8 @@ public sealed class HarnessSelfTests : IDisposable
     }
 
     private static string Database(string home) => Path.Combine(home, ".local", "share", "opencode", "opencode.db");
+
+    private string ReportFile() => Path.Combine(_base, "report", "v1-sentinel.txt");
 
     private string Root() => Path.Combine(_base, "root");
 

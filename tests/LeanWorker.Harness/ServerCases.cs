@@ -5,7 +5,8 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// Phase-1 cases of spec section 11 against the real opencode binary in a temp home: HX-S3-info, HX-S5-fresh-db,
-/// HX-H2-v1-untouched. Each case records the v1 sentinel before anything starts and checks it at its end; the class
+/// HX-H2-v1-untouched. Each case records the v1 sentinel before anything starts and reports it at its end (the hard
+/// protection is the read-only check of <see cref="HarnessHome.Create"/>, issue #181); the class
 /// stops (or, after a failure, kills) the server on dispose.
 /// </summary>
 public sealed class ServerCases : IAsyncDisposable
@@ -60,7 +61,7 @@ public sealed class ServerCases : IAsyncDisposable
         Assert.True(databases.Length > 0, "no database file (*.db) under " + dataDir + " after the server started:\n" + _server!.Output);
 
         await FinishAsync();
-        _realHome.AssertNothingCreated();
+        _ = _realHome.Report();
     }
 
     /// <summary>
@@ -89,7 +90,7 @@ public sealed class ServerCases : IAsyncDisposable
         Assert.Contains("PROMPT_TOKENS=1000", agentCalls[0], StringComparison.Ordinal);
 
         await FinishAsync();
-        _realHome.AssertNothingCreated();
+        _ = _realHome.Report();
     }
 
     /// <summary>
@@ -136,6 +137,6 @@ public sealed class ServerCases : IAsyncDisposable
             await _server.StopAsync(TestContext.Current.CancellationToken);
         }
 
-        _sentinel.AssertUnchanged();
+        _ = _sentinel.Report();
     }
 }
