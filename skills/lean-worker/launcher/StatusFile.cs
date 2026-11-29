@@ -181,18 +181,7 @@ internal static class StatusFile
 
         // One byte more than the handle reported: a file that gives it changed while it was read.
         byte[] buffer = new byte[length + 1];
-        int total = 0;
-        while (total < buffer.Length)
-        {
-            int n = fs.Read(buffer, total, buffer.Length - total);
-            if (n is 0)
-            {
-                break;
-            }
-
-            total += n;
-        }
-
+        int total = StreamRead.ReadFully(fs, buffer);
         return total == length ? new Content(buffer[..total], Problem: null) : Refused("changed while it was read");
     }
 

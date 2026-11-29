@@ -20,6 +20,7 @@
   <ItemGroup>
     <!-- Next to the executable, where the launcher finds them through AppContext.BaseDirectory. -->
     <None Include="prices.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="context-line.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="opencode-plugin.ts" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

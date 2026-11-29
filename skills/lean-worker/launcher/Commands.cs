@@ -1,5 +1,5 @@
 // Subcommands besides launching a worker: the worker's pre-tool hook, subscription quota, pricing a manual
-// session, run statistics, the profiles mapping, the merged price book and the worktree sweep.
+// session, run statistics, the profiles mapping, the merged price book, the context line and the worktree sweep.
 
 using System.Diagnostics;
 using System.Globalization;
@@ -445,6 +445,139 @@ internal static partial class Commands
         }
         return 0;
     }
+
+    /// <summary>
+    /// context-line [--model &lt;provider/model&gt;] [--json] for this process: the console, the environment's config
+    /// directory and the shipped file next to the launcher.
+    /// </summary>
+    public static int ContextLineCommand(string[] args) =>
+        ContextLineCommand(args, Console.Out, Console.Error, () => ConfigDir.FromEnvironment(), ContextLine.ShippedPath());
+
+    /// <summary>
+    /// Prints the merged context line (and one model's resolution with --model). An invalid file, or a config
+    /// directory that cannot be resolved, exits 2: the stdout line {"error": ...} with --json, the message on stderr
+    /// without.
+    /// </summary>
+    internal static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, ConfigDir dir, string shippedFile) =>
+        ContextLineCommand(args, stdout, stderr, () => dir, shippedFile);
+
+    private static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, Func<ConfigDir> configDir, string shippedFile)
+    {
+        Dictionary<string, string?> f = Flags(args, "--json");
+        string? unknown = f.Keys.FirstOrDefault(k => k is not ("--json" or "--model"));
+        if (unknown is not null)
+        {
+            throw new LaunchException($"unknown option '{unknown}' (see --help)");
+        }
+
+        bool json = f.ContainsKey("--json");
+        string? model = f.GetValueOrDefault("--model");
+        if (model is { Length: 0 })
+        {
+            throw new LaunchException("--model needs a provider/model");
+        }
+
+        ContextLine line;
+        try { line = ContextLine.Load(configDir(), shippedFile); }
+        catch (LaunchException ex)
+        {
+            if (json)
+            {
+                stdout.WriteLine(new JsonObject { ["error"] = ex.Message }.ToJsonString());
+            }
+            else
+            {
+                stderr.WriteLine($"context-line.json invalid: {ex.Message}");
+            }
+            return 2;
+        }
+
+        ContextLineResolution? resolved = model is null ? null : line.Resolve(model);
+        if (json)
+        {
+            WriteContextLineJson(stdout, line, resolved);
+            return 0;
+        }
+
+        WriteContextLineText(stdout, line, resolved);
+        return 0;
+    }
+
+    private static void WriteContextLineJson(TextWriter stdout, ContextLine line, ContextLineResolution? resolved)
+    {
+        JsonObject doc = line.ToJson();
+        if (resolved is not null)
+        {
+            doc["resolved"] = new JsonObject
+            {
+                ["model"] = resolved.Model,
+                ["line"] = resolved.Line,
+                ["window"] = resolved.Window,
+                ["source"] = new JsonObject { ["line"] = resolved.LineSource, ["window"] = resolved.WindowSource },
+            };
+        }
+
+        stdout.WriteLine(doc.ToJsonString());
+    }
+
+    private static void WriteContextLineText(TextWriter stdout, ContextLine line, ContextLineResolution? resolved)
+    {
+        stdout.WriteLine($"shipped: {line.ShippedFile}");
+        stdout.WriteLine($"user:    {line.UserFile}{(line.UserFilePresent ? string.Empty : " (none)")}");
+        stdout.WriteLine($"default line: {Share(line.Default)} ({line.DefaultSource})");
+        stdout.WriteLine(line.Models.Count is 0 ? "models: none" : "models:");
+        foreach ((string key, ContextLineModel m) in line.Models.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            stdout.WriteLine($"  {ContextLine.Escape(key),-36} line {(m.Entry.Line is { } l ? $"{Share(l)} ({m.LineSource})" : "default")}, window {WindowText(m.Entry.Window, m.WindowSource)}"
+                + (m.Entry.SignedBy is { } s ? $", signed by {ContextLine.Escape(s)}{(m.Entry.Date is { } d ? $" on {ContextLine.Escape(d)}" : string.Empty)}: {ContextLine.Escape(m.Entry.Reason ?? string.Empty)}" : string.Empty));
+        }
+
+        if (resolved is null)
+        {
+            return;
+        }
+
+        stdout.WriteLine($"{ContextLine.Escape(resolved.Model)}: line {Share(resolved.Line)} ({resolved.LineSource}), window {WindowText(resolved.Window, resolved.WindowSource)}");
+    }
+
+    /// <summary>
+    /// The line exactly as the gate compares it: the shortest round-trip digits, never in exponent form, with at
+    /// least two decimals (0.4 is 0.40; 0.4000000001 stays 0.4000000001).
+    /// </summary>
+    internal static string Share(double line)
+    {
+        string r = line.ToString("R", _ic);
+        int e = r.IndexOf('E', StringComparison.Ordinal);
+        if (e >= 0)
+        {
+            r = Positional(r[..e], int.Parse(r[(e + 1)..], NumberStyles.AllowLeadingSign, _ic));
+        }
+
+        int dot = r.IndexOf('.', StringComparison.Ordinal);
+        int decimals = dot < 0 ? 0 : r.Length - dot - 1;
+        return decimals >= 2 ? r : (dot < 0 ? r + "." : r) + new string('0', 2 - decimals);
+    }
+
+    /// <summary>
+    /// "1.25" with exponent -5 as "0.0000125": the mantissa's digits with the point moved.
+    /// </summary>
+    private static string Positional(string mantissa, int exponent)
+    {
+        string sign = mantissa.StartsWith('-') ? "-" : string.Empty;
+        string body = mantissa.TrimStart('-');
+        int dot = body.IndexOf('.', StringComparison.Ordinal);
+        int intDigits = dot < 0 ? body.Length : dot;
+        string digits = body.Replace(".", string.Empty, StringComparison.Ordinal);
+        int point = intDigits + exponent;
+        if (point <= 0)
+        {
+            return $"{sign}0.{new string('0', -point)}{digits}";
+        }
+
+        return point >= digits.Length ? sign + digits + new string('0', point - digits.Length) : $"{sign}{digits[..point]}.{digits[point..]}";
+    }
+
+    private static string WindowText(long? window, string? source) => window is { } w ? $"{w.ToString("N0", _ic)} tokens ({source})" : "none";
 
     [GeneratedRegex("^ses_[A-Za-z0-9]+$", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex MyRegex();
