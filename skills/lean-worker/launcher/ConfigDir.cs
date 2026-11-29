@@ -1,5 +1,5 @@
 // The per-user configuration directory: LEAN_WORKER_CONFIG_DIR (for tests), else $XDG_CONFIG_HOME/lean-worker/,
-// else ~/.config/lean-worker/ (spec section 13).
+// else ~/.config/lean-worker/ (spec section 13). The directory never depends on the current directory.
 
 namespace LeanWorker;
 
@@ -12,19 +12,32 @@ internal sealed record ConfigDir(string Root)
 
     /// <summary>
     /// Resolves the directory from an environment lookup and the home directory, so a test passes both.
-    /// An empty variable counts as unset.
+    /// An empty variable counts as unset. A relative XDG_CONFIG_HOME is ignored, as if unset (XDG spec); a relative
+    /// LEAN_WORKER_CONFIG_DIR, or a relative or empty home when it is needed, throws <see cref="LaunchException"/>.
+    /// No <c>~</c> is expanded.
     /// </summary>
     public static ConfigDir Resolve(Func<string, string?> env, string home)
     {
         string? explicitDir = env(OverrideVariable);
         if (!string.IsNullOrEmpty(explicitDir))
         {
-            return new ConfigDir(explicitDir);
+            return Path.IsPathFullyQualified(explicitDir)
+                ? new ConfigDir(explicitDir)
+                : throw new LaunchException($"{OverrideVariable} must be an absolute path, got \"{ContextLine.Escape(explicitDir)}\" (no ~ is expanded)");
         }
 
         string? xdg = env("XDG_CONFIG_HOME");
-        string root = string.IsNullOrEmpty(xdg) ? Path.Combine(home, ".config") : xdg;
-        return new ConfigDir(Path.Combine(root, "lean-worker"));
+        if (!string.IsNullOrEmpty(xdg) && Path.IsPathFullyQualified(xdg))
+        {
+            return new ConfigDir(Path.Combine(xdg, "lean-worker"));
+        }
+
+        if (string.IsNullOrEmpty(home) || !Path.IsPathFullyQualified(home))
+        {
+            throw new LaunchException($"the home directory is {(string.IsNullOrEmpty(home) ? "not set" : $"not an absolute path (\"{ContextLine.Escape(home)}\")")}, so the config directory cannot be found; set {OverrideVariable} or XDG_CONFIG_HOME to an absolute path");
+        }
+
+        return new ConfigDir(Path.Combine(home, ".config", "lean-worker"));
     }
 
     /// <summary>

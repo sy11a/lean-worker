@@ -4,6 +4,7 @@
 // every reader loudly instead of falling back to the default.
 
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -72,16 +73,23 @@ internal sealed class ContextLine
     /// </summary>
     public static ContextLine Load(ConfigDir dir, string shippedFile)
     {
-        if (!File.Exists(shippedFile))
+        try { return LoadFiles(dir, shippedFile); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+                                       or JsonException or InvalidOperationException or FormatException)
         {
-            throw new LaunchException($"no {FileName} found (expected one next to the launcher: {shippedFile})");
+            throw new LaunchException($"{FileName} could not be loaded: {Escape(ex.Message)}");
         }
+    }
 
-        (double? shippedDefault, Dictionary<string, ContextLineEntry> shippedModels) = Parse(Read(shippedFile), shippedFile);
+    private static ContextLine LoadFiles(ConfigDir dir, string shippedFile)
+    {
+        string shippedText = Read(shippedFile, optional: false)!;
+        (double? shippedDefault, Dictionary<string, ContextLineEntry> shippedModels) = Parse(shippedText, shippedFile);
         string userFile = dir.File(FileName);
-        bool userPresent = File.Exists(userFile);
-        (double? userDefault, Dictionary<string, ContextLineEntry> userModels) = userPresent
-            ? Parse(Read(userFile), userFile)
+        string? userText = Read(userFile, optional: true);
+        bool userPresent = userText is not null;
+        (double? userDefault, Dictionary<string, ContextLineEntry> userModels) = userText is not null
+            ? Parse(userText, userFile)
             : (null, new Dictionary<string, ContextLineEntry>(StringComparer.Ordinal));
 
         Dictionary<string, ContextLineModel> merged = new(StringComparer.Ordinal);
@@ -135,17 +143,191 @@ internal sealed class ContextLine
             : new ContextLineResolution(providerModel, Default, m.Entry.Window, DefaultSource, m.WindowSource);
     }
 
-    private static string Read(string file)
+    /// <summary>
+    /// The file's text, read through one opened stream of at most <see cref="MaxBytes"/> bytes. Null only when
+    /// <paramref name="optional"/> and the file, or its directory, does not exist; any other failure (a directory,
+    /// a FIFO or device, a permission error, a path part that is not a directory, a broken symlink, a file over
+    /// the cap, bytes that are not UTF-8) throws <see cref="LaunchException"/> naming the file.
+    /// </summary>
+    private static string? Read(string file, bool optional)
     {
-        try { return File.ReadAllText(file); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { throw new LaunchException($"{file} could not be read: {ex.Message}"); }
+        try
+        {
+            RefuseNonRegular(file);
+            using FileStream stream = new(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!stream.CanSeek)
+            {
+                throw new LaunchException($"{file} is not a regular file (a FIFO, a socket or a terminal)");
+            }
+
+            return Decode(ReadCapped(stream, file), file);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (!optional)
+            {
+                throw new LaunchException($"no {FileName} found (expected one next to the launcher: {file})");
+            }
+
+            return NotMissing(file) is { } why ? throw new LaunchException($"{file} could not be read: {why}") : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new LaunchException($"{file} could not be read: {Escape(ex.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// The largest file read, in bytes (1 MiB).
+    /// </summary>
+    public const int MaxBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Refuses, before opening, a path that (after its symlinks) is a directory, or that reports a size of 0: an
+    /// empty file is not valid JSON, and a FIFO, a device or a socket reports 0, so opening one never blocks. A path
+    /// replaced between this check and the open is the accepted race.
+    /// </summary>
+    private static void RefuseNonRegular(string file)
+    {
+        if (Directory.Exists(file))
+        {
+            throw new LaunchException($"{file} is a directory, not a file");
+        }
+
+        FileInfo info = new(file);
+        FileSystemInfo target = info.LinkTarget is null ? info : info.ResolveLinkTarget(returnFinalTarget: true) ?? info;
+        if (target is not FileInfo { Exists: true, Length: 0 })
+        {
+            return;
+        }
+
+        throw new LaunchException($"{file} is not valid JSON: it is empty, or not a regular file (a FIFO, a device or a socket)");
+    }
+
+    /// <summary>
+    /// Why a file that open reported as not found is not simply missing: it is a broken symlink, or a part of its
+    /// path exists but is not a directory. Null when the file, or the config directory, is really missing.
+    /// </summary>
+    private static string? NotMissing(string file)
+    {
+        try
+        {
+            string full = Path.GetFullPath(file);
+            if (new FileInfo(full).LinkTarget is { } link)
+            {
+                return $"it is a symlink to {Escape(link)}, which does not exist";
+            }
+
+            for (string? dir = Path.GetDirectoryName(full); dir is not null; dir = Path.GetDirectoryName(dir))
+            {
+                if (Directory.Exists(dir))
+                {
+                    return null;
+                }
+
+                if (File.Exists(dir) || new FileInfo(dir).LinkTarget is not null)
+                {
+                    return $"{dir} is not a directory";
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return Escape(ex.Message);
+        }
+    }
+
+    private static byte[] ReadCapped(FileStream stream, string file)
+    {
+        byte[] buffer = new byte[MaxBytes + 1];
+        int n = 0;
+        while (n < buffer.Length)
+        {
+            int read = stream.Read(buffer, n, buffer.Length - n);
+            if (read is 0)
+            {
+                break;
+            }
+
+            n += read;
+        }
+
+        if (n > MaxBytes)
+        {
+            throw new LaunchException($"{file} is larger than {MaxBytes.ToString(CultureInfo.InvariantCulture)} bytes (1 MiB)");
+        }
+
+        Array.Resize(ref buffer, n);
+        return buffer;
+    }
+
+    /// <summary>
+    /// The bytes as text: UTF-8 (a BOM stripped) unless a UTF-16 or UTF-32 BOM says otherwise; invalid UTF-8 is refused.
+    /// </summary>
+    private static string Decode(byte[] bytes, string file)
+    {
+        using MemoryStream ms = new(bytes, writable: false);
+        using StreamReader reader = new(ms, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true);
+        try { return reader.ReadToEnd(); }
+        catch (DecoderFallbackException ex) { throw new LaunchException($"{file} is not valid UTF-8 text: {Escape(ex.Message)}"); }
+    }
+
+    /// <summary>
+    /// A character refused in a model key and in reason, signedBy and date, and escaped in every message and plain
+    /// line: C0 and C1 controls, DEL, the line and paragraph separators and the bidi controls.
+    /// </summary>
+    internal static bool Refused(char c) =>
+        (int)c is < 0x20 or (>= 0x7F and <= 0x9F) or 0x2028 or 0x2029 or (>= 0x202A and <= 0x202E) or (>= 0x2066 and <= 0x2069);
+
+    /// <summary>
+    /// The text with every <see cref="Refused"/> character written as \uXXXX.
+    /// </summary>
+    internal static string Escape(string text)
+    {
+        if (!text.Any(c => Refused(c)))
+        {
+            return text;
+        }
+
+        StringBuilder b = new(text.Length + 16);
+        foreach (char c in text)
+        {
+            _ = Refused(c) ? b.Append(Code(c)) : b.Append(c);
+        }
+
+        return b.ToString();
+    }
+
+    private static string Code(char c) => $"\\u{((int)c).ToString("X4", CultureInfo.InvariantCulture)}";
+
+    private static void RefuseCharacters(string text, string file, string field)
+    {
+        foreach (char c in text)
+        {
+            if (Refused(c))
+            {
+                throw new LaunchException($"{file}: {field} contains the character {Code(c)} (a control, line-separator or bidi character), which is not allowed");
+            }
+        }
     }
 
     /// <summary>
     /// Parses and validates one file's text (C3): strict JSON, known keys only, schema 1, lines in (0, 1),
     /// windows positive integers, a line above 0.40 with a reason and signedBy "operator", no type coercion.
+    /// Any failure, including one met while decoding a value, is a <see cref="LaunchException"/>.
     /// </summary>
     internal static (double? Default, Dictionary<string, ContextLineEntry> Models) Parse(string text, string file)
+    {
+        try { return ParseDocument(text, file); }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
+        {
+            throw new LaunchException($"{file} is not valid JSON: {Escape(ex.Message)}");
+        }
+    }
+
+    private static (double? Default, Dictionary<string, ContextLineEntry> Models) ParseDocument(string text, string file)
     {
         JsonObject doc = Document(text, file);
         RejectUnknown(doc.Select(kv => kv.Key), _topKeys, file, "top level");
@@ -198,7 +380,7 @@ internal sealed class ContextLine
         {
             if (DuplicateKey(text) is { } dup)
             {
-                throw new LaunchException($"{file} is not valid JSON: duplicate key \"{dup.Key}\" at {dup.Where}");
+                throw new LaunchException($"{file} is not valid JSON: duplicate key \"{Escape(dup.Key)}\" at {dup.Where}");
             }
 
             JsonNode? node = JsonNode.Parse(text);
@@ -206,7 +388,7 @@ internal sealed class ContextLine
         }
         catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
         {
-            throw new LaunchException($"{file} is not valid JSON: {ex.Message}");
+            throw new LaunchException($"{file} is not valid JSON: {Escape(ex.Message)}");
         }
     }
 
@@ -272,17 +454,18 @@ internal sealed class ContextLine
             return $"{parent.Path}[{parent.Index++.ToString(CultureInfo.InvariantCulture)}]";
         }
 
-        return parent.Path.Length is 0 ? parent.Property! : $"{parent.Path}[\"{parent.Property}\"]";
+        return parent.Path.Length is 0 ? Escape(parent.Property!) : $"{parent.Path}[\"{Escape(parent.Property!)}\"]";
     }
 
     private static ContextLineEntry Entry(string key, JsonNode? value, string file)
     {
-        string where = $"models[\"{key}\"]";
+        string where = $"models[\"{Escape(key)}\"]";
         if (key.Length is 0)
         {
             throw new LaunchException($"{file}: a model key must not be empty");
         }
 
+        RefuseCharacters(key, file, $"the model key \"{Escape(key)}\"");
         if (value is not JsonObject e)
         {
             throw new LaunchException($"{file}: {where} must be an object, got {Kind(value)}");
@@ -294,12 +477,39 @@ internal sealed class ContextLine
         string? reason = Optional(e, "reason", file, where);
         string? signedBy = Optional(e, "signedBy", file, where);
         string? date = Optional(e, "date", file, where);
-        if (line is { } l)
+        if (line is null)
         {
-            CheckSigned(l, reason, signedBy, file, $"{where}.line");
+            List<string> orphans = [];
+            if (reason is not null) { orphans.Add("\"reason\""); }
+            if (signedBy is not null) { orphans.Add("\"signedBy\""); }
+            if (date is not null) { orphans.Add("\"date\""); }
+            if (orphans.Count > 0)
+            {
+                throw new LaunchException($"{file}: {where} has {string.Join(", ", orphans)} but no \"line\"; they belong to a line in the same entry");
+            }
+        }
+        else
+        {
+            CheckSigned(line.Value, reason, signedBy, file, $"{where}.line");
+        }
+
+        if (reason?.Any(c => char.IsLetterOrDigit(c)) is false)
+        {
+            throw new LaunchException($"{file}: {where}.reason must contain at least one letter or digit, got \"{Escape(reason)}\"");
+        }
+
+        if (date is not null && !IsDate(date))
+        {
+            throw new LaunchException($"{file}: {where}.date must be a real date written YYYY-MM-DD, got \"{Escape(date)}\"");
         }
 
         return new ContextLineEntry(line, window, reason, signedBy, date);
+    }
+
+    private static bool IsDate(string date)
+    {
+        return date.Length is 10 && date.All(c => c is '-' or (>= '0' and <= '9'))
+            && DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
     }
 
     private static void RejectUnknown(IEnumerable<string> keys, string[] allowed, string file, string where)
@@ -310,7 +520,7 @@ internal sealed class ContextLine
             return;
         }
 
-        throw new LaunchException($"{file}: unknown key \"{unknown}\" at {where} (allowed: {string.Join(", ", allowed)})");
+        throw new LaunchException($"{file}: unknown key \"{Escape(unknown)}\" at {where} (allowed: {string.Join(", ", allowed)})");
     }
 
     private static double Line(JsonNode? node, string file, string where)
@@ -359,7 +569,7 @@ internal sealed class ContextLine
             return;
         }
 
-        throw new LaunchException($"{above}, and needs \"signedBy\": \"operator\" (got {(signedBy is null ? "none" : $"\"{signedBy}\"")})");
+        throw new LaunchException($"{above}, and needs \"signedBy\": \"operator\" (got {(signedBy is null ? "none" : $"\"{Escape(signedBy)}\"")})");
     }
 
     private static string? Optional(JsonObject o, string key, string file, string where)
@@ -370,9 +580,13 @@ internal sealed class ContextLine
         }
 
         JsonNode? node = o[key];
-        return node is JsonValue v && v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? s)
-            ? s
-            : throw new LaunchException($"{file}: {where}.{key} must be a string, got {Shown(node)}");
+        if (node is not JsonValue v || v.GetValueKind() is not JsonValueKind.String || !v.TryGetValue(out string? s))
+        {
+            throw new LaunchException($"{file}: {where}.{key} must be a string, got {Shown(node)}");
+        }
+
+        RefuseCharacters(s, file, $"{where}.{key}");
+        return s;
     }
 
     private static string Kind(JsonNode? node)

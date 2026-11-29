@@ -524,8 +524,8 @@ internal static partial class Commands
         stdout.WriteLine(line.Models.Count is 0 ? "models: none" : "models:");
         foreach ((string key, ContextLineModel m) in line.Models.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
-            stdout.WriteLine($"  {key,-36} line {(m.Entry.Line is { } l ? $"{Share(l)} ({m.LineSource})" : "default")}, window {WindowText(m.Entry.Window, m.WindowSource)}"
-                + (m.Entry.SignedBy is { } s ? $", signed by {s}{(m.Entry.Date is { } d ? $" on {d}" : string.Empty)}: {m.Entry.Reason}" : string.Empty));
+            stdout.WriteLine($"  {ContextLine.Escape(key),-36} line {(m.Entry.Line is { } l ? $"{Share(l)} ({m.LineSource})" : "default")}, window {WindowText(m.Entry.Window, m.WindowSource)}"
+                + (m.Entry.SignedBy is { } s ? $", signed by {ContextLine.Escape(s)}{(m.Entry.Date is { } d ? $" on {ContextLine.Escape(d)}" : string.Empty)}: {ContextLine.Escape(m.Entry.Reason ?? string.Empty)}" : string.Empty));
         }
 
         if (resolved is null)
@@ -533,10 +533,45 @@ internal static partial class Commands
             return;
         }
 
-        stdout.WriteLine($"{resolved.Model}: line {Share(resolved.Line)} ({resolved.LineSource}), window {WindowText(resolved.Window, resolved.WindowSource)}");
+        stdout.WriteLine($"{ContextLine.Escape(resolved.Model)}: line {Share(resolved.Line)} ({resolved.LineSource}), window {WindowText(resolved.Window, resolved.WindowSource)}");
     }
 
-    private static string Share(double line) => line.ToString("0.00##", _ic);
+    /// <summary>
+    /// The line exactly as the gate compares it: the shortest round-trip digits, never in exponent form, with at
+    /// least two decimals (0.4 is 0.40; 0.4000000001 stays 0.4000000001).
+    /// </summary>
+    internal static string Share(double line)
+    {
+        string r = line.ToString("R", _ic);
+        int e = r.IndexOf('E', StringComparison.Ordinal);
+        if (e >= 0)
+        {
+            r = Positional(r[..e], int.Parse(r[(e + 1)..], NumberStyles.AllowLeadingSign, _ic));
+        }
+
+        int dot = r.IndexOf('.', StringComparison.Ordinal);
+        int decimals = dot < 0 ? 0 : r.Length - dot - 1;
+        return decimals >= 2 ? r : (dot < 0 ? r + "." : r) + new string('0', 2 - decimals);
+    }
+
+    /// <summary>
+    /// "1.25" with exponent -5 as "0.0000125": the mantissa's digits with the point moved.
+    /// </summary>
+    private static string Positional(string mantissa, int exponent)
+    {
+        string sign = mantissa.StartsWith('-') ? "-" : string.Empty;
+        string body = mantissa.TrimStart('-');
+        int dot = body.IndexOf('.', StringComparison.Ordinal);
+        int intDigits = dot < 0 ? body.Length : dot;
+        string digits = body.Replace(".", string.Empty, StringComparison.Ordinal);
+        int point = intDigits + exponent;
+        if (point <= 0)
+        {
+            return $"{sign}0.{new string('0', -point)}{digits}";
+        }
+
+        return point >= digits.Length ? sign + digits + new string('0', point - digits.Length) : $"{sign}{digits[..point]}.{digits[point..]}";
+    }
 
     private static string WindowText(long? window, string? source) => window is { } w ? $"{w.ToString("N0", _ic)} tokens ({source})" : "none";
 
