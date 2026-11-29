@@ -1,5 +1,5 @@
 // The scopes of `status` (docs/research/live-status/README.md, section 4.2): one run (--run), this
-// repository's runs (--here, a scan), every indexed run (--all), one owner's (--owner) or the
+// repository's runs (--here, a scan of the runs root of each of its worktrees), every indexed run (--all), one owner's (--owner) or the
 // caller's own (no scope, through the per-user index). One read of a scope gives one listing; the
 // one-shot listing reads once, --wait and --watch read again every interval.
 
@@ -58,9 +58,92 @@ internal static class StatusScope
     private static async Task<Listing> HereScopeAsync(StatusCommand.StatusArgs a, string cwd, StatusReader reader, ReadBudget budget, DateTimeOffset now, TimeSpan? since)
     {
         string scope = a.RunsRoot is { } root ? Path.GetFullPath(root, cwd) : await DefaultRunsRootAsync(cwd).ConfigureAwait(false);
-        (List<string> dirs, bool complete) = RunDirs(scope, budget);
-        List<StatusRow> rows = [.. dirs.Select(dir => StatusText.Checked(reader.Read(dir, budget), now))];
-        return new Listing(scope, rows, since ?? DefaultSince, OwnerColumn: true, Caller: null, "here", complete ? null : ListingStopped);
+        // An explicit runs root replaces the search; without one, the runs roots of every other
+        // worktree of the repository are read as well (issue #177).
+        List<string> roots = [scope];
+        if (a.RunsRoot is null)
+        {
+            roots.AddRange(await WorktreeRunsRootsAsync(cwd, scope, budget).ConfigureAwait(false));
+        }
+
+        List<StatusRow> rows = [];
+        bool complete = true;
+        foreach (string runsRoot in roots)
+        {
+            (List<string> dirs, bool done) = RunDirs(runsRoot, budget);
+            rows.AddRange(dirs.Select(dir => StatusText.Checked(reader.Read(dir, budget), now)));
+            complete &= done;
+        }
+
+        string header = roots.Count > 1 ? scope + " + " + (roots.Count - 1).ToString(System.Globalization.CultureInfo.InvariantCulture) + (roots.Count is 2 ? " worktree" : " worktrees") : scope;
+        return new Listing(header, rows, since ?? DefaultSince, OwnerColumn: true, Caller: null, "here", complete ? null : ListingStopped);
+    }
+
+    /// <summary>
+    /// The .lean-worker of every worktree of the repository <paramref name="cwd"/> is in (the main
+    /// one and each linked one, from <c>git worktree list --porcelain -z</c>) that exists, except
+    /// <paramref name="primary"/>. A bare entry, a prunable one or one whose directory is gone is
+    /// skipped; none when <paramref name="cwd"/> is in no repository or git does not answer.
+    /// </summary>
+    private static async Task<List<string>> WorktreeRunsRootsAsync(string cwd, string primary, ReadBudget budget)
+    {
+        List<string> found = [];
+        if (await Git.RunAsync(cwd, "worktree", "list", "--porcelain", "-z").ConfigureAwait(false) is not { } listing)
+        {
+            return found;
+        }
+
+        HashSet<string> seen = new(StringComparer.Ordinal) { Path.GetFullPath(primary) };
+        foreach (string worktree in Worktrees(listing))
+        {
+            string candidate = Path.GetFullPath(Path.Combine(worktree, ".lean-worker"));
+            if (seen.Add(candidate) && budget.Run(() => Directory.Exists(candidate), out bool exists) && exists)
+            {
+                found.Add(candidate);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// The worktree paths of a <c>git worktree list --porcelain -z</c> listing: records end with an
+    /// empty field, a record starts with <c>worktree &lt;path&gt;</c>; a record marked
+    /// <c>bare</c> or <c>prunable</c>, or whose path is not absolute, is left out.
+    /// </summary>
+    internal static List<string> Worktrees(string listing)
+    {
+        List<string> paths = [];
+        string? path = null;
+        bool skip = false;
+        foreach (string field in listing.Split('\0'))
+        {
+            if (field.Length is 0)
+            {
+                if (path is not null && !skip && Path.IsPathFullyQualified(path))
+                {
+                    paths.Add(path);
+                }
+
+                path = null;
+                skip = false;
+            }
+            else if (field.StartsWith("worktree ", StringComparison.Ordinal))
+            {
+                path = field["worktree ".Length..];
+            }
+            else if (field.Equals("bare", StringComparison.Ordinal) || field.StartsWith("prunable", StringComparison.Ordinal))
+            {
+                skip = true;
+            }
+        }
+
+        if (path is not null && !skip && Path.IsPathFullyQualified(path))
+        {
+            paths.Add(path);
+        }
+
+        return paths;
     }
 
     /// <summary>
