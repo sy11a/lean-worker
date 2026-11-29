@@ -34,7 +34,8 @@ Never commit to `master` directly and never force-push it.
   second belt: `bwrap --dev-bind / / --ro-bind ~/.local/share/opencode ~/.local/share/opencode --ro-bind
   ~/.config/opencode ~/.config/opencode --ro-bind ~/.opencode ~/.opencode -- dotnet test --project
   tests/LeanWorker.Harness -c Release`. A port PR shows its new case red on the base and green on the head. Never
-  start an opencode 2 binary outside the harness.
+  start an opencode 2 binary outside the harness. The nightly runs the whole battery with `bash tests/harness/nightly.sh
+  <out-dir>` (fetches the pinned binaries, exit 0 green, 1 findings, 2 could not run).
 - The build restores the private `Sy11a.Analyzers` policy package from
   `https://nuget.pkg.github.com/sy11a/index.json`: a classic PAT with `read:packages`, stored in the
   user NuGet config as `NuGetPackageSourceCredentials_github="Username=<you>;Password=<token>"`,
