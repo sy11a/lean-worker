@@ -132,4 +132,77 @@ public sealed class ContextLineFieldTests : IDisposable
         Assert.Equal("/over/ride", ConfigDir.Resolve(Env(("LEAN_WORKER_CONFIG_DIR", "/over/ride")), string.Empty).Root);
         Assert.Equal(Path.Combine("/xdg", "lean-worker"), ConfigDir.Resolve(Env(("XDG_CONFIG_HOME", "/xdg")), string.Empty).Root);
     }
+
+    public static TheoryData<string> DirtyPaths()
+    {
+        return
+        [
+            "/a/./b",
+            "/a/../b",
+            "/a/b/..",
+            "/a//b",
+            "/proc/self/cwd/../cfgdir/context-line.json",
+        ];
+    }
+
+    private static ConfigDir ResolveFrom(string source, string path)
+    {
+        return source switch
+        {
+            "LEAN_WORKER_CONFIG_DIR" => ConfigDir.Resolve(Env((source, path)), "/home/u"),
+            "XDG_CONFIG_HOME" => ConfigDir.Resolve(Env((source, path)), "/home/u"),
+            _ => ConfigDir.Resolve(Env(), path),
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(DirtyPaths))]
+    public void A_dot_or_dotdot_part_or_a_doubled_separator_throws_naming_the_variable(string path)
+    {
+        foreach ((string source, string named) in new[]
+        {
+            ("LEAN_WORKER_CONFIG_DIR", "LEAN_WORKER_CONFIG_DIR"),
+            ("XDG_CONFIG_HOME", "XDG_CONFIG_HOME"),
+            ("home", "home directory"),
+        })
+        {
+            LaunchException ex = Assert.Throws<LaunchException>(() => ResolveFrom(source, path));
+
+            Assert.Contains(named, ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("/over/ride")]
+    [InlineData("/over/ride/")]
+    public void A_clean_absolute_path_is_accepted_unchanged(string path)
+    {
+        Assert.Equal(path, ConfigDir.Resolve(Env(("LEAN_WORKER_CONFIG_DIR", path)), "/home/u").Root);
+        Assert.Equal(Path.Combine(path, "lean-worker"), ConfigDir.Resolve(Env(("XDG_CONFIG_HOME", path)), "/home/u").Root);
+        Assert.Equal(Path.Combine(path, ".config", "lean-worker"), ConfigDir.Resolve(Env(), path).Root);
+    }
+
+    [Fact]
+    public void A_relative_XDG_CONFIG_HOME_with_dotdot_is_still_ignored()
+    {
+        ConfigDir dir = ConfigDir.Resolve(Env(("XDG_CONFIG_HOME", "../rel/../cfg")), "/home/u");
+
+        Assert.Equal(Path.Combine("/home/u", ".config", "lean-worker"), dir.Root);
+    }
+
+    [Fact]
+    public void A_config_dir_through_a_symlink_and_dotdot_to_a_regular_file_throws_and_does_not_give_the_defaults()
+    {
+        string target = Path.Combine(_files.Root, "real");
+        _ = Directory.CreateDirectory(target);
+        string link = Path.Combine(_files.Root, "link");
+        _ = Directory.CreateSymbolicLink(link, target);
+        string regular = Path.Combine(_files.Root, "regular");
+        File.WriteAllText(regular, "x");
+        string path = $"{link}/../regular";
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => ConfigDir.Resolve(Env(("LEAN_WORKER_CONFIG_DIR", path)), "/home/u"));
+
+        Assert.Contains("LEAN_WORKER_CONFIG_DIR", ex.Message, StringComparison.Ordinal);
+    }
 }

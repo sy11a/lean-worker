@@ -20,6 +20,40 @@ public sealed class ContextLineCommandTests : IDisposable
         return (code, stdout.ToString(), stderr.ToString());
     }
 
+    // The Func<ConfigDir> overload is private, so it is reached by reflection.
+    private static (int Code, string Out, string Err) RunWith(Func<ConfigDir> configDir, string shipped, params string[] args)
+    {
+        using StringWriter stdout = new();
+        using StringWriter stderr = new();
+        System.Reflection.MethodInfo method = typeof(Commands).GetMethod(
+            "ContextLineCommand",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static,
+            [typeof(string[]), typeof(TextWriter), typeof(TextWriter), typeof(Func<ConfigDir>), typeof(string)])!;
+        int code = (int)method.Invoke(null, [args, stdout, stderr, configDir, shipped])!;
+        return (code, stdout.ToString(), stderr.ToString());
+    }
+
+    [Fact]
+    public void Json_reports_a_config_dir_that_cannot_be_resolved_as_an_error_and_exits_2()
+    {
+        (int code, string output, string err) = RunWith(() => throw new LaunchException("LEAN_WORKER_CONFIG_DIR must be plain"), _files.Shipped, "--json");
+
+        Assert.Equal(2, code);
+        Assert.Equal(string.Empty, err);
+        JsonNode? node = JsonNode.Parse(output);
+        Assert.Contains("LEAN_WORKER_CONFIG_DIR", node!["error"]!.GetValue<string>(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Plain_reports_a_config_dir_that_cannot_be_resolved_on_stderr_and_exits_2()
+    {
+        (int code, string output, string err) = RunWith(() => throw new LaunchException("LEAN_WORKER_CONFIG_DIR must be plain"), _files.Shipped);
+
+        Assert.Equal(2, code);
+        Assert.Equal(string.Empty, output);
+        Assert.Contains("LEAN_WORKER_CONFIG_DIR", err, StringComparison.Ordinal);
+    }
+
     private ContextLineCommandTests WithModels()
     {
         _ = _files.WriteShipped(/*lang=json,strict*/ """{"schema":1,"default":0.40,"models":{"acme/m":{"line":0.30,"window":200000}}}""");
