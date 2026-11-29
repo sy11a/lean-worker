@@ -194,6 +194,19 @@ internal sealed class HarnessHome : IDisposable
     /// </summary>
     public void WriteV1Config(Uri stubBaseUrl, JsonObject permission) => WriteConfig("autoupdate", updateValue: false, stubBaseUrl, "permission", permission);
 
+    /// <summary>
+    /// Writes <paramref name="config"/> as the v2 global config, with <c>update: "disable"</c> set (issue #186: a case
+    /// that measures other provider blocks than the stub's).
+    /// </summary>
+    public void WriteConfig(JsonObject config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        JsonObject written = (JsonObject)config.DeepClone();
+        written["update"] = "disable";
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(ConfigFile)!);
+        File.WriteAllText(ConfigFile, written.ToJsonString());
+    }
+
     private void WriteConfig(string updateKey, JsonNode updateValue, Uri stubBaseUrl, string? permissionKey, JsonNode? permission)
     {
         ArgumentNullException.ThrowIfNull(stubBaseUrl);

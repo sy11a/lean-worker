@@ -7,9 +7,10 @@ namespace LeanWorker.Harness;
 /// <summary>
 /// One chat completion request to the <see cref="StubModel"/> and the answer it gets: a tool call when the last user
 /// message asks for one and no tool result came back yet, else <see cref="StubModel.AnswerText"/>; usage unless
-/// <c>NO_USAGE</c>.
+/// <c>NO_USAGE</c>. <see cref="FailureKey"/> groups the requests a <c>FAIL_TIMES</c> marker counts: the same last user
+/// message and the same kind (an agent turn with tools, or a side call such as a title request).
 /// </summary>
-internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id)
+internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey)
 {
     /// <summary>
     /// Reads a request body; null when it is not a JSON object.
@@ -33,15 +34,18 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
 
         JsonArray messages = request["messages"] as JsonArray ?? [];
         JsonNode? lastUser = messages.LastOrDefault(message => StringOf(message?["role"]) is "user");
-        StubMarkers markers = StubMarkers.Parse(TextOf(lastUser?["content"]));
+        string userText = TextOf(lastUser?["content"]);
+        StubMarkers markers = StubMarkers.Parse(userText);
         bool afterTool = StringOf(messages.LastOrDefault()?["role"]) is "tool";
         bool stream = request["stream"] is JsonValue s && s.TryGetValue(out bool streamed) && streamed;
+        bool tools = request["tools"] is JsonArray { Count: > 0 };
         return new StubRequest(
             markers,
             CallTool: markers.ToolName is not null && !afterTool,
             stream,
             StringOf(request["model"]) ?? HarnessHome.StubModelId,
-            "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture));
+            "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture),
+            FailureKey: (tools ? "agent\n" : "side\n") + userText);
     }
 
     /// <summary>

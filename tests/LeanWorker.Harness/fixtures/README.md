@@ -5,7 +5,9 @@ each version against the stub model, and compares them field by field (names, ne
 values) with the files here. The runs per version: `hi` (2.4.2: `SLOW=3 hi`, so `GET /api/session/active`
 is read while busy), `USE_TOOL=shell:{"command":"echo hi"}`, `PROMPT_TOKENS=30000 CACHED=20000 hi`, and a
 shell call the floor denies (`echo denied`). 2.4.2 adds a shell call whose rule says `ask` (`echo asked`;
-the `run` client rejects it) and a `HANG` run interrupted with `POST /api/session/<id>/interrupt`. On 1.19.6
+the `run` client rejects it), a 429 the stub sends once with `Retry-After: 1`
+(`FAIL_STATUS=429 RETRY_AFTER=1 FAIL_TIMES=1`), a 429 with z.ai's usage-limit body on every call
+(`FAIL_BODY=`, issue #186), and a `HANG` run interrupted with `POST /api/session/<id>/interrupt`. On 1.19.6
 the tool is `bash` with a `description`, and the floor is the v1 `permission` object; on 2.4.2 it is the
 ordered `permissions` array (`{action, resource, effect}`, `Permission.Rule` of `/openapi.json`).
 
@@ -31,11 +33,14 @@ raw file holds ids and paths of the machine and is never committed.
   seen. `step_finish.part.tokens` has `total` beside `input`, `output`, `reasoning`, `cache.{read,write}`.
   A refused call is a `tool_use` with `state.status` and `state.error` ("The user has specified a rule which
   prevents you from using this specific tool call...").
-- **2.4.2 `run --format json` lines:** `step_start`, `text`, `tool_use`, `step_finish`, `error` (seen on the
-  interrupt: `error: {type: "aborted", message}`). No `retry` line was seen (the stub never fails a call).
-- **2.4.2 events of the list:** all seen except `session.execution.failed`; the stub cannot fail a call, so
-  no run ends failed.
-- **2.4.2 other session events seen:** `session.instructions.updated`, `session.renamed`,
+- **2.4.2 `run --format json` lines:** `step_start`, `text`, `tool_use`, `step_finish`, `error` (on the
+  interrupt `error: {type: "aborted", message}`; on the usage limit `error: {type: "provider.quota", message,
+  status, response.body}`), `retry` (`attempt`, `nextRetryAt`, `messageID`, `error: {type:
+  "provider.rate-limit", message, status, response.body, retryAfterMs}`; recorded 2026-11-29, #186).
+- **2.4.2 events of the list:** all seen; `session.execution.failed` (`data.error`, the same object as the
+  `error` line) since the usage-limit run (#186).
+- **2.4.2 other session events seen:** `session.retry.scheduled` (`data.{assistantMessageID, attempt, at,
+  error}`; #186), `session.instructions.updated`, `session.renamed`,
   `session.step.first-token`, `session.step.streamed`, `session.step.failed`, `session.text.started`,
   `session.text.delta`, `session.text.ended`, `session.tool.input.started`, `session.tool.input.ended`,
   `session.tool.called`, `session.tool.progress`, `session.tool.success`.
