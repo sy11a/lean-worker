@@ -242,18 +242,7 @@ internal sealed class ContextLine
     private static byte[] ReadCapped(FileStream stream, string file)
     {
         byte[] buffer = new byte[MaxBytes + 1];
-        int n = 0;
-        while (n < buffer.Length)
-        {
-            int read = stream.Read(buffer, n, buffer.Length - n);
-            if (read is 0)
-            {
-                break;
-            }
-
-            n += read;
-        }
-
+        int n = StreamRead.ReadFully(stream, buffer);
         if (n > MaxBytes)
         {
             throw new LaunchException($"{file} is larger than {MaxBytes.ToString(CultureInfo.InvariantCulture)} bytes (1 MiB)");
