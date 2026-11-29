@@ -1,0 +1,118 @@
+{
+  "GET /api/info": {
+    "capabilities": {
+      "persistentPty": "boolean"
+    },
+    "hostname": "string",
+    "paths": {
+      "tmp": "string"
+    },
+    "pid": "number",
+    "urls": [
+      "string"
+    ],
+    "version": "string"
+  },
+  "GET /api/model?location[directory]=\u003Cwork\u003E": {
+    "data": [
+      {
+        "capabilities": {
+          "input": [
+            "string"
+          ],
+          "output": [
+            "string"
+          ],
+          "temperature": "boolean",
+          "tools": "boolean"
+        },
+        "compatibility": {
+          "reasoningField": "string"
+        },
+        "cost": [
+          {
+            "cache": {
+              "read": "number",
+              "write": "number"
+            },
+            "input": "number",
+            "output": "number"
+          }
+        ],
+        "enabled": "boolean",
+        "family": "string",
+        "id": "string",
+        "limit": {
+          "context": "number",
+          "input": "number",
+          "output": "number"
+        },
+        "modelID": "string",
+        "name": "string",
+        "package": "string",
+        "providerID": "string",
+        "settings": {
+          "apiKey": "string",
+          "baseURL": "string",
+          "provider": "string"
+        },
+        "status": "string",
+        "time": {
+          "released": "number"
+        },
+        "type": "string",
+        "variants": [
+          {
+            "id": "string",
+            "settings": {
+              "reasoningEffort": "string"
+            }
+          }
+        ]
+      }
+    ],
+    "location": {
+      "directory": "string"
+    }
+  },
+  "GET /api/session/\u003Cid\u003E": {
+    "data": {
+      "cost": "number",
+      "id": "string",
+      "location": {
+        "directory": "string"
+      },
+      "outcome": "string",
+      "projectID": "string",
+      "time": {
+        "busy": "number",
+        "created": "number",
+        "idle": "number",
+        "updated": "number"
+      },
+      "title": "string",
+      "tokens": {
+        "cache": {
+          "read": "number",
+          "write": "number"
+        },
+        "input": "number",
+        "output": "number",
+        "reasoning": "number"
+      }
+    }
+  },
+  "GET /api/session/active (busy)": {
+    "data": {
+      "<id>": {
+        "type": "string"
+      }
+    }
+  },
+  "GET /api/session/active (idle)": {
+    "data": {}
+  },
+  "POST /api/session/<id>/interrupt": {
+    "interrupted": "boolean"
+  }
+}

@@ -1,1 +1,1 @@
-{"schema":1,"binaries":{"2.4.2":"sha512-ixF2h06p99LEAreP0DRTqX2IgBLkKNbnRNNrBk0a40k48SVx3l0YxcJOHdoujiXWm97K4LjWXQ7fCS0nHw2lXA=="}}
+{"schema":2,"binaries":{"1.19.6":{"package":"opencode-linux-x64","binary":"package/bin/opencode","integrity":"sha512-SUQS023u46+2+wMUej1Cm8VSFpHUd2c6cO4m2r7suRaCgrdIjR1iXr7ebl31xb/gHzaYS65xnj1fxRqHpzhU1A=="},"2.4.2":{"package":"@opencode/cli-linux-x64","binary":"package/bin/opencode","integrity":"sha512-ixF2h06p99LEAreP0DRTqX2IgBLkKNbnRNNrBk0a40k48SVx3l0YxcJOHdoujiXWm97K4LjWXQ7fCS0nHw2lXA=="}}}

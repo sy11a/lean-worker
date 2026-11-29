@@ -179,12 +179,27 @@ internal sealed class HarnessHome : IDisposable
     /// <summary>
     /// Writes the v2 global config: updates off and the stub model as the only provider and the default model.
     /// </summary>
-    public void WriteConfig(Uri stubBaseUrl)
+    public void WriteConfig(Uri stubBaseUrl) => WriteConfig("update", "disable", stubBaseUrl, permissionKey: null, permission: null);
+
+    /// <summary>
+    /// Writes the v2 global config of <see cref="WriteConfig(Uri)"/> with the ordered v2 <c>permissions</c> array
+    /// <paramref name="permissions"/> (spec P1).
+    /// </summary>
+    public void WriteConfig(Uri stubBaseUrl, JsonArray permissions) => WriteConfig("update", "disable", stubBaseUrl, "permissions", permissions);
+
+    /// <summary>
+    /// Writes the v1 global config (opencode 1.x, read by <c>run --format json</c> alone): autoupdate off, the stub
+    /// model as the only provider and the default model, and the v1 <c>permission</c> object
+    /// <paramref name="permission"/>.
+    /// </summary>
+    public void WriteV1Config(Uri stubBaseUrl, JsonObject permission) => WriteConfig("autoupdate", updateValue: false, stubBaseUrl, "permission", permission);
+
+    private void WriteConfig(string updateKey, JsonNode updateValue, Uri stubBaseUrl, string? permissionKey, JsonNode? permission)
     {
         ArgumentNullException.ThrowIfNull(stubBaseUrl);
         JsonObject config = new()
         {
-            ["update"] = "disable",
+            [updateKey] = updateValue,
             ["model"] = StubProvider + "/" + StubModelId,
             ["provider"] = new JsonObject
             {
@@ -208,6 +223,11 @@ internal sealed class HarnessHome : IDisposable
                 },
             },
         };
+        if (permissionKey is not null && permission is not null)
+        {
+            config[permissionKey] = permission.DeepClone();
+        }
+
         _ = Directory.CreateDirectory(Path.GetDirectoryName(ConfigFile)!);
         File.WriteAllText(ConfigFile, config.ToJsonString());
     }
