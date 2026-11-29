@@ -451,13 +451,17 @@ internal static partial class Commands
     /// directory and the shipped file next to the launcher.
     /// </summary>
     public static int ContextLineCommand(string[] args) =>
-        ContextLineCommand(args, Console.Out, Console.Error, ConfigDir.FromEnvironment(), ContextLine.ShippedPath());
+        ContextLineCommand(args, Console.Out, Console.Error, () => ConfigDir.FromEnvironment(), ContextLine.ShippedPath());
 
     /// <summary>
-    /// Prints the merged context line (and one model's resolution with --model). An invalid file exits 2: the
-    /// stdout line {"error": ...} with --json, the message on stderr without.
+    /// Prints the merged context line (and one model's resolution with --model). An invalid file, or a config
+    /// directory that cannot be resolved, exits 2: the stdout line {"error": ...} with --json, the message on stderr
+    /// without.
     /// </summary>
-    internal static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, ConfigDir dir, string shippedFile)
+    internal static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, ConfigDir dir, string shippedFile) =>
+        ContextLineCommand(args, stdout, stderr, () => dir, shippedFile);
+
+    private static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, Func<ConfigDir> configDir, string shippedFile)
     {
         Dictionary<string, string?> f = Flags(args, "--json");
         string? unknown = f.Keys.FirstOrDefault(k => k is not ("--json" or "--model"));
@@ -474,7 +478,7 @@ internal static partial class Commands
         }
 
         ContextLine line;
-        try { line = ContextLine.Load(dir, shippedFile); }
+        try { line = ContextLine.Load(configDir(), shippedFile); }
         catch (LaunchException ex)
         {
             if (json)
