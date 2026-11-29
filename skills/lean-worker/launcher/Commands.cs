@@ -1,5 +1,5 @@
 // Subcommands besides launching a worker: the worker's pre-tool hook, subscription quota, pricing a manual
-// session, run statistics, the profiles mapping, the merged price book and the worktree sweep.
+// session, run statistics, the profiles mapping, the merged price book, the context line and the worktree sweep.
 
 using System.Diagnostics;
 using System.Globalization;
@@ -445,6 +445,100 @@ internal static partial class Commands
         }
         return 0;
     }
+
+    /// <summary>
+    /// context-line [--model &lt;provider/model&gt;] [--json] for this process: the console, the environment's config
+    /// directory and the shipped file next to the launcher.
+    /// </summary>
+    public static int ContextLineCommand(string[] args) =>
+        ContextLineCommand(args, Console.Out, Console.Error, ConfigDir.FromEnvironment(), ContextLine.ShippedPath());
+
+    /// <summary>
+    /// Prints the merged context line (and one model's resolution with --model). An invalid file exits 2: the
+    /// stdout line {"error": ...} with --json, the message on stderr without.
+    /// </summary>
+    internal static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, ConfigDir dir, string shippedFile)
+    {
+        Dictionary<string, string?> f = Flags(args, "--json");
+        string? unknown = f.Keys.FirstOrDefault(k => k is not ("--json" or "--model"));
+        if (unknown is not null)
+        {
+            throw new LaunchException($"unknown option '{unknown}' (see --help)");
+        }
+
+        bool json = f.ContainsKey("--json");
+        string? model = f.GetValueOrDefault("--model");
+        if (model is { Length: 0 })
+        {
+            throw new LaunchException("--model needs a provider/model");
+        }
+
+        ContextLine line;
+        try { line = ContextLine.Load(dir, shippedFile); }
+        catch (LaunchException ex)
+        {
+            if (json)
+            {
+                stdout.WriteLine(new JsonObject { ["error"] = ex.Message }.ToJsonString());
+            }
+            else
+            {
+                stderr.WriteLine($"context-line.json invalid: {ex.Message}");
+            }
+            return 2;
+        }
+
+        ContextLineResolution? resolved = model is null ? null : line.Resolve(model);
+        if (json)
+        {
+            WriteContextLineJson(stdout, line, resolved);
+            return 0;
+        }
+
+        WriteContextLineText(stdout, line, resolved);
+        return 0;
+    }
+
+    private static void WriteContextLineJson(TextWriter stdout, ContextLine line, ContextLineResolution? resolved)
+    {
+        JsonObject doc = line.ToJson();
+        if (resolved is not null)
+        {
+            doc["resolved"] = new JsonObject
+            {
+                ["model"] = resolved.Model,
+                ["line"] = resolved.Line,
+                ["window"] = resolved.Window,
+                ["source"] = new JsonObject { ["line"] = resolved.LineSource, ["window"] = resolved.WindowSource },
+            };
+        }
+
+        stdout.WriteLine(doc.ToJsonString());
+    }
+
+    private static void WriteContextLineText(TextWriter stdout, ContextLine line, ContextLineResolution? resolved)
+    {
+        stdout.WriteLine($"shipped: {line.ShippedFile}");
+        stdout.WriteLine($"user:    {line.UserFile}{(line.UserFilePresent ? string.Empty : " (none)")}");
+        stdout.WriteLine($"default line: {Share(line.Default)} ({line.DefaultSource})");
+        stdout.WriteLine(line.Models.Count is 0 ? "models: none" : "models:");
+        foreach ((string key, ContextLineModel m) in line.Models.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            stdout.WriteLine($"  {key,-36} line {(m.Entry.Line is { } l ? $"{Share(l)} ({m.LineSource})" : "default")}, window {WindowText(m.Entry.Window, m.WindowSource)}"
+                + (m.Entry.SignedBy is { } s ? $", signed by {s}{(m.Entry.Date is { } d ? $" on {d}" : string.Empty)}: {m.Entry.Reason}" : string.Empty));
+        }
+
+        if (resolved is null)
+        {
+            return;
+        }
+
+        stdout.WriteLine($"{resolved.Model}: line {Share(resolved.Line)} ({resolved.LineSource}), window {WindowText(resolved.Window, resolved.WindowSource)}");
+    }
+
+    private static string Share(double line) => line.ToString("0.00##", _ic);
+
+    private static string WindowText(long? window, string? source) => window is { } w ? $"{w.ToString("N0", _ic)} tokens ({source})" : "none";
 
     [GeneratedRegex("^ses_[A-Za-z0-9]+$", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex MyRegex();

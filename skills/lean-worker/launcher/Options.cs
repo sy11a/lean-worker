@@ -76,6 +76,11 @@ internal sealed class Options
                                      the profiles <runs-root>/profiles.json maps: name, runtime, model (a chain as "a -> b"),
                                      the default marked, so a delegator reads the local mapping instead of trusting memory
           prices                     the merged price book: sources and each entry's date
+          context-line [--model <provider/model>] [--json]
+                                     the context line: the shipped context-line.json with the user's
+                                     ($LEAN_WORKER_CONFIG_DIR, else $XDG_CONFIG_HOME/lean-worker, else ~/.config/lean-worker)
+                                     laid over it per model; --model resolves one model's line and window; an invalid
+                                     file exits 2 ({"error": ...} on stdout with --json, the message on stderr without)
           status [--owner <key> | --all | --here [--runs-root <dir>] | --run <dir>] [--since <dur>] [--json]
           status --whoami [--key]
                                      live state of the calling session's runs (default; through the per-user index

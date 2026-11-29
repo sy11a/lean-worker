@@ -30,6 +30,7 @@ internal static class Program
                 "stats" => Commands.Stats(args[1..]),
                 "profiles" => Commands.Profiles(args[1..]),
                 "prices" => Commands.Prices(args[1..]),
+                "context-line" => Commands.ContextLineCommand(args[1..]),
                 "status" => await StatusCommand.RunAsync(args[1..], Console.Out, StatusReader.Host(), Directory.GetCurrentDirectory(), StatusEnvironment.Host(),
                     StatusHost.For(TimeProvider.System)).ConfigureAwait(false),
                 "sweep-worktrees" => await WorktreeSweep.RunAsync(args[1..]).ConfigureAwait(false),
