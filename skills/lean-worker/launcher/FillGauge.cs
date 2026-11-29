@@ -14,6 +14,13 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     private bool _stale;
     private int _noUsageSteps;
     private int _noUsageStepsMax;
+    private long _steps;
+
+    /// <summary>
+    /// The number of steps taken so far (with numbers or without): the status writer compares it to see that a
+    /// step changed the reading, a step without numbers included (it carries no usage).
+    /// </summary>
+    public long Steps => Interlocked.Read(ref _steps);
 
     /// <summary>
     /// The gauge of a launch of "<paramref name="provider"/>/<paramref name="model"/>" (the model id, an alias
@@ -22,19 +29,49 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     /// <c>context-line.json</c> entry; for claude the window only. Throws <see cref="LaunchException"/> (exit 2)
     /// for an invalid <c>context-line.json</c> (C3) and for an unknown limit (C5).
     /// </summary>
-    public static FillGauge ForLaunch(string runtimeName, string provider, string model)
+    public static FillGauge ForLaunch(string runtimeName, string provider, string model) =>
+        ForLaunch(ContextLine.Load(ConfigDir.FromEnvironment()), runtimeName, provider, model);
+
+    /// <summary>
+    /// <see cref="ForLaunch(string, string, string)"/> with <paramref name="line"/> already loaded (C3 checked).
+    /// Throws <see cref="LaunchException"/> (exit 2) for an unknown limit (C5).
+    /// </summary>
+    public static FillGauge ForLaunch(ContextLine line, string runtimeName, string provider, string model)
     {
-        ContextLine line = ContextLine.Load(ConfigDir.FromEnvironment());
-        string key = provider + "/" + model;
-        ModelLimit? runtimeLimit = runtimeName is "opencode" ? ModelLimits.FromV1ProviderBlock(OpencodeRuntime.UserModelEntry(provider, model)) : null;
+        string key = Key(provider, model);
         ContextLineResolution resolved = line.Resolve(key);
-        ModelLimit limit = ModelLimits.Resolve(runtimeLimit, resolved);
+        ModelLimit limit = LimitFor(resolved, runtimeName, provider, model);
         if (!limit.IsKnown)
         {
-            throw new LaunchException($"{ContextFill.UnknownLimitMessage(key)}: add a window entry to {ContextLine.FileName} (see lean-worker context-line)");
+            throw UnknownLimit(key);
         }
 
         return new FillGauge(limit, key, resolved.Line);
+    }
+
+    /// <summary>
+    /// The context limit of a launch of "<paramref name="provider"/>/<paramref name="model"/>" (the model id) under
+    /// <paramref name="runtimeName"/>: what <see cref="ForLaunch(ContextLine, string, string, string)"/> resolves,
+    /// without throwing (a model chain skips a model whose limit is unknown).
+    /// </summary>
+    public static ModelLimit LimitFor(ContextLine line, string runtimeName, string provider, string model) =>
+        LimitFor(line.Resolve(Key(provider, model)), runtimeName, provider, model);
+
+    /// <summary>
+    /// The key a launch's limit and line are looked up under: the provider the run launches with and the model id.
+    /// </summary>
+    public static string Key(string provider, string model) => provider + "/" + model;
+
+    /// <summary>
+    /// The C5 refusal of a launch of <paramref name="key"/> (exit 2).
+    /// </summary>
+    public static LaunchException UnknownLimit(string key) =>
+        new($"{ContextFill.UnknownLimitMessage(key)}: add a window entry to {ContextLine.FileName} (see lean-worker context-line)");
+
+    private static ModelLimit LimitFor(ContextLineResolution resolved, string runtimeName, string provider, string model)
+    {
+        ModelLimit? runtimeLimit = runtimeName is "opencode" ? ModelLimits.FromV1ProviderBlock(OpencodeRuntime.UserModelEntry(provider, model)) : null;
+        return ModelLimits.Resolve(runtimeLimit, resolved);
     }
 
     public ModelLimit Limit { get; } = limit;
@@ -53,6 +90,7 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     {
         lock (_gate)
         {
+            _ = Interlocked.Increment(ref _steps);
             if (tokens is null or { IsEmpty: true })
             {
                 _stale = true;

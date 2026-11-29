@@ -33,10 +33,10 @@ internal sealed class LaunchRun
     // evidence block record.
     private WorktreeRun? _worktree;
 
-    // ResolveSettings (price book + runtime + chain)
+    // ResolvePriceBookAndChain (price book + context line + runtime policy + chain), before the worktree
     private PriceBook? _prices;
     private readonly List<string> _notes = [];
-    private RuntimePolicy? _runtimePolicy;
+    private ModelChain? _models;
     private bool _runtimeDefaulted;
     private string _runtimeName = string.Empty;
     private List<string> _chain = [];
@@ -268,12 +268,13 @@ internal sealed class LaunchRun
                 return 1;
             }
 
-            await PrepareWorktreeAsync().ConfigureAwait(false);
-            ResolveSettings();
+            ResolvePriceBookAndChain(); // C3, then C5 below: refused before the first side effect, the worktree
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
-            ApplyModelTraits();
             ResolveFillLimit();
+            await PrepareWorktreeAsync().ConfigureAwait(false);
+            ResolveSettings();
+            ApplyModelTraits();
             await ResolveRepoTokenAsync().ConfigureAwait(false);
             ResolveMode();
             await SnapshotTrustAsync().ConfigureAwait(false);
@@ -636,11 +637,16 @@ internal sealed class LaunchRun
         return Directory.Exists(candidate) ? candidate : runsRoot;
     }
 
+    /// <summary>
+    /// The settings anchored on the workspace (after the worktree): options, the gate, the hook settings and the
+    /// MCP config they name. The price book, the context line, the runtime policy and the model chain are
+    /// resolved before the worktree (<see cref="ResolvePriceBookAndChain"/>).
+    /// </summary>
     private void ResolveSettings()
     {
-        ResolvePriceBookAndChain();
         ResolveOptions();
         ResolveHookSettings();
+        ValidateMcpConfig();
     }
 
     // The explicit --prices / profile "prices" path (null = the default <runs-root>/prices.json, which the
@@ -654,10 +660,11 @@ internal sealed class LaunchRun
         // The notes list is append-only: the price book's warnings join the notes collected so
         // far (the workspace note is the first of them) instead of replacing them.
         _notes.AddRange(_prices.Warnings);
-        // The runtime is resolved per model (RuntimePolicy): --runtime, then runtimeByProvider[provider],
-        // then the profile's runtime, then the provider's default.
-        _runtimePolicy = RuntimePolicy.Load(_o.Runtime, _profile);
-        _runtimeName = _runtimePolicy.Initial;
+        // context-line.json (an invalid file refuses the launch, C3) and the runtime policy: the runtime is
+        // resolved per model, --runtime, then runtimeByProvider[provider], then the profile's runtime, then the
+        // provider's default.
+        _models = ModelChain.Load(_o.Runtime, _profile);
+        _runtimeName = _models.RuntimeName;
         if (_o.Model is not null)
         {
             _chain = [_o.Model];
@@ -826,6 +833,11 @@ internal sealed class LaunchRun
         throw new LaunchException($"invalid permission mode '{_permissionMode}'");
     }
 
+    /// <summary>
+    /// The launch's input files and its API key (<c>_hasKey</c>, which <see cref="PickModel"/> needs), checked
+    /// before the worktree. The MCP config comes from the hook settings and is checked after them
+    /// (<see cref="ValidateMcpConfig"/>).
+    /// </summary>
     private async Task ValidateInputsAsync()
     {
         if (_o.TaskFile is null && _o.ContinueFrom is null)
@@ -843,11 +855,6 @@ internal sealed class LaunchRun
             throw new LaunchException($"system file not found: {_o.SystemFile}");
         }
 
-        if (_mcpConfig is not null && !File.Exists(_mcpConfig))
-        {
-            throw new LaunchException($"MCP config not found: {_mcpConfig}");
-        }
-
         if (_o.ClaudeSettings is not null && !File.Exists(_o.ClaudeSettings))
         {
             throw new LaunchException($"settings file not found: {_o.ClaudeSettings}");
@@ -857,62 +864,34 @@ internal sealed class LaunchRun
                  || (_o.ClaudeSettings is not null && Json.ParseLenient(await File.ReadAllTextAsync(_o.ClaudeSettings, CancellationToken.None).ConfigureAwait(false))["apiKeyHelper"] is not null);
     }
 
+    /// <summary>
+    /// The MCP config named by the options or the profile must exist.
+    /// </summary>
+    private void ValidateMcpConfig()
+    {
+        if (_mcpConfig is null || File.Exists(_mcpConfig))
+        {
+            return;
+        }
+
+        throw new LaunchException($"MCP config not found: {_mcpConfig}");
+    }
+
+    /// <summary>
+    /// Picks the model (<see cref="ModelChain.Pick"/>): the first in the chain with a known context limit
+    /// (spec C5) and quota headroom; a chain in which no model has a limit is refused (exit 2).
+    /// </summary>
     private void PickModel()
     {
-        // Pick the model: the first in the chain with quota headroom.
-        PriceBook prices = NonNull(_prices);
-        string provider = string.Empty;
-        string model = string.Empty;
-        string pickReason = string.Empty;
-        QuotaReading? quotaBefore = null;
-        for (int i = 0; i < _chain.Count; i++)
-        {
-            (string? prov, string? mdl) = PriceBook.Split(_chain[i]);
-            Provider info = prices.Provider(prov);
-            provider = prov ?? string.Empty;
-            model = mdl ?? string.Empty;
-            pickReason = (_chain.Count, i) switch
-            {
-                (0, _) or (1, _) => string.Empty,
-                (_, 0) => "first in chain",
-                _ => "next in chain",
-            };
-            quotaBefore = null;
-            (_runtimeName, _runtime, _runtimeDefaulted) = NonNull(_runtimePolicy).For(info);
-            if (Launcher.Billing(info, _runtimeName, _hasKey) is not "subscription" || info.Quota is null)
-            {
-                break;
-            }
-
-            try
-            {
-                quotaBefore = Quota.Read(info);
-                (bool ok, string? why) = Quota.Headroom(info, quotaBefore);
-                pickReason = why ?? string.Empty;
-                if (ok)
-                {
-                    break;
-                }
-
-                if (i == _chain.Count - 1)
-                {
-                    _notes.Add($"every model in the chain is over its quota threshold; using the last ({why})");
-                }
-                else
-                {
-                    _notes.Add($"skipped {_chain[i]}: {why}");
-                }
-            }
-            catch (Exception ex) when (Quota.IsReadFailure(ex))
-            {
-                _notes.Add($"quota check for {prov} failed ({ex.Message}); assuming headroom");
-                break;
-            }
-        }
-        _provider = provider;
-        _model = model;
-        _pickReason = pickReason;
-        _quotaBefore = quotaBefore;
+        ModelChain models = NonNull(_models);
+        models.Pick(_chain, NonNull(_prices), _hasKey, _notes);
+        _provider = models.Provider;
+        _model = models.Model;
+        _pickReason = models.Reason;
+        _quotaBefore = models.QuotaBefore;
+        _runtimeName = models.RuntimeName;
+        _runtime = models.Runtime;
+        _runtimeDefaulted = models.RuntimeDefaulted;
     }
 
     private void ApplyModelTraits()
@@ -952,12 +931,12 @@ internal sealed class LaunchRun
 
     /// <summary>
     /// The chosen model's fill gauge, its context limit resolved once before the worker starts
-    /// (<see cref="FillGauge.ForLaunch"/>): an invalid context-line.json (C3) and an unknown limit (C5)
-    /// refuse the launch with exit 2.
+    /// (<see cref="ModelChain.Gauge"/>): an unknown limit (C5) refuses the launch with exit 2, before the
+    /// worktree, the run dir and the index entry exist (an invalid context-line.json, C3, already refused it).
     /// </summary>
     private void ResolveFillLimit()
     {
-        _fill = FillGauge.ForLaunch(_runtimeName, _provider, NonNull(_prices).ResolveAlias(_provider, _model));
+        _fill = NonNull(_models).Gauge(NonNull(_prices));
         _outcome.Fill = _fill;
     }
 

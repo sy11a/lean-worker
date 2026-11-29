@@ -94,6 +94,9 @@ internal sealed class RunStatus
     private long _holdGeneration;
     private long _seq;
     private string? _shown;
+
+    // The fill gauge's step count at the last stream line (RecordLine): a change means a step finished.
+    private long _fillStepsSeen;
     private long _lastWriteTimestamp;
     private string? _note;
     private bool _noteTaken;
@@ -478,7 +481,12 @@ internal sealed class RunStatus
                 Apply(activity, now);
             }
 
-            if (!due && usage)
+            // A finished step moves the fill gauge even without usage (a step without token numbers sets
+            // fill_stale and no_usage_steps, spec C6): its line is compared like a usage line.
+            long fillSteps = _meter?.Fill?.Steps ?? 0;
+            bool stepped = fillSteps != _fillStepsSeen;
+            _fillStepsSeen = fillSteps;
+            if (!due && (usage || stepped))
             {
                 due = !string.Equals(Counters().ToJsonString(), _shown, StringComparison.Ordinal);
             }

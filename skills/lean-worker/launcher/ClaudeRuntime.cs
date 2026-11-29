@@ -285,10 +285,16 @@ internal sealed class ClaudeRuntime : IRuntime
         FinishStep(id, o);
     }
 
-    // An assistant event of a call that was never streamed finishes it at once.
-    private void AssistantStep(JsonObject line, string id, JsonObject usage, Outcome o)
+    /// <summary>
+    /// The model Claude Code names on an assistant message it made up itself (an API error, an interruption):
+    /// not an API call, so not a step.
+    /// </summary>
+    internal const string SyntheticModel = "<synthetic>";
+
+    // An assistant event of a call that was never streamed finishes it at once. A synthetic message is no step.
+    private void AssistantStep(JsonObject line, JsonObject message, string id, JsonObject usage, Outcome o)
     {
-        if (!MainChain(line))
+        if (!MainChain(line) || Json.Str(message, "model") is SyntheticModel)
         {
             return;
         }
@@ -331,7 +337,7 @@ internal sealed class ClaudeRuntime : IRuntime
         if (type is "assistant" && line["message"] is JsonObject msg && msg["usage"] is JsonObject u)
         {
             string id = Json.Str(msg, "id") ?? Guid.NewGuid().ToString();
-            AssistantStep(line, id, u, o);
+            AssistantStep(line, msg, id, u, o);
             return Merge(FromApiUsage(id, Json.Str(msg, "model") ?? string.Empty, u));
         }
 

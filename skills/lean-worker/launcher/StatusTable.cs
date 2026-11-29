@@ -96,12 +96,13 @@ internal static class StatusTable
 
     /// <summary>
     /// The columns that fit in <paramref name="width"/>: the optional ones go in the order OWNER
-    /// (only with --here and --all), PROFILE, FILL, IN/OUT, MODEL, RT, BUDG, LAST until the rest fits;
+    /// (only with --here and --all), FILL, PROFILE, IN/OUT, MODEL, RT, BUDG, LAST until the rest fits
+    /// (FILL first, so a width that fit the table before FILL keeps the same layout);
     /// NAME takes what is left up to 28, and LAST anything beyond that.
     /// </summary>
     private static (List<Column> Columns, int NameWidth) Layout(int width, bool ownerColumn)
     {
-        List<Column> dropOrder = [.. ownerColumn ? [_owner] : Array.Empty<Column>(), _profile, _fill, _inOut, _model, _runtime, _budget, _last];
+        List<Column> dropOrder = [.. ownerColumn ? [_owner] : Array.Empty<Column>(), _fill, _profile, _inOut, _model, _runtime, _budget, _last];
         HashSet<Column> kept = [.. dropOrder];
         int Needed() => Ordered(kept).Sum(c => c.Width) + (Gap * (Ordered(kept).Count - 1));
         foreach (Column c in dropOrder.Where(_ => Needed() > width))

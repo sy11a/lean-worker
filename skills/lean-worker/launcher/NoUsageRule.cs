@@ -7,7 +7,7 @@ namespace LeanWorker;
 /// </summary>
 internal static class NoUsageRule
 {
-    public const bool EndRun = true;
+    public const bool EndRun = false;
 
     public const int Steps = 3;
 }
