@@ -108,6 +108,53 @@ internal sealed class OpencodeServer : IAsyncDisposable
     }
 
     /// <summary>
+    /// Starts <c>opencode serve --port &lt;port&gt;</c> on a given port (a restart on the same port, spec S6).
+    /// </summary>
+    public static OpencodeServer StartOnPort(HarnessHome home, string binary, int port)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ProcessStartInfo psi = home.StartInfo(binary, ["serve", "--port", port.ToString(CultureInfo.InvariantCulture)], home.Work);
+        return new OpencodeServer(
+            Process.Start(psi) ?? throw new InvalidOperationException("opencode serve did not start"),
+            new Uri("http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture)),
+            home.Password);
+    }
+
+    /// <summary>
+    /// Starts <c>opencode serve --service</c> (spec S6) after writing the home's service settings,
+    /// <c>$XDG_CONFIG_HOME/opencode/service.json</c> = <c>{port, password}</c>; the managed service registers under the
+    /// temp home's <c>$XDG_STATE_HOME</c>.
+    /// </summary>
+    public static OpencodeServer StartService(HarnessHome home, string binary, int port)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        string settings = Path.Combine(home.Environment["XDG_CONFIG_HOME"], "opencode", "service.json");
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
+        File.WriteAllText(settings, new JsonObject { ["port"] = port, ["password"] = home.Password }.ToJsonString());
+        ProcessStartInfo psi = home.StartInfo(binary, ["serve", "--service"], home.Work);
+        return new OpencodeServer(
+            Process.Start(psi) ?? throw new InvalidOperationException("opencode serve --service did not start"),
+            new Uri("http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture)),
+            home.Password);
+    }
+
+    /// <summary>
+    /// The process id of the started <c>serve</c> process.
+    /// </summary>
+    public int ProcessId => _process.Id;
+
+    /// <summary>
+    /// Whether the started <c>serve</c> process has ended.
+    /// </summary>
+    public bool HasExited => _process.HasExited;
+
+    /// <summary>
+    /// An API client of this server for the project <paramref name="directory"/> (none when null); the caller
+    /// disposes it.
+    /// </summary>
+    public OpencodeApi Api(string? directory) => new(Url, _password, directory);
+
+    /// <summary>
     /// <c>GET /api/info</c>, with or without the password: the HTTP status and the <c>version</c> field (null when
     /// absent or when the server did not answer).
     /// </summary>

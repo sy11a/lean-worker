@@ -190,6 +190,12 @@ writes a status file the `status` command reads; read it instead of the run's fi
 - **Launches from a detached unit** (a `systemd-run` unit or a relay that starts the launcher
   outside this session) are not this session's children. Get your key in this session's shell and
   pass it on the launch: `--owner "$(lw status --whoami --key)"`.
+- **Owner track:** every run records the track it belongs to (`<repo>` or `<repo>/<name>`):
+  the launch's `lw <task.md> --owner-track <track>`, else `LEAN_WORKER_TRACK`, else, when the
+  launch has a calling session, the repository's name (the main worktree's folder name, also from a
+  linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>` with the key
+  `track:<track>` lists the track's runs. A
+  launch with none goes on with `WARNING: no owner track` on stderr; give a detached unit one.
 - **One wake for a batch** of launches that have no wake of their own (detached units, relays).
   One route per launch: a launch you already run with `run_in_background` wakes you itself, so
   leave it out of the waiter. Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after`

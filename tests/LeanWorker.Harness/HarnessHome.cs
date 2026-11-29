@@ -106,11 +106,14 @@ internal sealed class HarnessHome : IDisposable
     public IReadOnlyDictionary<string, string> Environment => _environment;
 
     /// <summary>
-    /// Makes a fresh temp directory and its environment. The real home is the test process's HOME.
+    /// Makes a fresh temp directory and its environment. The real home is the test process's HOME. First requires the
+    /// real home's v1 folders to be read-only (<see cref="V1ReadOnlyBelt"/>, issue #181); when one is writable it
+    /// throws and nothing is made or started.
     /// </summary>
     public static HarnessHome Create()
     {
         string realHome = RealHomeOf();
+        V1ReadOnlyBelt.Require(realHome);
         string root = Directory.CreateTempSubdirectory("lw-harness-").FullName;
         HarnessHome home = new(root, realHome);
         Guard(home._environment, root, realHome);

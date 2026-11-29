@@ -53,9 +53,14 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **S5** The server starts on a fresh database in the v2 home; the v1 database is never opened. (D5)
   `HX-S5-fresh-db`
 - **S6** Before any track moves: a restart of the server with a session in flight, in plain `serve` and in
-  `serve --service` mode (both inside an isolated home), with what the launcher and `status` then show. The observed
-  behaviour and S1's mode are written into this section by the pull request of the case. (D3, open 1)
-  `HX-S6-restart-in-flight`
+  `serve --service` mode (both inside an isolated home). (D3, open 1) `HX-S6-restart-in-flight`. Measured on 2.4.2
+  (2026-11-29, `tests/LeanWorker.Harness/MEASURED.md`): the attached `run` client exits 1 with a transport error in
+  both modes. Plain `serve` does not resume the session: it stays with `time.busy` and no `time.idle`, no
+  `outcome`, not active, and nothing marks it failed. `serve --service` does not detach, registers in the home's
+  `service.json`, and resumes the session at once with an appended "server restarted" message, redoing the cut model
+  call (its tokens are spent twice); but it files sessions it creates under `$HOME`, whatever the directory header
+  says. The choice of S1's mode, and what the launcher and `status` show after a restart, are made in the phase-3
+  pull request of S1 from these notes.
 
 ## 2. Identity (I)
 
@@ -70,10 +75,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   where `role` is `worker`, `owner` the launching orchestrator's track and `generation` 1, or the continued run's
   plus one (W4). It is `POST /api/session` with `metadata` (opaque, inherited by child sessions) and a
   launcher-chosen `id` (`ses` + the run's hash, as K2). (D6, D18) `HX-I4-worker-metadata`
-- **I5** The owner track of a worker launch comes from `--owner <track>`, else `LEAN_WORKER_TRACK` in the
-  environment (set by the orchestrator's start: T5 for Claude, the session metadata for opencode). None: refused on
-  v2 (exit 2); on v1 the launch goes on with a `WARNING: no owner track` on stderr and `owner: null` in the run
-  record. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
+- **I5** The owner track of a worker launch comes from `--owner-track <track>`, else `LEAN_WORKER_TRACK` in the
+  environment (set by the orchestrator's start: T5 for Claude, the session metadata for opencode), else, when the
+  launch has a calling session (session keys found, or a parent run), the repository name (I2). None: refused on
+  v2 (exit 2); on v1 the launch goes on with `WARNING: no owner track: pass --owner-track or set LEAN_WORKER_TRACK`
+  on stderr and `owner_track: null` in `status.json` and `summary.json`. The owner keys gain `track:<name>`, so
+  `status --owner track:<name>` finds the run. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
 - **I6** A successor session inherits track and owner and has `generation + 1` and `predecessor: <session id>`,
   all inside `metadata`. (D11) `HX-R3-succession`
 - **I7** Sessions of a track are found by paging `GET /api/session?parentID=null&archived=false` (50 a page,
@@ -215,6 +222,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `delivered` line. (D15, D20) `unit`
 - **K5** A wake addressed to a track in succession is delivered to the successor, or, when it reached the
   predecessor first, is in the handoff the successor reads. (D15, open 3) `HX-K5-wake-succession`
+  Measured on 2.4.2 (#181): to an idle live session, one turn; the same id again, no second turn; the same id to
+  another session, 409 `ConflictError`; to an archived session, 200, a turn runs, and it stays archived.
 - **K6** The skill text tells orchestrators: launch, end the turn, be woken. `status --wait` is documented for
   scripts only. (D15) `doc`
 
@@ -244,9 +253,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `GET /api/session/<id>`. (D18) `HX-L1-client`
 - **L2** Stdout of `run` is kept as `run.log`; no verdict, usage or status is taken from it alone. An unknown event
   type the launcher depends on is an error, not a skipped line. (D18) `HX-H3-contract`, `HX-L2-unknown-event`
-- **L3** If the `run` client or the event stream drops while the session lives, the launcher replays from its last
-  sequence number with `GET /api/experimental/session/<id>/log?after=<seq>&follow=true` (`/api/event` loses what
-  was sent while no client listened) and follows the session to its end. (D18; lab L10) `HX-L3-client-dies`
+- **L3** If the `run` client or the event stream drops while the session lives, the launcher follows the session
+  to its end: it re-reads `GET /api/session/<id>` and `GET /api/session/<id>/message` for what it missed, then
+  `GET /api/event` (live events only). Measured on 2.4.2 (#181): a `kill -9` of the client leaves the session
+  running to `succeeded`; `GET /api/experimental/session/<id>/log?after=0` returns only a `log.synced` line and
+  `follow=true` sends nothing live, so the log route is not a replay source on this version. (D18; lab L10)
+  `HX-L3-client-dies`
 - **L4** Interrupt is `POST /api/session/<id>/interrupt`; `{interrupted: false}` means nothing was running. The
   launcher then waits for `session.execution.interrupted` (or `outcome: interrupted` on the session). (D18)
   `HX-W5-timeout-interrupt`
@@ -272,8 +284,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `stub.mjs` markers `PROMPT_TOKENS`, `CACHED`, `SLOW`, `USE_TOOL`, plus `NO_USAGE` and `HANG`). It spends no model
   tokens. Binaries are fetched by `tests/harness/fetch-opencode.sh <version>` into
   `~/.cache/lean-worker/harness/opencode/<version>/` (0.5). (D19) `unit` (the stub and the guard)
-- **H2** It refuses to start unless 0.3 holds for its temp home, and checks that the v1 database's size and mtime
-  and the `~/.config/opencode/plugins` listing are unchanged at the end of every case. (D19) `HX-H2-v1-untouched`
+- **H2** It refuses to start unless 0.3 holds for its temp home and the real home's v1 folders
+  (`.local/share/opencode`, `.config/opencode`, `.opencode`) are read-only to it: `tests/harness/run.sh` mounts them
+  read-only (bwrap), and a probe file that can be created means "not under the belt", nothing is started. The v1
+  database's size and mtime and the plugins listing are recorded before and after every case and reported, not
+  asserted: other v1 sessions on a live machine write the database during a run, so a stat cannot tell who wrote
+  (measured 2026-11-29, #181). (D19) `HX-H2-v1-untouched`, `unit` (the probe)
 - **H3** Contract fixtures: the `run --format json` lines and the events the launcher and the plugins read,
   recorded from 1.19.6 and 2.4.2 into `tests/LeanWorker.Harness/fixtures/<version>/` and compared field by field.
   An unknown line or event type fails the case. (D19) `HX-H3-contract`
