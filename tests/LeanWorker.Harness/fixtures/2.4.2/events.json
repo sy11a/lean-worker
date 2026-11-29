@@ -1,0 +1,493 @@
+{
+  "permission.asked": {
+    "created": "number",
+    "data": {
+      "action": "string",
+      "id": "string",
+      "resources": [
+        "string"
+      ],
+      "save": [
+        "string"
+      ],
+      "sessionID": "string",
+      "source": {
+        "id": "string",
+        "messageID": "string",
+        "type": "string"
+      }
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "permission.replied": {
+    "created": "number",
+    "data": {
+      "reply": "string",
+      "requestID": "string",
+      "sessionID": "string"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.created": {
+    "created": "number",
+    "data": {
+      "location": {
+        "directory": "string"
+      },
+      "projectID": "string",
+      "sessionID": "string",
+      "slug": "string",
+      "subpath": "string",
+      "version": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.execution.interrupted": {
+    "created": "number",
+    "data": {
+      "reason": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "type": "string"
+  },
+  "session.execution.started": {
+    "created": "number",
+    "data": {
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "type": "string"
+  },
+  "session.execution.succeeded": {
+    "created": "number",
+    "data": {
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "type": "string"
+  },
+  "session.inbox.delivered": {
+    "created": "number",
+    "data": {
+      "inboxID": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.inbox.enqueued": {
+    "created": "number",
+    "data": {
+      "inboxID": "string",
+      "item": {
+        "delivery": "string",
+        "payload": {
+          "files": [],
+          "text": "string"
+        },
+        "type": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.instructions.updated": {
+    "created": "number",
+    "data": {
+      "delta": {
+        "core/codemode": "string",
+        "core/date": "string",
+        "core/environment": "string",
+        "core/skill-guidance": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "metadata": {
+      "instructions": {
+        "initial": "boolean"
+      }
+    },
+    "type": "string"
+  },
+  "session.renamed": {
+    "created": "number",
+    "data": {
+      "sessionID": "string",
+      "title": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.step.ended": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "cost": "number",
+      "finish": "string",
+      "rawFinish": "string",
+      "sessionID": "string",
+      "tokens": {
+        "cache": {
+          "read": "number",
+          "write": "number"
+        },
+        "input": "number",
+        "output": "number",
+        "reasoning": "number"
+      }
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.step.failed": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "error": {
+        "message": "string",
+        "type": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.step.first-token": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.step.started": {
+    "created": "number",
+    "data": {
+      "agent": "string",
+      "assistantMessageID": "string",
+      "model": {
+        "id": "string",
+        "providerID": "string"
+      },
+      "sessionID": "string",
+      "started": "number"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.step.streamed": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.text.delta": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "delta": "string",
+      "ordinal": "number",
+      "sessionID": "string"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.text.ended": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "ordinal": "number",
+      "sessionID": "string",
+      "text": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.text.started": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "ordinal": "number",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.called": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "executed": "boolean",
+      "id": "string",
+      "input": {
+        "command": "string"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.failed": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "error": {
+        "message": "string",
+        "type": "string"
+      },
+      "executed": "boolean",
+      "id": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.input.ended": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "id": "string",
+      "sessionID": "string",
+      "text": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.input.started": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "id": "string",
+      "name": "string",
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.progress": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "id": "string",
+      "metadata": {
+        "shellID": "string"
+      },
+      "sessionID": "string"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.tool.success": {
+    "created": "number",
+    "data": {
+      "assistantMessageID": "string",
+      "content": [
+        {
+          "text": "string",
+          "type": "string"
+        }
+      ],
+      "executed": "boolean",
+      "id": "string",
+      "metadata": {
+        "exit": "number",
+        "status": "string",
+        "truncated": "boolean"
+      },
+      "sessionID": "string"
+    },
+    "durable": {
+      "aggregateID": "string",
+      "seq": "number",
+      "version": "number"
+    },
+    "id": "string",
+    "location": {
+      "directory": "string"
+    },
+    "type": "string"
+  },
+  "session.usage.updated": {
+    "created": "number",
+    "data": {
+      "cost": "number",
+      "sessionID": "string",
+      "tokens": {
+        "cache": {
+          "read": "number",
+          "write": "number"
+        },
+        "input": "number",
+        "output": "number",
+        "reasoning": "number"
+      }
+    },
+    "id": "string",
+    "type": "string"
+  }
+}

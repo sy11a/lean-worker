@@ -4,8 +4,9 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// The fetched opencode platform binary of one version (spec H1, 0.5), in
-/// <c>~/.cache/lean-worker/harness/opencode/&lt;version&gt;/pkg/package/bin/opencode</c>. A missing binary fails the case
-/// with the fetch command; it is never a silent skip.
+/// <c>~/.cache/lean-worker/harness/opencode/&lt;version&gt;/pkg/package/bin/opencode</c>: the <c>binary</c> path of
+/// every entry of <c>tests/harness/opencode-binaries.json</c> (2.4.2 from <c>@opencode/cli-linux-x64</c>, 1.19.6 from
+/// <c>opencode-linux-x64</c>). A missing binary fails the case with the fetch command; it is never a silent skip.
 /// </summary>
 internal static class OpencodeBinary
 {

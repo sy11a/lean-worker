@@ -46,6 +46,39 @@ internal sealed class OpencodeServer : IAsyncDisposable
     public Uri Url { get; }
 
     /// <summary>
+    /// The HTTP Basic header of every authenticated request (user <see cref="User"/>, the home's password).
+    /// </summary>
+    public AuthenticationHeaderValue Authorization => new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(User + ":" + _password)));
+
+    /// <summary>
+    /// <c>GET <paramref name="pathAndQuery"/></c> with the password: the HTTP status and the body.
+    /// </summary>
+    public async Task<(int Status, string Body)> GetAsync(string pathAndQuery, CancellationToken cancel)
+    {
+        using HttpRequestMessage request = new(HttpMethod.Get, new Uri(Url, pathAndQuery));
+        return await SendAsync(request, cancel);
+    }
+
+    /// <summary>
+    /// <c>POST <paramref name="pathAndQuery"/></c> with the password and an empty JSON object as the body: the HTTP
+    /// status and the body.
+    /// </summary>
+    public async Task<(int Status, string Body)> PostAsync(string pathAndQuery, CancellationToken cancel)
+    {
+        using HttpRequestMessage request = new(HttpMethod.Post, new Uri(Url, pathAndQuery));
+        request.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        return await SendAsync(request, cancel);
+    }
+
+    private async Task<(int Status, string Body)> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+    {
+        using HttpClient client = new() { Timeout = TimeSpan.FromSeconds(10) };
+        request.Headers.Authorization = Authorization;
+        using HttpResponseMessage response = await client.SendAsync(request, cancel);
+        return ((int)response.StatusCode, await response.Content.ReadAsStringAsync(cancel));
+    }
+
+    /// <summary>
     /// What the server printed so far, both streams.
     /// </summary>
     public string Output
@@ -131,8 +164,7 @@ internal sealed class OpencodeServer : IAsyncDisposable
         using HttpRequestMessage request = new(HttpMethod.Get, new Uri(Url, "/api/info"));
         if (withPassword)
         {
-            request.Headers.Authorization = new AuthenticationHeaderValue(
-                "Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(User + ":" + _password)));
+            request.Headers.Authorization = Authorization;
         }
 
         try

@@ -1,0 +1,84 @@
+{
+  "step_finish": {
+    "part": {
+      "cost": "number",
+      "id": "string",
+      "messageID": "string",
+      "reason": "string",
+      "sessionID": "string",
+      "tokens": {
+        "cache": {
+          "read": "number",
+          "write": "number"
+        },
+        "input": "number",
+        "output": "number",
+        "reasoning": "number",
+        "total": "number"
+      },
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "step_start": {
+    "part": {
+      "id": "string",
+      "messageID": "string",
+      "sessionID": "string",
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "text": {
+    "part": {
+      "id": "string",
+      "messageID": "string",
+      "sessionID": "string",
+      "text": "string",
+      "time": {
+        "end": "number",
+        "start": "number"
+      },
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "tool_use": {
+    "part": {
+      "callID": "string",
+      "id": "string",
+      "messageID": "string",
+      "sessionID": "string",
+      "state": {
+        "error": "string",
+        "input": {
+          "command": "string",
+          "description": "string"
+        },
+        "metadata": {
+          "exit": "number",
+          "output": "string",
+          "truncated": "boolean"
+        },
+        "output": "string",
+        "status": "string",
+        "time": {
+          "end": "number",
+          "start": "number"
+        },
+        "title": "string"
+      },
+      "tool": "string",
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  }
+}

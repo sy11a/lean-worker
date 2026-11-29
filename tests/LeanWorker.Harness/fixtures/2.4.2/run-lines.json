@@ -1,0 +1,106 @@
+{
+  "error": {
+    "error": {
+      "message": "string",
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "step_finish": {
+    "part": {
+      "cost": "number",
+      "id": "string",
+      "messageID": "string",
+      "reason": "string",
+      "sessionID": "string",
+      "tokens": {
+        "cache": {
+          "read": "number",
+          "write": "number"
+        },
+        "input": "number",
+        "output": "number",
+        "reasoning": "number"
+      },
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "step_start": {
+    "part": {
+      "id": "string",
+      "messageID": "string",
+      "sessionID": "string",
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "text": {
+    "part": {
+      "id": "string",
+      "messageID": "string",
+      "sessionID": "string",
+      "text": "string",
+      "time": {
+        "end": "number",
+        "start": "number"
+      },
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  },
+  "tool_use": {
+    "part": {
+      "id": "string",
+      "messageID": "string",
+      "partID": "string",
+      "sessionID": "string",
+      "state": {
+        "error": "string",
+        "input": {
+          "command": "string"
+        },
+        "metadata": {
+          "content": [
+            {
+              "text": "string",
+              "type": "string"
+            }
+          ],
+          "metadata": {
+            "exit": "number",
+            "status": "string",
+            "truncated": "boolean"
+          },
+          "providerCall": {
+            "executed": "boolean"
+          },
+          "providerResult": {
+            "executed": "boolean"
+          },
+          "rawInput": "string"
+        },
+        "output": "string",
+        "status": "string",
+        "time": {
+          "end": "number",
+          "start": "number"
+        },
+        "title": "string"
+      },
+      "tool": "string",
+      "type": "string"
+    },
+    "sessionID": "string",
+    "timestamp": "number",
+    "type": "string"
+  }
+}
