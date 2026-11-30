@@ -232,6 +232,25 @@ internal sealed class PriceBook
     }
 
     /// <summary>
+    /// What a model's traits do to a launch: the traits key (null without traits), the allowed patterns with the
+    /// traits' extra commands added (only when Bash is among <paramref name="tools"/>; else <paramref name="allowed"/>
+    /// itself) and the note that says so (null without traits).
+    /// </summary>
+    public (string? Key, List<string> Allowed, string? Note) ApplyTraits(string model, List<string> allowed, List<string> tools)
+    {
+        if (Traits(model) is not { } traits)
+        {
+            return (null, allowed, null);
+        }
+
+        List<string> added = [.. traits.AllowedTools.Where(t => !allowed.Contains(t))];
+        bool apply = added.Count > 0 && tools.Contains("Bash", StringComparer.OrdinalIgnoreCase);
+        string change = apply ? $"+{added.Count} allowed command pattern(s)" : "no allowlist change";
+        string note = $"model traits {traits.Key}: {change}" + (traits.Note is { Length: > 0 } tn ? $"; {tn}" : string.Empty);
+        return (traits.Key, apply ? [.. allowed, .. added] : allowed, note);
+    }
+
+    /// <summary>
     /// Applies the unknownModel policy: "dearest", "error", or a model key to price as.
     /// </summary>
     public ModelPrice Resolve(string provider, string model, out string? note)

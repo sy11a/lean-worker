@@ -163,6 +163,21 @@ json`.
   (`reason: "user"`) and no failed step; the client prints `error: {type: "aborted"}` and exits 1.
 - The side call (the title request) fails once in every scenario and is never retried.
 
+## HX-C1-fill-cached and HX-C5-unknown-limit (context fill, issue #183)
+
+Run (`FillCases.cs`): the launcher's own parsers read what the binaries print, the stub reporting `PROMPT_TOKENS=30000
+CACHED=20000` for two prompts.
+- **2.4.2:** each `session.step.ended` has `data.tokens = {input: 10000, output: 5, reasoning: 0, cache: {read: 20000,
+  write: 0}}`: `input` is the prompt without the cached part, so the step's five fields add up to 30005 (prompt +
+  completion). `GET /api/model` gives the stub model `limit {context: 200000, output: 8192}`: fill 30005/200000. The
+  session's own `tokens` is cumulative and counts **three** calls for two prompts (the title request too):
+  `{input: 30000, output: 15, cache.read: 60000}`, so it is 90015 and not the context.
+- **1.19.6:** each `run --format json` `step_finish` has the same five fields (`part.tokens`, with an extra `total`);
+  the second run continues the first's session (`--continue`). The limit is the config's `limit` of the model entry.
+- **C5:** with `minimax-coding-plan` configured at the stub and no `models` block, `GET /api/model` lists the provider
+  but not `MiniMax-M3`: unknown (never 0), so `ContextFill.Compute` is the error `no context limit for
+  minimax-coding-plan/MiniMax-M3`. With a `limit {context: 111111}` for it in the config the server lists it with that.
+
 Consequence: a usage limit shows as `session.execution.failed` with `error.type: "provider.quota"` (the event to
 read, together with `outcome: "failed"`); a rate limit shows only as `session.retry.scheduled` while the session
 stays `running`, and does not end by itself.

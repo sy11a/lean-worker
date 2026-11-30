@@ -94,6 +94,9 @@ internal sealed class RunStatus
     private long _holdGeneration;
     private long _seq;
     private string? _shown;
+
+    // The fill gauge's step count at the last stream line (RecordLine): a change means a step finished.
+    private long _fillStepsSeen;
     private long _lastWriteTimestamp;
     private string? _note;
     private bool _noteTaken;
@@ -478,7 +481,12 @@ internal sealed class RunStatus
                 Apply(activity, now);
             }
 
-            if (!due && usage)
+            // A finished step moves the fill gauge even without usage (a step without token numbers sets
+            // fill_stale and no_usage_steps, spec C6): its line is compared like a usage line.
+            long fillSteps = _meter?.Fill?.Steps ?? 0;
+            bool stepped = fillSteps != _fillStepsSeen;
+            _fillStepsSeen = fillSteps;
+            if (!due && (usage || stepped))
             {
                 due = !string.Equals(Counters().ToJsonString(), _shown, StringComparison.Ordinal);
             }
@@ -784,7 +792,7 @@ internal sealed class RunStatus
     {
         List<Usage> calls = _meter?.Calls() ?? [];
         long? turns = _outcome is not null && _runtime is not null ? _runtime.LiveTurns(_outcome) : null;
-        return new JsonObject
+        JsonObject counters = new()
         {
             ["api_calls"] = calls.Count,
             ["turns"] = turns,
@@ -793,6 +801,23 @@ internal sealed class RunStatus
             ["wrapped_up"] = _meter?.WrappedUp ?? false,
             ["last_tool"] = _lastTool?.ToJson(),
         };
+        AddFill(counters);
+        return counters;
+    }
+
+    /// <summary>
+    /// The context fill keys of <c>live</c> (spec C1, C6): added keys, so the schema stays lean-worker.status/1
+    /// (the reader ignores keys it does not know). Before the meter exists there is no fill yet.
+    /// </summary>
+    private void AddFill(JsonObject live)
+    {
+        if (_meter is { } meter)
+        {
+            meter.AddLiveFillTo(live);
+            return;
+        }
+
+        FillReading.None.AddLive(live, ContextLine.BuiltInDefault);
     }
 
     private JsonObject Build(JsonObject live)

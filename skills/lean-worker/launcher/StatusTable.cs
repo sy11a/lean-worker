@@ -32,9 +32,13 @@ internal static class StatusTable
     /// <summary>
     /// What one frame shows: the scope text, the rows in display order (nested, with their depth),
     /// the rows ended while the table was open and not acknowledged, whether STATE is coloured and
-    /// whether rows carry an OWNER column.
+    /// whether rows carry an OWNER column; an error line shown under the header (an invalid
+    /// context-line.json), red when coloured.
     /// </summary>
-    internal sealed record FrameData(string Scope, List<StatusRow> Rows, IReadOnlySet<StatusRow> Unacknowledged, bool Color, bool OwnerColumn);
+    internal sealed record FrameData(string Scope, List<StatusRow> Rows, IReadOnlySet<StatusRow> Unacknowledged, bool Color, bool OwnerColumn)
+    {
+        public string? HeaderError { get; init; }
+    }
 
     /// <summary>
     /// One column: its title, its width (LAST's is its narrowest), whether it is right-aligned and its cell.
@@ -52,6 +56,7 @@ internal static class StatusTable
     private static readonly Column _owner = new("OWNER", 12, Right: false, (r, _) => r.OwnerKey is { } key ? OwnerKeys.Short(key) : "-");
     private static readonly Column _profile = new("PROFILE", 13, Right: false, (r, _) => Json.Str(Spec(r), "profile") ?? "-");
     private static readonly Column _inOut = new("IN/OUT", 11, Right: true, (r, _) => Tokens(r));
+    private static readonly Column _fill = new("FILL", 6, Right: true, (r, _) => FillText(r));
     private static readonly Column _model = new("MODEL", 13, Right: false, (r, _) => Json.Str(Spec(r), "model") ?? "-");
     private static readonly Column _runtime = new("RT", 2, Right: false, (r, _) => Runtime(r));
     private static readonly Column _budget = new("BUDG", 4, Right: true, (r, _) => Budget(r));
@@ -70,7 +75,14 @@ internal static class StatusTable
         }
 
         (List<Column> columns, int nameWidth) = Layout(width, data.OwnerColumn);
-        List<string> lines = [Fit(Header(data, now), width, right: false), Join(columns.Select(c => (c, c.Title)), nameWidth)];
+        List<string> lines = [Fit(Header(data, now), width, right: false)];
+        if (data.HeaderError is { } error)
+        {
+            string text = Fit(TerminalText.Clean(error, StatusText.ScopeLimit), width, right: false).TrimEnd();
+            lines.Add(data.Color ? Red + text + Reset : text);
+        }
+
+        lines.Add(Join(columns.Select(c => (c, c.Title)), nameWidth));
         int room = Math.Max(0, height - lines.Count);
         int shown = data.Rows.Count <= room ? data.Rows.Count : Math.Max(0, room - 1);
         lines.AddRange(data.Rows.Take(shown).Select(r => RowLine(r, columns, nameWidth, data, now)));
@@ -84,12 +96,13 @@ internal static class StatusTable
 
     /// <summary>
     /// The columns that fit in <paramref name="width"/>: the optional ones go in the order OWNER
-    /// (only with --here and --all), PROFILE, IN/OUT, MODEL, RT, BUDG, LAST until the rest fits;
+    /// (only with --here and --all), FILL, PROFILE, IN/OUT, MODEL, RT, BUDG, LAST until the rest fits
+    /// (FILL first, so a width that fit the table before FILL keeps the same layout);
     /// NAME takes what is left up to 28, and LAST anything beyond that.
     /// </summary>
     private static (List<Column> Columns, int NameWidth) Layout(int width, bool ownerColumn)
     {
-        List<Column> dropOrder = [.. ownerColumn ? [_owner] : Array.Empty<Column>(), _profile, _inOut, _model, _runtime, _budget, _last];
+        List<Column> dropOrder = [.. ownerColumn ? [_owner] : Array.Empty<Column>(), _fill, _profile, _inOut, _model, _runtime, _budget, _last];
         HashSet<Column> kept = [.. dropOrder];
         int Needed() => Ordered(kept).Sum(c => c.Width) + (Gap * (Ordered(kept).Count - 1));
         foreach (Column c in dropOrder.Where(_ => Needed() > width))
@@ -104,10 +117,10 @@ internal static class StatusTable
         return (columns, nameWidth);
     }
 
-    // The columns in display order: STATE NAME [OWNER] [PROFILE] [RT] [MODEL] CALLS [IN/OUT] COST [BUDG] ELAPSED [LAST].
+    // The columns in display order: STATE NAME [OWNER] [PROFILE] [RT] [MODEL] CALLS [IN/OUT] COST [FILL] [BUDG] ELAPSED [LAST].
     private static List<Column> Ordered(HashSet<Column> kept)
     {
-        Column[] all = [_state, _nameMarker, _owner, _profile, _runtime, _model, _calls, _inOut, _cost, _budget, _elapsed, _last];
+        Column[] all = [_state, _nameMarker, _owner, _profile, _runtime, _model, _calls, _inOut, _cost, _fill, _budget, _elapsed, _last];
         return [.. all.Where(c => c == _state || c == _nameMarker || c == _calls || c == _cost || c == _elapsed || kept.Contains(c))];
     }
 
@@ -269,6 +282,24 @@ internal static class StatusTable
             < 10_000_000 => (n / 1_000_000d).ToString("0.0", _ic) + "M",
             _ => (n / 1_000_000).ToString(_ic) + "M",
         };
+    }
+
+    /// <summary>
+    /// The FILL cell (spec C1): the last fill's share as a whole percent, <c>~</c> first when it is stale, a
+    /// trailing <c>!</c> (the table's attention mark) at or above the run's line; <c>-</c> without a fill (an old
+    /// run, no step with numbers yet) or with a share outside 0 to 999%.
+    /// </summary>
+    private static string FillText(StatusRow r)
+    {
+        JsonObject? live = Live(r);
+        if (live?["fill"] is not JsonObject fill || Json.Dec(fill, "share") is not { } share || share is < 0 or > 9.99m)
+        {
+            return "-";
+        }
+
+        string text = (Json.Bool(live, "fill_stale") ? "~" : string.Empty)
+            + decimal.Round(share * 100m, 0, MidpointRounding.AwayFromZero).ToString(_ic) + "%";
+        return Json.Dec(fill, "line") is { } line && line > 0 && share >= line ? text + "!" : text;
     }
 
     private static string Budget(StatusRow r)

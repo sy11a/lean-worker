@@ -23,7 +23,7 @@ public class RuntimeByProviderTests
          "providers":{
            "mmx":{"billing":"subscription","anthropicBaseUrl":"http://127.0.0.1:1","keyEnv":"@KEY@","quota":{"adapter":"minimax","url":"@URL@"}},
            "plain":{"billing":"metered"}},
-         "models":{"mmx/m1":{"input":1,"output":1},"plain/p1":{"input":1,"output":1},"anthropic/claude-haiku-4-5":{"input":1,"output":1}}}
+         "models":{"mmx/m1":{"input":1,"output":1},"mmx/nolimit-0-0":{"input":1,"output":1},"plain/p1":{"input":1,"output":1},"anthropic/claude-haiku-4-5":{"input":1,"output":1}}}
         """.Replace("@KEY@", KeyEnv, StringComparison.Ordinal).Replace("@URL@", quotaUrl, StringComparison.Ordinal);
     }
 
@@ -39,6 +39,11 @@ public class RuntimeByProviderTests
     private static async Task<(string Stdout, JsonObject Summary)> RunAsync(string profileBody, int quotaRemaining, Action<Options>? configure = null)
     {
         await using QuotaServer server = new(Quota(quotaRemaining));
+        return await RunWithAsync(server, profileBody, configure);
+    }
+
+    private static async Task<(string Stdout, JsonObject Summary)> RunWithAsync(QuotaServer server, string profileBody, Action<Options>? configure = null)
+    {
         string root = RunAsyncGolden.NewRoot();
         // Endpoint and quota routing are honoured only from the user's prices.json, so the book lives under a temporary XDG_CONFIG_HOME.
         string xdg = Directory.CreateTempSubdirectory("lw-rbp-xdg").FullName;
@@ -105,6 +110,78 @@ public class RuntimeByProviderTests
         Assert.Equal("anthropic", Json.Str(s, "provider"));
         Assert.Equal("claude", Json.Str(s, "runtime"));
         Assert.Contains(RunAsyncGolden.Notes_(s), n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
+    }
+
+    // A model no window names (spec C5): a chain skips it.
+    private const string NoLimitNote = "skipped anthropic/claude-nolimit-0-0: no context limit (add a window entry to context-line.json)";
+
+    [Fact]
+    public async Task A_chain_skips_a_model_with_no_limit_then_one_over_its_quota_and_runs_the_thirdAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["anthropic/claude-nolimit-0-0","mmx/m1","anthropic/claude-haiku-4-5"]
+            """, quotaRemaining: 0);
+
+        Assert.Equal("anthropic", Json.Str(s, "provider"));
+        Assert.Equal("claude-haiku-4-5", Json.Str(s, "model"));
+        string[] notes = RunAsyncGolden.Notes_(s);
+        int noLimit = Array.IndexOf(notes, NoLimitNote);
+        int quota = Array.FindIndex(notes, n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
+        Assert.True(noLimit >= 0 && quota > noLimit, string.Join(" | ", notes));
+    }
+
+    [Fact]
+    public async Task A_chain_whose_model_with_headroom_has_no_limit_skips_it_and_runs_the_next_with_quotaAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["anthropic/claude-nolimit-0-0","mmx/m1"]
+            """, quotaRemaining: 80);
+
+        Assert.Equal("mmx", Json.Str(s, "provider"));
+        Assert.Contains(NoLimitNote, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
+        Assert.NotNull(s["quota_before"]);
+    }
+
+    [Fact]
+    public async Task When_the_only_model_after_an_over_quota_one_has_no_limit_the_over_quota_one_is_used_and_the_note_names_itAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["mmx/m1","anthropic/claude-nolimit-0-0"]
+            """, quotaRemaining: 0);
+
+        Assert.Equal("mmx", Json.Str(s, "provider"));
+        string[] notes = RunAsyncGolden.Notes_(s);
+        Assert.Contains(NoLimitNote, notes, StringComparer.Ordinal);
+        Assert.Contains(notes, n => n.StartsWith("every model in the chain with a context limit is over its quota threshold; using mmx/m1 (", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.Contains("using the last (", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.StartsWith("skipped mmx/m1:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task When_every_model_is_over_its_quota_and_none_was_skipped_for_no_limit_the_note_says_using_the_lastAsync()
+    {
+        (_, JsonObject s) = await RunAsync("""
+            "model":["mmx/m1"]
+            """, quotaRemaining: 0);
+
+        Assert.Equal("mmx", Json.Str(s, "provider"));
+        string[] notes = RunAsyncGolden.Notes_(s);
+        Assert.Contains(notes, n => n.StartsWith("every model in the chain is over its quota threshold; using the last (", StringComparison.Ordinal));
+        Assert.DoesNotContain(notes, n => n.Contains("with a context limit", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task C5_a_single_subscription_model_with_no_limit_is_refused_before_its_quota_is_readAsync()
+    {
+        await using QuotaServer server = new(Quota(80));
+
+        // A LaunchException is exit 2 (Program).
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunWithAsync(server, """
+            "model":["mmx/nolimit-0-0"]
+            """));
+
+        Assert.Equal("no context limit for mmx/nolimit-0-0: add a window entry to context-line.json (see lean-worker context-line)", ex.Message);
+        Assert.Equal(0, server.Requests);
     }
 
     [Fact]
@@ -189,6 +266,7 @@ public class RuntimeByProviderTests
     {
         private readonly HttpListener _listener = new();
         private readonly Task _loop;
+        private int _requests;
 
         public QuotaServer(string body)
         {
@@ -208,6 +286,7 @@ public class RuntimeByProviderTests
                     try
                     {
                         HttpListenerContext ctx = await _listener.GetContextAsync();
+                        _ = Interlocked.Increment(ref _requests);
                         ctx.Response.ContentType = "application/json";
                         await ctx.Response.OutputStream.WriteAsync(bytes, TestContext.Current.CancellationToken);
                         ctx.Response.Close();
@@ -221,6 +300,11 @@ public class RuntimeByProviderTests
         }
 
         public string Url { get; }
+
+        /// <summary>
+        /// The number of requests received so far (incremented before the answer is written).
+        /// </summary>
+        public int Requests => Volatile.Read(ref _requests);
 
         public async ValueTask DisposeAsync()
         {

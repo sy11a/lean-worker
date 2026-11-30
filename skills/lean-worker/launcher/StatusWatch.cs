@@ -46,9 +46,12 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
 
     /// <summary>
     /// The options of one watch: the refresh period, --started-after, --bell, and whether STATE is
-    /// coloured (NO_COLOR unset).
+    /// coloured (NO_COLOR unset); the header's error line for an invalid context-line.json, if any.
     /// </summary>
-    internal sealed record Settings(TimeSpan Interval, DateTimeOffset? StartedAfter, bool Bell, bool Color);
+    internal sealed record Settings(TimeSpan Interval, DateTimeOffset? StartedAfter, bool Bell, bool Color)
+    {
+        public string? ContextLineError { get; init; }
+    }
 
     private enum Pause
     {
@@ -158,7 +161,10 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
             }
         }
 
-        StatusTable.FrameData data = new(listing.Scope, rows, unacknowledged, settings.Color, listing.OwnerColumn);
+        StatusTable.FrameData data = new(listing.Scope, rows, unacknowledged, settings.Color, listing.OwnerColumn)
+        {
+            HeaderError = settings.ContextLineError,
+        };
         StringBuilder frame = new(BeginFrame);
         _ = frame.AppendJoin(EndLine + "\r\n", StatusTable.Frame(data, now, host.Terminal.Width, host.Terminal.Height));
         _ = frame.Append(EndLine).Append(EndFrame);

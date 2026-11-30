@@ -31,6 +31,12 @@ internal sealed class Outcome
     public readonly List<string> Texts = [];
 
     /// <summary>
+    /// The run's context fill gauge (the meter's), fed by the runtime's Parse with each finished step;
+    /// null when nothing records the fill (a parse outside a launch).
+    /// </summary>
+    public FillGauge? Fill;
+
+    /// <summary>
     /// Whether the provider cut the last step off at its output limit and that step produced
     /// nothing: the run was truncated, not finished, and must not be reported as a success. The
     /// stop reason is the runtime's own vocabulary ("length" for the output limit); "no output"

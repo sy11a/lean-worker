@@ -271,6 +271,13 @@ internal sealed class OpencodeRuntime : IRuntime
     }
 
     /// <summary>
+    /// The model entry <c>provider.&lt;provider&gt;.models.&lt;model&gt;</c> of the user's opencode config (where
+    /// its <c>limit</c> lives, spec C1); null when the provider block or the entry is missing or not an object.
+    /// </summary>
+    internal static JsonObject? UserModelEntry(string provider, string model) =>
+        UserProviderBlock(provider) is JsonObject block && block["models"] is JsonObject models ? models[model] as JsonObject : null;
+
+    /// <summary>
     /// A custom provider defined in the user's opencode config, carried into the clean config home.
     /// </summary>
     private static JsonNode? UserProviderBlock(string provider)
@@ -351,7 +358,9 @@ internal sealed class OpencodeRuntime : IRuntime
     {
         o.SessionId ??= Json.Str(line, "sessionID");
         JsonObject? part = line["part"] as JsonObject;
-        switch (Json.Str(line, "type"))
+        string? type = Json.Str(line, "type");
+        FeedFill(type, line, o);
+        switch (type)
         {
             case "text":
                 {
@@ -393,6 +402,20 @@ internal sealed class OpencodeRuntime : IRuntime
                 }
         }
         return null;
+    }
+
+    /// <summary>
+    /// Feeds the run's fill gauge with a finished step (spec C1): every step_finish counts, one without token
+    /// numbers included (C6 counts it).
+    /// </summary>
+    private static void FeedFill(string? type, JsonObject line, Outcome o)
+    {
+        if (type is not "step_finish" || o.Fill is not { } gauge)
+        {
+            return;
+        }
+
+        _ = gauge.Step(StepTokens.FromV1StepFinish(line));
     }
 
     /// <summary>
