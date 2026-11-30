@@ -58,7 +58,7 @@ internal static partial class Commands
     /// The price book the pricing commands read: the shipped file, the user's and the one in the runs root
     /// (or --prices), merged in that order.
     /// </summary>
-    private static PriceBook LoadPrices(Dictionary<string, string?> f) => PriceBook.Load(RunsRoot(f), f.GetValueOrDefault("--prices"));
+    internal static PriceBook LoadPrices(Dictionary<string, string?> f) => PriceBook.Load(RunsRoot(f), f.GetValueOrDefault("--prices"));
 
     /// <summary>
     /// PreToolUse hook: once the launcher has written wrapup.json, deny every tool call with its reason.
@@ -447,7 +447,8 @@ internal static partial class Commands
     }
 
     /// <summary>
-    /// context-line [--model &lt;provider/model&gt;] [--json] for this process: the console, the environment's config
+    /// context-line [--model &lt;provider/model&gt;] [--json] and context-line fill --transcript &lt;path&gt;
+    /// [--model &lt;provider/model&gt;] [--json] for this process: the console, the environment's config
     /// directory and the shipped file next to the launcher.
     /// </summary>
     public static int ContextLineCommand(string[] args) =>
@@ -463,6 +464,11 @@ internal static partial class Commands
 
     private static int ContextLineCommand(string[] args, TextWriter stdout, TextWriter stderr, Func<ConfigDir> configDir, string shippedFile)
     {
+        if (args.FirstOrDefault() is "fill")
+        {
+            return ContextLineFillCommand.Run(Flags(args[1..], "--json"), stdout, stderr, configDir, shippedFile);
+        }
+
         Dictionary<string, string?> f = Flags(args, "--json");
         string? unknown = f.Keys.FirstOrDefault(k => k is not ("--json" or "--model"));
         if (unknown is not null)
