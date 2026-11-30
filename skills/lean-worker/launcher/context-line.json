@@ -19,6 +19,7 @@
   "zai/glm-5.2": {"window": 1000000},
   "zai/glm-5.3": {"window": 1000000},
   "zai/glm-5.3-flash": {"window": 1000000},
+  "zai/glm-5.4": {"window": 1000000},
   "zai-coding-plan/glm-4.7": {"window": 204800},
   "zai-coding-plan/glm-5-turbo": {"window": 200000},
   "zai-coding-plan/glm-5.2": {"window": 1000000},
