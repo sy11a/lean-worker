@@ -45,6 +45,13 @@ const act = async (ctx: any, id: string) => {
     const meta = { m7: "spawn", m7Plugin: "wrote via " + name };
     await attempt("session." + name, s?.[name]?.bind(s), [[{ sessionID: id, metadata: meta }], [id, { metadata: meta }]]);
   }
+  // R4: can a plugin publish its own event (rpc.<id>.<event> on /api/event)?
+  const rpc = ctx.rpc;
+  log("ctx.rpc keys", keys(rpc), typeof rpc);
+  for (const name of keys(rpc)) {
+    if (typeof rpc?.[name] !== "function") continue;
+    await attempt("rpc." + name, rpc[name].bind(rpc), [["m7ping", { m7: 1 }], [{ type: "m7ping", data: { m7: 1 } }]]);
+  }
 };
 
 const onEvent = (ctx: any, e: any) => {

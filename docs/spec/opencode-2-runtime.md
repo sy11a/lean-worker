@@ -156,7 +156,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   archives the predecessor (`PATCH /api/session/<id>` `{archived: true}`). (D11) `HX-R3-succession`
 - **R4** A failure in R2 or R3 (no handoff in 10 minutes, successor create or first step failed) unblocks the
   predecessor and writes `reloadFailed: {at, cause}` into the predecessor's `metadata`; `status` shows it. (A
-  plugin's own `rpc.<id>.<event>` events are not used: how a plugin publishes one is unconfirmed.) (D11)
+  plugin's own `rpc.<id>.<event>` events are not used: on 2.4.2 `ctx.rpc` offers only `register`, and no publish
+  route was found, `HX-M7-plugin-api`.) (D11)
   `HX-R4-reload-failures`
 - **R5** `compaction.buffer` in the v2 home config is set so that native compaction starts 5 points above the
   highest line in use; the plugin's `ctx.session.hook("compaction")` sets the handoff as the result's summary (it
@@ -277,9 +278,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   log link in the entry). (D16, D19) `doc` (review)
 - **V3** The v2 home's global config (`<v2 home>/.config/opencode/opencode.json`; `update` is read only from the
   global config, never from a project) has `"update": "disable"`, and the unit and every v2 client set
-  `OPENCODE_DISABLE_AUTOUPDATE=true`. Every entry of `plugins` is an exact version (`pkg@1.2.3`) or a local file
-  whose content hash is listed in `opencode-versions.json` *(local file entries unconfirmed, `HX-V3-pins`)*; a
-  range, `@latest`, a branch or a bare name is refused (the plugin updater runs every 24 h). (D16) `HX-V3-pins`
+  `OPENCODE_DISABLE_AUTOUPDATE=true`. Every entry of `plugins` is an exact version (`pkg@1.2.3`) or a local
+  plugin folder, given by absolute path, holding a `package.json` whose `main` is the entrypoint (2.4.2 drops an
+  entry that names a file, with `configured plugin path must be a directory`, `HX-M7-plugin-load`). The folder's
+  content hash is listed in `opencode-versions.json`. A range, `@latest`, a branch or a bare name is refused (the
+  plugin updater runs every 24 h). (D16) `HX-V3-pins`
 
 ## 11. Harness (H)
 

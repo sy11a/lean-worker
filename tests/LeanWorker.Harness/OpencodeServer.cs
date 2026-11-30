@@ -139,6 +139,43 @@ internal sealed class OpencodeServer : IAsyncDisposable
     }
 
     /// <summary>
+    /// Starts <c>opencode &lt;args&gt;</c> (a <c>serve</c> command line listening on <paramref name="port"/>) with the
+    /// home's environment changed by <paramref name="environment"/>: a null value removes the variable (HX-M7-plugin-load
+    /// starts one without <c>OPENCODE_PASSWORD</c>), any other value sets it. PATH and the isolated variables of spec 0.3
+    /// cannot be changed this way: naming one throws and nothing is started.
+    /// </summary>
+    public static OpencodeServer StartWith(HarnessHome home, string binary, int port, IReadOnlyList<string> args, IReadOnlyDictionary<string, string?> environment)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(environment);
+        foreach (string name in environment.Keys)
+        {
+            if (name is "PATH" || HarnessHome.IsolatedVariables.Contains(name, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException("harness guard: " + name + " cannot be changed for one server; nothing is started");
+            }
+        }
+
+        ProcessStartInfo psi = home.StartInfo(binary, args, home.Work);
+        foreach ((string name, string? value) in environment)
+        {
+            if (value is null)
+            {
+                _ = psi.Environment.Remove(name);
+            }
+            else
+            {
+                psi.Environment[name] = value;
+            }
+        }
+
+        return new OpencodeServer(
+            Process.Start(psi) ?? throw new InvalidOperationException("opencode serve did not start"),
+            new Uri("http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture)),
+            home.Password);
+    }
+
+    /// <summary>
     /// The process id of the started <c>serve</c> process.
     /// </summary>
     public int ProcessId => _process.Id;

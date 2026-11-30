@@ -131,7 +131,17 @@ internal sealed class MeasureRig : IAsyncDisposable
     /// </summary>
     public async Task<OpencodeServer?> TryStartAsync(CancellationToken cancel)
     {
-        OpencodeServer server = OpencodeServer.StartOnPort(Home, Binary, LoopbackPort.Free());
+        OpencodeServer? server = await TryStartAsync(OpencodeServer.StartOnPort(Home, Binary, LoopbackPort.Free()), cancel);
+        return server;
+    }
+
+    /// <summary>
+    /// <see cref="TryStartAsync(CancellationToken)"/> for a server already started some other way
+    /// (<see cref="OpencodeServer.StartWith"/>); the rig stops it at the end like its own.
+    /// </summary>
+    public async Task<OpencodeServer?> TryStartAsync(OpencodeServer server, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(server);
         _servers.Add(server);
         long start = TimeProvider.System.GetTimestamp();
         while (TimeProvider.System.GetElapsedTime(start) <= TimeSpan.FromSeconds(60))

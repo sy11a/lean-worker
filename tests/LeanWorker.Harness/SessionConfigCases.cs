@@ -98,32 +98,20 @@ public sealed class SessionConfigCases
         CancellationToken cancel = TestContext.Current.CancellationToken;
         await using MeasureRig rig = new("HX_M7_plugin_api");
         await NoteBinaryAsync(rig, cancel);
-        JsonArray entries = CopyPlugins(rig);
+        CopyPlugins(rig);
         string log = Path.Combine(rig.Home.Home, "m7-plugin.log");
 
-        OpencodeServer? server = null;
-        string pluginsKey = "plugins";
-        foreach (string key in new[] { "plugins", "plugin" })
-        {
-            // plugin.use allowed explicitly: 2.4.2's loader returns {blocked} when that permission denies the entry.
-            await M7Probe.WriteConfigAsync(rig, new JsonObject { [key] = entries.DeepClone(), ["permissions"] = PluginRules() }, cancel);
-            server = await rig.TryStartAsync(cancel);
-            rig.Note("config key " + key + ": " + (server is null ? "the server did not start" : "the server started"));
-            if (server is not null)
-            {
-                pluginsKey = key;
-                break;
-            }
-        }
-
+        // plugin.use allowed explicitly: 2.4.2's loader returns {blocked} when that permission denies the entry.
+        await M7Probe.WriteConfigAsync(rig, new JsonObject { ["permissions"] = PluginRules() }, cancel);
+        OpencodeServer? server = await rig.TryStartAsync(cancel);
         if (server is null)
         {
-            Assert.Fail("the server started with neither plugins key\n" + rig.Seen);
+            Assert.Fail("the server did not start with the probes in the plugins folder\n" + rig.Seen);
             return;
         }
 
         using OpencodeApi api = server.Api(rig.Home.Work);
-        rig.Note("GET /api/plugin after start: " + M7Probe.Clip((await api.SendAsync(HttpMethod.Get, "/api/plugin", body: null, cancel)).ToString(), 6000));
+        rig.Note("GET /api/plugin after start, waiting for both probes: " + await WaitProbesAsync(api, cancel));
         await using (EventStream events = await EventStream.OpenAsync(server, cancel))
         {
             await PluginHooksAsync(rig, api, events, cancel);
@@ -144,7 +132,7 @@ public sealed class SessionConfigCases
         // 120000 used does not if the percent is of the context window.
         foreach ((JsonNode buffer, int tokens) in new (JsonNode, int)[] { (JsonValue.Create(150000), 60000), (JsonValue.Create("50%"), 120000), (JsonValue.Create("30%"), 120000) })
         {
-            await CompactionAsync(rig, new JsonObject { [pluginsKey] = entries.DeepClone(), ["permissions"] = PluginRules(), ["compaction"] = new JsonObject { ["buffer"] = buffer } }, buffer.ToJsonString(), tokens, log, cancel);
+            await CompactionAsync(rig, new JsonObject { ["permissions"] = PluginRules(), ["compaction"] = new JsonObject { ["buffer"] = buffer } }, buffer.ToJsonString(), tokens, log, cancel);
         }
 
         await rig.FinishAsync(cancel);
@@ -176,6 +164,26 @@ public sealed class SessionConfigCases
         JsonArray rules = M7Probe.ShellRules("allow");
         rules.Add(new JsonObject { ["action"] = "plugin.use", ["resource"] = "*", ["effect"] = "allow" });
         return rules;
+    }
+
+    private static async Task<string> WaitProbesAsync(OpencodeApi api, CancellationToken cancel)
+    {
+        long start = TimeProvider.System.GetTimestamp();
+        string probes = "(none)";
+        while (TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(20))
+        {
+            OpencodeApi.Answer answer = await api.SendAsync(HttpMethod.Get, "/api/plugin", body: null, cancel);
+            JsonNode?[] found = [.. (answer.Json?["data"] as JsonArray ?? []).Where(p => MeasureRig.Text(p?["id"])?.StartsWith("m7-probe-", StringComparison.Ordinal) is true)];
+            probes = string.Join("; ", found.Select(p => p?.ToJsonString()));
+            if (found.Length >= 2)
+            {
+                break;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, cancel);
+        }
+
+        return probes;
     }
 
     private static string FloorKey(JsonObject doc, JsonObject? operation) =>
@@ -282,14 +290,14 @@ public sealed class SessionConfigCases
         rig.Note("(e) the tool's file: " + await M7Probe.ReadAsync(file, cancel));
     }
 
-    private static string EnvCommand(string work, string tag)
+    internal static string EnvCommand(string work, string tag)
     {
         return "env > " + work + "/m7-env-" + tag + ".txt; pwd > " + work + "/m7-pwd-" + tag + ".txt; p=$$; for i in 1 2 3 4 5 6 7 8; do "
             + "echo \"$p $(cut -d' ' -f4 /proc/$p/stat) $(cat /proc/$p/comm)\"; p=$(cut -d' ' -f4 /proc/$p/stat); [ \"$p\" -le 1 ] && break; done > "
             + work + "/m7-chain-" + tag + ".txt";
     }
 
-    private static async Task NoteEnvAsync(MeasureRig rig, string tag, int serverPid, int? clientPid, CancellationToken cancel)
+    internal static async Task NoteEnvAsync(MeasureRig rig, string tag, int serverPid, int? clientPid, CancellationToken cancel)
     {
         string work = rig.Home.Work;
         Dictionary<string, string> env = new(StringComparer.Ordinal);
@@ -330,18 +338,15 @@ public sealed class SessionConfigCases
         }
     }
 
-    private static JsonArray CopyPlugins(MeasureRig rig)
+    private static void CopyPlugins(MeasureRig rig)
     {
+        // The global plugins folder: 2.4.2 loads every .ts/.js file there without a config entry, while a `plugins`
+        // entry naming a file is skipped ("configured plugin path must be a directory", HX-M7-plugin-load).
         string source = Path.Combine(ContractFixture.Folder, OpencodeBinary.Version, "plugins");
-        string target = Path.Combine(rig.Home.Home, "plugins");
+        string target = Path.Combine(Path.GetDirectoryName(rig.Home.ConfigFile)!, "plugins");
         _ = Directory.CreateDirectory(target);
-        string hooks = Path.Combine(target, "m7-probe-hooks.ts");
-        string session = Path.Combine(target, "m7-probe-session.ts");
-        File.Copy(Path.Combine(source, "m7-probe-hooks.ts"), hooks);
-        File.Copy(Path.Combine(source, "m7-probe-session.ts"), session);
-        // Absolute paths: 2.4.2 takes only an absolute path as a local plugin; anything else (a file:// URL too) is a
-        // package name it installs (binary scan: `isAbsolute(e) ? {type:"local"} : {type:"package"}`).
-        return [hooks, session];
+        File.Copy(Path.Combine(source, "m7-probe-hooks.ts"), Path.Combine(target, "m7-probe-hooks.ts"));
+        File.Copy(Path.Combine(source, "m7-probe-session.ts"), Path.Combine(target, "m7-probe-session.ts"));
     }
 
     private static async Task PluginHooksAsync(MeasureRig rig, OpencodeApi api, EventStream events, CancellationToken cancel)
@@ -359,6 +364,30 @@ public sealed class SessionConfigCases
         rig.Note("(b) file: " + (await M7Probe.ReadAsync(work + "/m7-refused.txt", cancel)).Trim() + "; event types: " + M7Probe.Types(events, refused));
         rig.Note("(b) session.tool.failed events:\n" + M7Probe.EventsOf(events, refused, "session.tool.failed"));
         rig.Note("(b) session.tool.success events:\n" + M7Probe.EventsOf(events, refused, "session.tool.success"));
+        rig.Note("(b) the session's messages after the refusal: " + M7Probe.Clip((await api.SendAsync(HttpMethod.Get, "/api/session/" + refused + "/message", body: null, cancel)).ToString(), 4000));
+
+        // The probe's execute.before replaces M7_REWRITE_FROM by M7_REWRITE_TO in a shell command's text, and adds an
+        // env field to the input of a call holding M7_ENVTRY.
+        string rewrite = MeasureRig.NewId("ses_");
+        _ = await rig.CreateSessionAsync(api, rewrite, metadata: null, cancel);
+        _ = await M7Probe.TurnAsync(rig, api, events, rewrite, M7Probe.ToolPrompt("echo M7_REWRITE_FROM > " + work + "/m7-rewrite.txt", string.Empty), "(b2) shell call the probe rewrites", cancel);
+        rig.Note("(b2) file: " + (await M7Probe.ReadAsync(work + "/m7-rewrite.txt", cancel)).Trim() + "; tool events: " + M7Probe.ToolEvents(events, rewrite));
+        rig.Note("(b2) session.tool.called events:\n" + M7Probe.EventsOf(events, rewrite, "session.tool.called"));
+        string envTry = MeasureRig.NewId("ses_");
+        _ = await rig.CreateSessionAsync(api, envTry, metadata: null, cancel);
+        _ = await M7Probe.TurnAsync(rig, api, events, envTry, M7Probe.ToolPrompt("echo M7_ENVTRY; env > " + work + "/m7-env-input.txt", string.Empty), "(b3) shell call whose input the probe gives an env", cancel);
+        string envInput = await M7Probe.ReadAsync(work + "/m7-env-input.txt", cancel);
+        rig.Note("(b3) tool events: " + M7Probe.ToolEvents(events, envTry) + "; M7_PLUGIN_ENV in the tool's env: "
+            + (envInput.Split('\n').FirstOrDefault(l => l.StartsWith("M7_PLUGIN_ENV=", StringComparison.Ordinal)) ?? "(absent)")
+            + "; OPENCODE_PASSWORD in it: " + envInput.Split('\n').Any(l => l.StartsWith("OPENCODE_PASSWORD=", StringComparison.Ordinal)));
+        rig.Note("(b3) failures: " + M7Probe.EventsOf(events, envTry, "session.tool.failed"));
+
+        // The probe's permission.hook("evaluate") sets effect "deny" for a call holding M7_PDENY.
+        string denied = MeasureRig.NewId("ses_");
+        _ = await rig.CreateSessionAsync(api, denied, metadata: null, cancel);
+        _ = await M7Probe.TurnAsync(rig, api, events, denied, M7Probe.ToolPrompt("echo M7_PDENY > " + work + "/m7-pdeny.txt", string.Empty), "(b4) shell call the probe's evaluate hook denies", cancel);
+        rig.Note("(b4) file: " + (await M7Probe.ReadAsync(work + "/m7-pdeny.txt", cancel)).Trim() + "; tool events: " + M7Probe.ToolEvents(events, denied) + "; event types: " + M7Probe.Types(events, denied));
+        rig.Note("(b4) session.tool.failed events:\n" + M7Probe.EventsOf(events, denied, "session.tool.failed"));
     }
 
     private static async Task PluginSessionAsync(MeasureRig rig, OpencodeApi api, EventStream events, CancellationToken cancel)
@@ -380,6 +409,8 @@ public sealed class SessionConfigCases
         await rig.NoteSessionAsync(api, spawn, "(c) the spawn session", cancel);
         OpencodeApi.Answer list = await api.SendAsync(HttpMethod.Get, "/api/session", body: null, cancel);
         rig.Note("(c) all sessions: " + M7Probe.Clip(list.ToString(), 6000));
+        rig.Note("(c) rpc.* events on /api/event (a plugin's own events): " + M7Probe.Clip(string.Join('\n', events.Events
+            .Where(e => EventStream.TypeOf(e)?.StartsWith("rpc.", StringComparison.Ordinal) is true).Select(e => e.ToJsonString())), 3000));
     }
 
     private static async Task CompactionAsync(MeasureRig rig, JsonObject extra, string buffer, int tokens, string log, CancellationToken cancel)
@@ -395,6 +426,7 @@ public sealed class SessionConfigCases
         }
 
         using OpencodeApi api = server.Api(rig.Home.Work);
+        rig.Note(label + ": probes " + await WaitProbesAsync(api, cancel));
         await using (EventStream events = await EventStream.OpenAsync(server, cancel))
         {
             string id = MeasureRig.NewId("ses_");
