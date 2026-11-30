@@ -126,15 +126,31 @@ internal static class ContextLineFillCommand
 
     /// <summary>
     /// One line: "fill 23% (231000 / 1000000) line 40% anthropic/claude-opus-5-5", or "fill - (no step since the
-    /// compaction ...)" with no call since it; " at or above the line" is appended when it is.
+    /// compaction ...)" with no call since it, "fill - (no step yet; ...)" with no compaction and no call;
+    /// " at or above the line" is appended when it is.
     /// </summary>
     private static string ToText(Reading r)
     {
         string fill = r.Read.Tokens is { } tokens && r.Share is { } share
             ? $"fill {Percent(share, "0")} ({tokens.Sum.ToString(_ic)} / {r.Window.ToString(_ic)})"
-            : $"fill - (no step since the compaction{(r.Read.CompactedBefore is { } pre ? $" at {pre.ToString(_ic)} tokens" : string.Empty)}; window {r.Window.ToString(_ic)})";
+            : $"fill - ({NoStep(r.Read)}; window {r.Window.ToString(_ic)})";
         string mark = r.AtOrAboveLine is true ? " at or above the line" : string.Empty;
         return $"{fill} line {Percent(r.Line.Line, "0.##")} {ContextLine.Escape(r.Key)}{mark}";
+    }
+
+    /// <summary>
+    /// Why there is no fill: no call since the compaction (with its tokens before, when known), or no call at all.
+    /// </summary>
+    private static string NoStep(TranscriptFill read)
+    {
+        if (!read.Compacted)
+        {
+            return "no step yet";
+        }
+
+        return read.CompactedBefore is { } pre
+            ? $"no step since the compaction at {pre.ToString(_ic)} tokens"
+            : "no step since the compaction";
     }
 
     private static string Percent(double share, string format) => (share * 100).ToString(format, _ic) + "%";

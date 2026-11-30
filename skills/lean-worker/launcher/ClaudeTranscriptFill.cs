@@ -184,9 +184,15 @@ internal static class ClaudeTranscriptFill
             }
 
             // One call, several entries: the call counts once and its last entry's usage stands. A message
-            // without an id is a call of its own.
+            // without an id is a call of its own. Everything is read before any state changes, so a line skipped
+            // on a late read changes nothing.
             string? id = Text(message["id"]);
-            bool sameCall = id is not null && (string.Equals(id, _lastId, StringComparison.Ordinal) || !_callIds.Add(id));
+            bool sameCall = id is not null && (string.Equals(id, _lastId, StringComparison.Ordinal) || _callIds.Contains(id));
+            if (id is not null)
+            {
+                _ = _callIds.Add(id);
+            }
+
             if (!sameCall)
             {
                 _steps++;
@@ -200,9 +206,12 @@ internal static class ClaudeTranscriptFill
 
         private void Boundary(JsonObject? metadata)
         {
+            // Read first: a duplicate key throws on first access, and a skipped line must change nothing.
+            long? pre = Count(metadata?["preTokens"]);
+            long? post = Count(metadata?["postTokens"]);
             _compacted = true;
-            _preTokens = Count(metadata?["preTokens"]);
-            _postTokens = Count(metadata?["postTokens"]);
+            _preTokens = pre;
+            _postTokens = post;
             _tokens = null;
             _model = null;
             _lastId = null;
