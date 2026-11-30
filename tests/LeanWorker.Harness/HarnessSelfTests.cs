@@ -758,8 +758,9 @@ public sealed class HarnessSelfTests : IDisposable
     // ---- V1ReadOnlyBelt ----
 
     /// <summary>
-    /// A v1 folder that exists and accepts a new file is refused (the message names it and run.sh), and the probe
-    /// file is deleted again.
+    /// A v1 folder that exists on a writable fake home (not on a read-only mount of this process's mount table) is
+    /// refused by the mount check, which runs first (issue #203): the message names it and run.sh, and no probe is
+    /// written into it. The "is writable" refusal needs a mount table that says read-only (HarnessBeltSelfTests).
     /// </summary>
     [Theory]
     [InlineData(".local/share/opencode")]
@@ -767,7 +768,7 @@ public sealed class HarnessSelfTests : IDisposable
     [InlineData(".config/opencode")]
     [InlineData(".cache/opencode")]
     [InlineData(".opencode")]
-    public void Belt_throws_for_a_writable_v1_folder_and_leaves_no_probe(string folder)
+    public void Belt_throws_for_a_v1_folder_not_on_a_read_only_mount_and_leaves_no_probe(string folder)
     {
         string home = Path.Combine(_base, "belt-home");
         string dir = Path.GetFullPath(Path.Combine(home, folder));
@@ -775,7 +776,7 @@ public sealed class HarnessSelfTests : IDisposable
 
         InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home));
 
-        Assert.Contains(dir + " is writable", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(dir + " is not on a read-only mount", ex.Message, StringComparison.Ordinal);
         Assert.Contains("tests/harness/run.sh", ex.Message, StringComparison.Ordinal);
         Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
         Assert.Empty(Directory.EnumerateFileSystemEntries(dir, V1ReadOnlyBelt.ProbePrefix + "*"));

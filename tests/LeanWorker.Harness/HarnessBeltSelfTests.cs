@@ -195,6 +195,59 @@ public sealed class HarnessBeltSelfTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The mount check runs before any probe: when one existing folder is not on a read-only mount (here the last,
+    /// .opencode, after four that are), the belt refuses it and no folder is probed at all, so nothing is ever
+    /// written into a real v1 folder outside run.sh.
+    /// </summary>
+    [Fact]
+    public void Belt_checks_the_mount_table_before_any_probe()
+    {
+        string home = FullV1Home(Path.Combine(_base, "home"));
+        string realHome = RealPath.Resolve(home);
+        string mounts = Line("/", "rw") + string.Concat(V1ReadOnlyBelt.Folders.Where(folder => folder is not ".opencode").Select(folder => Line(Path.Combine(realHome, folder), "ro")));
+        List<string> probed = [];
+        Stream Probe(string path)
+        {
+            probed.Add(path);
+            return new FileStream(path, FileMode.CreateNew);
+        }
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home, path => Probe(path), () => mounts));
+
+        Assert.Contains(Path.Combine(home, ".opencode") + " is not on a read-only mount", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("tests/harness/run.sh", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        Assert.Empty(probed);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(home, V1ReadOnlyBelt.ProbePrefix + "*", SearchOption.AllDirectories));
+    }
+
+    /// <summary>
+    /// A folder the mount table puts on a read-only mount but that accepts the probe is refused as writable, after
+    /// the probe; the probe file is deleted again.
+    /// </summary>
+    [Fact]
+    public void Belt_throws_for_a_folder_on_a_read_only_mount_that_accepts_the_probe()
+    {
+        string home = FullV1Home(Path.Combine(_base, "home"));
+        string mounts = ReadOnlyMountInfo(home);
+        List<string> probed = [];
+        Stream Probe(string path)
+        {
+            probed.Add(path);
+            return new FileStream(path, FileMode.CreateNew);
+        }
+
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home, path => Probe(path), () => mounts));
+
+        string first = Path.GetFullPath(Path.Combine(home, V1ReadOnlyBelt.Folders[0]));
+        Assert.Contains(first + " is writable", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        string probe = Assert.Single(probed);
+        Assert.StartsWith(first + Path.DirectorySeparatorChar + V1ReadOnlyBelt.ProbePrefix, probe, StringComparison.Ordinal);
+        Assert.False(File.Exists(probe));
+    }
+
     // ---- V1ReadOnlyBelt.IsOnReadOnlyMount ----
 
     /// <summary>
@@ -212,14 +265,21 @@ public sealed class HarnessBeltSelfTests : IDisposable
     }
 
     /// <summary>
-    /// The longest mount point that is the folder or a parent of it wins, a sibling with the same prefix does not
-    /// count, and of two equal mount points the later line (the one on top) wins.
+    /// Of the mount points that are the folder or a parent of it, the last line (the one on top) wins, a sibling
+    /// with the same prefix does not count, and of two equal mount points the later line wins. A later rw mount on a
+    /// parent hides an earlier ro mount on the child (issue #203: the longest one no longer wins).
     /// </summary>
     [Fact]
-    public void Mountinfo_the_longest_matching_mount_point_wins()
+    public void Mountinfo_the_last_matching_mount_point_wins()
     {
         Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/", "ro") + Line("/a", "rw")));
-        Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b/c", Line("/", "rw") + Line("/a/b", "ro") + Line("/a", "rw")));
+        Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b/c", Line("/", "rw") + Line("/a/b", "ro") + Line("/a", "rw")));
+        Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/a/b", "ro") + Line("/a", "rw")));
+        Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b/c", Line("/a/b", "ro") + Line("/", "rw")));
+        Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/a", "rw") + Line("/a/b", "ro")));
+        Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b/c", Line("/", "rw") + Line("/a", "rw") + Line("/a/b", "ro")));
+        Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/a/b", "rw") + Line("/a", "ro")));
+        Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/a", "rw") + Line("/a/b", "ro") + Line("/c", "rw") + Line("/a/bc", "rw")));
         Assert.True(V1ReadOnlyBelt.IsOnReadOnlyMount("/x/y", Line("/", "ro")));
         Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/ab/c", Line("/", "rw") + Line("/a", "ro")));
         Assert.False(V1ReadOnlyBelt.IsOnReadOnlyMount("/a/b", Line("/a", "ro") + Line("/a", "rw")));
@@ -355,7 +415,165 @@ public sealed class HarnessBeltSelfTests : IDisposable
         Assert.Contains(NothingStarted, relative.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// <c>..</c> after a symlink in another folder goes to the target's parent, not the link's folder, and further
+    /// components continue from there.
+    /// </summary>
+    [Fact]
+    public void RealPath_dot_dot_after_a_link_goes_to_the_target_parent()
+    {
+        string b = Path.Combine(_real, "a", "b");
+        _ = Directory.CreateDirectory(b);
+        _ = Directory.CreateDirectory(Path.Combine(_real, "x"));
+        string link = Path.Combine(_real, "x", "link");
+        _ = Directory.CreateSymbolicLink(link, b);
+
+        Assert.Equal(Path.Combine(_real, "a"), RealPath.Resolve(link + "/.."));
+        Assert.Equal(Path.Combine(_real, "a", "sibling"), RealPath.Resolve(link + "/../sibling"));
+        Assert.Equal(_real, RealPath.Resolve(link + "/../.."));
+    }
+
+    /// <summary>
+    /// A relative target with <c>..</c> and <c>.</c> in its middle and several levels up resolves from the link's
+    /// folder, and <c>..</c> inside the target follows a symlink met earlier in the target.
+    /// </summary>
+    [Fact]
+    public void RealPath_resolves_a_relative_target_with_dot_dot_in_the_middle()
+    {
+        string b = Path.Combine(_real, "a", "b");
+        _ = Directory.CreateDirectory(b);
+        string deep = Path.Combine(_real, "p", "q");
+        _ = Directory.CreateDirectory(deep);
+        string link = Path.Combine(deep, "link");
+        _ = Directory.CreateSymbolicLink(link, "../../a/./x/../b");
+        string viaLink = Path.Combine(_real, "via");
+        _ = Directory.CreateSymbolicLink(viaLink, b);
+        string through = Path.Combine(deep, "through");
+        _ = Directory.CreateSymbolicLink(through, "../../via/../a/b");
+
+        Assert.Equal(b, RealPath.Resolve(link));
+        Assert.Equal(Path.Combine(b, "c"), RealPath.Resolve(Path.Combine(link, "c")));
+        Assert.Equal(Path.Combine(_real, "a", "a", "b"), RealPath.Resolve(through));
+    }
+
+    /// <summary>
+    /// A trailing separator (one or two) on a link or a folder is dropped: the path resolves like the one without it.
+    /// </summary>
+    [Fact]
+    public void RealPath_ignores_a_trailing_separator()
+    {
+        string b = Path.Combine(_real, "a", "b");
+        _ = Directory.CreateDirectory(b);
+        string link = Path.Combine(_real, "link");
+        _ = Directory.CreateSymbolicLink(link, b);
+
+        Assert.Equal(b, RealPath.Resolve(link + "/"));
+        Assert.Equal(b, RealPath.Resolve(link + "//"));
+        Assert.Equal(b, RealPath.Resolve(b + "/"));
+        Assert.Equal(Path.Combine(b, "missing"), RealPath.Resolve(Path.Combine(link, "missing") + "/"));
+    }
+
+    /// <summary>
+    /// A regular file as a middle component (ENOTDIR for what follows) does not throw: the components after it count
+    /// as missing and are appended as written, after the file's real path (also when the file is reached through a
+    /// symlink); a later <c>..</c> goes back to the file.
+    /// </summary>
+    [Fact]
+    public void RealPath_treats_components_under_a_regular_file_as_missing()
+    {
+        string a = Path.Combine(_real, "a");
+        _ = Directory.CreateDirectory(a);
+        string file = Path.Combine(a, "file");
+        File.WriteAllText(file, "x");
+        string fileLink = Path.Combine(_real, "file-link");
+        _ = File.CreateSymbolicLink(fileLink, file);
+
+        Assert.Equal(Path.Combine(file, "x"), RealPath.Resolve(Path.Combine(file, "x")));
+        Assert.Equal(Path.Combine(file, "x", "y"), RealPath.Resolve(Path.Combine(file, "x", "y")));
+        Assert.Equal(Path.Combine(file, "x"), RealPath.Resolve(Path.Combine(fileLink, "x")));
+        Assert.Equal(file, RealPath.Resolve(Path.Combine(file, "x", "..")));
+    }
+
     // ---- HarnessHome.Guard with symlinks ----
+
+    /// <summary>
+    /// A protected folder of the (fake) real home that is a symlink into the root is refused: the root contains it,
+    /// even though every variable is under the root and the root is not under the real home.
+    /// </summary>
+    [Theory]
+    [InlineData(".local")]
+    [InlineData(".config")]
+    [InlineData(".cache")]
+    [InlineData(".opencode")]
+    public void Guard_refuses_a_protected_folder_that_is_a_symlink_into_the_root(string folder)
+    {
+        string root = Path.Combine(_real, "root");
+        string target = Path.Combine(root, "planted");
+        _ = Directory.CreateDirectory(target);
+        string realHome = Path.Combine(_real, "real-home");
+        _ = Directory.CreateDirectory(realHome);
+        _ = Directory.CreateSymbolicLink(Path.Combine(realHome, folder), target);
+
+        HarnessSelfTests.AssertRefused(HarnessSelfTests.Environment(root), root, realHome, "the temp directory " + root + " contains " + target + ";");
+    }
+
+    /// <summary>
+    /// The root "/" is refused because it contains the real home (issue #203: <c>IsUnder</c> with "/" counts every
+    /// absolute path), not because a variable is "not under /"; and a protected folder that is a symlink to "/" puts
+    /// every root under it.
+    /// </summary>
+    [Fact]
+    public void Guard_handles_the_file_system_root()
+    {
+        string realHome = Path.Combine(_real, "real-home");
+        _ = Directory.CreateDirectory(realHome);
+
+        HarnessSelfTests.AssertRefused(HarnessSelfTests.Environment("/"), "/", realHome, "the temp directory / contains the real home");
+
+        _ = Directory.CreateSymbolicLink(Path.Combine(realHome, ".cache"), "/");
+        string root = Path.Combine(_real, "root");
+        HarnessSelfTests.AssertRefused(HarnessSelfTests.Environment(root), root, realHome, "the temp directory " + root + " is under /;");
+    }
+
+    /// <summary>
+    /// A variable spelled under the root whose symlink resolves into a protected folder of the real home is refused
+    /// (with a trailing separator too). The "NAME=value is under P" refusal itself cannot be reached through the
+    /// guard: a real path under both the root and a protected folder means one of those is under the other, which the
+    /// guard refuses first; so this asserts the refusal by the "is not under the temp directory" check.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_refuses_a_variable_that_resolves_into_a_protected_folder(string name)
+    {
+        string root = Path.Combine(_real, "root");
+        _ = Directory.CreateDirectory(Path.Combine(root, "home"));
+        string realHome = Path.Combine(_real, "real-home");
+        string protectedTarget = Path.Combine(realHome, ".config", "opencode");
+        _ = Directory.CreateDirectory(protectedTarget);
+        string escape = Path.Combine(root, "home", "escape");
+        _ = Directory.CreateSymbolicLink(escape, protectedTarget);
+        Dictionary<string, string> env = HarnessSelfTests.Environment(root);
+
+        foreach (string value in new[] { escape, escape + "/", Path.Combine(escape, "x") })
+        {
+            env[name] = value;
+            HarnessSelfTests.AssertRefused(env, root, realHome, name + "=" + value + " is not under the temp directory " + root);
+        }
+    }
+
+    /// <summary>
+    /// A variable with a trailing separator that stays under the root passes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Variables))]
+    public void Guard_passes_a_variable_with_a_trailing_separator(string name)
+    {
+        string root = Path.Combine(_real, "root");
+        Dictionary<string, string> env = HarnessSelfTests.Environment(root);
+        env[name] += "/";
+
+        HarnessHome.Guard(env, root, Path.Combine(_real, "real-home"));
+    }
 
     /// <summary>
     /// A root reached through a symlink that points under the real home's .local, .config, .cache or .opencode is
@@ -485,8 +703,9 @@ public sealed class HarnessBeltSelfTests : IDisposable
     // ---- tests/harness/run.sh with a stub bwrap ----
 
     /// <summary>
-    /// With a fake HOME and a stub bwrap, run.sh creates every missing v1 folder (mode 700) and binds each one
-    /// read-only, in the list's order, and nothing else.
+    /// With a fake HOME and a stub bwrap, run.sh creates every missing v1 folder and every missing parent of one
+    /// (.local, .local/share, .local/state, .cache) with mode 700, leaves an existing parent's mode alone, and binds
+    /// each v1 folder read-only, in the list's order, and nothing else.
     /// </summary>
     [Fact]
     [UnsupportedOSPlatform("windows")]
@@ -494,6 +713,8 @@ public sealed class HarnessBeltSelfTests : IDisposable
     {
         string home = Path.Combine(_real, "sh-home");
         _ = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode"));
+        const UnixFileMode existingParent = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute;
+        File.SetUnixFileMode(Path.Combine(home, ".config"), existingParent);
 
         (int exit, string error, string[]? args) = await RunShAsync(home);
 
@@ -510,10 +731,13 @@ public sealed class HarnessBeltSelfTests : IDisposable
         }
 
         Assert.Equal(V1ReadOnlyBelt.Folders.Select(folder => home + "/" + folder), bound, StringComparer.Ordinal);
-        foreach (string folder in V1ReadOnlyBelt.Folders.Where(folder => folder is not ".config/opencode"))
+        foreach (string folder in V1ReadOnlyBelt.Folders.Where(folder => folder is not ".config/opencode").Concat([".local", ".local/share", ".local/state", ".cache"]))
         {
-            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(Path.Combine(home, folder)));
+            UnixFileMode mode = File.GetUnixFileMode(Path.Combine(home, folder));
+            Assert.True(mode == (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute), folder + " has mode " + mode.ToString());
         }
+
+        Assert.Equal(existingParent, File.GetUnixFileMode(Path.Combine(home, ".config")));
     }
 
     /// <summary>
