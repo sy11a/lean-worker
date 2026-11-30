@@ -30,10 +30,11 @@ Never commit to `master` directly and never force-push it.
   exit code in the report, run from a detached unit, not a session shell
 - `dotnet tool run sy11a-test check --affected --base origin/master tests/LeanWorker.Tests/LeanWorker.Tests.csproj`
 - A change under `tests/LeanWorker.Harness/`, or one that ports an opencode 2 behaviour (spec H4): the harness, with
-  the binary fetched once (`sh tests/harness/fetch-opencode.sh 2.4.2`) and the v1 files mounted read-only as a
-  second belt: `bwrap --dev-bind / / --ro-bind ~/.local/share/opencode ~/.local/share/opencode --ro-bind
-  ~/.config/opencode ~/.config/opencode --ro-bind ~/.opencode ~/.opencode -- dotnet test --project
-  tests/LeanWorker.Harness -c Release`. A port PR shows its new case red on the base and green on the head. Never
+  the binary fetched once (`sh tests/harness/fetch-opencode.sh 2.4.2`), run only through `sh tests/harness/run.sh`
+  (dotnet test arguments pass through, e.g. `--filter`). It mounts the v1 folders `~/.local/share/opencode`,
+  `~/.local/state/opencode`, `~/.config/opencode`, `~/.cache/opencode` and `~/.opencode` read-only with bwrap as a
+  second belt (a missing one is created empty first; a symlink or non-folder entry is refused), and the harness
+  refuses to start when one of them is missing, writable or not on a read-only mount. A port PR shows its new case red on the base and green on the head. Never
   start an opencode 2 binary outside the harness. The nightly runs the whole battery with `bash tests/harness/nightly.sh
   <out-dir>` (fetches the pinned binaries, exit 0 green, 1 findings, 2 could not run).
 - The build restores the private `Sy11a.Analyzers` policy package from
