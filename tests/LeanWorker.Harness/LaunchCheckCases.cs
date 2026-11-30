@@ -28,6 +28,8 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     private readonly string _runsRoot;
     private readonly string _stubBin;
     private readonly string _marker;
+    private readonly string _userHome;
+    private readonly string _cache;
     private OpencodeServer? _server;
 
     /// <summary>
@@ -42,6 +44,8 @@ public sealed class LaunchCheckCases : IAsyncDisposable
         _state = Directory.CreateDirectory(Path.Combine(_home.Root, "lw-state")).FullName;
         _runsRoot = Directory.CreateDirectory(Path.Combine(_home.Root, "lw-runs")).FullName;
         _stubBin = Directory.CreateDirectory(Path.Combine(_home.Root, "lw-bin")).FullName;
+        _userHome = Directory.CreateDirectory(Path.Combine(_home.Root, "lw-user-home")).FullName;
+        _cache = Directory.CreateDirectory(Path.Combine(_home.Root, "lw-cache")).FullName;
         _marker = Path.Combine(_home.Root, "opencode-started");
         File.WriteAllText(Path.Combine(_runsRoot, "project.md"), "notes");
         File.WriteAllText(Path.Combine(_runsRoot, "task.md"), "do nothing");
@@ -164,10 +168,18 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     private async Task<int> LaunchAsync(OpencodeVersions? accepted)
     {
         Dictionary<string, string?> old = new(StringComparer.Ordinal);
+        // Review m7: HOME and the cache in the case's root too (beside the v2 home, never containing it), the other XDG
+        // folders falling back into that HOME, so the launch reads neither the real runtime.json nor the real home's v1
+        // folders through them.
         (string Name, string? Value)[] vars =
         [
             (ConfigDir.OverrideVariable, _config),
             (StatusIndex.StateDirVariable, _state),
+            ("HOME", _userHome),
+            ("XDG_CACHE_HOME", _cache),
+            ("XDG_DATA_HOME", null),
+            ("XDG_STATE_HOME", null),
+            ("XDG_CONFIG_HOME", null),
             ("PATH", _stubBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")),
             ("ANTHROPIC_API_KEY", "dummy-test-key"),
         ];
@@ -185,6 +197,8 @@ public sealed class LaunchCheckCases : IAsyncDisposable
                 "--model", "anthropic/claude-haiku-4-5", "--name", "hx-launch", "--opencode", "v2",
             ]);
             o.AcceptedVersions = accepted;
+            // The harness's server is no systemd unit: the listener check expects its process instead (review M2).
+            o.ServerListener = _server is null ? null : ListenerIdentity.Process(_server.ProcessId);
             return await Launcher.RunAsync(o);
         }
         finally

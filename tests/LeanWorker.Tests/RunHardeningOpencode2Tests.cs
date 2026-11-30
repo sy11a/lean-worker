@@ -24,9 +24,9 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     private const string V2Down = "opencode 2 server at http://127.0.0.1:4296 does not answer; start lean-worker-opencode2.service";
     private const string NotBuiltYet = "the opencode 2 runtime is not built yet (phase 3)";
     private const string Branch = "oc2-wt";
-    private const string PasswordText = "pw-test";
+    internal const string PasswordText = "pw-test";
 
-    private const string OpencodeSuccess = """
+    internal const string OpencodeSuccess = """
         printf '%s\n' '{"type":"text","sessionID":"s1","part":{"messageID":"m1","text":"DONE"}}'
         printf '%s\n' '{"type":"step_finish","sessionID":"s1","part":{"id":"p1","reason":"stop","tokens":{"input":10,"output":5,"reasoning":0,"cache":{"write":0,"read":0}}}}'
         """;
@@ -42,7 +42,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     /// The server of a v2 launch: answers every request with <paramref name="status"/> and <paramref name="body"/>
     /// and counts the requests.
     /// </summary>
-    private sealed class InfoHandler(HttpStatusCode status, string body) : HttpMessageHandler
+    internal sealed class InfoHandler(HttpStatusCode status, string body) : HttpMessageHandler
     {
         public int Calls { get; private set; }
 
@@ -53,7 +53,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         }
     }
 
-    private static InfoHandler Version(string version) => new(HttpStatusCode.OK, "{\"version\":\"" + version + "\"}");
+    internal static InfoHandler Version(string version) => new(HttpStatusCode.OK, "{\"version\":\"" + version + "\"}");
 
     private static async Task GitAsync(string dir, params string[] args)
     {
@@ -85,9 +85,18 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     /// </summary>
     private (string Config, string State) Opencode2Files(string? runtimeJson, bool password = true)
     {
-        string config = _dirs.Create("lw-oc2-config");
-        string state = _dirs.Create("lw-oc2-state");
-        string v2Home = _dirs.Create("lw-oc2-home");
+        (string config, string state, _) = Opencode2Files(_dirs, runtimeJson, password);
+        return (config, state);
+    }
+
+    /// <summary>
+    /// <see cref="Opencode2Files(string?, bool)"/> in folders of <paramref name="dirs"/>; also returns the v2 home.
+    /// </summary>
+    internal static (string Config, string State, string Home) Opencode2Files(TempDirs dirs, string? runtimeJson, bool password = true)
+    {
+        string config = dirs.Create("lw-oc2-config");
+        string state = dirs.Create("lw-oc2-state");
+        string v2Home = dirs.Create("lw-oc2-home");
         if (runtimeJson is not null)
         {
             File.WriteAllText(Path.Combine(config, RuntimeConfig.FileName), runtimeJson.Replace("<HOME>", v2Home, StringComparison.Ordinal));
@@ -101,18 +110,26 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
             File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
 
-        return (config, state);
+        return (config, state, v2Home);
     }
 
-    private static string RuntimeJson(string opencodeDefault = "v1", string address = V2Url) =>
-        "{\"schema\":1,\"opencodeDefault\":\"" + opencodeDefault + "\",\"opencode2\":{\"url\":\"" + address + "\",\"home\":\"<HOME>\"}}";
+    /// <summary>
+    /// A runtime.json with an opencode2 block whose home is &lt;HOME&gt; (see <see cref="Opencode2Files(string?, bool)"/>),
+    /// with <c>unit</c> and <c>passwordFile</c> when given.
+    /// </summary>
+    internal static string RuntimeJson(string opencodeDefault = "v1", string address = V2Url, string? unit = null, string? passwordFile = null)
+    {
+        return "{\"schema\":1,\"opencodeDefault\":\"" + opencodeDefault + "\",\"opencode2\":{\"url\":\"" + address + "\",\"home\":\"<HOME>\""
+               + (unit is null ? string.Empty : ",\"unit\":\"" + unit + "\"")
+               + (passwordFile is null ? string.Empty : ",\"passwordFile\":\"" + passwordFile + "\"") + "}}";
+    }
 
     /// <summary>
     /// Launches <paramref name="root"/>'s task in-process as a <paramref name="runtime"/> run with the stub worker
     /// <paramref name="script"/>, the config and state directories of <paramref name="folders"/>, then
     /// <paramref name="configure"/> on the options.
     /// </summary>
-    private static async Task<(int Code, string Stdout)> LaunchAsync(string root, string script, (string Config, string State) folders, Action<Options> configure,
+    internal static async Task<(int Code, string Stdout)> LaunchAsync(string root, string script, (string Config, string State) folders, Action<Options> configure,
         string runtime = "opencode", params (string Name, string? Value)[] environment)
     {
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o =>
@@ -131,9 +148,14 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     /// Nothing of a run exists: the worker never ran, the runs root holds only its task and notes (no run dir, no
     /// status.json, no system file, no ledger), and the run index has no pointer.
     /// </summary>
-    private void AssertNothingWritten(string root, string state)
+    private void AssertNothingWritten(string root, string state) => AssertNothingWritten(_marker, root, state);
+
+    /// <summary>
+    /// <see cref="AssertNothingWritten(string, string)"/> for a worker that touches <paramref name="marker"/>.
+    /// </summary>
+    internal static void AssertNothingWritten(string marker, string root, string state)
     {
-        Assert.False(File.Exists(_marker), "the worker ran");
+        Assert.False(File.Exists(marker), "the worker ran");
         Assert.Equal(["project.md", "task.md"], Directory.GetFileSystemEntries(root).Select(e => Path.GetFileName(e)).Order(StringComparer.Ordinal), StringComparer.Ordinal);
         Assert.False(File.Exists(Path.Combine(root, "runs.jsonl")), "a ledger line was written");
         Assert.Empty(Directory.GetFiles(root, "status.json", SearchOption.AllDirectories));
@@ -377,6 +399,24 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
 
         Assert.IsNotType<LaunchRefusedException>(ex);
         Assert.StartsWith(Path.Combine(folders.Config, RuntimeConfig.FileName), ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("; pass --opencode v1 to run on opencode 1 meanwhile", ex.Message, StringComparison.Ordinal);
+        AssertNothingWritten(root, folders.State);
+    }
+
+    /// <summary>
+    /// Review m6: a file that is not JSON at all says how to run meanwhile too.
+    /// </summary>
+    [Fact]
+    public async Task A_runtime_json_that_is_not_json_names_the_v1_flag_in_its_refusalAsync()
+    {
+        string root = _dirs.NewRoot();
+        (string Config, string State) folders = Opencode2Files("not json at all");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(root, Touching(OpencodeSuccess), folders, _ => { }));
+
+        Assert.IsNotType<LaunchRefusedException>(ex);
+        Assert.Contains(Path.Combine(folders.Config, RuntimeConfig.FileName), ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("; pass --opencode v1 to run on opencode 1 meanwhile", ex.Message, StringComparison.Ordinal);
         AssertNothingWritten(root, folders.State);
     }
 
@@ -454,7 +494,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
 
     // ---- Program's exit codes, in a launcher process ----
 
-    private static string FreePort()
+    internal static string FreePort()
     {
         using System.Net.Sockets.TcpListener probe = new(IPAddress.Loopback, 0);
         probe.Start();
@@ -466,12 +506,35 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         string stub = await LauncherProcess.StubAsync(_dirs, "opencode", "touch '" + _marker + "'\n");
         string cwd = _dirs.Create("lw-oc2-cwd");
         string[] args = ["--task", Path.Combine(root, "task.md"), "--runs-root", root, "--runtime", "opencode", "--model", "anthropic/claude-haiku-4-5", "--opencode", "v2"];
+        // Review m7: HOME and the cache in temp folders, the other XDG folders falling back into that HOME, so the
+        // launcher process reads neither the real runtime.json nor the real home's v1 folders through them.
         return await LauncherProcess.RunAsync(
             LauncherProcess.StartInfo(args, cwd, folders.State,
                 (ConfigDir.OverrideVariable, folders.Config),
+                ("HOME", _dirs.Create("lw-oc2-userhome")),
+                ("XDG_CACHE_HOME", _dirs.Create("lw-oc2-cache")),
+                ("XDG_DATA_HOME", null),
+                ("XDG_STATE_HOME", null),
+                ("XDG_CONFIG_HOME", null),
                 ("PATH", stub + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")),
                 ("ANTHROPIC_API_KEY", "dummy-test-key")),
             TimeSpan.FromSeconds(60));
+    }
+
+    /// <summary>
+    /// This process's systemd service, when its cgroup (unified hierarchy) ends in a service name runtime.json's
+    /// <c>unit</c> accepts; null otherwise. A launcher process has no in-process seam, so its listener check expects
+    /// a process inside <c>opencode2.unit</c>: a listener in this process passes when that unit is this process's own.
+    /// </summary>
+    private static string? OwnServiceUnit()
+    {
+        string? path = File.ReadLines("/proc/self/cgroup").Select(l => l.Split(':', 3))
+            .Where(p => p.Length is 3 && p[0] is "0" && p[1].Length is 0).Select(p => p[2]).FirstOrDefault();
+        string? leaf = path?[(path.LastIndexOf('/') + 1)..];
+        return leaf is { Length: > 8 and <= 255 } && leaf.EndsWith(".service", StringComparison.Ordinal)
+               && leaf.All(c => char.IsAsciiLetterOrDigit(c) || c is '@' or '.' or '_' or '-')
+            ? leaf
+            : null;
     }
 
     private static string Seen(LauncherProcess.Result result) =>
@@ -494,12 +557,21 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         AssertNothingWritten(root, folders.State);
     }
 
+    /// <summary>
+    /// The listener is this test process. A launcher process has no in-process seam, so the listener check expects a
+    /// process inside runtime.json's unit: the unit is this process's own service (its cgroup), when it runs in one.
+    /// Elsewhere the case is skipped;
+    /// <see cref="RunHardeningOpencode2ChecksTests.A_v2_launch_whose_verified_listener_runs_an_unlisted_version_exits_9_and_got_the_passwordAsync"/>
+    /// proves the same through the seam in-process.
+    /// </summary>
     [Fact]
     public async Task The_launcher_process_exits_9_with_V1s_text_for_a_version_the_shipped_list_lacksAsync()
     {
+        string? unit = OwnServiceUnit();
+        Assert.SkipWhen(unit is null, "this test process is not inside a systemd service, so no unit name matches its listener (the in-process twin covers exit 9)");
         string root = _dirs.NewRoot();
         string port = FreePort();
-        (string Config, string State) folders = Opencode2Files(RuntimeJson(address: "http://127.0.0.1:" + port));
+        (string Config, string State) folders = Opencode2Files(RuntimeJson(address: "http://127.0.0.1:" + port, unit: unit));
         Task<string?> served = ServeInfoOnceAsync("http://127.0.0.1:" + port + "/", "{\"version\":\"2.4.2\"}");
 
         LauncherProcess.Result result = await LaunchProcessAsync(root, folders);
@@ -518,7 +590,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     /// one request with 200 and <paramref name="body"/> and returns the request's Authorization header (null when the
     /// path was not /api/info). Fails when no request comes within 60 s.
     /// </summary>
-    private static async Task<string?> ServeInfoOnceAsync(string prefix, string body)
+    internal static async Task<string?> ServeInfoOnceAsync(string prefix, string body)
     {
         using HttpListener listener = new();
         listener.Prefixes.Add(prefix);

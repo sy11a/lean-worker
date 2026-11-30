@@ -53,6 +53,7 @@ public class SystemPathAndFirstCallCacheTests
         string oldCwd = Directory.GetCurrentDirectory();
         string cleanCwd = Directory.CreateTempSubdirectory("lw-cwd").FullName;
         using StateDirScope state = new();
+        using IsolatedHome home = new();
         await using StringWriter outWriter = new();
         TextWriter oldOut = Console.Out;
         try

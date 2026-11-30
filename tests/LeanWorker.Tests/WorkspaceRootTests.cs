@@ -528,6 +528,7 @@ public class WorkspaceRootTests
         string? oldKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
         string oldCwd = Directory.GetCurrentDirectory();
         using StateDirScope state = new();
+        using IsolatedHome home = new();
         await using StringWriter outWriter = new();
         TextWriter oldOut = Console.Out;
         try

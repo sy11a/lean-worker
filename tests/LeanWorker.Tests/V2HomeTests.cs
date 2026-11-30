@@ -14,6 +14,15 @@ public sealed class V2HomeTests : IDisposable
 {
     private static readonly string[] _v1Folders = [".local/share/opencode", ".local/state/opencode", ".config/opencode", ".cache/opencode", ".opencode"];
 
+    /// <summary>
+    /// The folders from the home down to its five opencode folders, each relative to the home (review M1).
+    /// </summary>
+    private static readonly string[] _homeComponents =
+    [
+        ".local", ".config", ".cache", ".local/share", ".local/state",
+        ".local/share/opencode", ".local/state/opencode", ".config/opencode", ".cache/opencode", ".opencode",
+    ];
+
     private readonly TempDirs _dirs = new();
     private readonly string _base;
     private readonly string _fakeHome;
@@ -237,6 +246,120 @@ public sealed class V2HomeTests : IDisposable
         _ = File.CreateSymbolicLink(two, one);
 
         Assert.Contains("a loop", Refused(Path.Combine(one, "v2")).Message, StringComparison.Ordinal);
+    }
+
+    // ---- review M1: no symlink from the home down to its opencode folders ----
+
+    /// <summary>
+    /// The folders from the home down to its five opencode folders, each relative to the home, and the folder of the
+    /// fake real home a symlink there leads to.
+    /// </summary>
+    public static TheoryData<string> HomeComponents => [.. _homeComponents];
+
+    /// <summary>
+    /// A v2 home at <c>_base/v2</c> whose <paramref name="relative"/> is a symlink to <paramref name="target"/> (its
+    /// parents real folders).
+    /// </summary>
+    private string HomeWithLink(string relative, string target)
+    {
+        string root = Path.Combine(_base, "v2");
+        string link = Path.Combine(root, relative);
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        _ = Directory.CreateDirectory(target);
+        _ = Directory.CreateSymbolicLink(link, target);
+        return root;
+    }
+
+    [Theory]
+    [MemberData(nameof(HomeComponents))]
+    public void A_folder_of_the_home_that_is_a_symlink_into_the_real_home_is_refused(string relative)
+    {
+        SkipOnWindows();
+        string root = HomeWithLink(relative, Path.Combine(_fakeHome, relative));
+
+        LaunchException ex = Refused(root);
+
+        Assert.Contains("the v2 home " + root + " has a symlink at " + Path.Combine(root, relative), ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(HomeComponents))]
+    public void A_folder_of_the_home_that_is_a_symlink_to_a_harmless_folder_is_refused_too(string relative)
+    {
+        SkipOnWindows();
+        string root = HomeWithLink(relative, Path.Combine(_base, "elsewhere", relative));
+
+        Assert.Contains("has a symlink at " + Path.Combine(root, relative), Refused(root).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_home_that_is_itself_a_symlink_to_a_harmless_folder_is_refused()
+    {
+        SkipOnWindows();
+        string target = Directory.CreateDirectory(Path.Combine(_base, "real-v2")).FullName;
+        string link = Path.Combine(_base, "v2-link");
+        _ = Directory.CreateSymbolicLink(link, target);
+
+        Assert.Contains("has a symlink at " + link, Refused(link).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_dangling_symlink_in_the_home_is_refused()
+    {
+        SkipOnWindows();
+        string root = Path.Combine(_base, "v2");
+        _ = Directory.CreateDirectory(Path.Combine(root, ".config"));
+        _ = Directory.CreateSymbolicLink(Path.Combine(root, ".config", "opencode"), Path.Combine(_fakeHome, ".config", "opencode"));
+
+        Assert.Contains("has a symlink at " + Path.Combine(root, ".config", "opencode"), Refused(root).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_full_home_with_no_symlink_passes()
+    {
+        SkipOnWindows();
+        string root = Path.Combine(_base, "v2");
+        foreach (string relative in _v1Folders)
+        {
+            _ = Directory.CreateDirectory(Path.Combine(root, relative));
+        }
+
+        foreach (string relative in _v1Folders)
+        {
+            _ = Directory.CreateDirectory(Path.Combine(_fakeHome, relative));
+        }
+
+        V2Home home = Create(root);
+        home.Check();
+
+        Assert.Equal(root, home.Root);
+        Assert.Equal(_v1Folders.Select(f => Path.Combine(root, f)).Order(StringComparer.Ordinal), home.OpencodeFolders.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void A_symlink_elsewhere_in_the_home_is_not_one_of_its_folders_and_passes()
+    {
+        SkipOnWindows();
+        string root = Path.Combine(_base, "v2");
+        _ = Directory.CreateDirectory(Path.Combine(root, "bin"));
+        _ = File.CreateSymbolicLink(Path.Combine(root, "bin", "opencode"), Path.Combine(_base, "binary"));
+
+        Create(root).Check();
+    }
+
+    [Theory]
+    [MemberData(nameof(HomeComponents))]
+    public void Check_run_again_refuses_a_symlink_made_after_Create(string relative)
+    {
+        SkipOnWindows();
+        string root = Path.Combine(_base, "v2");
+        V2Home home = Create(root);
+        home.Check();
+
+        _ = HomeWithLink(relative, Path.Combine(_fakeHome, relative));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => home.Check());
+        Assert.Contains("has a symlink at " + Path.Combine(root, relative), ex.Message, StringComparison.Ordinal);
     }
 
     [Theory]

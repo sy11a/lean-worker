@@ -216,6 +216,28 @@ public sealed class RuntimeConfigTests : IDisposable
         Assert.Contains(why, ex.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Review m5: the port is 1 to 65535; 0 and anything above 65535 are refused, and the reason names the range.
+    /// </summary>
+    [Theory]
+    [InlineData("http://127.0.0.1:0")]
+    [InlineData("http://[::1]:0")]
+    [InlineData("http://127.0.0.1:65536")]
+    [InlineData("http://127.0.0.1:99999")]
+    public void A_port_outside_1_to_65535_is_refused_with_the_range(string address)
+    {
+        LaunchException ex = Refused(WithServer("\"url\":\"" + address + "\""));
+
+        Assert.Contains("opencode2.url must be a loopback http URL like http://127.0.0.1:4296, got \"" + address + "\"", ex.Message, StringComparison.Ordinal);
+        Assert.True(ex.Message.Contains("(the port must be 1 to 65535, and not 0)", StringComparison.Ordinal), "the reason does not name the range: " + ex.Message);
+    }
+
+    [Theory]
+    [InlineData("http://127.0.0.1:1", 1)]
+    [InlineData("http://127.0.0.1:65535", 65535)]
+    public void The_ports_1_and_65535_are_taken(string address, int port) =>
+        Assert.Equal(port, Server("\"url\":\"" + address + "\"").Url.Port);
+
     [Fact]
     public void A_server_block_without_a_url_is_refused_and_no_port_is_guessed() =>
         Assert.Contains("opencode2.url is required", Refused(WithServer("\"home\":\"/srv/v2\"")).Message, StringComparison.Ordinal);
