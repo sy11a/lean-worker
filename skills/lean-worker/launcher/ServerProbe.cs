@@ -108,7 +108,9 @@ internal sealed class ServerProbe
         string version = VersionOf(body) ?? throw new LaunchRefusedException(LaunchRefused.ServerDown,
             $"opencode 2 server at {Shown(url)} gave no version on /api/info; check that {unit} runs opencode 2",
             "the answer is not a JSON object with a non-empty string \"version\"");
-        return new V2Connection(url, password, unit, version, listener, _handler, _proc);
+        return listener is not null
+            ? V2Connection.Verified(url, password, unit, version, listener, _proc)
+            : V2Connection.ForTest(url, password, unit, version, _handler!);
     }
 
     /// <summary>

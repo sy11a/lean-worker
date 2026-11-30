@@ -47,10 +47,15 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
         ArgumentNullException.ThrowIfNull(server);
         _server = server;
         _timeout = timeout ?? DefaultTimeout;
-        _own = server.Handler is null
-            ? ServerProbe.DirectHandler(server.Url, server.Listener ?? throw new ArgumentException("no listener identity", nameof(server)), server.Proc, _timeout)
-            : null;
-        _client = new HttpClient(server.Handler ?? _own!, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        if (server.IsVerified)
+        {
+            _own = ServerProbe.DirectHandler(server.Url, server.Listener, server.Proc, _timeout);
+            _client = new HttpClient(_own, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        }
+        else
+        {
+            _client = new HttpClient(server.Handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        }
     }
 
     public void Dispose()

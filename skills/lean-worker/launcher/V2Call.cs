@@ -68,8 +68,10 @@ internal static class V2Call
         {
             throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}no answer within {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s");
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException)
+        catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
+            // Transport failures only: an InvalidOperationException (a programming error, such as a reused request) is
+            // not "server down" and reaches the caller's handlers.
             throw new LaunchRefusedException(LaunchRefused.ServerDown, down, prefix + ContextLine.Escape(ex.Message));
         }
     }
