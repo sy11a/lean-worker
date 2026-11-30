@@ -11,6 +11,8 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>LeanWorker</AssemblyName>
     <RootNamespace>LeanWorker</RootNamespace>
+    <!-- The LibraryImport source generator (NativeMethods: libc calls of the opencode 2 checks) emits unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
@@ -23,6 +25,12 @@
     <None Include="prices.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="context-line.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="opencode-plugin.ts" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Spec V1, plan G15: the accepted opencode 2 versions are built into the launcher and never read from disk. -->
+    <None Remove="opencode-versions.json" />
+    <EmbeddedResource Include="opencode-versions.json" LogicalName="LeanWorker.opencode-versions.json" />
   </ItemGroup>
 
 </Project>

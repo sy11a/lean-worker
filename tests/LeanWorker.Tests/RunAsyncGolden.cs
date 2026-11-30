@@ -63,7 +63,7 @@ internal static partial class RunAsyncGolden
     /// so the machine's own file never reaches a test): windows for the fictional models the tests run, which the
     /// shipped file does not list (spec C5 refuses a launch without a known limit).
     /// </summary>
-    private const string TestWindows =
+    internal const string TestWindows =
         """{"schema": 1, "models": {"anthropic/claude-sonnet-9-9": {"window": 200000}, "minimax/MiniMax-M3": {"window": 200000}, "mmx/m1": {"window": 200000}, "plain/p1": {"window": 200000}}}""";
 
     private static string Stub(string script, string name = "claude")
@@ -110,7 +110,8 @@ internal static partial class RunAsyncGolden
     /// Runs RunAsync with the stub on PATH; returns the exit code and stdout, or rethrows what RunAsync throws. The
     /// run index points at <paramref name="stateDir"/> (LEAN_WORKER_STATE_DIR) or, without one, at a temp directory
     /// of this call. <paramref name="environment"/> sets (or, with a null value, removes) more variables for the
-    /// call, after the index folder is set, so a test can move or remove the index variable too;
+    /// call, after the index folder is set, so a test can move or remove the index variable too; HOME and the XDG
+    /// folders are then moved into a temp folder unless they already point into one (<see cref="IsolatedHome"/>);
     /// <paramref name="stubName"/> is the executable the script is written as (claude, or opencode).
     /// </summary>
     public static async Task<(int Code, string Stdout)> RunAsync(string root, string script, Action<Options>? configure = null, string? apiKey = "dummy-test-key",
@@ -121,6 +122,8 @@ internal static partial class RunAsyncGolden
         await File.WriteAllTextAsync(Path.Combine(configDir, ContextLine.FileName), TestWindows, TestContext.Current.CancellationToken);
         using EnvScope config = new((ConfigDir.OverrideVariable, configDir));
         using EnvScope extra = new(environment ?? []);
+        // Review m7: HOME and the cache in temp folders too, so no run reads the real runtime.json or v1 folders.
+        using IsolatedHome home = new();
         string? oldPath = Environment.GetEnvironmentVariable("PATH");
         string? oldKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
         string oldCwd = Directory.GetCurrentDirectory();

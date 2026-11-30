@@ -149,7 +149,7 @@ internal sealed class ContextLine
     /// a FIFO or device, a permission error, a path part that is not a directory, a broken symlink, a file over
     /// the cap, bytes that are not UTF-8) throws <see cref="LaunchException"/> naming the file.
     /// </summary>
-    private static string? Read(string file, bool optional)
+    internal static string? Read(string file, bool optional)
     {
         try
         {
@@ -291,7 +291,7 @@ internal sealed class ContextLine
 
     private static string Code(char c) => $"\\u{((int)c).ToString("X4", CultureInfo.InvariantCulture)}";
 
-    private static void RefuseCharacters(string text, string file, string field)
+    internal static void RefuseCharacters(string text, string file, string field)
     {
         foreach (char c in text)
         {
@@ -307,19 +307,31 @@ internal sealed class ContextLine
     /// windows positive integers, a line above 0.40 with a reason and signedBy "operator", no type coercion.
     /// Any failure, including one met while decoding a value, is a <see cref="LaunchException"/>.
     /// </summary>
-    internal static (double? Default, Dictionary<string, ContextLineEntry> Models) Parse(string text, string file)
+    internal static (double? Default, Dictionary<string, ContextLineEntry> Models) Parse(string text, string file) => Strict(file, () => ParseDocument(text, file));
+
+    /// <summary>
+    /// Runs <paramref name="parse"/> over <paramref name="file"/>'s text, a failure met while decoding a value (a JSON,
+    /// format or argument error) turned into a <see cref="LaunchException"/> naming the file. Shared by the config files
+    /// read with these rules (context-line.json, runtime.json, opencode-versions.json).
+    /// </summary>
+    internal static T Strict<T>(string file, Func<T> parse)
     {
-        try { return ParseDocument(text, file); }
+        ArgumentNullException.ThrowIfNull(parse);
+        try { return parse(); }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
         {
             throw new LaunchException($"{file} is not valid JSON: {Escape(ex.Message)}");
         }
     }
 
-    private static (double? Default, Dictionary<string, ContextLineEntry> Models) ParseDocument(string text, string file)
+    /// <summary>
+    /// The text as a JSON object (<see cref="Document"/>) whose top-level keys are all in <paramref name="topKeys"/> and
+    /// whose <c>schema</c> is the number 1; anything else throws <see cref="LaunchException"/>.
+    /// </summary>
+    internal static JsonObject SchemaOneDocument(string text, string file, string[] topKeys)
     {
         JsonObject doc = Document(text, file);
-        RejectUnknown(doc.Select(kv => kv.Key), _topKeys, file, "top level");
+        RejectUnknown(doc.Select(kv => kv.Key), topKeys, file, "top level");
         if (!doc.ContainsKey("schema"))
         {
             throw new LaunchException($"{file}: schema is required and must be 1");
@@ -330,6 +342,12 @@ internal sealed class ContextLine
             throw new LaunchException($"{file}: schema must be the number 1, got {Shown(doc["schema"])}");
         }
 
+        return doc;
+    }
+
+    private static (double? Default, Dictionary<string, ContextLineEntry> Models) ParseDocument(string text, string file)
+    {
+        JsonObject doc = SchemaOneDocument(text, file, _topKeys);
         double? def = null;
         if (doc.ContainsKey("default"))
         {
@@ -363,7 +381,7 @@ internal sealed class ContextLine
     /// The text as a JSON object, with a duplicate key at any depth refused first: a JsonObject finds a duplicate
     /// only when it is first enumerated, which for a nested object would be outside this method's try.
     /// </summary>
-    private static JsonObject Document(string text, string file)
+    internal static JsonObject Document(string text, string file)
     {
         try
         {
@@ -501,7 +519,7 @@ internal sealed class ContextLine
             && DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
     }
 
-    private static void RejectUnknown(IEnumerable<string> keys, string[] allowed, string file, string where)
+    internal static void RejectUnknown(IEnumerable<string> keys, string[] allowed, string file, string where)
     {
         string? unknown = keys.FirstOrDefault(k => !allowed.Contains(k, StringComparer.Ordinal));
         if (unknown is null)
@@ -578,7 +596,7 @@ internal sealed class ContextLine
         return s;
     }
 
-    private static string Kind(JsonNode? node)
+    internal static string Kind(JsonNode? node)
     {
         if (node is null)
         {
@@ -596,7 +614,7 @@ internal sealed class ContextLine
         };
     }
 
-    private static string Shown(JsonNode? node) => node is JsonValue ? $"{Kind(node)} {node.ToJsonString()}" : Kind(node);
+    internal static string Shown(JsonNode? node) => node is JsonValue ? $"{Kind(node)} {node.ToJsonString()}" : Kind(node);
 
     /// <summary>
     /// The merged file as the command's JSON shows it: schema, default and the model entries (absent fields left out).

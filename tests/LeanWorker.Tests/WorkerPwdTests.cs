@@ -98,33 +98,28 @@ public class WorkerPwdTests
         string foreignDir = Directory.CreateTempSubdirectory("lw-foreign").FullName;
         string stubDir = PythonStub(pwdCapture, pwdPCapture);
 
-        string? oldPath = Environment.GetEnvironmentVariable("PATH");
-        string? oldKey = Environment.GetEnvironmentVariable("ANTHROPIC_API_KEY");
-        string? oldPwd = Environment.GetEnvironmentVariable("PWD");
         string oldCwd = Directory.GetCurrentDirectory();
         using StateDirScope state = new();
+        using IsolatedHome home = new();
         await using StringWriter outWriter = new();
         TextWriter oldOut = Console.Out;
         try
         {
-            try
+            using (new EnvScope(("PATH", stubDir + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")), ("ANTHROPIC_API_KEY", "dummy-test-key"), ("PWD", foreignDir)))
             {
-                Environment.SetEnvironmentVariable("PATH", stubDir + Path.PathSeparator + oldPath);
-                Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", "dummy-test-key");
-                Environment.SetEnvironmentVariable("PWD", foreignDir);
-                Directory.SetCurrentDirectory(workDir);
-                Console.SetOut(outWriter);
-                Options o = new() { TaskFile = task, RunsRoot = runsRoot, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = Guid.NewGuid().ToString("N") };
-                int code = await Launcher.RunAsync(o);
-                Assert.Equal(0, code);
-            }
-            finally
-            {
-                Console.SetOut(oldOut);
-                Directory.SetCurrentDirectory(oldCwd);
-                Environment.SetEnvironmentVariable("PATH", oldPath);
-                Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", oldKey);
-                Environment.SetEnvironmentVariable("PWD", oldPwd);
+                try
+                {
+                    Directory.SetCurrentDirectory(workDir);
+                    Console.SetOut(outWriter);
+                    Options o = new() { TaskFile = task, RunsRoot = runsRoot, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = Guid.NewGuid().ToString("N") };
+                    int code = await Launcher.RunAsync(o);
+                    Assert.Equal(0, code);
+                }
+                finally
+                {
+                    Console.SetOut(oldOut);
+                    Directory.SetCurrentDirectory(oldCwd);
+                }
             }
 
             string resolvedWorkDir = await ResolvedPathAsync(workDir);

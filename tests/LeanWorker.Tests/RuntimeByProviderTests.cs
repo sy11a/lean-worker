@@ -1,6 +1,3 @@
-using System.Net;
-using System.Net.Sockets;
-using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -257,59 +254,5 @@ public class RuntimeByProviderTests
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsync($"\"model\":[\"mmx/m1\"],{key}", quotaRemaining: 80));
 
         Assert.Contains("runtimeByProvider", ex.Message, StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// A loopback HTTP server answering every request with one MiniMax quota body.
-    /// </summary>
-    private sealed class QuotaServer : IAsyncDisposable
-    {
-        private readonly HttpListener _listener = new();
-        private readonly Task _loop;
-        private int _requests;
-
-        public QuotaServer(string body)
-        {
-            using TcpListener probe = new(IPAddress.Loopback, 0);
-            probe.Start();
-            int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
-            string portText = port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            Url = "http://127.0.0.1:" + portText + "/quota";
-            _listener.Prefixes.Add("http://127.0.0.1:" + portText + "/");
-            _listener.Start();
-            byte[] bytes = Encoding.UTF8.GetBytes(body);
-            _loop = Task.Run(async () =>
-            {
-                while (_listener.IsListening)
-                {
-                    try
-                    {
-                        HttpListenerContext ctx = await _listener.GetContextAsync();
-                        _ = Interlocked.Increment(ref _requests);
-                        ctx.Response.ContentType = "application/json";
-                        await ctx.Response.OutputStream.WriteAsync(bytes, TestContext.Current.CancellationToken);
-                        ctx.Response.Close();
-                    }
-                    catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException)
-                    {
-                        return;
-                    }
-                }
-            }, TestContext.Current.CancellationToken);
-        }
-
-        public string Url { get; }
-
-        /// <summary>
-        /// The number of requests received so far (incremented before the answer is written).
-        /// </summary>
-        public int Requests => Volatile.Read(ref _requests);
-
-        public async ValueTask DisposeAsync()
-        {
-            _listener.Close();
-            await _loop.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-        }
     }
 }

@@ -90,6 +90,8 @@ public sealed class RunHardeningTests : IDisposable
         string cwd = _dirs.Create("lw-cwd");
         TextWriter oldOut = Console.Out;
         using StateDirScope state = new();
+        // Review m7: no real runtime.json (an opencodeDefault v2 there would turn this v1 run into a v2 one), HOME or cache.
+        using IsolatedHome home = new();
         await using StringWriter outWriter = new();
         try
         {

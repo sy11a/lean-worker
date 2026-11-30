@@ -9,7 +9,8 @@ internal sealed class Options
         Exit codes: 0 = worker finished without error (or a gate chain ended clean); 1 = worker reported an error
         (or the provider's output limit truncated the run); 2 = launcher failed; 3 = worker wrapped up near its
         budget; 4 = a gate chain ended stuck (no decrease in two consecutive rounds, max rounds reached, or cost
-        cap exceeded); 5 = a gate chain ended in an error.
+        cap exceeded); 5 = a gate chain ended in an error; 8 = the opencode 2 server does not answer (or refuses the
+        password, or gives no version); 9 = the opencode 2 server's version is not accepted.
 
           --task <file>              task prompt (required unless --continue-from)
           --continue-from <run-dir>  fresh worker on a stopped run: its original task + its report as the handoff
@@ -18,6 +19,10 @@ internal sealed class Options
           --system <file>            per-task notes, appended after <runs-root>/project.md
           --name <name>              run name (default: the task file's folder name)
           --runtime <claude|opencode> worker runtime (default claude; profile key "runtime")
+          --opencode <v1|v2>         opencode runtime version for an opencode run (default: opencodeDefault in
+                                     runtime.json in the config directory, else v1); v2 checks the opencode 2 server
+                                     of runtime.json first (exit 8 when it does not answer, 9 when its version is not
+                                     accepted); ignored, with a note, for a claude run
           --model <id>               override the profile's model (or model chain); provider/model, e.g.
                                      zai-coding-plan/glm-5.3; a bare id is an Anthropic model
           --effort <level>           low | medium | high | xhigh | max (claude runtime)
@@ -155,11 +160,102 @@ internal sealed class Options
     public string? Worktree;
     public string? WorktreeBase;
 
+    // --opencode: "v1" or "v2" (already checked); null: runtime.json's opencodeDefault, else v1 (spec 0.4).
+    public string? Opencode;
+
+    /// <summary>
+    /// The accepted opencode 2 versions for this launch, given in-process by a unit test or the harness (plan G15);
+    /// null: the list built into the launcher. No flag, environment variable or file sets it.
+    /// </summary>
+    internal OpencodeVersions? AcceptedVersions;
+
+    /// <summary>
+    /// The HTTP handler of the server probe, given in-process by a unit test; null: a direct socket handler. No flag,
+    /// environment variable or file sets it.
+    /// </summary>
+    internal HttpMessageHandler? ServerHandler;
+
+    /// <summary>
+    /// Who must hold the server's listening socket, given in-process by the harness, whose server is not a systemd unit
+    /// (its cgroup or pid); null: a process inside <c>opencode2.unit</c>. No flag, environment variable or file sets it.
+    /// </summary>
+    internal ListenerIdentity? ServerListener;
+
+    /// <summary>
+    /// --opencode v1|v2 (spec 0.4), checked here, so another value is a usage error before anything starts.
+    /// </summary>
+    private bool TrySetOpencode(string arg, Func<string> next)
+    {
+        if (arg is not "--opencode")
+        {
+            return false;
+        }
+
+        string value = next();
+        Opencode = value is RuntimeConfig.V1 or RuntimeConfig.V2
+            ? value
+            : throw new LaunchException($"invalid --opencode '{ContextLine.Escape(value)}' (v1 | v2)");
+        return true;
+    }
+
+    /// <summary>
+    /// The opencode runtime version of a run whose runtime is <paramref name="runtimeName"/> (spec 0.4), resolved right
+    /// after the price book and model chain, before the model is picked (a quota adapter can write its cache) and
+    /// before the worktree: <c>--opencode</c>, else <c>opencodeDefault</c> of <c>runtime.json</c>, else v1. A claude
+    /// run never reads <c>runtime.json</c> (a <c>--opencode</c> given to it is noted in <paramref name="notes"/> and
+    /// ignored), and neither does an opencode run with <c>--opencode v1</c>. An opencode run without the flag reads it:
+    /// a missing file is v1, a broken one refuses that run (exit 2, no silent fall-back to v1, which could override an
+    /// intended v2 default; the message says to pass <c>--opencode v1</c> meanwhile). On v2 the server checks run
+    /// (<see cref="Opencode2Runtime.CheckServerAsync"/>: exit 2, 8 or 9) against this user's v1 folders
+    /// (<see cref="V2Home.ThisUsersV1Folders"/>), and a run that passes them stops at the stub until the v2 client
+    /// exists (P3-04). Nothing here writes anything.
+    /// </summary>
+    internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        if (runtimeName is not "opencode")
+        {
+            if (Opencode is { } ignored)
+            {
+                notes.Add($"--opencode {ignored} ignored: the run's runtime is {runtimeName}");
+            }
+
+            return;
+        }
+
+        RuntimeConfig? config = Opencode is null ? LoadRuntimeConfig() : null;
+        if ((Opencode ?? config!.OpencodeDefault) is not RuntimeConfig.V2)
+        {
+            return;
+        }
+
+        config ??= LoadRuntimeConfig();
+        string serverVersion = await Opencode2Runtime.CheckServerAsync(config, V2Home.ThisUsersV1Folders(),
+            AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
+        throw Opencode2Runtime.NotBuiltYet(serverVersion);
+    }
+
+    /// <summary>
+    /// <see cref="RuntimeConfig.FromEnvironment"/>; a broken file's refusal (exit 2) also says how to run meanwhile
+    /// (review m6).
+    /// </summary>
+    private static RuntimeConfig LoadRuntimeConfig()
+    {
+        try
+        {
+            return RuntimeConfig.FromEnvironment();
+        }
+        catch (LaunchException ex) when (ex is not LaunchRefusedException)
+        {
+            throw new LaunchException(ex.Message + "; pass --opencode v1 to run on opencode 1 meanwhile");
+        }
+    }
+
     public static Options Parse(string[] args)
     {
         Options o = new();
         ArgReader.Read(args, (arg, next) => o.TrySetText(arg, next) || o.TrySetWorktree(arg, next) || o.TrySetOwner(arg, next)
-                                            || o.TrySetParsed(arg, next) || o.TrySetFlag(arg));
+                                            || o.TrySetOpencode(arg, next) || o.TrySetParsed(arg, next) || o.TrySetFlag(arg));
 
         return o;
     }

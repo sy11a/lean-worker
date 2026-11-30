@@ -46,7 +46,7 @@ internal sealed record ConfigDir(string Root)
     /// Returns an absolute path unchanged when it is already normal (no <c>.</c> or <c>..</c> part, no doubled
     /// separator; a single trailing separator is allowed), else throws <see cref="LaunchException"/>.
     /// </summary>
-    private static string Clean(string path, string what)
+    internal static string Clean(string path, string what)
     {
         string full;
         try { full = Path.GetFullPath(path); }

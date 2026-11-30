@@ -92,6 +92,63 @@ public class OptionsParseTests
         Assert.True(o.KeepMemory);
     }
 
+    // ---- --opencode (spec 0.4) ----
+
+    [Theory]
+    [InlineData("v1")]
+    [InlineData("v2")]
+    public void Opencode_takes_v1_or_v2(string value) => Assert.Equal(value, Options.Parse(["--opencode", value]).Opencode);
+
+    [Fact]
+    public void Opencode_is_unset_without_the_flag()
+    {
+        Options o = Options.Parse(["--runtime", "opencode"]);
+
+        Assert.Null(o.Opencode);
+        Assert.Null(o.AcceptedVersions);
+        Assert.Null(o.ServerHandler);
+    }
+
+    [Theory]
+    [InlineData("v3")]
+    [InlineData("V2")]
+    [InlineData("2")]
+    [InlineData("")]
+    [InlineData("v2 ")]
+    [InlineData("--runtime")]
+    public void Another_opencode_value_is_a_usage_error(string value)
+    {
+        LaunchException ex = Assert.Throws<LaunchException>(() => Options.Parse(["--opencode", value]));
+
+        Assert.Equal($"invalid --opencode '{value}' (v1 | v2)", ex.Message);
+    }
+
+    [Fact]
+    public void An_opencode_value_with_a_control_character_is_escaped_in_the_usage_error() =>
+        Assert.Equal("invalid --opencode 'v2\\u001B[0m' (v1 | v2)", Assert.Throws<LaunchException>(() => Options.Parse(["--opencode", "v2\u001b[0m"])).Message);
+
+    [Fact]
+    public void Opencode_without_a_value_fails() =>
+        Assert.Equal("--opencode needs a value", Assert.Throws<LaunchException>(() => Options.Parse(["--opencode"])).Message);
+
+    [Fact]
+    public void Opencode_mixes_with_other_options()
+    {
+        Options o = Options.Parse(["--runtime", "opencode", "--opencode", "v2", "--task", "t.md"]);
+
+        Assert.Equal("opencode", o.Runtime);
+        Assert.Equal("v2", o.Opencode);
+        Assert.Equal("t.md", o.TaskFile);
+    }
+
+    [Fact]
+    public void The_usage_text_names_the_flag_and_exit_codes_8_and_9()
+    {
+        Assert.Contains("--opencode <v1|v2>", Options.Usage, StringComparison.Ordinal);
+        Assert.Contains("8 = the opencode 2 server does not answer", Options.Usage, StringComparison.Ordinal);
+        Assert.Contains("9 = the opencode 2 server's version is not accepted", Options.Usage, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_unknown_option_fails_with_a_pointer_to_help()
     {
