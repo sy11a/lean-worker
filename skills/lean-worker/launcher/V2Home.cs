@@ -245,7 +245,8 @@ internal sealed class V2Home
         }
 
         string[] walked = [.. HardLinkFreeFolders.Concat(HardLinkFolders).Select(f => WalkedLocation(f))];
-        WalkRules rules = new(walked, v1);
+        string[] packageCaches = [.. HardLinkFolders.Select(f => WalkedLocation(f))];
+        WalkRules rules = new(walked, packageCaches, v1);
         int entries = 0;
         foreach (string folder in HardLinkFreeFolders)
         {
@@ -303,18 +304,21 @@ internal sealed class V2Home
 
     /// <summary>
     /// What a symlink inside the walk may lead to: the walked folders' real locations (<paramref name="Walked"/>,
-    /// <see cref="WalkedLocation"/>: the five <see cref="OpencodeFolders"/> and <see cref="Plugins"/>) and the real v1
-    /// folders (<paramref name="V1"/>).
+    /// <see cref="WalkedLocation"/>: the five <see cref="OpencodeFolders"/> and <see cref="Plugins"/>), the real
+    /// locations of the <see cref="HardLinkFolders"/> among them (<paramref name="PackageCaches"/>), whose
+    /// <c>node_modules</c> zones only a link inside such a zone may lead into, and the real v1 folders
+    /// (<paramref name="V1"/>).
     /// </summary>
-    private sealed record WalkRules(string[] Walked, string[] V1);
+    private sealed record WalkRules(string[] Walked, string[] PackageCaches, string[] V1);
 
     /// <summary>
     /// Walks <paramref name="top"/> (when it exists) without following a link, refusing a symlink that leads out of
     /// the walked folders or to a v1 folder, or passes through a link outside them (<see cref="CheckLink"/>), a regular
     /// file with more than one hard link (unless <paramref name="packageCache"/> and the file is below a folder named
     /// exactly <c>node_modules</c> below <paramref name="top"/>, <see cref="HardLinkFolders"/>), an entry that cannot be
-    /// examined, a folder that cannot be read, and a walk past the bounds. An allowed symlink is not descended (its
-    /// target is inside a walked folder, so it is walked there). An entry that disappears during the walk is skipped
+    /// examined, a folder that cannot be read, and a walk past the bounds. A symlink outside that exemption also refuses
+    /// when it leads into a package cache's <c>node_modules</c> zone or to a hard-linked file (<see cref="CheckLink"/>,
+    /// review M1). An allowed symlink is not descended (its target is inside a walked folder, so it is walked there). An entry that disappears during the walk is skipped
     /// (it can lead nowhere). On a system other than Linux, a top that exists or is a link (even a dangling one, not
     /// followed: review F1-c) refuses, since it cannot be walked there.
     /// </summary>
@@ -358,7 +362,7 @@ internal sealed class V2Home
 
         if (entry.Type is EntryType.Symlink)
         {
-            CheckLink(path, rules);
+            CheckLink(path, rules, packageCache, belowNodeModules);
             return;
         }
 
@@ -402,11 +406,19 @@ internal sealed class V2Home
     /// dangling link refuses (its target could be created later, anywhere). Every symlink the resolution passes through
     /// (<see cref="ResolvedPath.OfWithLinks"/>), not only its end, must sit at or under one of the walked folders' real
     /// locations (review F1-b): a hop elsewhere (in <c>/tmp</c>, in a v1 folder) is controlled by someone else, who
-    /// could repoint it after the check.
+    /// could repoint it after the check. The link's folder is resolved first and the link from there (review m2), so a
+    /// symlinked ancestor of the home (<c>/home -> /var/home</c>) is not a hop.
+    /// Unless the link itself is below a <c>node_modules</c> folder of a package cache (<paramref name="packageCache"/>
+    /// and <paramref name="belowNodeModules"/>, the <see cref="HardLinkFolders"/> exemption), it also refuses when its
+    /// real target is at or under a folder named exactly <c>node_modules</c> below one of the
+    /// <see cref="WalkRules.PackageCaches"/> (a file or a folder), or is a regular file with more than one hard link
+    /// (review M1): otherwise a name outside that zone (<c>models.json</c>, <c>opencode.json</c>) could lead to a
+    /// hard-linked file, a second name of a v1 file, which a rewrite in place through the link would change.
     /// </summary>
-    private static void CheckLink(string path, WalkRules rules)
+    private static void CheckLink(string path, WalkRules rules, bool packageCache, bool belowNodeModules)
     {
-        string real = ResolvedPath.OfWithLinks(path, out IReadOnlyList<string> hops);
+        string located = Path.Combine(ResolvedPath.Of(Path.GetDirectoryName(path)!), Path.GetFileName(path));
+        string real = ResolvedPath.OfWithLinks(located, out IReadOnlyList<string> hops);
         foreach (string hop in hops)
         {
             if (!rules.Walked.Any(folder => ResolvedPath.IsAtOrUnder(hop, folder)))
@@ -415,7 +427,7 @@ internal sealed class V2Home
             }
         }
 
-        if (Examine(real) is null)
+        if (Examine(real) is not { } target)
         {
             if (Examine(path) is null)
             {
@@ -437,6 +449,37 @@ internal sealed class V2Home
                 throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, which is, is inside or contains the v1 folder {ContextLine.Escape(folder)} (spec 0.2, 0.3)");
             }
         }
+
+        bool exempt = packageCache && belowNodeModules;
+        if (!exempt && rules.PackageCaches.Any(cache => IsInNodeModulesBelow(real, cache)))
+        {
+            throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, inside a node_modules folder of its opencode cache folder or plugins: only a link inside such a folder may lead into one, as files there may be hard links of v1 files (spec 0.2, 0.3)");
+        }
+
+        if (exempt || target is not { Type: EntryType.Regular, Links: > 1 })
+        {
+            return;
+        }
+
+        throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, a file with {target.Links.ToString(CultureInfo.InvariantCulture)} hard links: only a link below a node_modules folder of its opencode cache folder or plugins may lead to one, as another could be a v1 file that a rewrite in place would change (spec 0.2, 0.3)");
+    }
+
+    /// <summary>
+    /// Whether <paramref name="real"/> is at or under a folder named exactly <c>node_modules</c> (ordinal) strictly below
+    /// <paramref name="cache"/>, the zone where <see cref="Visit"/> allows hard-linked files (the cache folder itself is
+    /// never the zone, as in <see cref="Visit"/>'s <c>depth &gt; 0</c>).
+    /// </summary>
+    private static bool IsInNodeModulesBelow(string real, string cache)
+    {
+        if (!ResolvedPath.IsAtOrUnder(real, cache))
+        {
+            return false;
+        }
+
+        string relative = Path.GetRelativePath(cache, real);
+        return relative is not "." && relative
+            .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
+            .Any(component => string.Equals(component, "node_modules", StringComparison.Ordinal));
     }
 
     private static (EntryType Type, uint Links)? Examine(string path)
