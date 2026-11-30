@@ -211,6 +211,12 @@ internal sealed class RuntimeConfig
     private static Uri Url(string text, string file)
     {
         string bad = $"{file}: opencode2.url must be a loopback http URL like http://127.0.0.1:4296, got \"{ContextLine.Escape(text)}\"";
+        if (PortAbove65535(text))
+        {
+            // Uri.TryCreate refuses such a port itself, which would read as a scheme error.
+            throw new LaunchException(bad + " (the port must be 1 to 65535, and not 0)");
+        }
+
         if (!Uri.TryCreate(text, UriKind.Absolute, out Uri? url) || url.Scheme != Uri.UriSchemeHttp)
         {
             throw new LaunchException(bad + " (the scheme must be http)");
@@ -242,6 +248,32 @@ internal sealed class RuntimeConfig
         }
 
         return url;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="text"/>, read as <c>scheme://[user@]host:port...</c>, names a port of digits only that is
+    /// above 65535.
+    /// </summary>
+    private static bool PortAbove65535(string text)
+    {
+        int scheme = text.IndexOf("://", StringComparison.Ordinal);
+        if (scheme < 0)
+        {
+            return false;
+        }
+
+        string rest = text[(scheme + 3)..];
+        int end = rest.IndexOfAny(['/', '?', '#']);
+        string authority = end < 0 ? rest : rest[..end];
+        int colon = authority.LastIndexOf(':');
+        if (colon < 0 || colon < authority.LastIndexOf(']'))
+        {
+            return false;
+        }
+
+        string port = authority[(colon + 1)..].TrimStart('0');
+        return port.Length > 0 && port.All(c => char.IsAsciiDigit(c))
+            && (port.Length > 5 || int.Parse(port, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) > 65535);
     }
 
     private static bool ValidUnit(string unit)

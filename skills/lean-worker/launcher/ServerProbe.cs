@@ -2,8 +2,9 @@
 // with HTTP Basic (user opencode, the password file's password), 5 s for the whole call. No answer, a refused
 // password, any other HTTP error or an answer without a version: exit 8. A version that opencode-versions.json does
 // not list: exit 9. The probe never starts the unit and never falls back to another server. Before the request is
-// written, the listening socket is verified (ListenerCheck: one listener, this user's, held by the unit); otherwise
-// exit 8 with the password unsent.
+// written, the connected socket is verified (ListenerCheck: one listener, this user's; the server side of this very
+// connection this user's and held by a process in the unit's exact cgroup, read once per launch by UnitCgroup);
+// otherwise exit 8 with the password unsent.
 
 using System.Globalization;
 using System.Net;
@@ -34,19 +35,23 @@ internal sealed class ServerProbe
     private readonly HttpMessageHandler? _handler;
     private readonly TimeSpan _timeout;
     private readonly ListenerIdentity? _listener;
+    private readonly IListenerProc? _proc;
 
     /// <summary>
     /// A probe over <paramref name="handler"/> (a unit test's fake, which skips the listener check as it opens no
-    /// socket; null: a direct socket handler with no proxy, no redirect and no cookies, which verifies the listener
+    /// socket; null: a direct socket handler with no proxy, no redirect and no cookies, which verifies the connection
     /// before sending a byte) with <paramref name="timeout"/> (null: <see cref="DefaultTimeout"/>).
-    /// <paramref name="listener"/> is who must hold the listening socket (null: a process inside the unit given to
-    /// <see cref="VersionAsync"/>); the harness, whose server is not a unit, gives its server's cgroup or pid.
+    /// <paramref name="listener"/> is who must hold the server side of the connection (null: a process in the exact
+    /// cgroup of the unit given to <see cref="VersionAsync"/>, read with systemctl); the harness, whose server is not a
+    /// unit, gives its server's cgroup or pid. <paramref name="proc"/> is the /proc seam of
+    /// <see cref="ListenerCheck"/> (null: the real /proc).
     /// </summary>
-    public ServerProbe(HttpMessageHandler? handler = null, TimeSpan? timeout = null, ListenerIdentity? listener = null)
+    public ServerProbe(HttpMessageHandler? handler = null, TimeSpan? timeout = null, ListenerIdentity? listener = null, IListenerProc? proc = null)
     {
         _handler = handler;
         _timeout = timeout ?? DefaultTimeout;
         _listener = listener;
+        _proc = proc;
     }
 
     /// <summary>
@@ -65,9 +70,10 @@ internal sealed class ServerProbe
 
     /// <summary>
     /// The server's version from <c>GET /api/info</c>. Throws <see cref="LaunchRefusedException"/> with exit 8 when there is no
-    /// answer within the timeout, the connection fails, the listener cannot be verified (<see cref="ListenerCheck"/>:
-    /// the password is then never sent), the password is refused (401, 403), the answer is another HTTP error, larger
-    /// than <see cref="MaxBody"/> or has no non-empty string <c>version</c>.
+    /// answer within the timeout, the unit's cgroup cannot be read or the unit is not loaded (<see cref="UnitCgroup"/>,
+    /// when no listener identity was given), the connection cannot be verified (<see cref="ListenerCheck"/>: the
+    /// password is then never sent), the password is refused (401, 403), the answer is another HTTP error, larger than
+    /// <see cref="MaxBody"/> or has no non-empty string <c>version</c>.
     /// </summary>
     public async Task<string> VersionAsync(Uri url, string password, string unit, CancellationToken cancellationToken = default)
     {
@@ -76,7 +82,9 @@ internal sealed class ServerProbe
         string down = DownMessage(url, unit);
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_timeout);
-        using SocketsHttpHandler? own = _handler is null ? DirectHandler(url, _listener ?? ListenerIdentity.Unit(unit)) : null;
+        ListenerIdentity? listener = _handler is not null ? null
+            : _listener ?? ListenerIdentity.Cgroup(await UnitCgroup.ReadAsync(unit, url, cts.Token).ConfigureAwait(false));
+        using SocketsHttpHandler? own = listener is null ? null : DirectHandler(url, listener);
         using HttpClient client = new(_handler ?? own!, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         using HttpRequestMessage request = new(HttpMethod.Get, new Uri(url, "/api/info"));
         request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + password)));
@@ -139,30 +147,34 @@ internal sealed class ServerProbe
     /// <summary>
     /// The handler of a real probe: straight to the loopback socket (no proxy from the environment, no redirect that
     /// could carry the request elsewhere, no cookies). Its ConnectCallback connects to <paramref name="url"/>'s own
-    /// address and port, then runs <see cref="ListenerCheck.Verify"/> on the connected socket before handing it to the
-    /// handler: until that passes, no byte of the request (and so no password) is written.
+    /// address and port, then runs <see cref="ListenerCheck.VerifyAsync"/> on this connection (the server side of it,
+    /// found by our socket's local endpoint) before handing the socket to the handler: until that passes, no byte of
+    /// the request (and so no password) is written.
     /// </summary>
     private SocketsHttpHandler DirectHandler(Uri url, ListenerIdentity listener)
     {
         IPEndPoint endpoint = new(IPAddress.Parse(url.DnsSafeHost), url.Port);
+        IListenerProc? proc = _proc;
         return new SocketsHttpHandler
         {
             UseProxy = false,
             AllowAutoRedirect = false,
             UseCookies = false,
             ConnectTimeout = _timeout,
-            ConnectCallback = async (_, token) => await ConnectVerifiedAsync(endpoint, listener, url, token).ConfigureAwait(false),
+            ConnectCallback = async (_, token) => await ConnectVerifiedAsync(endpoint, listener, url, proc, token).ConfigureAwait(false),
         };
     }
 
-    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, CancellationToken cancellationToken)
+    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc, CancellationToken cancellationToken)
     {
         Socket? socket = new(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
             socket.NoDelay = true;
             await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
-            ListenerCheck.Verify(endpoint, listener, url);
+            IPEndPoint client = socket.LocalEndPoint as IPEndPoint
+                ?? throw new LaunchRefusedException(LaunchRefused.ServerDown, "cannot verify the process listening on " + Shown(url), "the connected socket has no local IP endpoint");
+            await ListenerCheck.VerifyAsync(endpoint, client, listener, url, proc, cancellationToken).ConfigureAwait(false);
             NetworkStream stream = new(socket, ownsSocket: true);
             socket = null;
             return stream;

@@ -1,15 +1,19 @@
-// Who listens on the opencode 2 server's port (security review M2): the probe sends no byte, and so no password, until
-// this check passes on a connected socket. From /proc/net/tcp and /proc/net/tcp6: exactly one LISTEN socket that can
-// take the connection; its uid is this process's effective uid; and its inode is an open socket descriptor of a
-// process with the expected identity (ListenerIdentity; by default inside the systemd unit, its cgroup path ending in
-// /<unit>).
+// Who is on the other end of the opencode 2 server connection (security review M2, M2a): the probe sends no byte, and
+// so no password, until this check passes on the connected socket. From /proc/net/tcp and /proc/net/tcp6: exactly one
+// LISTEN socket that can take the connection, owned by this process's effective uid; and exactly one ESTABLISHED
+// socket that is the server's side of this very connection (its local address the server endpoint, its remote address
+// our socket's local endpoint), owned by this uid, whose inode is an open socket descriptor of a process with the
+// expected identity (ListenerIdentity; by default inside the systemd unit: its cgroup is the unit's exact ControlGroup
+// or below it). Checking the accepted connection, not only the listener, closes the window in which the port is
+// re-bound between the connect and the check.
 //
 // What this closes: another user's listener (the uid), a listener sharing the port (SO_REUSEPORT, or a wildcard
-// listener next to the loopback one), and a same-user squatter that is not inside the unit. What it does not close: a
+// listener next to the loopback one), and a same-user process that is not inside the unit. What it does not close: a
 // same-user process that is not sandboxed can read the mode-600 password file itself (and so needs no squatting);
-// P3-05's floor denies workers that read. Linux only: anywhere else, or with /proc missing or unreadable, the launch
-// is refused.
+// P3-05's floor denies workers that read. Linux only: anywhere else, or with /proc missing, unreadable or garbled, the
+// launch is refused.
 
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -18,166 +22,173 @@ namespace LeanWorker;
 
 internal static class ListenerCheck
 {
-    private const string ListenState = "0A";
+    /// <summary>
+    /// How long the check reads /proc again while the server's side of the connection is not listed yet or not yet
+    /// accepted (inode 0); then it refuses. Within the probe's 5 s. (An inode not among the holder's descriptors is
+    /// read again twice at most.)
+    /// </summary>
+    public static readonly TimeSpan RetryWindow = TimeSpan.FromSeconds(1);
 
     /// <summary>
-    /// Returns when the one socket listening for <paramref name="endpoint"/> belongs to this user and is held by
-    /// <paramref name="expected"/>; otherwise throws <see cref="LaunchRefusedException"/> (exit 8,
-    /// "cannot verify the process listening on &lt;url&gt;", the reason in its detail).
+    /// Returns when the connection from <paramref name="client"/> (our socket's local endpoint) to
+    /// <paramref name="server"/> is accepted by a socket of this user held by <paramref name="expected"/>, and the one
+    /// socket listening for <paramref name="server"/> is this user's; otherwise throws
+    /// <see cref="LaunchRefusedException"/> (exit 8, "cannot verify the process listening on &lt;url&gt;", the reason in
+    /// its detail). <paramref name="proc"/> is the /proc seam (null: the real one).
     /// </summary>
-    public static void Verify(IPEndPoint endpoint, ListenerIdentity expected, Uri url)
+    public static async Task VerifyAsync(IPEndPoint server, IPEndPoint client, ListenerIdentity expected, Uri url, IListenerProc? proc = null,
+                                         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(expected);
         ArgumentNullException.ThrowIfNull(url);
-        if (!OperatingSystem.IsLinux())
+        if (proc is null && !OperatingSystem.IsLinux())
         {
             throw Refused(url, "the listening process can be checked on Linux only");
         }
 
-        List<(uint Uid, ulong Inode)> listeners;
+        proc ??= RealListenerProc.Instance;
+        uint euid = proc.EffectiveUid;
+        long start = Stopwatch.GetTimestamp();
+        int delay = 10;
+        int notHeld = 0;
+        while (true)
+        {
+            string tcp;
+            string tcp6;
+            try
+            {
+                tcp = proc.ReadNetTcp(ipv6: false);
+                tcp6 = proc.ReadNetTcp(ipv6: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw Refused(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
+            }
+
+            ServerSocketFinding finding = Examine(tcp, tcp6, server, client, euid);
+            if (finding.Refusal is null)
+            {
+                if (HeldBy(finding.Inode, expected, proc))
+                {
+                    return;
+                }
+
+                // accept() names the socket's inode just before it installs the descriptor: two more reads cover that
+                // gap; a holder that is still not seen is not the expected one.
+                notHeld++;
+                finding = ServerSocketFinding.Refuse("the server side of this connection (inode " + finding.Inode.ToString(CultureInfo.InvariantCulture)
+                                                     + ") is not an open socket of " + expected, retryable: notHeld <= 2);
+            }
+
+            if (!finding.Retryable || Stopwatch.GetElapsedTime(start) >= RetryWindow)
+            {
+                throw Refused(url, finding.Refusal!);
+            }
+
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            delay = Math.Min(delay * 2, 160);
+        }
+    }
+
+    /// <summary>
+    /// The pure part of the check, over the texts of /proc/net/tcp and /proc/net/tcp6: exactly one LISTEN entry that
+    /// could take a connection to <paramref name="server"/> (on its port, bound to its address, to the wildcard address
+    /// of its family, or for an IPv4 address to the IPv6 wildcard or the IPv4-mapped address; an IPv6 wildcard that is
+    /// IPv6-only counts too, as /proc does not show the flag), owned by <paramref name="euid"/>; then exactly one
+    /// ESTABLISHED entry whose local endpoint is <paramref name="server"/> and whose remote endpoint is
+    /// <paramref name="client"/> (an IPv4 address also as its IPv4-mapped form), owned by <paramref name="euid"/> and
+    /// with a non-zero inode: that inode. A missing ESTABLISHED entry or inode 0 (not accepted yet) is retryable;
+    /// garbled input and everything else is not.
+    /// </summary>
+    public static ServerSocketFinding Examine(string tcp, string tcp6, IPEndPoint server, IPEndPoint client, uint euid)
+    {
+        ArgumentNullException.ThrowIfNull(tcp);
+        ArgumentNullException.ThrowIfNull(tcp6);
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(client);
+        List<ProcTcpEntry> entries;
         try
         {
-            listeners = Listeners(endpoint);
+            entries = [.. ProcNetTcp.Parse(tcp, ipv6: false), .. ProcNetTcp.Parse(tcp6, ipv6: true)];
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or OverflowException)
+        catch (Exception ex) when (ex is FormatException or OverflowException)
         {
-            throw Refused(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
+            return ServerSocketFinding.Refuse("/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
         }
 
-        string port = endpoint.Port.ToString(CultureInfo.InvariantCulture);
+        string port = server.Port.ToString(CultureInfo.InvariantCulture);
+        HashSet<IPAddress> listenAddresses = ListenAddresses(server.Address);
+        List<ProcTcpEntry> listeners = [.. entries.Where(e => e.State is ProcNetTcp.Listen && e.LocalPort == server.Port && listenAddresses.Contains(e.LocalAddress))];
         if (listeners.Count is 0)
         {
-            throw Refused(url, "no listening socket for port " + port + " is in /proc/net/tcp or /proc/net/tcp6");
+            return ServerSocketFinding.Refuse("no listening socket for port " + port + " is in /proc/net/tcp or /proc/net/tcp6");
         }
 
         if (listeners.Count > 1)
         {
-            throw Refused(url, listeners.Count.ToString(CultureInfo.InvariantCulture) + " sockets listen for port " + port
-                               + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known");
+            return ServerSocketFinding.Refuse(listeners.Count.ToString(CultureInfo.InvariantCulture) + " sockets listen for port " + port
+                                              + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known");
         }
 
-        (uint uid, ulong inode) = listeners[0];
-        uint euid = NativeMethods.EffectiveUid();
-        if (uid != euid)
+        if (listeners[0].Uid != euid)
         {
-            throw Refused(url, "the listening socket belongs to uid " + uid.ToString(CultureInfo.InvariantCulture)
-                               + ", not to this user (uid " + euid.ToString(CultureInfo.InvariantCulture) + ")");
+            return ServerSocketFinding.Refuse("the listening socket belongs to uid " + listeners[0].Uid.ToString(CultureInfo.InvariantCulture)
+                                              + ", not to this user (uid " + euid.ToString(CultureInfo.InvariantCulture) + ")");
         }
 
-        if (inode is not 0 && HeldBy(inode, expected))
+        HashSet<IPAddress> serverAddresses = Forms(server.Address);
+        HashSet<IPAddress> clientAddresses = Forms(client.Address);
+        List<ProcTcpEntry> accepted = [.. entries.Where(e => e.State is ProcNetTcp.Established && e.LocalPort == server.Port && serverAddresses.Contains(e.LocalAddress) && e.RemotePort == client.Port && clientAddresses.Contains(e.RemoteAddress))];
+        string connection = "this connection (" + client + " to " + server + ")";
+        if (accepted.Count is 0)
         {
-            return;
+            return ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
         }
 
-        throw Refused(url, "the listening socket (inode " + inode.ToString(CultureInfo.InvariantCulture) + ") is not an open socket of " + expected);
+        if (accepted.Count > 1)
+        {
+            return ServerSocketFinding.Refuse(accepted.Count.ToString(CultureInfo.InvariantCulture) + " established sockets claim the server side of " + connection);
+        }
+
+        if (accepted[0].Uid != euid)
+        {
+            return ServerSocketFinding.Refuse("the server side of " + connection + " belongs to uid " + accepted[0].Uid.ToString(CultureInfo.InvariantCulture)
+                                              + ", not to this user (uid " + euid.ToString(CultureInfo.InvariantCulture) + ")");
+        }
+
+        return accepted[0].Inode is 0
+            ? ServerSocketFinding.Refuse("the server side of " + connection + " is not accepted by a process yet (inode 0)", retryable: true)
+            : ServerSocketFinding.Found(accepted[0].Inode);
     }
-
-    private static LaunchRefusedException Refused(Uri url, string why) =>
-        new(LaunchRefused.ServerDown, "cannot verify the process listening on " + ServerProbe.Shown(url), why);
 
     /// <summary>
-    /// The LISTEN entries (uid, inode) of /proc/net/tcp and /proc/net/tcp6 that could take a connection to
-    /// <paramref name="endpoint"/>: on its port, bound to its address, to the wildcard address of its family, or (for an
-    /// IPv4 address) to the IPv6 wildcard or the IPv4-mapped address. (An IPv6 wildcard listener that is IPv6-only
-    /// counts too: /proc does not show the flag, so the count errs on the side of refusing.) Both files must be read.
+    /// Whether a process of <paramref name="expected"/> has <c>socket:[inode]</c> among its open descriptors, read
+    /// through <paramref name="proc"/>. A process that ends, or whose cgroup or descriptors cannot be read (another
+    /// user's), does not count, so the answer is false unless a holder is really seen.
     /// </summary>
-    private static List<(uint Uid, ulong Inode)> Listeners(IPEndPoint endpoint)
+    public static bool HeldBy(ulong inode, ListenerIdentity expected, IListenerProc proc)
     {
-        IPAddress address = endpoint.Address;
-        HashSet<IPAddress> v4 = [];
-        HashSet<IPAddress> v6 = [IPAddress.IPv6Any];
-        if (address.AddressFamily is AddressFamily.InterNetwork)
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(proc);
+        if (inode is 0)
         {
-            _ = v4.Add(address);
-            _ = v4.Add(IPAddress.Any);
-            _ = v6.Add(address.MapToIPv6());
-        }
-        else
-        {
-            _ = v6.Add(address);
+            return false;
         }
 
-        List<(uint, ulong)> found = [];
-        found.AddRange(Entries(File.ReadAllLines("/proc/net/tcp"), endpoint.Port, v4));
-        found.AddRange(Entries(File.ReadAllLines("/proc/net/tcp6"), endpoint.Port, v6));
-        return found;
-    }
-
-    private static List<(uint, ulong)> Entries(string[] lines, int port, HashSet<IPAddress> addresses)
-    {
-        // "sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode ..."
-        List<(uint, ulong)> entries = [];
-        foreach (string line in lines.Skip(1))
+        string target = "socket:[" + inode.ToString(CultureInfo.InvariantCulture) + "]";
+        IEnumerable<int> pids = expected.Pid is { } pid ? [pid] : proc.Pids();
+        foreach (int p in pids)
         {
-            string[] f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (f.Length < 10)
-            {
-                throw new FormatException("a line has fewer than 10 fields");
-            }
-
-            string[] local = f[1].Split(':');
-            if (f[3] is not ListenState || local.Length is not 2
-                || int.Parse(local[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture) != port
-                || !addresses.Contains(Address(local[0])))
+            if (expected.CgroupPath is not null && (proc.ReadCgroup(p) is not { } text || !expected.Contains(CgroupOf(text))))
             {
                 continue;
             }
 
-            entries.Add((uint.Parse(f[7], NumberStyles.None, CultureInfo.InvariantCulture), ulong.Parse(f[9], NumberStyles.None, CultureInfo.InvariantCulture)));
-        }
-
-        return entries;
-    }
-
-    /// <summary>
-    /// An address as /proc/net/tcp{,6} prints it: 32-bit words in hex, each in the kernel's (host) byte order.
-    /// </summary>
-    private static IPAddress Address(string hex)
-    {
-        if (hex.Length is not (8 or 32))
-        {
-            throw new FormatException("an address is not 8 or 32 hex digits");
-        }
-
-        byte[] bytes = new byte[hex.Length / 2];
-        for (int i = 0; i < hex.Length; i += 8)
-        {
-            uint word = uint.Parse(hex.AsSpan(i, 8), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
-            BitConverter.GetBytes(word).CopyTo(bytes, i / 2);
-        }
-
-        return new IPAddress(bytes);
-    }
-
-    /// <summary>
-    /// Whether a process of <paramref name="expected"/> has <c>socket:[inode]</c> among its open descriptors. A process
-    /// that ends, or whose cgroup or descriptors cannot be read (another user's), does not count, so the answer is
-    /// false unless a holder is really seen.
-    /// </summary>
-    private static bool HeldBy(ulong inode, ListenerIdentity expected)
-    {
-        string target = "socket:[" + inode.ToString(CultureInfo.InvariantCulture) + "]";
-        IEnumerable<string> pids = expected.Pid is { } pid
-            ? [pid.ToString(CultureInfo.InvariantCulture)]
-            : Directory.EnumerateDirectories("/proc").Select(d => Path.GetFileName(d)).Where(n => n.Length > 0 && n.All(c => char.IsAsciiDigit(c)));
-        foreach (string p in pids)
-        {
-            try
+            if (proc.FdTargets(p).Contains(target, StringComparer.Ordinal))
             {
-                if (expected.CgroupSuffix is { } suffix && CgroupOf(p)?.EndsWith(suffix, StringComparison.Ordinal) is not true)
-                {
-                    continue;
-                }
-
-                if (Directory.EnumerateFileSystemEntries(Path.Combine("/proc", p, "fd")).Any(fd => string.Equals(new FileInfo(fd).LinkTarget, target, StringComparison.Ordinal)))
-                {
-                    return true;
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                // The process ended, or it is not ours to read: it does not count.
+                return true;
             }
         }
 
@@ -185,13 +196,14 @@ internal static class ListenerCheck
     }
 
     /// <summary>
-    /// The process's cgroup path: the unified hierarchy's (<c>0::</c>), else the systemd one's
-    /// (<c>name=systemd</c>, cgroup v1); null when neither is there.
+    /// The cgroup path in the text of /proc/&lt;pid&gt;/cgroup: the unified hierarchy's (<c>0::</c>), else the systemd
+    /// one's (<c>name=systemd</c>, cgroup v1); null when neither is there.
     /// </summary>
-    private static string? CgroupOf(string pid)
+    public static string? CgroupOf(string text)
     {
+        ArgumentNullException.ThrowIfNull(text);
         string? systemd = null;
-        foreach (string line in File.ReadAllLines(Path.Combine("/proc", pid, "cgroup")))
+        foreach (string line in text.Split('\n'))
         {
             string[] parts = line.Split(':', 3);
             if (parts.Length is not 3)
@@ -212,4 +224,30 @@ internal static class ListenerCheck
 
         return systemd;
     }
+
+    private static LaunchRefusedException Refused(Uri url, string why) =>
+        new(LaunchRefused.ServerDown, "cannot verify the process listening on " + ServerProbe.Shown(url), why);
+
+    private static HashSet<IPAddress> ListenAddresses(IPAddress address)
+    {
+        HashSet<IPAddress> set = [IPAddress.IPv6Any, .. Forms(address)];
+        if (Unmapped(address).AddressFamily is AddressFamily.InterNetwork)
+        {
+            _ = set.Add(IPAddress.Any);
+        }
+
+        return set;
+    }
+
+    /// <summary>
+    /// The address as /proc can show it: itself, and for an IPv4 address its IPv4-mapped IPv6 form (an IPv4
+    /// connection accepted by a dual-mode IPv6 socket is listed in tcp6 that way).
+    /// </summary>
+    private static HashSet<IPAddress> Forms(IPAddress address)
+    {
+        IPAddress plain = Unmapped(address);
+        return plain.AddressFamily is AddressFamily.InterNetwork ? [plain, plain.MapToIPv6()] : [plain];
+    }
+
+    private static IPAddress Unmapped(IPAddress address) => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 }
