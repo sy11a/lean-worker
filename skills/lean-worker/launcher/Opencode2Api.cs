@@ -194,10 +194,9 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
     {
         try
         {
-            // The deep clone builds every object now, so a duplicate key fails here (ArgumentException), not in a read.
-            return JsonNode.Parse(bytes)?.DeepClone();
+            return StrictJson.Parse(bytes);
         }
-        catch (Exception ex) when (ex is JsonException or ArgumentException)
+        catch (JsonException)
         {
             throw SessionInfo.Bad(what, "the answer is not JSON (or has a duplicate key)");
         }

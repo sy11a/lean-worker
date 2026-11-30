@@ -217,6 +217,7 @@ internal sealed class ServerProbe
     {
         try
         {
+            StrictJson.Check(body);
             using JsonDocument doc = JsonDocument.Parse(body);
             return doc.RootElement.ValueKind is JsonValueKind.Object
                    && doc.RootElement.TryGetProperty("version", out JsonElement v)
