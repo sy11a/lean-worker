@@ -1,7 +1,7 @@
 // The few libc calls the opencode 2 checks need and .NET does not offer (Linux only; callers check
 // OperatingSystem.IsLinux first): the effective uid, the passwd entry's home, an open that cannot block on a FIFO,
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
-// link count), read and close. statx is used instead of fstat because
+// link count), read, close and rename (the install's swaps). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
 
 using System.Globalization;
@@ -174,6 +174,23 @@ internal static partial class NativeMethods
     /// </summary>
     public static void Close(int fd) => _ = close(fd);
 
+    /// <summary>
+    /// <c>rename(2)</c>: moves <paramref name="from"/> to <paramref name="to"/> in one step, replacing a file or symlink
+    /// (or an empty folder, for a folder) at <paramref name="to"/>; the entry itself moves, a symlink is not followed.
+    /// Throws <see cref="IOException"/> naming the errno when it fails.
+    /// </summary>
+    public static void Rename(string from, string to)
+    {
+        ArgumentNullException.ThrowIfNull(from);
+        ArgumentNullException.ThrowIfNull(to);
+        if (rename(from, to) is 0)
+        {
+            return;
+        }
+
+        throw Failed("rename");
+    }
+
     private static IOException Failed(string call) =>
         new($"{call} failed (errno {Marshal.GetLastPInvokeError().ToString(CultureInfo.InvariantCulture)})");
 
@@ -200,4 +217,8 @@ internal static partial class NativeMethods
     [LibraryImport(LibC)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int close(int fd);
+
+    [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int rename(string oldpath, string newpath);
 }

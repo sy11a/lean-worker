@@ -112,6 +112,15 @@ internal sealed class Options
                                      origin/<default branch>, that no process works in and that is older than
                                      --older-than-days (default 3) goes; --apply removes it (a dry run otherwise);
                                      locked or protected worktrees (*-pinned, pinned, --protect) stay
+          opencode2 install <version>
+                                     install an accepted opencode 2 version (opencode-versions.json) into the v2 home
+                                     of runtime.json: package integrity checked before unpacking, lib/<version>/, the
+                                     bin/opencode link, pinned plugin folders, global config ("update": "disable"),
+                                     service.json and the password file (mode 600), .gitconfig (your git user.name and
+                                     user.email only); never starts the server
+          opencode2 unit [--output <file>]
+                                     the systemd user unit of the opencode 2 server (serve --service) from
+                                     runtime.json, printed or written to <file> (mode 644); never runs systemctl
         """;
 
     public string? TaskFile;

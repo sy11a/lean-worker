@@ -1,0 +1,404 @@
+// Spec V3: the plugins of the v2 home's global config are pinned. Every entry of `plugin` and `plugins` (2.4.2 reads
+// both) is an exact npm version or a local plugin folder <home>/plugins/<name> whose content hash is listed for the
+// server's version in opencode-versions.json; the config has "update": "disable" and no other config file sits next
+// to it. The folder hash is one definition shared by `opencode2 install` and the launch check:
+//   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
+//   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
+//   "<relative path>\0<lowercase sha256 hex of the file>\n" into one SHA-256; the hash is "sha256-<base64>".
+
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+
+namespace LeanWorker;
+
+internal static partial class PluginPins
+{
+    /// <summary>
+    /// The longest plugin folder name.
+    /// </summary>
+    public const int MaxNameLength = 100;
+
+    /// <summary>
+    /// The most entries the folder hash examines (one more refuses).
+    /// </summary>
+    public const int MaxEntries = 10_000;
+
+    /// <summary>
+    /// The deepest level below the plugin folder the folder hash examines (a deeper entry refuses).
+    /// </summary>
+    public const int MaxDepth = 32;
+
+    /// <summary>
+    /// The config files opencode would read next to <c>opencode.json</c> in the global config folder; one present
+    /// refuses an install and a launch (it could carry a plugin or an update setting this check never reads).
+    /// </summary>
+    public static readonly string[] OtherConfigFiles = ["opencode.jsonc", "config.json"];
+
+    /// <summary>
+    /// The two plugin list keys of the global config (2.4.2 reads both).
+    /// </summary>
+    public static readonly string[] ListKeys = ["plugin", "plugins"];
+
+    private static readonly EnumerationOptions _listing = new()
+    {
+        RecurseSubdirectories = false,
+        AttributesToSkip = FileAttributes.None,
+        IgnoreInaccessible = false,
+        ReturnSpecialDirectories = false,
+    };
+
+    /// <summary>
+    /// An exact npm pin: <c>name@1.2.3</c> or <c>@scope/name@1.2.3</c>, a prerelease allowed; no range, tag, url, git
+    /// or <c>file:</c> specifier, no build metadata.
+    /// </summary>
+    [GeneratedRegex(@"\A(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex NpmPin();
+
+    /// <summary>
+    /// Whether <paramref name="name"/> is a plugin folder name: a-z, 0-9 and <c>._-</c>, starting with a letter or a
+    /// digit, at most <see cref="MaxNameLength"/> characters.
+    /// </summary>
+    public static bool ValidName(string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        return name.Length is > 0 and <= MaxNameLength && (char.IsAsciiLetterLower(name[0]) || char.IsAsciiDigit(name[0]))
+            && name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '.' or '_' or '-');
+    }
+
+    /// <summary>
+    /// Whether <paramref name="entry"/> is an exact npm pin (<see cref="NpmPin"/>).
+    /// </summary>
+    public static bool IsNpmPin(string entry) => entry.Length <= 260 && NpmPin().IsMatch(entry);
+
+    /// <summary>
+    /// The folder hash of <paramref name="folder"/> (this file's header). Throws <see cref="LaunchException"/> when the
+    /// folder is missing, a symlink or not a folder, holds an entry that is neither a regular file nor a folder, is
+    /// deeper than <see cref="MaxDepth"/> or larger than <see cref="MaxEntries"/>, or cannot be read. Linux only.
+    /// </summary>
+    public static string FolderHash(string folder)
+    {
+        ArgumentNullException.ThrowIfNull(folder);
+        RequireLinux(folder);
+        if (Entry(folder) is not { } top || top.Type is not EntryType.Directory)
+        {
+            throw new LaunchException($"the plugin folder {ContextLine.Escape(folder)} is missing, a symlink or not a folder (V3)");
+        }
+
+        List<(string Relative, string Full)> files = [];
+        int entries = 0;
+        Collect(folder, string.Empty, 0, files, ref entries);
+        files.Sort((a, b) => string.CompareOrdinal(a.Relative, b.Relative));
+
+        using IncrementalHash folderHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach ((string relative, string full) in files)
+        {
+            string line = relative + "\0" + Convert.ToHexString(FileSha256(full)).ToLowerInvariant() + "\n";
+            folderHash.AppendData(Encoding.UTF8.GetBytes(line));
+        }
+
+        return OpencodeVersions.PluginHashPrefix + Convert.ToBase64String(folderHash.GetHashAndReset());
+    }
+
+    /// <summary>
+    /// The V3 check of the v2 home's global config against <paramref name="entry"/> (the accepted entry of the
+    /// server's version), each failure a <see cref="LaunchException"/> (exit 2): no <see cref="OtherConfigFiles"/> in
+    /// the config folder; <c>opencode.json</c> present as a regular file and strict JSON (no duplicate key at any
+    /// level, no comment, no trailing comma); <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
+    /// <c>plugins</c> each absent or an array of strings, every one an exact npm pin (<see cref="IsNpmPin"/>) or exactly
+    /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
+    /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
+    /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>. Other keys are not read here.
+    /// </summary>
+    public static void Check(V2Home home, OpencodeVersion entry)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(entry);
+        string file = home.ConfigFile;
+        RequireLinux(file);
+        RefuseOtherConfigs(Path.GetDirectoryName(file)!, "the launch is refused");
+        JsonObject doc = ReadConfig(file, entry.Version);
+
+        if (doc["update"] is not JsonValue uv || uv.GetValueKind() is not JsonValueKind.String || !uv.TryGetValue(out string? update) || update is not "disable")
+        {
+            throw new LaunchException($"{file}: update must be the string \"disable\" (V3), got {(doc.ContainsKey("update") ? ContextLine.Shown(doc["update"]) : "nothing")}");
+        }
+
+        foreach (string key in ListKeys.Where(k => doc.ContainsKey(k)))
+        {
+            CheckList(doc[key], key, home, entry, file);
+        }
+    }
+
+    /// <summary>
+    /// The global config <paramref name="file"/> as strict JSON: present, a regular file, no duplicate key, comment or
+    /// trailing comma.
+    /// </summary>
+    private static JsonObject ReadConfig(string file, string version)
+    {
+        if (Entry(file) is not { } config)
+        {
+            throw new LaunchException($"the v2 home's global config {ContextLine.Escape(file)} is missing (V3); run LeanWorker opencode2 install {ContextLine.Escape(version)}");
+        }
+
+        if (config.Type is not EntryType.Regular)
+        {
+            throw new LaunchException($"the v2 home's global config {ContextLine.Escape(file)} is not a regular file (a symlink, a folder or a device; V3)");
+        }
+
+        string text = ContextLine.Read(file, optional: true)
+            ?? throw new LaunchException($"the v2 home's global config {ContextLine.Escape(file)} is missing (V3)");
+        return ContextLine.Strict(file, () => ContextLine.Document(text, file));
+    }
+
+    private static void CheckList(JsonNode? node, string key, V2Home home, OpencodeVersion entry, string file)
+    {
+        if (node is not JsonArray list)
+        {
+            throw new LaunchException($"{file}: {key} must be an array of strings (V3), got {ContextLine.Kind(node)}");
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            string where = $"{key}[{i.ToString(CultureInfo.InvariantCulture)}]";
+            if (list[i] is not JsonValue v || v.GetValueKind() is not JsonValueKind.String || !v.TryGetValue(out string? plugin))
+            {
+                throw new LaunchException($"{file}: {where} must be a string, an exact npm pin or a pinned plugin folder (V3; an object-form entry is refused), got {ContextLine.Kind(list[i])}");
+            }
+
+            CheckPlugin(plugin, home, entry, file, where);
+        }
+    }
+
+    /// <summary>
+    /// Refuses when one of <see cref="OtherConfigFiles"/> exists (as anything, a symlink included) in
+    /// <paramref name="folder"/>; <paramref name="consequence"/> says what is refused.
+    /// </summary>
+    internal static void RefuseOtherConfigs(string folder, string consequence)
+    {
+        foreach (string name in OtherConfigFiles)
+        {
+            string path = Path.Combine(folder, name);
+            if (Entry(path) is not null)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config next to opencode.json, which only lean-worker writes (V3), so {consequence}; remove it (move what it holds into your own notes, not into the v2 home)");
+            }
+        }
+    }
+
+    private static void CheckPlugin(string plugin, V2Home home, OpencodeVersion entry, string file, string where)
+    {
+        if (IsNpmPin(plugin))
+        {
+            return;
+        }
+
+        string shown = ContextLine.Escape(plugin);
+        string prefix = home.Plugins + "/";
+        if (!plugin.StartsWith('/'))
+        {
+            throw new LaunchException($"{file}: {where} \"{shown}\" is neither an exact npm pin (name@1.2.3 or @scope/name@1.2.3; no range, tag, url, git or file: specifier) nor a plugin folder {ContextLine.Escape(prefix)}<name> (V3)");
+        }
+
+        string name = plugin.StartsWith(prefix, StringComparison.Ordinal) ? plugin[prefix.Length..] : string.Empty;
+        if (!ValidName(name))
+        {
+            throw new LaunchException($"{file}: {where} \"{shown}\" is not a plugin folder of the v2 home: it must be exactly {ContextLine.Escape(prefix)}<name> (V3)");
+        }
+
+        if (!entry.Plugins.TryGetValue(name, out string? pinned))
+        {
+            throw new LaunchException($"{file}: {where} names the plugin folder {shown}, which opencode-versions.json does not pin for version {ContextLine.Escape(entry.Version)} (V3)");
+        }
+
+        NoLinkDown("/", plugin, EntryType.Directory, $"{file}: {where}");
+        PackageMain(plugin, $"{file}: {where}");
+        string actual = FolderHash(plugin);
+        if (string.Equals(actual, pinned, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        throw new LaunchException($"{file}: {where}: the plugin folder {shown} hashes to {actual}, not the {pinned} opencode-versions.json pins for version {ContextLine.Escape(entry.Version)} (V3); reinstall with LeanWorker opencode2 install {ContextLine.Escape(entry.Version)}");
+    }
+
+    /// <summary>
+    /// The folder's <c>package.json</c> is a regular file of strict JSON whose <c>main</c> is a non-empty string naming
+    /// a regular file inside the folder, with no symlink between the folder and it.
+    /// </summary>
+    private static void PackageMain(string folder, string where)
+    {
+        string package = Path.Combine(folder, "package.json");
+        if (Entry(package) is not { Type: EntryType.Regular })
+        {
+            throw new LaunchException($"{where}: {ContextLine.Escape(package)} is missing or not a regular file (V3: a plugin folder holds a package.json naming its main)");
+        }
+
+        string text = ContextLine.Read(package, optional: true)
+            ?? throw new LaunchException($"{where}: {ContextLine.Escape(package)} is missing (V3)");
+        JsonObject doc = ContextLine.Strict(package, () => ContextLine.Document(text, package));
+        if (doc["main"] is not JsonValue mv || mv.GetValueKind() is not JsonValueKind.String || !mv.TryGetValue(out string? main) || main.Length is 0)
+        {
+            throw new LaunchException($"{package}: main must be a non-empty string naming the plugin's entry file (V3), got {(doc.ContainsKey("main") ? ContextLine.Shown(doc["main"]) : "nothing")}");
+        }
+
+        ContextLine.RefuseCharacters(main, package, "main");
+        string full;
+        try { full = Path.GetFullPath(main, folder); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new LaunchException($"{package}: main \"{ContextLine.Escape(main)}\" is not a valid path: {ContextLine.Escape(ex.Message)}");
+        }
+
+        if (!ResolvedPath.IsAtOrUnder(full, folder) || string.Equals(Path.TrimEndingDirectorySeparator(full), Path.TrimEndingDirectorySeparator(folder), StringComparison.Ordinal))
+        {
+            throw new LaunchException($"{package}: main \"{ContextLine.Escape(main)}\" leads outside the plugin folder (V3)");
+        }
+
+        NoLinkDown(folder, full, EntryType.Regular, $"{package}: main");
+    }
+
+    /// <summary>
+    /// Every component from below <paramref name="from"/> down to <paramref name="path"/> exists and is not a symlink
+    /// (lstat); the intermediate ones are folders and the last is <paramref name="last"/>.
+    /// </summary>
+    private static void NoLinkDown(string from, string path, EntryType last, string where)
+    {
+        string current = from;
+        string[] parts = Path.GetRelativePath(from, path).Split('/', StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < parts.Length; i++)
+        {
+            current = Path.Combine(current, parts[i]);
+            EntryType expected = i == parts.Length - 1 ? last : EntryType.Directory;
+            if (Entry(current) is not { } e)
+            {
+                throw new LaunchException($"{where}: {ContextLine.Escape(current)} does not exist (V3)");
+            }
+
+            if (e.Type is EntryType.Symlink)
+            {
+                throw new LaunchException($"{where}: {ContextLine.Escape(current)} is a symlink; no link may sit on a pinned plugin's path (V3)");
+            }
+
+            if (e.Type != expected)
+            {
+                throw new LaunchException($"{where}: {ContextLine.Escape(current)} is not a {(expected is EntryType.Directory ? "folder" : "regular file")} (V3)");
+            }
+        }
+    }
+
+    private static void Collect(string dir, string relative, int depth, List<(string Relative, string Full)> files, ref int entries)
+    {
+        if (depth > MaxDepth)
+        {
+            throw new LaunchException($"the plugin folder entry {ContextLine.Escape(dir)} is more than {MaxDepth.ToString(CultureInfo.InvariantCulture)} levels deep (V3)");
+        }
+
+        IEnumerable<string> names;
+        try { names = [.. Directory.EnumerateFileSystemEntries(dir, "*", _listing)]; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new LaunchException($"cannot read the plugin folder {ContextLine.Escape(dir)}: {ContextLine.Escape(ex.Message)}");
+        }
+
+        foreach (string full in names)
+        {
+            if (++entries > MaxEntries)
+            {
+                throw new LaunchException($"the plugin folder holds more than {MaxEntries.ToString(CultureInfo.InvariantCulture)} entries (V3)");
+            }
+
+            string name = Path.GetFileName(full);
+            if (name.Any(c => ContextLine.Refused(c)))
+            {
+                throw new LaunchException($"the plugin folder entry {ContextLine.Escape(full)} has a control, line-break or bidi character in its name (V3)");
+            }
+
+            string rel = relative.Length is 0 ? name : relative + "/" + name;
+            switch (Entry(full)?.Type)
+            {
+                case EntryType.Regular:
+                    {
+                        files.Add((rel, full));
+                        break;
+                    }
+
+                case EntryType.Directory:
+                    {
+                        Collect(full, rel, depth + 1, files, ref entries);
+                        break;
+                    }
+
+                case EntryType.Symlink:
+                    throw new LaunchException($"the plugin folder entry {ContextLine.Escape(full)} is a symlink (V3: a pinned folder holds regular files and folders only)");
+                default:
+                    throw new LaunchException($"the plugin folder entry {ContextLine.Escape(full)} is not a regular file or a folder (V3)");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The sha256 of the regular file at <paramref name="path"/>, read through one handle opened non-blocking (a FIFO
+    /// swapped in cannot hang the check) whose type is checked on the handle.
+    /// </summary>
+    private static byte[] FileSha256(string path)
+    {
+        try
+        {
+            int fd = NativeMethods.OpenNonBlocking(path);
+            try
+            {
+                if (!NativeMethods.StatOf(fd).Regular)
+                {
+                    throw new LaunchException($"the plugin file {ContextLine.Escape(path)} is not a regular file (V3)");
+                }
+
+                using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                byte[] buffer = new byte[64 * 1024];
+                int n;
+                do
+                {
+                    n = NativeMethods.ReadFully(fd, buffer);
+                    hash.AppendData(buffer, 0, n);
+                }
+                while (n == buffer.Length);
+
+                return hash.GetHashAndReset();
+            }
+            finally
+            {
+                NativeMethods.Close(fd);
+            }
+        }
+        catch (IOException ex)
+        {
+            throw new LaunchException($"cannot read the plugin file {ContextLine.Escape(path)}: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// lstat of <paramref name="path"/> (<see cref="NativeMethods.EntryOf"/>); null when it does not exist; any other
+    /// failure refuses.
+    /// </summary>
+    internal static (EntryType Type, uint Links)? Entry(string path)
+    {
+        try { return NativeMethods.EntryOf(path); }
+        catch (IOException ex)
+        {
+            throw new LaunchException($"cannot examine {ContextLine.Escape(path)}: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    private static void RequireLinux(string path)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        throw new LaunchException($"{ContextLine.Escape(path)}: the plugin pins (V3) can be checked on Linux only");
+    }
+}

@@ -5,7 +5,8 @@
 #      opencode orchestrates, and an API key (optional).
 #   2. Copies skills/lean-worker into each orchestrator's skill directory: ~/.claude/skills and
 #      ~/.config/opencode/skills (default), or a project's .claude/skills and .opencode/skills (--scope project).
-#   3. Builds the launcher once, so the first worker run starts immediately.
+#   3. Builds the launcher once, so the first worker run starts immediately, and writes the runtime default
+#      ~/.config/lean-worker/runtime.json (opencodeDefault v1) when it is absent (no opencode 2 install, no unit).
 #   4. With --project <path>, prepares that project:
 #        - .lean-worker/project.md and profiles.json from the templates (existing files are never overwritten)
 #        - .gitignore entries for .lean-worker/runs/, .lean-worker/inbox/ and .lean-worker/runs.jsonl
@@ -32,7 +33,7 @@ while [ $# -gt 0 ]; do
         --skip-permission) skip_permission=1; shift ;;
         --add-rule) add_rule=1; shift ;;
         --smoke-test) smoke=1; shift ;;
-        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
     esac
 done
@@ -93,6 +94,8 @@ for target in "${targets[@]}"; do
     # Replace the skill's own files but keep a previous build (bin/obj) to save time.
     for f in SKILL.md models.md; do cp "$source_dir/$f" "$target/$f"; done
     rm -rf "$target/templates" && cp -R "$source_dir/templates" "$target/templates"
+    # The opencode 2 plugin sources: embedded into the launcher by its build (never read at run time).
+    rm -rf "$target/opencode2" && cp -R "$source_dir/opencode2" "$target/opencode2"
     find "$target/launcher" -maxdepth 1 -type f -delete
     find "$source_dir/launcher" -maxdepth 1 -type f -exec cp {} "$target/launcher/" \;
     ok "skill installed"
@@ -101,6 +104,18 @@ for target in "${targets[@]}"; do
 done
 launcher="${targets[0]}/launcher"
 run_cmd="dotnet run --project \"$launcher\" -c Release --"
+
+# The runtime default (spec 0.4, section 13): opencode runs stay on v1. Written only when absent; never a v2 install
+# and never a systemd unit (LeanWorker opencode2 install / opencode2 unit are the operator's steps).
+lw_config="${XDG_CONFIG_HOME:-$HOME/.config}/lean-worker"
+runtime_json="$lw_config/runtime.json"
+step "Runtime default at $runtime_json"
+if [ -e "$runtime_json" ] || [ -L "$runtime_json" ]; then ok "runtime.json exists, left unchanged"
+else
+    mkdir -p "$lw_config"
+    printf '{"schema": 1, "opencodeDefault": "v1"}\n' > "$runtime_json"
+    ok "runtime.json created (opencodeDefault v1)"
+fi
 
 # Appends the delegation rule to an instruction file once; a symlinked file already covered is skipped.
 rule_done=""

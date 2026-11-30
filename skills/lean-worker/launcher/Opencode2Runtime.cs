@@ -1,6 +1,6 @@
 // The opencode 2 runtime (spec section 1, 9, 10), behind the flag: an opencode run with --opencode v2 (or
 // opencodeDefault "v2" in runtime.json). Phase 3, slice P3-01 builds only the checks every v2 launch makes before
-// anything else (S2, S4, V1, 0.3's home guard); a run that passes them stops at NotBuiltYet until the client lands
+// anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); a run that passes them stops at NotBuiltYet until the client lands
 // (P3-04).
 
 namespace LeanWorker;
@@ -15,7 +15,8 @@ internal static class Opencode2Runtime
     /// <paramref name="v1Folders"/> (else exit 2); the password file is not at or under the v2 home's real path (else
     /// exit 2) and is usable (else exit 8); the process listening on the server's URL is verified and the server
     /// answers <c>GET /api/info</c> with a version (else exit 8); <paramref name="accepted"/> lists that version (else
-    /// exit 9). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
+    /// exit 9); the v2 home's global config passes the V3 plugin pins (<see cref="PluginPins.Check"/>) of that
+    /// version's entry (else exit 2). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
     /// in-process seams of <see cref="ServerProbe"/>.
     /// </summary>
     public static async Task<string> CheckServerAsync(RuntimeConfig config, IReadOnlyList<string> v1Folders, OpencodeVersions accepted,
@@ -31,6 +32,7 @@ internal static class Opencode2Runtime
         string password = ServerPassword.Read(server.PasswordFile);
         string version = await new ServerProbe(handler, listener: listener).VersionAsync(server.Url, password, server.Unit, cancellationToken).ConfigureAwait(false);
         ServerProbe.CheckVersion(version, accepted, server.Url);
+        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
         return version;
     }
 
@@ -44,7 +46,7 @@ internal static class Opencode2Runtime
     /// Operator ruling G2: a tool shell runs with <c>HOME</c> set to the v2 home, so a password file at or under the
     /// home's real path is refused (exit 2).
     /// </summary>
-    private static void RefusePasswordInsideHome(string passwordFile, V2Home home)
+    internal static void RefusePasswordInsideHome(string passwordFile, V2Home home)
     {
         string realFile = ResolvedPath.Of(passwordFile);
         string realHome = ResolvedPath.Of(home.Root);
