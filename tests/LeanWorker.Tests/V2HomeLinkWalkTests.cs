@@ -47,6 +47,12 @@ public sealed class V2HomeLinkWalkTests : IDisposable
 
     private string Plugins => Path.Combine(_root, "plugins");
 
+    private string State => Path.Combine(_root, ".local", "state", "opencode");
+
+    private string Config => Path.Combine(_root, ".config", "opencode");
+
+    private string DotOpencode => Path.Combine(_root, ".opencode");
+
     private string V1Data => Path.Combine(_fakeHome, ".local", "share", "opencode");
 
     public void Dispose() => _dirs.Dispose();
@@ -89,6 +95,27 @@ public sealed class V2HomeLinkWalkTests : IDisposable
 
     private static string Outside(string link, string target) =>
         "has a symlink at " + link + " that leads to " + target + ", outside its opencode folders and plugins";
+
+    private static string IntoZone(string link, string target) =>
+        "has a symlink at " + link + " that leads to " + target + ", inside a node_modules folder of its opencode cache folder or plugins";
+
+    private static string ToHardLinked(string link, string target) =>
+        "has a symlink at " + link + " that leads to " + target + ", a file with 2 hard links: only a link below a node_modules folder";
+
+    private static string Through(string link, string hop) =>
+        "has a symlink at " + link + " whose resolution passes through the symlink " + hop + ", outside its opencode folders and plugins";
+
+    private static string ReachesPackageCache(string link, string target) =>
+        "has a symlink at " + link + " in its data, state or config opencode folders or .opencode that leads to " + target + ", which is, is inside or contains ";
+
+    /// <summary>
+    /// <paramref name="path"/>, after creating its parent folder.
+    /// </summary>
+    private static string InNewFolder(string path)
+    {
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        return path;
+    }
 
     // ---- 1: auth.json and opencode.db linked into the v1 data folder ----
 
@@ -162,6 +189,10 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         Assert.Contains("has a file with 2 hard links at " + file, Refused().Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Review F1-a: in the cache and plugins a hard-linked file is allowed below a folder named exactly
+    /// <c>node_modules</c>, at any depth below the walked folder.
+    /// </summary>
     [Fact]
     public void Hard_linked_files_in_the_cache_and_plugins_are_allowed()
     {
@@ -170,9 +201,71 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         string cacheOne = Write(Path.Combine(Cache, "node_modules", "pkg", "a.js"));
         HardLink(cacheOne, Path.Combine(Cache, "node_modules", "pkg", "b.js"));
         HardLink(store, Path.Combine(Cache, "node_modules", "pkg", "index.js"));
-        HardLink(store, Path.Combine(Plugins, "index.js"));
+        HardLink(store, InNewFolder(Path.Combine(Cache, "node_modules", "@scope", "pkg", "lib", "deep", "x.js")));
+        HardLink(store, InNewFolder(Path.Combine(Cache, "sub", "node_modules", "pkg", "y.js")));
+        HardLink(store, InNewFolder(Path.Combine(Plugins, "node_modules", "plugin", "index.js")));
+        HardLink(store, InNewFolder(Path.Combine(Plugins, "p", "node_modules", "dep", "index.js")));
 
-        Create().Check();
+        V2Home home = Create();
+        home.Check();
+        _ = home.Environment();
+    }
+
+    /// <summary>
+    /// Review F1-a: a hard-linked file at the top of the cache or plugins, in a folder there not named exactly
+    /// <c>node_modules</c> (<c>Node_Modules</c> included), refuses.
+    /// </summary>
+    [Theory]
+    [InlineData(".cache/opencode/models.json")]
+    [InlineData(".cache/opencode/sub/file.js")]
+    [InlineData(".cache/opencode/Node_Modules/pkg/index.js")]
+    [InlineData(".cache/opencode/node_modules_x/pkg/index.js")]
+    [InlineData("plugins/index.js")]
+    [InlineData("plugins/package.json")]
+    [InlineData("plugins/p/index.js")]
+    [InlineData("plugins/Node_Modules/index.js")]
+    public void A_hard_linked_file_outside_node_modules_in_the_cache_or_plugins_is_refused(string relative)
+    {
+        LinuxOnly();
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string file = InNewFolder(Path.Combine(_root, relative));
+        HardLink(store, file);
+
+        Assert.Contains("has a file with 2 hard links at " + file + ": inside its opencode cache folder and plugins only a file below a node_modules folder may have more than one", Refused().Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The walked folders are always named <c>opencode</c> and <c>plugins</c> (the layout fixes them), so a walked
+    /// folder itself named <c>node_modules</c> cannot be built; the nearest case is a home whose own folder is named
+    /// <c>node_modules</c>: a component above the walked folder does not exempt it.
+    /// </summary>
+    [Fact]
+    public void A_node_modules_folder_above_the_walked_folders_does_not_exempt_them()
+    {
+        LinuxOnly();
+        string root = Path.Combine(_base, "node_modules");
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string file = InNewFolder(Path.Combine(root, "plugins", "index.js"));
+        HardLink(store, file);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2Home.Create(root, _fakeHome));
+
+        Assert.Contains("has a file with 2 hard links at " + file, ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A <c>plugins</c> folder that is a link to a <c>node_modules</c> folder in the cache is not walked as a zone: the
+    /// link itself sits outside every <c>node_modules</c> folder, so it may not lead into one (review M1).
+    /// </summary>
+    [Fact]
+    public void A_plugins_folder_linked_to_a_node_modules_folder_is_refused()
+    {
+        LinuxOnly();
+        Directory.Delete(Plugins);
+        string target = Directory.CreateDirectory(Path.Combine(Cache, "node_modules", "plugins")).FullName;
+        _ = Directory.CreateSymbolicLink(Plugins, target);
+
+        Assert.Contains(IntoZone(Plugins, target), Refused().Message, StringComparison.Ordinal);
     }
 
     // ---- 3: symlinks in the cache ----
@@ -408,5 +501,253 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         Create().Check();
         Directory.Delete(_root, recursive: true);
         Create().Check();
+    }
+
+    // ---- F1-b: every hop of a chain inside the walked folders ----
+
+    [Theory]
+    [InlineData("base")]
+    [InlineData("v1")]
+    [InlineData("home")]
+    public void A_link_whose_chain_passes_through_a_link_outside_the_walked_folders_is_refused(string where)
+    {
+        LinuxOnly();
+        string target = Write(Path.Combine(Data, "x"));
+        string hopFolder = where switch
+        {
+            "base" => _base,
+            "v1" => Path.Combine(_fakeHome, ".config", "opencode"),
+            _ => Directory.CreateDirectory(Path.Combine(_root, "lib")).FullName,
+        };
+        string hop = Path.Combine(hopFolder, "hop");
+        _ = File.CreateSymbolicLink(hop, target);
+        string link = Path.Combine(DotOpencode, "a");
+        _ = File.CreateSymbolicLink(link, hop);
+
+        Assert.Contains(Through(link, hop), Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_cache_link_whose_chain_passes_through_a_link_outside_and_back_into_the_cache_is_refused()
+    {
+        LinuxOnly();
+        string target = Write(Path.Combine(Cache, "models.json"));
+        string hop = Path.Combine(_base, "hop");
+        _ = File.CreateSymbolicLink(hop, target);
+        string link = Path.Combine(Cache, "models-link.json");
+        _ = File.CreateSymbolicLink(link, hop);
+
+        Assert.Contains(Through(link, hop), Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_chain_of_links_all_inside_the_walked_folders_is_allowed()
+    {
+        LinuxOnly();
+        string x = Write(Path.Combine(Data, "x"));
+        _ = File.CreateSymbolicLink(Path.Combine(Config, "b"), x);
+        _ = File.CreateSymbolicLink(Path.Combine(DotOpencode, "a"), Path.Combine(Config, "b"));
+        _ = Write(Path.Combine(Config, "sub", "f"));
+        _ = Directory.CreateSymbolicLink(Path.Combine(DotOpencode, "dir"), Path.Combine(Config, "sub"));
+        _ = File.CreateSymbolicLink(Path.Combine(State, "y"), "../../../.opencode/dir/f");
+        string models = Write(Path.Combine(Cache, "models.json"));
+        _ = File.CreateSymbolicLink(Path.Combine(Plugins, "b"), models);
+        _ = File.CreateSymbolicLink(Path.Combine(Cache, "a"), Path.Combine(Plugins, "b"));
+
+        V2Home home = Create();
+        home.Check();
+        _ = home.Environment();
+    }
+
+    // ---- M1: a link outside node_modules may not lead into it or to a hard-linked file ----
+
+    [Fact]
+    public void A_link_at_the_cache_top_to_a_hard_linked_file_in_node_modules_is_refused()
+    {
+        LinuxOnly();
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string target = InNewFolder(Path.Combine(Cache, "node_modules", "pkg", "f"));
+        HardLink(store, target);
+        string link = Path.Combine(Cache, "models.json");
+        _ = File.CreateSymbolicLink(link, target);
+
+        Assert.Contains(IntoZone(link, target), Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(".cache/opencode/foo", ".cache/opencode/node_modules/pkg")]
+    [InlineData(".cache/opencode/foo", ".cache/opencode/node_modules")]
+    [InlineData(".cache/opencode/sub/foo", ".cache/opencode/sub/node_modules/pkg")]
+    [InlineData("plugins/foo", ".cache/opencode/node_modules/pkg")]
+    [InlineData("plugins/foo", "plugins/node_modules")]
+    public void A_folder_link_outside_node_modules_into_one_is_refused(string linkRelative, string targetRelative)
+    {
+        LinuxOnly();
+        string target = Directory.CreateDirectory(Path.Combine(_root, targetRelative)).FullName;
+        string link = InNewFolder(Path.Combine(_root, linkRelative));
+        _ = Directory.CreateSymbolicLink(link, target);
+
+        Assert.Contains(IntoZone(link, target), Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_link_in_the_config_folder_to_a_file_in_the_caches_node_modules_is_refused()
+    {
+        LinuxOnly();
+        string target = Write(Path.Combine(Cache, "node_modules", "pkg", "f"));
+        string link = Path.Combine(Config, "opencode.json");
+        _ = File.CreateSymbolicLink(link, target);
+
+        Assert.Contains(ReachesPackageCache(link, target), Refused().Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The link's folder is walked before the target's (data before state, the cache before plugins), so the link
+    /// refuses on its own rule, not the target file's.
+    /// </summary>
+    [Theory]
+    [InlineData(".local/share/opencode/l", ".local/state/opencode/f")]
+    [InlineData(".cache/opencode/l", "plugins/index.js")]
+    [InlineData(".cache/opencode/sub/l", "plugins/p/package.json")]
+    public void A_link_outside_node_modules_to_a_hard_linked_file_elsewhere_is_refused(string linkRelative, string targetRelative)
+    {
+        LinuxOnly();
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string target = InNewFolder(Path.Combine(_root, targetRelative));
+        HardLink(store, target);
+        string link = InNewFolder(Path.Combine(_root, linkRelative));
+        _ = File.CreateSymbolicLink(link, target);
+
+        Assert.Contains(ToHardLinked(link, target), Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Links_inside_node_modules_to_hard_linked_files_inside_node_modules_are_allowed()
+    {
+        LinuxOnly();
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string modules = Path.Combine(Cache, "node_modules");
+        string hardLinked = InNewFolder(Path.Combine(modules, "b", "f"));
+        HardLink(store, hardLinked);
+        string plain = Write(Path.Combine(modules, "b", "plain.js"));
+        _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, "a", "l")), hardLinked);
+        _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, "a", "p")), plain);
+        _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, ".bin", "tool")), "../b/f");
+        string pluginFile = InNewFolder(Path.Combine(Plugins, "node_modules", "x", "index.js"));
+        HardLink(store, pluginFile);
+        _ = File.CreateSymbolicLink(Path.Combine(modules, "a", "x"), pluginFile);
+        _ = Directory.CreateSymbolicLink(Path.Combine(Plugins, "node_modules", "dep"), Path.Combine(modules, "b"));
+
+        V2Home home = Create();
+        home.Check();
+        _ = home.Environment();
+    }
+
+    // ---- m2: a symlinked ancestor of the home ----
+
+    /// <summary>
+    /// The home and the fake real home are reached through a symlink to the test's temp base (as <c>/home</c> to
+    /// <c>/var/home</c>): a link in the cache, relative or to an absolute real path, still passes.
+    /// </summary>
+    [Fact]
+    public void A_home_under_a_symlinked_ancestor_with_allowed_cache_links_passes()
+    {
+        LinuxOnly();
+        string alias = Path.Combine(ResolvedPath.Of(_dirs.Create("lw-v2walk-alias")), "base");
+        _ = Directory.CreateSymbolicLink(alias, _base);
+        _ = Write(Path.Combine(Cache, "models.json"));
+        _ = File.CreateSymbolicLink(Path.Combine(Cache, "models-link.json"), "models.json");
+        _ = Directory.CreateDirectory(Path.Combine(Plugins, "p"));
+        _ = Directory.CreateSymbolicLink(Path.Combine(Cache, "plugin"), Path.Combine(Plugins, "p"));
+
+        V2Home home = V2Home.Create(Path.Combine(alias, "v2"), Path.Combine(alias, "realhome"));
+        home.Check();
+        _ = home.Environment();
+    }
+
+    /// <summary>
+    /// Pins the current behaviour: a link whose absolute target is spelled through the symlinked ancestor passes
+    /// through that ancestor, a hop outside the walked folders, so it refuses (fails closed; review m2's fix covers the
+    /// link's own folder only).
+    /// </summary>
+    [Fact]
+    public void A_cache_link_spelled_through_a_symlinked_ancestor_is_refused()
+    {
+        LinuxOnly();
+        string alias = Path.Combine(ResolvedPath.Of(_dirs.Create("lw-v2walk-alias")), "base");
+        _ = Directory.CreateSymbolicLink(alias, _base);
+        string root = Path.Combine(alias, "v2");
+        _ = Write(Path.Combine(Cache, "models.json"));
+        string link = Path.Combine(root, ".cache", "opencode", "via-alias.json");
+        _ = File.CreateSymbolicLink(link, Path.Combine(root, ".cache", "opencode", "models.json"));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2Home.Create(root, Path.Combine(alias, "realhome")));
+
+        Assert.Contains(Through(link, alias), ex.Message, StringComparison.Ordinal);
+    }
+
+    // ---- b02f978: the hard-link-free folders may not reach the cache or plugins ----
+
+    /// <summary>
+    /// Each hard-link-free folder with each kind of target at, under or above the cache or plugins. A target above
+    /// them (<c>.cache</c>, the home) is outside every walked folder, so the earlier rule refuses it first.
+    /// </summary>
+    public static TheoryData<string, string> HardLinkFreeFoldersAndPackageCacheTargets
+    {
+        get
+        {
+            TheoryData<string, string> data = [];
+            foreach (string folder in (string[])[".local/share/opencode", ".local/state/opencode", ".config/opencode", ".opencode"])
+            {
+                foreach (string target in (string[])["cache", "cache-relative", "cache-file", "cache-sub", "plugins", "plugins-file", "above-cache", "above-plugins"])
+                {
+                    data.Add(folder, target);
+                }
+            }
+
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(HardLinkFreeFoldersAndPackageCacheTargets))]
+    public void A_link_in_a_hard_link_free_folder_that_reaches_the_cache_or_plugins_is_refused(string folder, string kind)
+    {
+        LinuxOnly();
+        string from = Path.Combine(_root, folder);
+        string link = Path.Combine(from, "foo");
+        (string real, string spelled) = kind switch
+        {
+            "cache" => (Cache, Cache),
+            "cache-relative" => (Cache, Path.GetRelativePath(from, Cache)),
+            "cache-file" => (Write(Path.Combine(Cache, "models.json")), Path.Combine(Cache, "models.json")),
+            "cache-sub" => (Directory.CreateDirectory(Path.Combine(Cache, "sub")).FullName, Path.Combine(Cache, "sub")),
+            "plugins" => (Plugins, Plugins),
+            "plugins-file" => (Write(Path.Combine(Plugins, "index.js")), Path.GetRelativePath(from, Path.Combine(Plugins, "index.js"))),
+            "above-cache" => (Path.Combine(_root, ".cache"), Path.Combine(_root, ".cache")),
+            _ => (_root, _root),
+        };
+        _ = File.CreateSymbolicLink(link, spelled);
+
+        string expected = kind.StartsWith("above", StringComparison.Ordinal) ? Outside(link, real) : ReachesPackageCache(link, real);
+        Assert.Contains(expected, Refused().Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Links_inside_the_cache_and_plugins_to_other_places_in_them_are_still_allowed()
+    {
+        LinuxOnly();
+        string models = Write(Path.Combine(Cache, "models.json"));
+        string sub = Directory.CreateDirectory(Path.Combine(Cache, "sub")).FullName;
+        _ = Write(Path.Combine(sub, "f.js"));
+        _ = File.CreateSymbolicLink(Path.Combine(Plugins, "models.json"), models);
+        _ = Directory.CreateSymbolicLink(Path.Combine(Plugins, "cache"), Cache);
+        _ = File.CreateSymbolicLink(Path.Combine(Cache, "f-link.js"), "sub/f.js");
+        _ = Directory.CreateSymbolicLink(Path.Combine(Cache, "plugins"), Plugins);
+        _ = File.CreateSymbolicLink(Path.Combine(Cache, "data-file"), Write(Path.Combine(Data, "x")));
+
+        V2Home home = Create();
+        home.Check();
+        _ = home.Environment();
     }
 }
