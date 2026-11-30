@@ -27,7 +27,23 @@ internal static class ResolvedPath
     /// not absolute, when more than <see cref="MaxLinks"/> symlinks are followed (a loop), or when a component cannot
     /// be examined or a link cannot be read.
     /// </summary>
-    public static string Of(string path)
+    public static string Of(string path) => Resolve(path, followed: null);
+
+    /// <summary>
+    /// The real path of <paramref name="path"/> as <see cref="Of"/> gives it (failing closed and bounded the same way),
+    /// and in <paramref name="links"/> every symlink the resolution followed, in order, each at its real location (the
+    /// real path of its folder plus its own name, the link itself not followed), so a caller can judge where each hop
+    /// of a chain sits, not only where the chain ends.
+    /// </summary>
+    public static string OfWithLinks(string path, out IReadOnlyList<string> links)
+    {
+        List<string> followed = [];
+        string real = Resolve(path, followed);
+        links = followed;
+        return real;
+    }
+
+    private static string Resolve(string path, List<string>? followed)
     {
         ArgumentNullException.ThrowIfNull(path);
         if (!Path.IsPathFullyQualified(path))
@@ -66,6 +82,7 @@ internal static class ResolvedPath
                 throw new LaunchException($"more than {MaxLinks.ToString(CultureInfo.InvariantCulture)} symlinks resolving {ContextLine.Escape(path)} (a loop)");
             }
 
+            followed?.Add(next);
             Push(pending, target);
             if (Path.IsPathFullyQualified(target))
             {
