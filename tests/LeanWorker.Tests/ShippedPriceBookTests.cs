@@ -236,6 +236,53 @@ public class ShippedPriceBookTests
         Assert.Equal(((100_000 * 0.10m) + (1_000_000 * 0.50m)) / 1_000_000m, Entry(Haiku55).Cost(usage));
     }
 
+    // GLM-5.4 is priced provisionally as GLM-5.3 (#211); the coding-plan provider prices as zai.
+    [Theory]
+    [InlineData("zai")]
+    [InlineData("zai-coding-plan")]
+    public void Glm_5_4_resolves_to_its_own_entry_not_the_unknown_model_policy(string provider)
+    {
+        ModelPrice price = Shipped().Resolve(provider, "glm-5.4", out string? note);
+        Assert.Null(note);
+        Assert.Equal("zai/glm-5.4", price.Key);
+    }
+
+    // Provider, class, USD per million tokens.
+    public static TheoryData<string, string, decimal> Glm54Prices
+    {
+        get
+        {
+            return new TheoryData<string, string, decimal>
+            {
+                { "zai", "input", 1.4m },
+                { "zai", "output", 4.4m },
+                { "zai", "cacheRead", 0.26m },
+                { "zai-coding-plan", "input", 1.4m },
+                { "zai-coding-plan", "output", 4.4m },
+                { "zai-coding-plan", "cacheRead", 0.26m },
+            };
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Glm54Prices))]
+    public void Glm_5_4_costs_the_glm_5_3_price_per_token_class(string provider, string tokenClass, decimal pricePerMillion)
+    {
+        ModelPrice? price = Shipped().Find(provider, "glm-5.4");
+        Assert.NotNull(price);
+        Assert.Equal(pricePerMillion, price.Cost(OnlyClass("glm-5.4", tokenClass, 1_000_000)));
+    }
+
+    [Theory]
+    [InlineData("zai")]
+    [InlineData("zai-coding-plan")]
+    public void Glm_5_3_still_resolves_to_its_own_entry_not_glm_5_4(string provider)
+    {
+        ModelPrice price = Shipped().Resolve(provider, "glm-5.3", out string? note);
+        Assert.Null(note);
+        Assert.Equal("zai/glm-5.3", price.Key);
+    }
+
     [Theory]
     [InlineData("haiku", "claude-haiku-5-5")]
     [InlineData("Haiku", "claude-haiku-5-5")]
