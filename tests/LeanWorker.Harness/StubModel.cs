@@ -31,6 +31,7 @@ internal sealed class StubModel : IAsyncDisposable
     private readonly List<string> _bodies = [];
     private readonly List<DateTimeOffset> _arrivals = [];
     private readonly Dictionary<string, int> _failed = new(StringComparer.Ordinal);
+    private int _disposed;
 
     private StubModel(int port)
     {
@@ -118,14 +119,45 @@ internal sealed class StubModel : IAsyncDisposable
     public static StubModel Start() => new(LoopbackPort.Free());
 
     /// <summary>
-    /// Stops listening; a hanging or running request ends with an aborted response.
+    /// Stops listening; a hanging or running request ends with an aborted response. Idempotent: a second call does
+    /// nothing.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync();
-        _listener.Stop();
-        _listener.Close();
-        _stop.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) is not 0)
+        {
+            return;
+        }
+
+        // On Linux the managed listener re-resolves its endpoint when it stops or closes and throws
+        // HttpListenerException ("Address already in use") when another listener has meanwhile bound the port: the
+        // listener is already closed then, so that exception is not a failure of the case that used the stub.
+        try
+        {
+            await _stop.CancelAsync();
+        }
+        finally
+        {
+            try
+            {
+                _listener.Stop();
+            }
+            catch (HttpListenerException)
+            {
+                // Already closed: the endpoint was released and the port taken by another listener.
+            }
+
+            try
+            {
+                _listener.Close();
+            }
+            catch (HttpListenerException)
+            {
+                // Already closed: the endpoint was released and the port taken by another listener.
+            }
+
+            _stop.Dispose();
+        }
     }
 
     private static bool HasTools(string body)
