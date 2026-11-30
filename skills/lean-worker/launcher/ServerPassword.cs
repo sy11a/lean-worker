@@ -1,7 +1,8 @@
 // The opencode 2 server's password, as a client reads it (operator ruling G2, plan section 9): from the password
 // file runtime.json names (default <state>/opencode2/server.password, written by `opencode2 install` next to the
-// service.json the server reads), never from an environment variable. The file must be a regular file no one but its
-// owner can read or write; it is read once through one opened handle, with a size limit. Every failure refuses the
+// service.json the server reads), never from an environment variable. The file must be a regular file owned by this
+// process's effective uid that no one else can read or write, checked on the one handle it is read through (opened
+// non-blocking, so a FIFO cannot hang the launch), with a size limit. Every failure refuses the
 // launch with exit 8 (fail closed) and says why; the password itself is never printed.
 
 using System.Globalization;
@@ -25,8 +26,9 @@ internal static class ServerPassword
     /// <summary>
     /// The password in <paramref name="file"/>: its text with one trailing line break removed. Throws
     /// <see cref="LaunchRefusedException"/> (exit 8) when the file is missing, a symlink to nothing, a directory, empty or not a
-    /// regular file, readable or writable by the group or others, larger than <see cref="MaxBytes"/>, not UTF-8, or
-    /// holds an empty password or a control character, and on any other read error.
+    /// regular file, not owned by this process's effective uid, readable or writable by the group or others, larger
+    /// than <see cref="MaxBytes"/>, not UTF-8 (a fixed text: no byte or index of the password is shown), or holds an
+    /// empty password or a control character, and on any other read error. Linux only (refused elsewhere).
     /// </summary>
     public static string Read(string file)
     {
@@ -39,8 +41,13 @@ internal static class ServerPassword
         {
             throw;
         }
+        catch (DecoderFallbackException)
+        {
+            // Its message names the invalid bytes and their index: bytes of the password and a hint of its length.
+            throw Refused(file, "it is not valid UTF-8");
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
-                                       or DecoderFallbackException or LaunchException or InvalidOperationException)
+                                       or LaunchException or InvalidOperationException)
         {
             throw Refused(file, ContextLine.Escape(ex.Message));
         }
@@ -48,16 +55,40 @@ internal static class ServerPassword
 
     private static string ReadChecked(string file)
     {
-        RefuseBeforeOpen(file);
-        using FileStream stream = new(file, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (!stream.CanSeek)
+        if (!OperatingSystem.IsLinux())
         {
-            throw Refused(file, "it is not a regular file");
+            throw Refused(file, "its owner and mode can be checked on Linux only");
         }
 
-        RefuseShared(stream, file);
+        RefuseBeforeOpen(file);
+
+        // O_NONBLOCK: a FIFO swapped in after RefuseBeforeOpen cannot block the open; the handle's type, owner and
+        // mode are then checked on the file that was opened, not on a path that may have changed.
         byte[] buffer = new byte[MaxBytes + 1];
-        int n = StreamRead.ReadFully(stream, buffer);
+        int n;
+        int fd = NativeMethods.OpenNonBlocking(file);
+        try
+        {
+            (uint owner, int mode, bool regular) = NativeMethods.StatOf(fd);
+            if (!regular)
+            {
+                throw Refused(file, "it is not a regular file");
+            }
+
+            uint euid = NativeMethods.EffectiveUid();
+            if (owner != euid)
+            {
+                throw Refused(file, $"it is owned by uid {owner.ToString(CultureInfo.InvariantCulture)}, not by this user (uid {euid.ToString(CultureInfo.InvariantCulture)})");
+            }
+
+            RefuseShared((UnixFileMode)mode, file);
+            n = NativeMethods.ReadFully(fd, buffer);
+        }
+        finally
+        {
+            NativeMethods.Close(fd);
+        }
+
         if (n > MaxBytes)
         {
             throw Refused(file, $"it is larger than {MaxBytes.ToString(CultureInfo.InvariantCulture)} bytes");
@@ -68,7 +99,8 @@ internal static class ServerPassword
 
     /// <summary>
     /// Refuses, before it is opened, a path that is a directory, missing (a broken symlink included), empty or not a
-    /// regular file: a FIFO, a device or a socket reports a size of 0, so opening one never blocks.
+    /// regular file: a FIFO, a device or a socket reports a size of 0. (A path swapped after this is caught on the
+    /// handle: the open does not block, and the type is checked there again.)
     /// </summary>
     private static void RefuseBeforeOpen(string file)
     {
@@ -95,17 +127,11 @@ internal static class ServerPassword
     }
 
     /// <summary>
-    /// Refuses the opened file when its group or others have any access to it, checked on the handle: the mode of the
-    /// file that is read, not of a path swapped after a check.
+    /// Refuses the opened file when its group or others have any access to it, given the mode read on the handle: the
+    /// mode of the file that is read, not of a path swapped after a check.
     /// </summary>
-    private static void RefuseShared(FileStream stream, string file)
+    private static void RefuseShared(UnixFileMode mode, string file)
     {
-        if (OperatingSystem.IsWindows())
-        {
-            throw Refused(file, "its mode cannot be checked on Windows");
-        }
-
-        UnixFileMode mode = File.GetUnixFileMode(stream.SafeFileHandle);
         if ((mode & GroupOrOther) is UnixFileMode.None)
         {
             return;

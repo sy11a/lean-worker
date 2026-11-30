@@ -11,6 +11,8 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <AssemblyName>LeanWorker</AssemblyName>
     <RootNamespace>LeanWorker</RootNamespace>
+    <!-- The LibraryImport source generator (NativeMethods: libc calls of the opencode 2 checks) emits unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

@@ -93,6 +93,24 @@ internal static class ResolvedPath
             || path.StartsWith(trimmed + Path.DirectorySeparatorChar, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Whether <paramref name="path"/> itself (its last component, not followed: lstat) is a symlink; false when it does
+    /// not exist. Throws <see cref="LaunchException"/> (fail closed) when it cannot be examined.
+    /// </summary>
+    public static bool IsLink(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        try
+        {
+            FileAttributes attributes = new FileInfo(path).Attributes;
+            return attributes != Missing && attributes.HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new LaunchException($"cannot examine {ContextLine.Escape(path)}: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
     private static void Push(Stack<string> pending, string path)
     {
         string[] components = path.Split(Path.DirectorySeparatorChar);

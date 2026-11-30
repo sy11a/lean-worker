@@ -272,9 +272,9 @@ internal sealed class LaunchRun
             }
 
             ResolvePriceBookAndChain(); // C3, then C5 below: refused before the first side effect, the worktree
+            await _o.ResolveOpencodeAsync(_runtimeName, _notes).ConfigureAwait(false); // 0.4, S4, V1: 2/8/9 before PickModel's quota cache
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
-            await _o.ResolveOpencodeAsync(_runtimeName, _notes).ConfigureAwait(false); // 0.4, S4, V1: exit 2, 8, 9
             ResolveFillLimit();
             await PrepareWorktreeAsync().ConfigureAwait(false);
             ResolveSettings();

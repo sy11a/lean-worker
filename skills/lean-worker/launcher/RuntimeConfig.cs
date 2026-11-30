@@ -204,7 +204,8 @@ internal sealed class RuntimeConfig
 
     /// <summary>
     /// The server URL: <c>http</c>, an IP loopback literal host (127.0.0.0/8 or ::1; a host name is refused, as it
-    /// could resolve elsewhere), an explicit port that is not 80 and not the managed service's, and nothing else (no
+    /// could resolve elsewhere), an explicit port from 1 to 65535 that is not 80 and not the managed service's, and
+    /// nothing else (no
     /// user, path, query or fragment).
     /// </summary>
     private static Uri Url(string text, string file)
@@ -223,6 +224,11 @@ internal sealed class RuntimeConfig
         if (url.IsDefaultPort)
         {
             throw new LaunchException(bad + " (it must name its port, and not 80)");
+        }
+
+        if (url.Port is < 1 or > 65535)
+        {
+            throw new LaunchException(bad + " (the port must be 1 to 65535, and not 0)");
         }
 
         if (url.Port is ManagedServicePort)

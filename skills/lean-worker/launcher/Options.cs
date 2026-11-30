@@ -176,6 +176,12 @@ internal sealed class Options
     internal HttpMessageHandler? ServerHandler;
 
     /// <summary>
+    /// Who must hold the server's listening socket, given in-process by the harness, whose server is not a systemd unit
+    /// (its cgroup or pid); null: a process inside <c>opencode2.unit</c>. No flag, environment variable or file sets it.
+    /// </summary>
+    internal ListenerIdentity? ServerListener;
+
+    /// <summary>
     /// --opencode v1|v2 (spec 0.4), checked here, so another value is a usage error before anything starts.
     /// </summary>
     private bool TrySetOpencode(string arg, Func<string> next)
@@ -193,13 +199,16 @@ internal sealed class Options
     }
 
     /// <summary>
-    /// The opencode runtime version of a run whose runtime is <paramref name="runtimeName"/> (spec 0.4), resolved after
-    /// the model is picked and before the first side effect: <c>--opencode</c>, else <c>opencodeDefault</c> of
-    /// <c>runtime.json</c>, else v1. A claude run never reads <c>runtime.json</c> (a <c>--opencode</c> given to it is
-    /// noted in <paramref name="notes"/> and ignored), and neither does an opencode run with <c>--opencode v1</c>. An
-    /// opencode run without the flag reads it: a missing file is v1, a broken one refuses that run (exit 2). On v2 the
-    /// server checks run (<see cref="Opencode2Runtime.CheckServerAsync"/>: exit 2, 8 or 9), and a run that passes them
-    /// stops at the stub until the v2 client exists (P3-04). Nothing here writes anything.
+    /// The opencode runtime version of a run whose runtime is <paramref name="runtimeName"/> (spec 0.4), resolved right
+    /// after the price book and model chain, before the model is picked (a quota adapter can write its cache) and
+    /// before the worktree: <c>--opencode</c>, else <c>opencodeDefault</c> of <c>runtime.json</c>, else v1. A claude
+    /// run never reads <c>runtime.json</c> (a <c>--opencode</c> given to it is noted in <paramref name="notes"/> and
+    /// ignored), and neither does an opencode run with <c>--opencode v1</c>. An opencode run without the flag reads it:
+    /// a missing file is v1, a broken one refuses that run (exit 2, no silent fall-back to v1, which could override an
+    /// intended v2 default; the message says to pass <c>--opencode v1</c> meanwhile). On v2 the server checks run
+    /// (<see cref="Opencode2Runtime.CheckServerAsync"/>: exit 2, 8 or 9) against this user's v1 folders
+    /// (<see cref="V2Home.ThisUsersV1Folders"/>), and a run that passes them stops at the stub until the v2 client
+    /// exists (P3-04). Nothing here writes anything.
     /// </summary>
     internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes)
     {
@@ -214,16 +223,32 @@ internal sealed class Options
             return;
         }
 
-        RuntimeConfig? config = Opencode is null ? RuntimeConfig.FromEnvironment() : null;
+        RuntimeConfig? config = Opencode is null ? LoadRuntimeConfig() : null;
         if ((Opencode ?? config!.OpencodeDefault) is not RuntimeConfig.V2)
         {
             return;
         }
 
-        config ??= RuntimeConfig.FromEnvironment();
-        string serverVersion = await Opencode2Runtime.CheckServerAsync(config, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, CancellationToken.None).ConfigureAwait(false);
+        config ??= LoadRuntimeConfig();
+        string serverVersion = await Opencode2Runtime.CheckServerAsync(config, V2Home.ThisUsersV1Folders(),
+            AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
         throw Opencode2Runtime.NotBuiltYet(serverVersion);
+    }
+
+    /// <summary>
+    /// <see cref="RuntimeConfig.FromEnvironment"/>; a broken file's refusal (exit 2) also says how to run meanwhile
+    /// (review m6).
+    /// </summary>
+    private static RuntimeConfig LoadRuntimeConfig()
+    {
+        try
+        {
+            return RuntimeConfig.FromEnvironment();
+        }
+        catch (LaunchException ex) when (ex is not LaunchRefusedException)
+        {
+            throw new LaunchException(ex.Message + "; pass --opencode v1 to run on opencode 1 meanwhile");
+        }
     }
 
     public static Options Parse(string[] args)
