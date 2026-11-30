@@ -12,7 +12,7 @@ namespace LeanWorker.Tests;
 /// </summary>
 [Collection("launcher-process-state")]
 [UnsupportedOSPlatform("windows")]
-public sealed class RunHardeningTests : IDisposable
+public sealed partial class RunHardeningTests : IDisposable
 {
     private readonly TempDirs _dirs = new();
 
