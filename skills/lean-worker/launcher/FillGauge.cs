@@ -85,7 +85,9 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     public double Line { get; } = line;
 
     /// <summary>
-    /// Takes one finished step's tokens (null when the step had no token numbers) and returns the new reading.
+    /// Takes one finished step's tokens (null when the step had no <c>tokens</c>/<c>usage</c>) and returns the new
+    /// reading. A null step and an empty one (<see cref="StepTokens.IsEmpty"/>: no field a positive number) extend
+    /// the streak; any other resets it.
     /// </summary>
     public FillReading Step(StepTokens? tokens)
     {

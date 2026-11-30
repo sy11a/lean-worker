@@ -25,6 +25,17 @@ internal sealed record Prepared(
     public int Leftovers => Group.Leftovers;
 
     /// <summary>
+    /// The reason of the stream thread's first stop of the worker (<c>WorkerProcess.StopOnce</c>), set once the
+    /// stream is done; null when the stream thread never stopped it. Later stops keep it.
+    /// </summary>
+    public WorkerStop? FirstStop { get; set; }
+
+    /// <summary>
+    /// The first stop came from the line callback (the meter's cap or its no-usage stop), not a metering failure.
+    /// </summary>
+    public bool StoppedByMeter => FirstStop is WorkerStop.Meter;
+
+    /// <summary>
     /// The note of a run whose worker had no process group of its own (or whose group could not
     /// be read), or whose group still had members after the SIGKILL: null when the group worked.
     /// </summary>

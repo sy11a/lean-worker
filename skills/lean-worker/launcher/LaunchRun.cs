@@ -1167,7 +1167,7 @@ internal sealed class LaunchRun
         _reportedModel = reportedModel ?? string.Empty;
         _exitCode = exitCode;
         _timedOut = timedOut;
-        RecordKill(capKilled, meter);
+        RecordKill(capKilled, prepared.StoppedByMeter, meter);
         // The processes the worker left behind: its own group was signalled right after it exited.
         _leftovers = prepared.Leftovers;
         if (prepared.GroupNote() is { } groupNote)
@@ -1193,15 +1193,18 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// Why the launcher stopped the worker, if it did. One kill covers both stops the stream thread asks for
-    /// (<c>WorkerProcess.StopOnce</c>): the budget cap and the no-usage rule (C6). The kill is the cap's unless the
-    /// meter recorded the no-usage stop and the cap was never reached (W6: budget-exceeded is checked first). A
-    /// metering failure's kill stays the cap's unless a later line completed the no-usage streak (the lines after
-    /// a kill are still metered).
+    /// Why the launcher stopped the worker, if it did. One kill covers every stop the stream thread asks for
+    /// (<c>WorkerProcess.StopOnce</c>): the budget cap, the no-usage rule (C6) and a metering failure; the first
+    /// stop's reason decides. When the meter callback stopped first, the kill is no-usage's exactly when the meter
+    /// granted its no-usage stop: on the line that reached the cap the cap wins (W6, checked first on that line),
+    /// and once the cap is reached the meter grants no no-usage stop, so a later grant means no-usage came first.
+    /// A metering failure's kill stays the cap's, whatever later lines do (they are still metered after the kill).
+    /// A worker that finished on its own at the third step still reads no-usage: the stop is asked on that line,
+    /// as the cap's is.
     /// </summary>
-    private void RecordKill(bool killed, Meter meter)
+    private void RecordKill(bool killed, bool stoppedByMeter, Meter meter)
     {
-        _noUsageKilled = killed && meter.NoUsageStopped && !meter.CapReached;
+        _noUsageKilled = stoppedByMeter && meter.NoUsageStopped;
         _capKilled = killed && !_noUsageKilled;
     }
 
@@ -2048,8 +2051,8 @@ internal sealed class LaunchRun
         else if (_noUsageKilled)
         {
             // C6: the launcher stopped the worker after NoUsageRule.Steps steps in a row without token numbers.
-            // A run whose streak reached the rule but which ended on its own keeps its status (the counters
-            // are recorded either way).
+            // A worker that ended on its own at that step reads no-usage too: the stop is asked on the line
+            // that completes the streak, as the cap's is on the line that reaches it.
             status = "no-usage";
         }
         else if (_outcome.Truncated)
