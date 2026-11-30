@@ -38,7 +38,9 @@ Plain `serve --port`:
   Continue from where you left off without repeating completed work.` The model call that was cut is redone, not
   continued, so its tokens are spent twice.
 - A session it creates is filed under `$HOME` (`location.directory` is the home, a project of its own), whatever
-  `x-opencode-directory` says. Plain `serve` files it under the header's directory.
+  `x-opencode-directory` says. Plain `serve` files it under its own working directory, which here is the same as
+  the header's. HX-M7-plugin-load later showed that 2.4.2 ignores the header (and a `location[directory]` query) in
+  both modes. Only the create body's `location: {directory}` puts a session, and its tool shells, elsewhere.
 
 Consequence for S1: only `serve --service` finishes the work that was in flight. Under plain `serve`, a session cut by
 a restart has to be detected (`busy` without `idle`, not active) and restarted by the launcher.
@@ -204,6 +206,209 @@ prompts go through `POST /api/session/<id>/prompt` (the shell tool allowed) and 
 
 Consequence for C6: on these versions a no-usage step reaches the launcher as a usage line with all-zero tokens, so
 the stop comes from the usage branch of the stream handler (after the cap check), not from the "no tokens" branch.
+
+The five HX-M7 cases (phase 3, P3-00) are in `SessionConfigCases.cs` and `PluginLoadCases.cs`, with helpers in
+`M7Probe.cs` and probe plugins in `fixtures/2.4.2/plugins/`. Unlike the sections above, they do **not** assert their
+findings. They assert only that the server started and the calls answered, so a later version that behaves
+differently stays green; re-read its `measure/HX_M7_*.txt` when the pinned version changes. All five ran on 2.4.2
+under `tests/harness/run.sh` (bwrap) on 2026-11-30 and passed.
+
+## HX-M7-session-config (plan G1, A1, A8; W2's mid-run PATCH)
+
+Run: `GET /openapi.json`, recorded once as `fixtures/2.4.2/openapi.json`. The global config allows the shell
+(`permissions: [{action: shell, resource: "*", effect: allow}]`). Then five runs, each with a shell call from the
+stub: (a) on a session created with `permissions: [{shell, "*", deny}]`; (b) after a `PATCH` with that array, before
+any prompt; (c) after a `PATCH` sent while the first model call of a two-tool-step turn is held (`SLOW=4
+TOOL_STEPS=2`); (d) through `run --server <url> -s <existing id> --agent plan -m stub/stub-model`; (e) through a
+`run --server` client whose `OPENCODE_CONFIG_CONTENT` denies the shell.
+- The create body takes `id`, `parentID`, `title`, `agent`, `model`, `location`, `metadata` and `permissions`
+  (`Permission.Ruleset`, "applied on top of the agent's rules; child sessions inherit the parent's rules"). `PATCH`
+  takes `title`, `metadata`, `permissions` and `archived`. Agent and model change through `POST
+  /api/session/<id>/agent` and `/model`. Neither create nor PATCH has an instructions or system field.
+  Instructions are a separate route (`/api/experimental/session/<id>/instructions/entries`).
+- (a) and (b): `GET` shows the session's `permissions` array. The shell call ends `session.tool.failed`
+  `{type: "tool.execution", message: "No tool named \"shell\" is currently available..."}`. The tool is removed
+  from the session's tool list, and its file is not written.
+- (c): the PATCH answers 204 while the step is held. The first shell call, already chosen in that step, fails
+  `{type: "permission.rejected", message: "Permission denied: shell"}`. The second, in the next step, fails "No
+  tool named shell". The file is not written, and the turn ends `outcome: "succeeded"`.
+- (d): the client's lines carry only the given session id. Root and all-session counts stay 4 → 4. The messages
+  show `agent-switched` (`plan`) and `model-switched` before the user message, and the session keeps `agent:
+  "plan"` and `model`. `--agent` takes the agent's **id** (`plan`, `build`), not its name: the first run passed
+  `Build` and the client exited 1 with `Agent not found: "Build"`. The session was left `outcome: "failed"`, with
+  the agent-switched message already written.
+- (e): the tool **ran** (`session.tool.success`, file written). A `run --server` client's
+  `OPENCODE_CONFIG_CONTENT` does not reach the server.
+
+Consequence: the per-session floor is `permissions` on create, and it holds as strongly as a global deny: the tool
+is not even offered. A PATCH changes the floor of a running session from its next tool call on. The client's config
+is ignored under `--server`, so nothing per-run may ride on it.
+
+## HX-M7-tool-env (plan G2)
+
+Run: one shell call prompted through the API and one through a `run --server` client. Each writes `env`, `pwd`
+and its `/proc` parent chain to files in the work folder. The openapi properties named like `env` are listed.
+- Both calls see the same environment: `HOME` = the server's home (the temp home); `XDG_DATA/STATE/CONFIG/CACHE_HOME`
+  under it; `TMPDIR` the server's; `PATH=/usr/local/bin:/usr/bin:/bin`; no `SHELL`, `USER` or `XDG_RUNTIME_DIR`.
+  Added by opencode: `OPENCODE=1`, `OPENCODE_SESSION_ID`, `OPENCODE_TERMINAL`, `AGENT`, `AI_AGENT`, `TERM`.
+  **`OPENCODE_PASSWORD` is present and equal to the server's password** (the value is not written).
+- The cwd is the session's `location.directory`. The chain is `bash` → `opencode-pty` → the server, in both calls.
+  The client's call runs under the server's same `opencode-pty`, never under the client.
+- No config or API field sets a tool shell's environment. `env` appears only on `POST /api/pty`, LSP servers,
+  formatters, local MCP servers (`environment`) and providers.
+
+Consequence: a tool shell inherits the server process's environment, and the API cannot change that per session.
+Removing `OPENCODE_PASSWORD` from tool shells means the server must not hold it in its environment, or a plugin
+must rewrite the command. HX-M7-plugin-load (G2 below) measured both routes, and both work.
+
+## HX-M7-plugin-api (plan A2, G17)
+
+Run: the two probe plugins (`fixtures/2.4.2/plugins/`, `export default {id, setup}`) are copied into the global
+plugins folder `$XDG_CONFIG_HOME/opencode/plugins/`, the route HX-M7-plugin-load found. `plugin.use` is allowed.
+The case waits until `GET /api/plugin` lists both probes. They log to `$HOME/m7-plugin.log`. Then shell calls:
+(a) an allowed one; (b) one holding `M7_REFUSE`, for which the probe's `execute.before` throws; (b2) one holding
+`M7_REWRITE_FROM`, which `execute.before` rewrites to `M7_REWRITE_TO`; (b3) one holding `M7_ENVTRY`, whose input
+`execute.before` gives an `env` field; (b4) one holding `M7_PDENY`, for which `permission.hook("evaluate")` sets
+`effect: "deny"`. Next, (c) a turn for the session probe, which then calls `session.synthetic`, `session.create`
+plus `session.prompt`, `session.update` with metadata, and every `ctx.rpc` function. Last, (d) three servers with
+`compaction.buffer` set to 150000 (60000 prompt tokens), `"50%"` and `"30%"` (120000 prompt tokens each), all
+against a 200000 window.
+- **Both probes load:** `/api/plugin` lists them `{source: {type: "local", path}, features: {server: true}, state:
+  {status: "active"}}`, and the module's top-level line and `setup` both log. `setup(ctx)` gets `app`, `location`,
+  `options`, `agent`, `aisdk`, `command`, `credential`, `event`, `experimental`, `generate`, `model`, `provider`,
+  `integration`, `mcp`, `permission`, `plugin`, `reference`, `rpc`, `skill`, `storage`, `tool`, `vcs`,
+  `websearch`, `worktree`, `session` and `shell`.
+- Registration: `tool.hook` accepts only `execute.before` and `execute.after`; any other name throws (`ee[s] is not
+  a function`). `aisdk.hook`, `permission.hook`, `session.hook` and `shell.hook` accept any name and return
+  `{dispose}`, so acceptance proves nothing. Only these fired: `tool.hook("execute.before"/"execute.after")`,
+  `session.hook("context")` (before every agent model call), `session.hook("compaction")` (before each
+  compaction model call) and `permission.hook("evaluate")`. No env-like name (`env`, `shell.env`, on any member)
+  fired for a shell call.
+- (a) `execute.before` gets `{tool, info, codemode, sessionID, agent, messageID, id, input: {command}}`.
+  `permission.hook("evaluate")` gets `{sessionID, agent, action: "shell", resources: [one per command], source,
+  effect}`. `execute.after` adds `status` and `result`.
+- (b) **A throw in `execute.before` refuses the call.** The file is not written. The event is
+  `session.tool.failed {error: {type: "unknown", message: "M7 probe refuses this call"}, executed: false}`, the
+  message part is `state: {status: "error", error: {…}}`, and the turn goes on to end `succeeded`.
+- (b2) **`execute.before` can rewrite the command:** the file holds `M7_REWRITE_TO`. `permission.hook("evaluate")`
+  and `execute.after` see the rewritten text, so the floor is evaluated on what runs. `session.tool.called` on
+  `/api/event` still carries the model's original command.
+- (b3) An `env` field added to the shell's `input` is accepted and ignored: `M7_PLUGIN_ENV` is absent from the
+  tool's env, and `OPENCODE_PASSWORD` is still there. No hook sets a tool shell's environment.
+- (b4) **`permission.hook("evaluate")` setting `effect: "deny"` refuses the call** with `session.tool.failed
+  {type: "permission.rejected", message: <the hook's message>}`, the same type as a floor deny (P5).
+- (c) `session.synthetic({sessionID, id, text, delivery: "steer"})` returns the synthetic message, and the stub
+  sees `M7_SYNTHETIC` in the next agent call. `session.create({metadata})` returns the new session (a root
+  session: `ses_…` id, metadata kept). `session.prompt({sessionID, text})` returns the user message, and the stub
+  sees `M7_CHILD`. `session.update({sessionID, metadata})` replaces the metadata (`session.metadata.updated`
+  event). There is no `patch`, `setMetadata` or `metadata` function. `ctx.session` also has `list`, `get`,
+  `remove`, `switchAgent`, `switchModel`, `generate`, `command`, `compact`, `interrupt`, `move`, `wait`,
+  `context` and `instructions`.
+- `ctx.event.subscribe(x)` returns an **async iterable** (no `then`), whether `x` is a callback or `{}`. The
+  callback is never called. Iterating yields every server event (`session.*`, `shell.*`, `plugin.updated`, …)
+  as it happens.
+- `ctx.rpc` is a function with one member, `register`. `register("m7ping", {…})` throws `Object.entries requires
+  that input parameter not be null or undefined`, and no `rpc.*` event reached `/api/event`. How a plugin
+  publishes its own event is still not known.
+- (d) `session.hook("compaction")` gets the compaction model request: the same shape as `context` (`sessionID`,
+  `model`, `system`, `messages`, `options`, `agent`, `tools`). Whether it can supply the summary itself, skipping
+  the model call (R5), was not measured.
+- (d) `compaction.buffer` is an integer (**tokens**) or a `"N%"` string (**percent of the context window**).
+  `Config.InfoEncoded` in the openapi has no other form. A first run's `0.5` started the server without an error
+  and did not compact at 120000. With 150000 and
+  60000 used, compaction starts after the first turn (`session.compaction.started`, reason `auto`). With `"50%"`
+  and 120000 used, it starts. With `"30%"` and 120000 used, it does not. Compaction then fails against the stub
+  ("summary did not match the required template"), which is a property of the stub's answer.
+
+Consequence: an outside plugin loads from a plugin folder or a package folder (HX-M7-plugin-load), and the hooks a
+guard and a reload plugin need are measured. A refusal can come from `permission.hook("evaluate")` (reads as a
+floor deny) or a throw in `execute.before` (reads as `unknown`). A shell command can be rewritten, but not its
+environment. Events come from iterating `ctx.event.subscribe(…)`. R5's buffer can be written as a percent directly.
+
+## HX-M7-plugin-load (plan A2, V3, G2)
+
+Run (`PluginLoadCases.cs`): a text scan of the binary around the loader, then `--help`, `serve --help` and `plugin
+--help`. Every server gets `--print-logs --log-level debug`. Next, one server per way a local plugin could be given,
+each with a one-line probe that logs `evaluated <tag>` when its module runs and `setup <tag>` when the server sets it
+up. Each server's `/api/plugin` is read until it settles, along with its stderr and `opencode.log`. Then
+`opencode plugin …` in the temp home; a hot-reload run (P3-12/13); and G2, below.
+
+| Way | Loaded? | Server's reason |
+|---|---|---|
+| `plugins: ["/abs/probe.ts"]` (also `.js`, `.mjs`) | no | WARN `configured plugin path must be a directory` |
+| `plugin: ["/abs/probe.js"]` (legacy key) | no | same warning (the key is read; the entry is a file) |
+| `plugins: [{package: "/abs/probe.js"}]` | no | same |
+| `plugins: ["file:///abs/probe.js"]` | no | same (the URL is turned into a path first) |
+| `plugins: ["./m7rel/probe.js"]` | no | same; resolved against the config file's folder |
+| `plugins: ["/abs/folder"]`, `package.json` with `main` (with or without `exports`) | **yes** | INFO `loading plugin` id=<folder> entrypoint=file://…/index.js |
+| `$XDG_CONFIG_HOME/opencode/plugin/` and `…/plugins/`, a `.ts` and a `.js` file | **yes, both files** | INFO `loading plugin`, then a file watcher on each file |
+| `<project>/.opencode/plugin/` and `…/plugins/` | **yes, both files** | same |
+| `<project>/opencode.json` and `<project>/.opencode/opencode.json`, each `plugins: [file]` | no | both read; same warning for each |
+| a file entry with `OPENCODE_FLAGS=all` and `experimental.all_flags` | no | same warning |
+| `opencode plugin <path>` / `add` / `install` / `--global` | no | `add`: `Plugin target must be an npm registry package or Git package specifier`; the others are unknown subcommands. The config is unchanged. |
+
+- The loader (`ConfigPluginSource.scan` in the binary) takes each plugin folder's files as entries. A config
+  `plugins` entry is turned from `file://` into a path, and from `./`/`../` into a path relative to its config
+  file. An absolute **file** entry is dropped with the warning above. A directory entry's entrypoint comes from its
+  `package.json`, and it must lie inside the directory. A non-absolute entry is a package to install (npm or git).
+  An entry starting with `-` removes a plugin by id (`*` and `prefix.*` patterns too).
+- The previous run's probes never loaded because they were listed as files. No log line said so at the default log
+  level; the WARN shows only with `--print-logs` (or in `$XDG_DATA_HOME/opencode/log/opencode.log`).
+- `/api/plugin` answers `data: []` until the location's plugins are loaded, then the full list (102 built-in plus
+  the outside ones). A failed outside plugin would be listed `state: {status: "failed", error, ref}`.
+- `opencode plugin` has `list`, `add`, `check`, `update` and `remove`. `add` takes only npm or git specifiers and
+  writes the global config's `plugins`, so it adds nothing for a local plugin.
+- Hot reload, with a probe in `$XDG_CONFIG_HOME/opencode/plugins/` of a running server: (r1) rewriting the file
+  re-evaluates it, and `/api/plugin` lists the new id within 6 s. (r2) A new file in the folder loads, and every
+  plugin's `setup` runs again. (r3) `opencode reload --server <url>` prints `Configuration reloaded` and evaluates and
+  sets up every plugin again. `reload` also has `--standalone`; without either flag it would reach for the
+  background service, so the case runs it only with `--server`.
+- Side finding, (l): a session created with `x-opencode-directory: <another folder>` still lands in the server's
+  working directory.
+
+Consequence for V3: a local plugin is a **folder** with a `package.json` (`main`), listed by absolute path, or a
+`.ts`/`.js` file dropped in a plugin folder. The plugin folders take no config entry and are watched. Any file that
+appears in `<v2 home>/.config/opencode/plugin(s)/` or in a project's `.opencode/plugin(s)/` runs inside the server,
+including one in a repository a worker checks out. A pin on `plugins` entries alone does not cover them.
+
+## G2: how `serve` takes its password (HX-M7-plugin-load)
+
+Run: (a) `serve --port` with `OPENCODE_PASSWORD` removed from its environment; (b) `serve --help`; (d) `serve
+--port` with only `OPENCODE_SERVER_PASSWORD`; (c) `serve --service` with `OPENCODE_PASSWORD` removed and the password
+only in `$XDG_CONFIG_HOME/opencode/service.json` (`{port, password}`). In (c) and (d) a tool shell writes its `env`.
+- (a) The server starts with a **random password** of its own and prints it to stdout (`server password …`).
+  `/api/info` answers 401 to the home's password.
+- (b) `serve` has `--hostname`, `--port`, `--cors`, `--service` and `--stdio`. There is **no password flag**, and
+  the config schema has no password key.
+- (d) `OPENCODE_SERVER_PASSWORD` is the binary's second name for the password (`OPENCODE_PASSWORD`, else
+  `OPENCODE_SERVER_PASSWORD`): the server answers 200 with it. But the tool shell's env then holds
+  `OPENCODE_SERVER_PASSWORD`, so this route gains nothing.
+- (c) **`serve --service` takes the password from `service.json`:** 200 with it, 401 without. The server's own
+  `/proc/<pid>/environ` has no `OPENCODE_PASSWORD`, and **the tool shell's env has neither name** (`OPENCODE_PASSWORD
+  absent`). Under the service a session goes to `$HOME` by default; neither the `x-opencode-directory` header nor a
+  `location[directory]` query moves it. **The create body's `location: {directory: <work>}` does**, and that
+  session's tool shell runs in `<work>`.
+- The binary also has a helper that copies `process.env` without both password names for some child processes. It
+  is not used for tool shells under `--port` (HX-M7-tool-env).
+
+Consequence: the ruling "no `OPENCODE_PASSWORD` in tool shells" is met by running the v2 server as `serve --service`
+with the password in `<v2 home>/.config/opencode/service.json` and no password variable in the unit. Every session is
+then created with `location.directory`. The other route also works: a guard's `execute.before` can prefix each shell
+command with `unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD;` (b2 above). Either way, a tool shell that runs with
+`HOME` = the v2 home can still read the password from `service.json` (both the settings file and the registry
+under `$XDG_STATE_HOME/opencode/`) unless the floor denies reading those paths. That leak was not measured.
+
+## HX-M7-attach (plan G7, A4)
+
+Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.
+- 2.4.2 has **no `attach` subcommand**: `attach --help` prints the top-level help. The top-level command
+  (`opencode [directory]`, the TUI) takes `--server <url>` and `--session, -s <id>` ("Session ID to continue, or to
+  create if it does not exist"), plus `--standalone`, `--continue`, `--prompt` and `--auto`.
+- `run` takes `--session, -s`, `--fork`, `--agent`, `--model, -m` (`provider/model#variant`), `--format json`,
+  `--title`, `--archived`, `--auto` and `--server`.
+
+Consequence: an operator opens a given session as `opencode --server <url> -s <id>` (from the help; not opened in a
+case). A mistyped id creates a new session instead of failing, so the launcher prints the id it confirmed.
 
 ## Measuring on a live machine
 
