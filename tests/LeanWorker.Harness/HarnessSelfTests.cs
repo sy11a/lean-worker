@@ -12,7 +12,7 @@ namespace LeanWorker.Harness;
 /// </summary>
 public sealed class HarnessSelfTests : IDisposable
 {
-    private const string NothingStarted = "nothing is started";
+    internal const string NothingStarted = "nothing is started";
 
     private static readonly TimeSpan _bound = TimeSpan.FromSeconds(30);
 
@@ -223,14 +223,18 @@ public sealed class HarnessSelfTests : IDisposable
     }
 
     /// <summary>
-    /// A failing guard means no start info: the call throws before it builds one.
+    /// A failing guard means no start info: the call throws before it builds one. The environment cannot be changed
+    /// from outside (issue #203), so the guard is made to fail by turning the XDG_CACHE_HOME folder into a symlink that
+    /// leaves the root.
     /// </summary>
     [Fact]
     public void StartInfo_throws_when_the_guard_fails()
     {
         using HarnessHome home = HarnessHome.Create();
-        Dictionary<string, string> env = Assert.IsType<Dictionary<string, string>>(home.Environment);
-        env["XDG_CACHE_HOME"] = FakeRealHome();
+        string cache = home.Environment["XDG_CACHE_HOME"];
+        _ = Directory.CreateDirectory(FakeRealHome());
+        Directory.Delete(cache, recursive: true);
+        _ = Directory.CreateSymbolicLink(cache, FakeRealHome());
 
         InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => home.StartInfo("/bin/true", [], home.Work));
 
@@ -759,7 +763,9 @@ public sealed class HarnessSelfTests : IDisposable
     /// </summary>
     [Theory]
     [InlineData(".local/share/opencode")]
+    [InlineData(".local/state/opencode")]
     [InlineData(".config/opencode")]
+    [InlineData(".cache/opencode")]
     [InlineData(".opencode")]
     public void Belt_throws_for_a_writable_v1_folder_and_leaves_no_probe(string folder)
     {
@@ -776,15 +782,24 @@ public sealed class HarnessSelfTests : IDisposable
     }
 
     /// <summary>
-    /// A home without any v1 folder passes: a missing folder is skipped (and nothing is created in its place).
+    /// A home without any v1 folder is refused (issue #203: a missing folder fails closed, run.sh creates and mounts
+    /// every one), every folder is named, and nothing is created in its place.
     /// </summary>
     [Fact]
-    public void Belt_skips_missing_v1_folders()
+    public void Belt_throws_for_missing_v1_folders_and_creates_nothing()
     {
         string home = Path.Combine(_base, "belt-bare-home");
         _ = Directory.CreateDirectory(home);
 
-        V1ReadOnlyBelt.Require(home);
+        InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home));
+
+        Assert.Contains("does not exist", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("tests/harness/run.sh", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(NothingStarted, ex.Message, StringComparison.Ordinal);
+        foreach (string folder in V1ReadOnlyBelt.Folders)
+        {
+            Assert.Contains(Path.GetFullPath(Path.Combine(home, folder)), ex.Message, StringComparison.Ordinal);
+        }
 
         Assert.Empty(Directory.EnumerateFileSystemEntries(home));
     }
@@ -792,21 +807,21 @@ public sealed class HarnessSelfTests : IDisposable
     /// <summary>
     /// The refusals a read-only folder gives (EROFS, access denied) pass; any other failure of the probe is refused
     /// (fail closed). The probe is created through an injected function, since a test cannot make a folder read-only
-    /// without root.
+    /// without root; the five folders exist and the injected mount table puts them on a read-only mount (issue #203).
     /// </summary>
     [Fact]
     public void Belt_classifies_the_probe_failures()
     {
-        string home = Path.Combine(_base, "belt-fake-ro");
-        _ = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode"));
+        string home = HarnessBeltSelfTests.FullV1Home(Path.Combine(_base, "belt-fake-ro"));
+        string mounts = HarnessBeltSelfTests.ReadOnlyMountInfo(home);
 
-        V1ReadOnlyBelt.Require(home, _ => throw new IOException("Read-only file system", V1ReadOnlyBelt.Erofs));
-        V1ReadOnlyBelt.Require(home, _ => throw new UnauthorizedAccessException("denied"));
+        V1ReadOnlyBelt.Require(home, _ => throw new IOException("Read-only file system", V1ReadOnlyBelt.Erofs), () => mounts);
+        V1ReadOnlyBelt.Require(home, _ => throw new UnauthorizedAccessException("denied"), () => mounts);
 
         InvalidOperationException other = Assert.Throws<InvalidOperationException>(
-            () => V1ReadOnlyBelt.Require(home, _ => throw new IOException("No space left on device", 28)));
+            () => V1ReadOnlyBelt.Require(home, _ => throw new IOException("No space left on device", 28), () => mounts));
         Assert.Contains(NothingStarted, other.Message, StringComparison.Ordinal);
-        _ = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home, _ => throw new IOException("plain")));
+        _ = Assert.Throws<InvalidOperationException>(() => V1ReadOnlyBelt.Require(home, _ => throw new IOException("plain"), () => mounts));
 
         Assert.True(V1ReadOnlyBelt.IsReadOnlyRefusal(new IOException("x", 30)));
         Assert.True(V1ReadOnlyBelt.IsReadOnlyRefusal(new UnauthorizedAccessException()));
@@ -1034,7 +1049,10 @@ public sealed class HarnessSelfTests : IDisposable
         return chunks;
     }
 
-    private static Dictionary<string, string> Environment(string root)
+    /// <summary>
+    /// A guard environment for <paramref name="root"/>: every isolated variable under it.
+    /// </summary>
+    internal static Dictionary<string, string> Environment(string root)
     {
         string home = Path.Combine(root, "home");
         return new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1045,10 +1063,14 @@ public sealed class HarnessSelfTests : IDisposable
             ["XDG_STATE_HOME"] = Path.Combine(home, ".local", "state"),
             ["XDG_CONFIG_HOME"] = Path.Combine(home, ".config"),
             ["XDG_CACHE_HOME"] = Path.Combine(home, ".cache"),
+            ["TMPDIR"] = Path.Combine(root, "tmp"),
         };
     }
 
-    private static void AssertRefused(IReadOnlyDictionary<string, string> env, string root, string realHome, string? mentions = null)
+    /// <summary>
+    /// The guard refuses, with "nothing is started" and <paramref name="mentions"/> in the message.
+    /// </summary>
+    internal static void AssertRefused(IReadOnlyDictionary<string, string> env, string root, string realHome, string? mentions = null)
     {
         InvalidOperationException ex = Assert.Throws<InvalidOperationException>(() => HarnessHome.Guard(env, root, realHome));
 
