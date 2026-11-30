@@ -81,6 +81,13 @@ internal sealed class Options
                                      ($LEAN_WORKER_CONFIG_DIR, else $XDG_CONFIG_HOME/lean-worker, else ~/.config/lean-worker)
                                      laid over it per model; --model resolves one model's line and window; an invalid
                                      file exits 2 ({"error": ...} on stdout with --json, the message on stderr without)
+          context-line fill --transcript <path> [--model <provider/model>] [--json]
+                                     a Claude Code session's fill from its transcript (.jsonl): the last main-chain
+                                     call after the last compaction (input + cache creation + cache read + output) over
+                                     the window of the model's context-line.json entry, against its line; the model is
+                                     --model (an alias resolves), else anthropic/<the transcript's last model>; no call
+                                     since the compaction gives null tokens; an invalid file, a missing transcript or
+                                     no window exits 2, as context-line does
           status [--owner <key> | --all | --here [--runs-root <dir>] | --run <dir>] [--since <dur>] [--json]
           status --whoami [--key]
                                      live state of the calling session's runs (default; through the per-user index
