@@ -2,12 +2,27 @@
 // directories inside it, laid out as the harness's HarnessHome lays out its temp home. A v2 binary is never started
 // without these five variables pointing into it. The home must never be, contain or sit inside one of the user's v1
 // folders (0.2), compared by real path, and no folder from the home down to its opencode folders may be a symlink
-// (one could lead into a v1 folder after the home itself was checked).
+// (one could lead into a v1 folder after the home itself was checked). Inside the opencode folders and the plugins
+// folder there is no symlink and no hard-linked file either (review F1), and a v2 process's environment is handed out
+// only after that check has passed again (review f4).
+
+using System.Globalization;
 
 namespace LeanWorker;
 
 internal sealed class V2Home
 {
+    /// <summary>
+    /// The deepest level below one of the walked folders that <see cref="Check"/> examines (a deeper entry refuses).
+    /// </summary>
+    public const int MaxWalkDepth = 32;
+
+    /// <summary>
+    /// The most entries <see cref="Check"/> examines inside the walked folders in all (one more refuses), so a huge
+    /// folder cannot hang a launch.
+    /// </summary>
+    public const int MaxWalkEntries = 100_000;
+
     /// <summary>
     /// The variables that point into the home (spec 0.3).
     /// </summary>
@@ -177,13 +192,15 @@ internal sealed class V2Home
     /// failure a <see cref="LaunchException"/>: the home is not, does not contain and is not inside a v1 folder; no
     /// component from <see cref="Root"/> down to the five <see cref="OpencodeFolders"/> (the root included) is a
     /// symlink (lstat; a component that does not exist yet is fine); and each of the five, resolved, is not at, under or
-    /// above a v1 folder. A path that cannot be resolved or examined also refuses.
+    /// above a v1 folder; and inside the five and <see cref="Plugins"/> (review F1), walked without following a link,
+    /// there is no symlink and no regular file with more than one hard link (either could lead to v1 data). A path that
+    /// cannot be resolved or examined, or a folder that cannot be read, also refuses. The walk is bounded: more than
+    /// <see cref="MaxWalkDepth"/> levels below a walked folder, or more than <see cref="MaxWalkEntries"/> entries in all,
+    /// refuses instead of walking on.
     /// <para>
     /// <see cref="Create(string, IReadOnlyList{string})"/> runs it once. The home can change after that (a tool shell
-    /// runs with <c>HOME</c> set to it), so whoever starts a v2 process (P3-02's install and server start, P3-04's
-    /// client) calls <c>home.Check()</c> again on the same <see cref="V2Home"/> immediately before
-    /// <c>Process.Start</c>, and does not start the process when it throws. What changes between that call and the
-    /// process's own first access is not seen.
+    /// runs with <c>HOME</c> set to it), so <see cref="Environment"/>, the only way to get a v2 process's environment,
+    /// runs it again.
     /// </para>
     /// </summary>
     public void Check()
@@ -222,14 +239,136 @@ internal sealed class V2Home
                 }
             }
         }
+
+        int entries = 0;
+        foreach (string folder in (string[])[.. OpencodeFolders, Plugins])
+        {
+            Walk(folder, ref entries);
+        }
     }
 
     /// <summary>
-    /// The environment of a v2 process: the five <see cref="IsolatedVariables"/> inside the home and
-    /// <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> (V3). No password variable (operator ruling G2: the server reads its
-    /// password from <see cref="ServiceFile"/>, a client from the password file). The caller adds PATH and the rest.
+    /// Walks <paramref name="top"/> (when it exists) without following a link, refusing a symlink, a regular file with
+    /// more than one hard link, an entry that cannot be examined, a folder that cannot be read, and a walk past the
+    /// bounds. An entry that disappears during the walk is skipped (it can lead nowhere).
+    /// </summary>
+    private static void Walk(string top, ref int entries)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            if (Directory.Exists(top) || File.Exists(top))
+            {
+                throw new LaunchException($"the v2 home's {ContextLine.Escape(top)} can be checked for links on Linux only (spec 0.2, 0.3)");
+            }
+
+            return;
+        }
+
+        Visit(top, top, 0, ref entries);
+    }
+
+    /// <summary>
+    /// One entry of <see cref="Walk"/> at <paramref name="depth"/> below <paramref name="top"/>, then (a folder) its
+    /// entries one level deeper. The recursion is at most <see cref="MaxWalkDepth"/> deep.
+    /// </summary>
+    private static void Visit(string path, string top, int depth, ref int entries)
+    {
+        if (Examine(path) is not { } entry)
+        {
+            return;
+        }
+
+        if (entry.Type is EntryType.Symlink)
+        {
+            throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)}: nothing inside its opencode folders or plugins may be one, as it could lead into a v1 folder (spec 0.2, 0.3)");
+        }
+
+        if (entry is { Type: EntryType.Regular, Links: > 1 })
+        {
+            throw new LaunchException($"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: nothing inside its opencode folders or plugins may have more than one, as another could be v1 data (spec 0.2, 0.3)");
+        }
+
+        if (entry.Type is not EntryType.Directory)
+        {
+            return;
+        }
+
+        foreach (string child in List(path, MaxWalkEntries - entries + 1))
+        {
+            if (++entries > MaxWalkEntries)
+            {
+                throw new LaunchException($"the v2 home's opencode folders and plugins have more than {MaxWalkEntries.ToString(CultureInfo.InvariantCulture)} entries, so they cannot be checked for links within the bound (at {ContextLine.Escape(child)})");
+            }
+
+            if (depth + 1 > MaxWalkDepth)
+            {
+                throw new LaunchException($"the v2 home has an entry more than {MaxWalkDepth.ToString(CultureInfo.InvariantCulture)} levels below {ContextLine.Escape(top)}, so it cannot be checked for links within the bound (at {ContextLine.Escape(child)})");
+            }
+
+            Visit(child, top, depth + 1, ref entries);
+        }
+    }
+
+    private static (EntryType Type, uint Links)? Examine(string path)
+    {
+        try
+        {
+            return NativeMethods.EntryOf(path);
+        }
+        catch (IOException ex)
+        {
+            throw new LaunchException($"cannot examine {ContextLine.Escape(path)} in the v2 home: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// The entries of the folder <paramref name="path"/> (hidden ones included, none skipped), at most
+    /// <paramref name="limit"/> of them (the caller refuses when it gets more than it has left); empty when the folder
+    /// disappeared. Throws <see cref="LaunchException"/> when it cannot be read.
+    /// </summary>
+    private static List<string> List(string path, int limit)
+    {
+        EnumerationOptions options = new()
+        {
+            RecurseSubdirectories = false,
+            AttributesToSkip = FileAttributes.None,
+            IgnoreInaccessible = false,
+            ReturnSpecialDirectories = false,
+            MatchType = MatchType.Simple,
+        };
+        try
+        {
+            return [.. Directory.EnumerateFileSystemEntries(path, "*", options).Take(limit)];
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"cannot read {ContextLine.Escape(path)} in the v2 home: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// The environment of a v2 process, the only way to get it: runs <see cref="Check"/> first (its
+    /// <see cref="LaunchException"/> passes through, so a caller that gets no environment starts no process), then
+    /// returns the five <see cref="IsolatedVariables"/> inside the home and <c>OPENCODE_DISABLE_AUTOUPDATE=true</c>
+    /// (V3). No password variable (operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a
+    /// client from the password file). The caller adds PATH and the rest, and calls this immediately before
+    /// <c>Process.Start</c> (P3-02's install and server start, P3-04's client): what changes between this call and the
+    /// process's own first access is not seen.
     /// </summary>
     public IReadOnlyDictionary<string, string> Environment()
+    {
+        Check();
+        return Variables();
+    }
+
+    /// <summary>
+    /// The unchecked variables behind <see cref="Environment"/>; nothing else may hand them out.
+    /// </summary>
+    private Dictionary<string, string> Variables()
     {
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {

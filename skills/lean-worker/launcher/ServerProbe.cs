@@ -4,7 +4,9 @@
 // not list: exit 9. The probe never starts the unit and never falls back to another server. Before the request is
 // written, the connected socket is verified (ListenerCheck: one listener, this user's; the server side of this very
 // connection this user's and held by a process in the unit's exact cgroup, read once per launch by UnitCgroup);
-// otherwise exit 8 with the password unsent.
+// otherwise exit 8 with the password unsent. The cgroup part holds against a same-user process only if it cannot reach
+// the user bus, write under /sys/fs/cgroup or ~/.config/systemd, or ptrace the server: P3-05's floor must deny those
+// (see ListenerCheck).
 
 using System.Globalization;
 using System.Net;

@@ -8,9 +8,13 @@
 // re-bound between the connect and the check.
 //
 // What this closes: another user's listener (the uid), a listener sharing the port (SO_REUSEPORT, or a wildcard
-// listener next to the loopback one), and a same-user process that is not inside the unit. What it does not close: a
-// same-user process that is not sandboxed can read the mode-600 password file itself (and so needs no squatting);
-// P3-05's floor denies workers that read. Linux only: anywhere else, or with /proc missing, unreadable or garbled, the
+// listener next to the loopback one). Against a same-user process (review f2) the cgroup check holds only if that
+// process cannot get into the unit or at the server: it must not reach the user bus ($XDG_RUNTIME_DIR/bus or
+// $XDG_RUNTIME_DIR/systemd/private: AttachProcessesToUnit), must not write under /sys/fs/cgroup (its own pid into the
+// delegated user@UID.service subtree's cgroup.procs) or under ~/.config/systemd (a unit of its own), and must not
+// ptrace the server (pidfd_getfd, its memory). P3-05's floor must deny all four to workers; until then an unsandboxed
+// same-user process, and the server's own tool shells, pass. Such a process can also read the mode-600 password file
+// itself (and so needs no squatting); P3-05's floor denies workers that read too. Linux only: anywhere else, or with /proc missing, unreadable or garbled, the
 // launch is refused.
 
 using System.Diagnostics;

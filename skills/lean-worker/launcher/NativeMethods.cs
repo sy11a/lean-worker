@@ -1,6 +1,7 @@
 // The few libc calls the opencode 2 checks need and .NET does not offer (Linux only; callers check
 // OperatingSystem.IsLinux first): the effective uid, the passwd entry's home, an open that cannot block on a FIFO,
-// statx on an open descriptor (owner and type on the handle), read and close. statx is used instead of fstat because
+// statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
+// link count), read and close. statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
 
 using System.Globalization;
@@ -20,16 +21,23 @@ internal static partial class NativeMethods
     private const int OCloExec = 0x80000;
 
     // <sys/stat.h>, <linux/stat.h>.
+    private const int AtFdCwd = -100;
+    private const int AtSymlinkNoFollow = 0x100;
     private const int AtEmptyPath = 0x1000;
     private const uint StatxType = 0x1;
     private const uint StatxMode = 0x2;
+    private const uint StatxNlink = 0x4;
     private const uint StatxUid = 0x8;
     private const int StatxBufferSize = 256;
     private const int StatxMaskOffset = 0;
+    private const int StatxNlinkOffset = 16;
     private const int StatxUidOffset = 20;
     private const int StatxModeOffset = 28;
     private const int FileTypeMask = 0xF000;
     private const int RegularFile = 0x8000;
+    private const int DirectoryFile = 0x4000;
+    private const int SymlinkFile = 0xA000;
+    private const int Enoent = 2;
     private const int Eintr = 4;
 
     /// <summary>
@@ -88,6 +96,42 @@ internal static partial class NativeMethods
 
         int mode = BitConverter.ToUInt16(buffer, StatxModeOffset);
         return (BitConverter.ToUInt32(buffer, StatxUidOffset), mode & 0xFFF, (mode & FileTypeMask) == RegularFile);
+    }
+
+    /// <summary>
+    /// The type and link count of <paramref name="path"/> itself (statx with <c>AT_SYMLINK_NOFOLLOW</c>: a symlink is
+    /// reported as one, never followed); null when it does not exist (<c>ENOENT</c>). Throws <see cref="IOException"/>
+    /// naming the errno when statx fails otherwise or does not return the type and link count.
+    /// </summary>
+    public static (EntryType Type, uint Links)? EntryOf(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        byte[] buffer = new byte[StatxBufferSize];
+        if (statx(AtFdCwd, path, AtSymlinkNoFollow, StatxType | StatxNlink, buffer) is not 0)
+        {
+            if (Marshal.GetLastPInvokeError() is Enoent)
+            {
+                return null;
+            }
+
+            throw Failed("statx");
+        }
+
+        uint mask = BitConverter.ToUInt32(buffer, StatxMaskOffset);
+        if ((mask & (StatxType | StatxNlink)) != (StatxType | StatxNlink))
+        {
+            throw new IOException("statx did not report the entry's type and link count");
+        }
+
+        int type = BitConverter.ToUInt16(buffer, StatxModeOffset) & FileTypeMask;
+        EntryType kind = type switch
+        {
+            RegularFile => EntryType.Regular,
+            DirectoryFile => EntryType.Directory,
+            SymlinkFile => EntryType.Symlink,
+            _ => EntryType.Other,
+        };
+        return (kind, BitConverter.ToUInt32(buffer, StatxNlinkOffset));
     }
 
     /// <summary>
