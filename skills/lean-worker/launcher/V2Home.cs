@@ -306,7 +306,9 @@ internal sealed class V2Home
     /// What a symlink inside the walk may lead to: the walked folders' real locations (<paramref name="Walked"/>,
     /// <see cref="WalkedLocation"/>: the five <see cref="OpencodeFolders"/> and <see cref="Plugins"/>), the real
     /// locations of the <see cref="HardLinkFolders"/> among them (<paramref name="PackageCaches"/>), whose
-    /// <c>node_modules</c> zones only a link inside such a zone may lead into, and the real v1 folders
+    /// <c>node_modules</c> zones only a link inside such a zone may lead into and which a link in a hard-link-free
+    /// folder (data, state, config, <c>.opencode</c>) may not reach at all, nor a folder above them (a link to a folder
+    /// above a zone would give a hard-link-free name to a hard-linked file: review 5), and the real v1 folders
     /// (<paramref name="V1"/>).
     /// </summary>
     private sealed record WalkRules(string[] Walked, string[] PackageCaches, string[] V1);
@@ -414,6 +416,14 @@ internal sealed class V2Home
     /// <see cref="WalkRules.PackageCaches"/> (a file or a folder), or is a regular file with more than one hard link
     /// (review M1): otherwise a name outside that zone (<c>models.json</c>, <c>opencode.json</c>) could lead to a
     /// hard-linked file, a second name of a v1 file, which a rewrite in place through the link would change.
+    /// A link in one of the four hard-link-free folders (not <paramref name="packageCache"/>: data, state, config,
+    /// <c>.opencode</c>) also refuses when its real target (a file or a folder) is at, under or above any of the
+    /// <see cref="WalkRules.PackageCaches"/> (review 5, MAJOR): a link to a folder above a <c>node_modules</c> zone
+    /// (<c>config/opencode/foo -> cache/opencode</c>) would give a name in a hard-link-free folder
+    /// (<c>foo/node_modules/...</c>, which opencode itself writes in config and <c>.opencode</c>) to a file in the
+    /// exempt zone, which the walk never sees as that folder's. Refusing every route into the cache and plugins closes
+    /// the class rather than only the folders above a zone. Links inside the cache and plugins keep the rules above: a
+    /// name <c>foo/node_modules/...</c> there is in a zone anyway.
     /// </summary>
     private static void CheckLink(string path, WalkRules rules, bool packageCache, bool belowNodeModules)
     {
@@ -442,13 +452,7 @@ internal sealed class V2Home
             throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, outside its opencode folders and plugins: a link inside them must lead to something inside them, where it is checked too (spec 0.2, 0.3)");
         }
 
-        foreach (string folder in rules.V1)
-        {
-            if (ResolvedPath.IsAtOrUnder(real, folder) || ResolvedPath.IsAtOrUnder(folder, real))
-            {
-                throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, which is, is inside or contains the v1 folder {ContextLine.Escape(folder)} (spec 0.2, 0.3)");
-            }
-        }
+        RefuseRelatedFolders(path, real, rules, packageCache);
 
         bool exempt = packageCache && belowNodeModules;
         if (!exempt && rules.PackageCaches.Any(cache => IsInNodeModulesBelow(real, cache)))
@@ -462,6 +466,36 @@ internal sealed class V2Home
         }
 
         throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, a file with {target.Links.ToString(CultureInfo.InvariantCulture)} hard links: only a link below a node_modules folder of its opencode cache folder or plugins may lead to one, as another could be a v1 file that a rewrite in place would change (spec 0.2, 0.3)");
+    }
+
+    /// <summary>
+    /// The <see cref="CheckLink"/> rules on folders the link's <paramref name="real"/> target may not be at, under or
+    /// above: any real v1 folder, and (a link in a hard-link-free folder, not <paramref name="packageCache"/>) any of
+    /// the <see cref="WalkRules.PackageCaches"/>, so data, state, config and <c>.opencode</c> never reach the cache or
+    /// plugins through a link (review 5).
+    /// </summary>
+    private static void RefuseRelatedFolders(string path, string real, WalkRules rules, bool packageCache)
+    {
+        foreach (string folder in rules.V1)
+        {
+            if (ResolvedPath.IsAtOrUnder(real, folder) || ResolvedPath.IsAtOrUnder(folder, real))
+            {
+                throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, which is, is inside or contains the v1 folder {ContextLine.Escape(folder)} (spec 0.2, 0.3)");
+            }
+        }
+
+        if (packageCache)
+        {
+            return;
+        }
+
+        foreach (string cache in rules.PackageCaches)
+        {
+            if (ResolvedPath.IsAtOrUnder(real, cache) || ResolvedPath.IsAtOrUnder(cache, real))
+            {
+                throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} in its data, state or config opencode folders or .opencode that leads to {ContextLine.Escape(real)}, which is, is inside or contains {ContextLine.Escape(cache)}: a link there may not reach its opencode cache folder or plugins, where files below a node_modules folder may be hard links of v1 files (spec 0.2, 0.3)");
+            }
+        }
     }
 
     /// <summary>
