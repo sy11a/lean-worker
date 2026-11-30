@@ -300,6 +300,30 @@ public sealed class ContextLineFillCommandTests : IDisposable
     }
 
     [Fact]
+    public void No_compaction_and_no_assistant_call_with_a_model_says_no_step_yet()
+    {
+        string path = Transcript(/*lang=json,strict*/ """{"type":"user","isSidechain":false,"message":{"role":"user","content":"start"}}""");
+
+        (int code, string plain, string err) = Run("--transcript", path, "--model", "acme/m");
+
+        Assert.Equal(0, code);
+        Assert.Equal(string.Empty, err);
+        Assert.Equal("fill - (no step yet; window 2000) line 30% acme/m", Only(plain));
+    }
+
+    [Fact]
+    public void A_compaction_and_no_call_after_it_with_a_model_still_says_no_step_since_the_compaction()
+    {
+        string path = Transcript(ClaudeTranscriptFillTests.Boundary(305962, 17532));
+
+        (int code, string plain, string err) = Run("--transcript", path, "--model", "acme/m");
+
+        Assert.Equal(0, code);
+        Assert.Equal(string.Empty, err);
+        Assert.Equal("fill - (no step since the compaction at 305962 tokens; window 2000) line 30% acme/m", Only(plain));
+    }
+
+    [Fact]
     public void A_missing_transcript_exits_2()
     {
         string path = Path.Combine(_files.Root, "missing.jsonl");
