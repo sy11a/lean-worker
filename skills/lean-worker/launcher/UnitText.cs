@@ -1,0 +1,129 @@
+// Spec S1: the systemd user unit of the opencode 2 server, generated from runtime.json by `LeanWorker opencode2 unit`
+// and written by nothing else. The server runs as `<home>/bin/opencode serve --service`: it reads its port and
+// password from <home>/.config/opencode/service.json (mode 600, written by `opencode2 install`), so the unit carries no
+// password variable and no EnvironmentFile, and a tool shell under the server sees neither (plan G2, section 9); it
+// unsets the password, config override and code-injection variables it could inherit (V2Home.ClearedVariables), and
+// runs `LeanWorker opencode2 check --home <home>` before every start (V3). The unit is never installed, enabled or started from here (no systemctl).
+
+using System.Text;
+
+namespace LeanWorker;
+
+internal static class UnitText
+{
+    /// <summary>
+    /// The server's memory cap (S1).
+    /// </summary>
+    public const string MemoryMax = "8G";
+
+    /// <summary>
+    /// The variable the plugins read the operator's lean-worker config directory from (plan G18).
+    /// </summary>
+    public const string ConfigDirVariable = ConfigDir.OverrideVariable;
+
+    /// <summary>
+    /// The variable the plugins read the launcher's own path from (plan G18).
+    /// </summary>
+    public const string LauncherVariable = "LEAN_WORKER_BIN";
+
+    /// <summary>
+    /// The package cache a worker's restore uses (operator ruling G2: the real cache, restored by the orchestrator).
+    /// </summary>
+    public const string NugetVariable = "NUGET_PACKAGES";
+
+    /// <summary>
+    /// The variables a unit must never set: the server reads its password from <c>service.json</c> only.
+    /// </summary>
+    public static readonly string[] PasswordVariables = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+
+    /// <summary>
+    /// The unit text for the v2 home <paramref name="home"/>: <c>[Unit]</c> Description; <c>[Service]</c>
+    /// <c>Type=exec</c>, <c>ExecStartPre=&lt;launcher&gt; opencode2 check --home &lt;home&gt;</c> (the home and V3 checks
+    /// before every start, a restart after a crash included; refused unless the home is runtime.json's),
+    /// <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c> (the same root),
+    /// <c>WorkingDirectory=&lt;home&gt;</c>, one <c>Environment=</c> per variable of <see cref="V2Home.Environment"/>
+    /// (which runs the home check first; the five isolated variables, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
+    /// <see cref="V2Home.ProjectConfigSwitches"/>, the <see cref="V2Home.CodeLoadSwitches"/> and
+    /// <c>GIT_CONFIG_GLOBAL</c>), then <see cref="ConfigDirVariable"/>
+    /// = <paramref name="configDir"/>, <see cref="LauncherVariable"/> = <paramref name="launcher"/>,
+    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>UnsetEnvironment=</c> with the
+    /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,
+    /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. Every path and value
+    /// must be made of <c>A-Z a-z 0-9 / . _ @ + -</c> only (no quoting, no specifier <c>%</c>, no <c>$</c>, space, quote,
+    /// backslash or line break), and the three paths plain absolute paths (no <c>.</c> or <c>..</c> part); anything else throws <see cref="LaunchException"/>.
+    /// </summary>
+    public static string Build(V2Home home, string configDir, string launcher, string nugetPackages)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        string root = Path.TrimEndingDirectorySeparator(home.Root);
+        IReadOnlyDictionary<string, string> environment = home.Environment();
+
+        List<(string Name, string Value)> variables = [];
+        foreach (string name in V2Home.IsolatedVariables)
+        {
+            variables.Add((name, environment[name]));
+        }
+
+        foreach ((string name, string value) in environment.Where(kv => !V2Home.IsolatedVariables.Contains(kv.Key, StringComparer.Ordinal)).OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            variables.Add((name, value));
+        }
+
+        variables.Add((ConfigDirVariable, AbsolutePath(configDir, ConfigDirVariable)));
+        string launcherPath = AbsolutePath(launcher, LauncherVariable);
+        variables.Add((LauncherVariable, launcherPath));
+        variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
+
+        if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal) || V2Home.ClearedVariables.Contains(v.Name, StringComparer.Ordinal)))
+        {
+            throw new LaunchException("the unit would carry a password or config override variable; the server reads its password from service.json only (plan G2) and its config from the v2 home only (V3)");
+        }
+
+        StringBuilder b = new();
+        b.Append("[Unit]\n");
+        b.Append("Description=lean-worker opencode 2 server (generated by LeanWorker opencode2 unit from runtime.json)\n");
+        b.Append('\n');
+        b.Append("[Service]\n");
+        b.Append("Type=exec\n");
+        // One root for the check, the binary and the working directory (V3: check refuses unless --home is
+        // runtime.json's home, so the server never starts from a home the check did not cover).
+        string plainRoot = Value(root, "WorkingDirectory");
+        b.Append("ExecStartPre=").Append(launcherPath).Append(" opencode2 check --home ").Append(plainRoot).Append('\n');
+        b.Append("ExecStart=").Append(Value(Path.Combine(plainRoot, "bin", "opencode"), "ExecStart")).Append(" serve --service\n");
+        b.Append("WorkingDirectory=").Append(plainRoot).Append('\n');
+        foreach ((string name, string value) in variables)
+        {
+            b.Append("Environment=").Append(Value(name, "a variable name")).Append('=').Append(Value(value, name)).Append('\n');
+        }
+
+        b.Append("UnsetEnvironment=").AppendJoin(' ', V2Home.ClearedVariables.Select(v => Value(v, "a variable name"))).Append('\n');
+
+        b.Append("Restart=on-failure\n");
+        b.Append("MemoryMax=").Append(MemoryMax).Append('\n');
+        b.Append('\n');
+        b.Append("[Install]\n");
+        b.Append("WantedBy=default.target\n");
+        return b.ToString();
+    }
+
+    /// <summary>
+    /// Whether every character of <paramref name="value"/> is one a unit line takes unquoted: <c>A-Z a-z 0-9 / . _ @ + -</c>.
+    /// </summary>
+    public static bool Plain(string value) =>
+        value.Length > 0 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '.' or '_' or '@' or '+' or '-');
+
+    private static string Value(string value, string what)
+    {
+        return Plain(value)
+            ? value
+            : throw new LaunchException($"{what} \"{ContextLine.Escape(value)}\" has a character a unit line cannot take unquoted (only A-Z, a-z, 0-9 and /._@+- are allowed: no %, $, space, quote, backslash or line break); choose a plainer path");
+    }
+
+    private static string AbsolutePath(string path, string what)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return Path.IsPathFullyQualified(path)
+            ? Value(Path.TrimEndingDirectorySeparator(ConfigDir.Clean(path, what)), what)
+            : throw new LaunchException($"{what} must be an absolute path, got \"{ContextLine.Escape(path)}\"");
+    }
+}

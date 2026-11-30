@@ -31,6 +31,9 @@
     <!-- Spec V1, plan G15: the accepted opencode 2 versions are built into the launcher and never read from disk. -->
     <None Remove="opencode-versions.json" />
     <EmbeddedResource Include="opencode-versions.json" LogicalName="LeanWorker.opencode-versions.json" />
+    <!-- Spec V3: the pinned plugin folders' sources (skills/lean-worker/opencode2/<name>/), copied by opencode2 install
+         and never read from disk at run time. The folder's own README.md is not a plugin; the glob may match nothing. -->
+    <EmbeddedResource Include="../opencode2/*/**" LogicalName="LeanWorker.opencode2/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

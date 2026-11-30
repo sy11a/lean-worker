@@ -1,6 +1,6 @@
 // The opencode 2 runtime (spec section 1, 9, 10), behind the flag: an opencode run with --opencode v2 (or
 // opencodeDefault "v2" in runtime.json). Phase 3, slice P3-01 builds only the checks every v2 launch makes before
-// anything else (S2, S4, V1, 0.3's home guard); a run that passes them stops at NotBuiltYet until the client lands
+// anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); a run that passes them stops at NotBuiltYet until the client lands
 // (P3-04).
 
 namespace LeanWorker;
@@ -15,7 +15,8 @@ internal static class Opencode2Runtime
     /// <paramref name="v1Folders"/> (else exit 2); the password file is not at or under the v2 home's real path (else
     /// exit 2) and is usable (else exit 8); the process listening on the server's URL is verified and the server
     /// answers <c>GET /api/info</c> with a version (else exit 8); <paramref name="accepted"/> lists that version (else
-    /// exit 9). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
+    /// exit 9); the v2 home's global config passes the V3 plugin pins (<see cref="PluginPins.Check"/>) of that
+    /// version's entry (else exit 2). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
     /// in-process seams of <see cref="ServerProbe"/>.
     /// </summary>
     public static async Task<string> CheckServerAsync(RuntimeConfig config, IReadOnlyList<string> v1Folders, OpencodeVersions accepted,
@@ -31,6 +32,70 @@ internal static class Opencode2Runtime
         string password = ServerPassword.Read(server.PasswordFile);
         string version = await new ServerProbe(handler, listener: listener).VersionAsync(server.Url, password, server.Unit, cancellationToken).ConfigureAwait(false);
         ServerProbe.CheckVersion(version, accepted, server.Url);
+        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+        return version;
+    }
+
+    /// <summary>
+    /// The check without a server (<c>LeanWorker opencode2 check</c>, the unit's <c>ExecStartPre=</c>; V3, S1):
+    /// <paramref name="home"/> has passed <see cref="V2Home.Check"/> (<see cref="V2Home.Create(string, IReadOnlyList{string})"/>),
+    /// the installed version is read from the <c>bin/opencode</c> link (<see cref="InstalledVersion"/>) and must be
+    /// accepted, and the global config passes <see cref="PluginPins.Check"/> against that version's entry. Returns the
+    /// version; each failure is a <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    public static string CheckInstalled(V2Home home, OpencodeVersions accepted)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(accepted);
+        string version = InstalledVersion(home, accepted);
+        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+        return version;
+    }
+
+    /// <summary>
+    /// The version <c>&lt;home&gt;/bin/opencode</c> points at: the link (not followed) must lead exactly to
+    /// <c>&lt;home&gt;/lib/&lt;version&gt;/package/bin/opencode</c>, the path <c>opencode2 install</c> writes, a regular
+    /// file with no symlink on any component below the home (<see cref="PluginPins.NoLinkDown"/>), and
+    /// <paramref name="accepted"/> must accept the version (V1).
+    /// </summary>
+    internal static string InstalledVersion(V2Home home, OpencodeVersions accepted)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(accepted);
+        string bin = home.Binary;
+        if (PluginPins.Entry(bin) is not { Type: EntryType.Symlink })
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} is missing or not a link to lib/<version>/package/bin/opencode (0.5); run LeanWorker opencode2 install <version>");
+        }
+
+        string? target;
+        try { target = new FileInfo(bin).LinkTarget; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"cannot read the link {ContextLine.Escape(bin)}: {ContextLine.Escape(ex.Message)}");
+        }
+
+        target ??= string.Empty;
+        string lib = Path.TrimEndingDirectorySeparator(Path.Combine(home.Root, "lib")) + "/";
+        const string suffix = "/" + Opencode2Install.BinaryInPackage;
+        string version = target.Length > lib.Length + suffix.Length
+            && target.StartsWith(lib, StringComparison.Ordinal) && target.EndsWith(suffix, StringComparison.Ordinal)
+            ? target[lib.Length..^suffix.Length]
+            : string.Empty;
+        if (!Opencode2Install.ValidVersion(version)
+            || !string.Equals(target, Path.Combine(home.Lib(version), "package", "bin", "opencode"), StringComparison.Ordinal))
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} leads to {ContextLine.Escape(target)}, not to {ContextLine.Escape(lib)}<version>/{Opencode2Install.BinaryInPackage} (0.5); run LeanWorker opencode2 install <version>");
+        }
+
+        if (!accepted.Accepts(version))
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} leads to version {ContextLine.Escape(version)}, which opencode-versions.json does not accept (V1)");
+        }
+
+        // No link on any component below the home: lib, lib/<version>, package or package/bin could lead to another tree.
+        PluginPins.NoLinkDown(home.Root, target, EntryType.Regular,
+            $"the target of {ContextLine.Escape(bin)} (0.5; run LeanWorker opencode2 install {ContextLine.Escape(version)})");
         return version;
     }
 
@@ -44,7 +109,7 @@ internal static class Opencode2Runtime
     /// Operator ruling G2: a tool shell runs with <c>HOME</c> set to the v2 home, so a password file at or under the
     /// home's real path is refused (exit 2).
     /// </summary>
-    private static void RefusePasswordInsideHome(string passwordFile, V2Home home)
+    internal static void RefusePasswordInsideHome(string passwordFile, V2Home home)
     {
         string realFile = ResolvedPath.Of(passwordFile);
         string realHome = ResolvedPath.Of(home.Root);

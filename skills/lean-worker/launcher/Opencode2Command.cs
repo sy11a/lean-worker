@@ -1,0 +1,228 @@
+// `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]` and `LeanWorker opencode2
+// check` (spec 0.5, S1, V3): the operator's commands for the opencode 2 server. install fills the v2 home
+// (Opencode2Install); unit prints or writes the systemd user unit (UnitText); check runs the home and V3 checks without
+// a server (the unit's ExecStartPre). None runs systemctl, starts the binary or prints the password. A refusal exits 2
+// with the reason on stderr.
+
+using System.Globalization;
+
+namespace LeanWorker;
+
+internal static class Opencode2Command
+{
+    public const string Usage = """
+        Usage: LeanWorker opencode2 install <version>
+               LeanWorker opencode2 unit [--output <file>]
+               LeanWorker opencode2 check --home <v2 home>
+
+          install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
+                              into the v2 home of runtime.json's opencode2 block: the package's integrity checked
+                              before unpacking, lib/<version>/, the bin/opencode link, the pinned plugin folders, the
+                              global config ("update": "disable"), service.json (port and password, mode 600), the
+                              password file and .gitconfig (your global git user.name and user.email only); never starts
+                              the server
+          unit                prints the systemd user unit of the server (serve --service) from runtime.json, or
+                              writes it to --output <file> (mode 644); never runs systemctl
+          check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
+                              without a server (the unit runs it before every start); refuses unless <dir> is
+                              runtime.json's v2 home; exit 0 or 2
+        """;
+
+    /// <summary>
+    /// Runs the subcommand in <paramref name="args"/> (after <c>opencode2</c>): 0 when done, 2 on a usage error or a
+    /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/>, <paramref name="unit"/> and
+    /// <paramref name="check"/> are the in-process seams (default: <see cref="Opencode2Install.ForHost"/>,
+    /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> takes the <c>--home</c> argument
+    /// and returns the checked version).
+    /// </summary>
+    public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
+                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                throw new LaunchException("the opencode2 commands run on Linux only");
+            }
+
+            switch (args.FirstOrDefault())
+            {
+                case "install" when args.Length is 2 && !args[1].StartsWith('-'):
+                    {
+                        Opencode2InstallResult result = await (install ?? Opencode2Install.ForHost)().RunAsync(args[1], CancellationToken.None).ConfigureAwait(false);
+                        await output.WriteAsync(Report(result)).ConfigureAwait(false);
+                        return 0;
+                    }
+
+                case "unit":
+                    return await UnitAsync(args[1..], output, (unit ?? UnitForHost)()).ConfigureAwait(false);
+                case "check" when args.Length is 3 && args[1] is "--home" && args[2].Length > 0:
+                    {
+                        string version = (check ?? CheckForHost)(args[2]);
+                        await output.WriteLineAsync($"opencode2 check: the v2 home and its global config pass for version {ContextLine.Escape(version)} (V3)").ConfigureAwait(false);
+                        return 0;
+                    }
+
+                case "-h" or "--help" or "help":
+                    {
+                        await output.WriteLineAsync(Usage).ConfigureAwait(false);
+                        return 0;
+                    }
+
+                default:
+                    {
+                        await error.WriteLineAsync(Usage).ConfigureAwait(false);
+                        return 2;
+                    }
+            }
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            await error.WriteLineAsync($"lean-worker opencode2 {ContextLine.Escape(args.FirstOrDefault() ?? string.Empty)}: {ex.Message}").ConfigureAwait(false);
+            return 2;
+        }
+    }
+
+    /// <summary>
+    /// The unit inputs of this host: runtime.json and the v1 folders of this user, the real lean-worker config
+    /// directory, the launcher's own executable (<see cref="LauncherPath"/>), and <c>NUGET_PACKAGES</c> when the caller
+    /// sets it, else <c>&lt;home&gt;/.nuget/packages</c>.
+    /// </summary>
+    public static UnitInputs UnitForHost()
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string? nuget = Environment.GetEnvironmentVariable(UnitText.NugetVariable);
+        if (string.IsNullOrEmpty(nuget))
+        {
+            nuget = Path.IsPathFullyQualified(home)
+                ? Path.Combine(home, ".nuget", "packages")
+                : throw new LaunchException("the home directory is not an absolute path, so NUGET_PACKAGES cannot be set");
+        }
+
+        return new UnitInputs(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), ResolvedPath.Of(ConfigDir.FromEnvironment().Root), LauncherPath(), nuget);
+    }
+
+    /// <summary>
+    /// <c>opencode2 check</c> on this host (<see cref="Opencode2Runtime.CheckInstalled"/> with the shipped accepted
+    /// list). It runs under the unit's environment, whose <c>HOME</c> and XDG variables point into the v2 home, so it
+    /// ignores <c>HOME</c> and the four XDG variables and takes the passwd entry's home instead: runtime.json is found
+    /// through <see cref="ConfigDir.OverrideVariable"/> (which the unit sets) or under that home, and the home is
+    /// guarded against the v1 folders under it (a custom XDG v1 folder is guarded by the launch-time check, which reads
+    /// the launching environment). <paramref name="expectedHome"/> (the unit's <c>--home</c>, the root its
+    /// <c>ExecStart=</c> runs from) must resolve to the same real path as runtime.json's home, else the check refuses:
+    /// runtime.json edited after the unit was generated would otherwise pass a home the server does not run from.
+    /// </summary>
+    public static string CheckForHost(string expectedHome)
+    {
+        ArgumentNullException.ThrowIfNull(expectedHome);
+        if (!Path.IsPathFullyQualified(expectedHome))
+        {
+            throw new LaunchException($"--home must be an absolute path, got \"{ContextLine.Escape(expectedHome)}\"");
+        }
+
+        string home = (OperatingSystem.IsLinux() ? NativeMethods.PasswdHome() : null) is { } passwd && Path.IsPathFullyQualified(passwd)
+            ? passwd
+            : throw new LaunchException("the passwd entry has no absolute home, so opencode2 check cannot find runtime.json or the v1 folders");
+        RuntimeConfig config = RuntimeConfig.Load(ConfigDir.Resolve(name => OperatorVariable(name), home), name => OperatorVariable(name), home);
+        Opencode2Config server = config.Opencode2 ?? throw new LaunchException(config.Present
+            ? $"opencode2 check needs the opencode2 block (with its url) in {config.File}"
+            : $"opencode2 check needs {config.File} with an opencode2 block (with its url); the file does not exist");
+        V2Home v2 = V2Home.Create(server.Home, home);
+        string expected = ResolvedPath.Of(Path.GetFullPath(expectedHome));
+        string actual = ResolvedPath.Of(v2.Root);
+        if (!string.Equals(expected, actual, StringComparison.Ordinal))
+        {
+            throw new LaunchException($"--home {ContextLine.Escape(expectedHome)} (real path {ContextLine.Escape(expected)}) is not runtime.json's v2 home {ContextLine.Escape(server.Home)} (real path {ContextLine.Escape(actual)}): the unit runs a home the check would not cover; regenerate it with LeanWorker opencode2 unit (S1, V3)");
+        }
+
+        return Opencode2Runtime.CheckInstalled(v2, OpencodeVersions.Shipped());
+    }
+
+    /// <summary>
+    /// The launcher's own executable (plan G18): the apphost <c>LeanWorker</c> next to the running assembly, else the
+    /// process's path when it is that apphost, resolved to its real path (<see cref="ResolvedPath.Of"/>: the unit pins
+    /// the file, not a link to it). Throws <see cref="LaunchException"/> when neither is found (a run through
+    /// <c>dotnet LeanWorker.dll</c> with no apphost).
+    /// </summary>
+    public static string LauncherPath()
+    {
+        string beside = Path.Combine(AppContext.BaseDirectory, "LeanWorker");
+        if (PluginPins.Entry(beside) is { Type: EntryType.Regular })
+        {
+            return ResolvedPath.Of(beside);
+        }
+
+        return Environment.ProcessPath is { } process && string.Equals(Path.GetFileName(process), "LeanWorker", StringComparison.Ordinal)
+            ? ResolvedPath.Of(process)
+            : throw new LaunchException($"the launcher's own executable is not found ({ContextLine.Escape(beside)} is missing), so {UnitText.LauncherVariable} cannot be set; build the launcher with its apphost");
+    }
+
+    /// <summary>
+    /// A variable of this process's environment, except <c>HOME</c> and the <c>XDG_</c> ones, which the unit points
+    /// into the v2 home (<see cref="CheckForHost"/>).
+    /// </summary>
+    private static string? OperatorVariable(string name) =>
+        name is "HOME" || name.StartsWith("XDG_", StringComparison.Ordinal) ? null : Environment.GetEnvironmentVariable(name);
+
+    private static async Task<int> UnitAsync(string[] args, TextWriter output, UnitInputs inputs)
+    {
+        string? file = null;
+        if (args.Length is 2 && args[0] is "--output" && args[1].Length > 0)
+        {
+            file = Path.GetFullPath(args[1]);
+        }
+        else if (args.Length is not 0)
+        {
+            throw new LaunchException("usage: LeanWorker opencode2 unit [--output <file>]");
+        }
+
+        Opencode2Config server = inputs.Config.Opencode2 ?? throw new LaunchException(inputs.Config.Present
+            ? $"the unit needs the opencode2 block (with its url) in {inputs.Config.File}"
+            : $"the unit needs {inputs.Config.File} with an opencode2 block (with its url); the file does not exist");
+        V2Home home = V2Home.Create(server.Home, inputs.V1Folders);
+        string text = UnitText.Build(home, inputs.ConfigDir, inputs.Launcher, inputs.NugetPackages);
+        if (file is null)
+        {
+            await output.WriteAsync(text).ConfigureAwait(false);
+            return 0;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            throw new LaunchException("the opencode2 commands run on Linux only");
+        }
+
+        V2HomeFiles.WriteAtomic(file, Json.Utf8.GetBytes(text), V2HomeFiles.Mode644);
+        await output.WriteLineAsync($"wrote {ContextLine.Escape(file)} (the unit {server.Unit}); then: systemctl --user daemon-reload && systemctl --user enable --now {server.Unit}").ConfigureAwait(false);
+        return 0;
+    }
+
+    private static string Report(Opencode2InstallResult r)
+    {
+        string unit = r.Unit;
+        System.Text.StringBuilder b = new();
+        b.Append(CultureInfo.InvariantCulture, $"opencode2 install {ContextLine.Escape(r.Version)}: done\n");
+        b.Append(CultureInfo.InvariantCulture, $"  home      {ContextLine.Escape(r.Home)}\n");
+        b.Append(CultureInfo.InvariantCulture, $"  package   {ContextLine.Escape(r.Lib)} (integrity checked before unpacking)\n");
+        b.Append(CultureInfo.InvariantCulture, $"  binary    {ContextLine.Escape(r.Binary)} -> {ContextLine.Escape(r.BinaryTarget)}\n");
+        if (r.Plugins.Count is 0)
+        {
+            b.Append("  plugins   none pinned for this version\n");
+        }
+
+        foreach ((string name, string folder, string hash) in r.Plugins)
+        {
+            b.Append(CultureInfo.InvariantCulture, $"  plugin    {name} {ContextLine.Escape(folder)} ({hash})\n");
+        }
+
+        b.Append(CultureInfo.InvariantCulture, $"  config    {ContextLine.Escape(r.ConfigFile)} (update disabled, mode 600)\n");
+        b.Append(CultureInfo.InvariantCulture, $"  service   {ContextLine.Escape(r.ServiceFile)} (port {r.Port}, password {(r.PasswordKept ? "kept" : "created")}, mode 600)\n");
+        b.Append(CultureInfo.InvariantCulture, $"  password  {ContextLine.Escape(r.PasswordFile)} (the clients' copy, mode 600)\n");
+        b.Append(CultureInfo.InvariantCulture, $"  git       {ContextLine.Escape(r.GitConfig)} (user.name and user.email only)\n");
+        b.Append(CultureInfo.InvariantCulture, $"next: LeanWorker opencode2 unit --output ~/.config/systemd/user/{unit}, then systemctl --user daemon-reload && systemctl --user enable --now {unit} (restart it after a reinstall)\n");
+        return b.ToString();
+    }
+}

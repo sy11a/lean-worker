@@ -30,6 +30,75 @@ internal sealed class V2Home
     public static readonly string[] IsolatedVariables = ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"];
 
     /// <summary>
+    /// The switches that keep a v2 process from loading project config (V3, MAJOR-A), with the values v1 uses
+    /// (<c>OpencodeRuntime</c>): the server runs in the home, and every client passes a worker's directory, whose
+    /// <c>opencode.json</c>, <c>.opencode/</c>, <c>CLAUDE.md</c> and skills it would otherwise read. Whether 2.4.2 honours
+    /// them is measured by <c>HX-V3-pins</c>.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> ProjectConfigSwitches = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1",
+        ["OPENCODE_DISABLE_CLAUDE_CODE"] = "1",
+        ["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1",
+    };
+
+    /// <summary>
+    /// The fixed switches that close the server's known code-load points outside the pinned plugins (V3, review 4
+    /// M1), set next to <see cref="ProjectConfigSwitches"/>: no default npm plugins installed into and imported from
+    /// <c>.cache/opencode/node_modules</c>, no bun transpiler cache, no system git config and no git config pairs from
+    /// the environment. <c>GIT_CONFIG_GLOBAL</c> (the home's checked <c>.gitconfig</c>) is set by
+    /// <see cref="Variables"/>, as it depends on the home.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> CodeLoadSwitches = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["OPENCODE_DISABLE_DEFAULT_PLUGINS"] = "1",
+        ["BUN_RUNTIME_TRANSPILER_CACHE_PATH"] = "0",
+        ["GIT_CONFIG_NOSYSTEM"] = "1",
+        ["GIT_CONFIG_COUNT"] = "0",
+    };
+
+    /// <summary>
+    /// The variable that points git at the home's checked <c>.gitconfig</c> (V3).
+    /// </summary>
+    public const string GitConfigGlobalVariable = "GIT_CONFIG_GLOBAL";
+
+    /// <summary>
+    /// The variables no v2 process may inherit (S1's <c>UnsetEnvironment=</c>, which covers the unit's
+    /// <c>ExecStartPre=</c> check as well; V3), none of which the unit sets itself:
+    /// <list type="bullet">
+    /// <item>the config overrides, which would point opencode at config the V3 check never reads, and the
+    /// opencode variables that change permissions or the server's login (<c>OPENCODE_PERMISSION</c>,
+    /// <c>OPENCODE_SERVER_USERNAME</c>);</item>
+    /// <item>the password variables (G2);</item>
+    /// <item>the runtime's module and install settings, which would resolve a bare import to or preload unhashed code
+    /// (<c>NODE_PATH</c>, <c>NODE_OPTIONS</c>, <c>BUN_OPTIONS</c>, <c>BUN_INSTALL</c>, <c>BUN_CONFIG_REGISTRY</c>,
+    /// <c>BUN_CONFIG_NO_VERIFY</c>, <c>NPM_CONFIG_REGISTRY</c>, <c>npm_config_registry</c>, <c>BUN_INSTALL_CACHE_DIR</c>,
+    /// <c>BUN_INSTALL_GLOBAL_DIR</c>, <c>BUN_CONFIG_TOKEN</c>, <c>NPM_CONFIG_TOKEN</c>);</item>
+    /// <item>the git variables that override the checked <c>.gitconfig</c>, run a program for git the server runs or
+    /// point it at other data (<c>GIT_CONFIG_PARAMETERS</c>, <c>GIT_EXEC_PATH</c>, <c>GIT_SSH_COMMAND</c>,
+    /// <c>GIT_SSH</c>, <c>GIT_ASKPASS</c>, <c>SSH_ASKPASS</c>, <c>GIT_PROXY_COMMAND</c>, <c>GIT_EXTERNAL_DIFF</c>,
+    /// <c>GIT_TEMPLATE_DIR</c>, <c>GIT_DIR</c>, <c>GIT_WORK_TREE</c>, <c>GIT_OBJECT_DIRECTORY</c>,
+    /// <c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>, <c>GIT_INDEX_FILE</c>; <c>GIT_CONFIG_GLOBAL</c> and <c>GIT_CONFIG_COUNT</c> are set instead, see
+    /// <see cref="CodeLoadSwitches"/>, which also makes any inherited <c>GIT_CONFIG_KEY_*</c>/<c>GIT_CONFIG_VALUE_*</c>
+    /// unread);</item>
+    /// <item>the loader and .NET hooks that inject code into the server or into the check itself (<c>LD_PRELOAD</c>,
+    /// <c>LD_LIBRARY_PATH</c>, <c>DOTNET_STARTUP_HOOKS</c>, <c>DOTNET_ADDITIONAL_DEPS</c>; not <c>DOTNET_ROOT</c>, which
+    /// the launcher may need).</item>
+    /// </list>
+    /// </summary>
+    public static readonly string[] ClearedVariables =
+    [
+        "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_PERMISSION", "OPENCODE_SERVER_USERNAME",
+        "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
+        "NODE_PATH", "NODE_OPTIONS", "BUN_OPTIONS", "BUN_INSTALL", "BUN_CONFIG_REGISTRY", "BUN_CONFIG_NO_VERIFY", "NPM_CONFIG_REGISTRY",
+        "npm_config_registry", "BUN_INSTALL_CACHE_DIR", "BUN_INSTALL_GLOBAL_DIR", "BUN_CONFIG_TOKEN", "NPM_CONFIG_TOKEN",
+        "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS",
+    ];
+
+    /// <summary>
     /// The real home's v1 folders (spec 0.2, H2), relative to the real home.
     /// </summary>
     public static readonly string[] V1Folders =
@@ -560,16 +629,21 @@ internal sealed class V2Home
     /// <summary>
     /// The environment of a v2 process, the only way to get it: runs <see cref="Check"/> first (its
     /// <see cref="LaunchException"/> passes through, so a caller that gets no environment starts no process), then
-    /// returns the five <see cref="IsolatedVariables"/> inside the home and <c>OPENCODE_DISABLE_AUTOUPDATE=true</c>
-    /// (V3). No password variable (operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a
-    /// client from the password file). The caller adds PATH and the rest, and calls this immediately before
-    /// <c>Process.Start</c> (P3-02's install and server start, P3-04's client): what changes between this call and the
-    /// process's own first access is not seen.
+    /// returns the five <see cref="IsolatedVariables"/> inside the home, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
+    /// <see cref="ProjectConfigSwitches"/>, the <see cref="CodeLoadSwitches"/> and <c>GIT_CONFIG_GLOBAL</c> = the
+    /// home's <c>.gitconfig</c> (V3). None of the <see cref="ClearedVariables"/> (no password variable,
+    /// operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a client from the password
+    /// file; no config override). The caller adds PATH and the rest, never passes a <see cref="ClearedVariables"/> one
+    /// through from its own environment, and calls this immediately before <c>Process.Start</c> (P3-02's install and
+    /// server start, P3-04's client): what changes between this call and the process's own first access is not seen.
     /// </summary>
     public IReadOnlyDictionary<string, string> Environment()
     {
         Check();
-        return Variables();
+        Dictionary<string, string> variables = Variables();
+        return variables.Keys.Any(k => ClearedVariables.Contains(k, StringComparer.Ordinal))
+            ? throw new LaunchException("the v2 environment would carry a config override or password variable (V3, S1)")
+            : variables;
     }
 
     /// <summary>
@@ -577,7 +651,7 @@ internal sealed class V2Home
     /// </summary>
     private Dictionary<string, string> Variables()
     {
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        Dictionary<string, string> variables = new(StringComparer.Ordinal)
         {
             ["HOME"] = Root,
             ["XDG_DATA_HOME"] = DataHome,
@@ -586,6 +660,13 @@ internal sealed class V2Home
             ["XDG_CACHE_HOME"] = CacheHome,
             ["OPENCODE_DISABLE_AUTOUPDATE"] = "true",
         };
+        foreach ((string name, string value) in ProjectConfigSwitches.Concat(CodeLoadSwitches))
+        {
+            variables[name] = value;
+        }
+
+        variables[GitConfigGlobalVariable] = Path.Combine(Root, PluginPins.GitConfigName);
+        return variables;
     }
 
     /// <summary>
