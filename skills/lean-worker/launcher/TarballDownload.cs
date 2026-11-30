@@ -9,13 +9,42 @@ namespace LeanWorker;
 
 /// <summary>
 /// The shipped download: https only (a redirect to anything else refuses), at most <see cref="MaxRedirects"/>
-/// redirects, the whole transfer within <see cref="Timeout"/>, and no more than the cap.
+/// redirects, the whole transfer within <see cref="DefaultTimeout"/>, and no more than the cap.
 /// </summary>
 internal sealed class TarballDownload : ITarballDownload
 {
     public const int MaxRedirects = 5;
 
-    public static readonly TimeSpan Timeout = TimeSpan.FromMinutes(10);
+    /// <summary>
+    /// The shipped time cap for the whole transfer.
+    /// </summary>
+    public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(10);
+
+    private readonly Func<HttpMessageHandler> _createHandler;
+
+    /// <summary>
+    /// The shipped download: an <see cref="HttpClientHandler"/> with no automatic redirect, no cookies and the
+    /// certificate revocation check on.
+    /// </summary>
+    public TarballDownload()
+        : this(() => ShippedHandler())
+    {
+    }
+
+    /// <summary>
+    /// A download whose HTTP handler comes from <paramref name="createHandler"/> (one per fetch, disposed after it), so
+    /// a test can answer redirects, statuses, lengths and bodies without the network.
+    /// </summary>
+    internal TarballDownload(Func<HttpMessageHandler> createHandler)
+    {
+        ArgumentNullException.ThrowIfNull(createHandler);
+        _createHandler = createHandler;
+    }
+
+    /// <summary>
+    /// The cap on the whole transfer (<see cref="DefaultTimeout"/> unless a test sets it).
+    /// </summary>
+    internal TimeSpan Timeout { get; init; } = DefaultTimeout;
 
     public async Task FetchAsync(Uri url, Stream destination, long maxBytes, CancellationToken cancellationToken)
     {
@@ -23,8 +52,8 @@ internal sealed class TarballDownload : ITarballDownload
         ArgumentNullException.ThrowIfNull(destination);
         using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(Timeout);
-        using HttpClientHandler handler = new() { AllowAutoRedirect = false, UseCookies = false, CheckCertificateRevocationList = true };
-        using HttpClient client = new(handler) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+        using HttpMessageHandler handler = _createHandler();
+        using HttpClient client = new(handler, disposeHandler: false) { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
         Uri current = url;
         try
         {
@@ -37,37 +66,13 @@ internal sealed class TarballDownload : ITarballDownload
 
                 using HttpRequestMessage request = new(HttpMethod.Get, current);
                 using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false);
-                int status = (int)response.StatusCode;
-                if (status is >= 300 and < 400)
+                if (NextHop(response, url, current, hop) is not { } next)
                 {
-                    Uri location = response.Headers.Location
-                        ?? throw new LaunchException($"the package download {Shown(current)} answered {status.ToString(CultureInfo.InvariantCulture)} without a Location");
-                    if (hop >= MaxRedirects)
-                    {
-                        throw new LaunchException($"the package download {Shown(url)} redirected more than {MaxRedirects.ToString(CultureInfo.InvariantCulture)} times");
-                    }
-
-                    current = location.IsAbsoluteUri ? location : new Uri(current, location);
-                    continue;
+                    await CopyBodyAsync(response, current, destination, maxBytes, deadline.Token).ConfigureAwait(false);
+                    return;
                 }
 
-                if (status is not 200)
-                {
-                    throw new LaunchException($"the package download {Shown(current)} answered HTTP {status.ToString(CultureInfo.InvariantCulture)}");
-                }
-
-                if (response.Content.Headers.ContentLength is long declared && declared > maxBytes)
-                {
-                    throw new LaunchException($"the package {Shown(current)} is {declared.ToString(CultureInfo.InvariantCulture)} bytes, above the cap of {maxBytes.ToString(CultureInfo.InvariantCulture)}");
-                }
-
-                Stream body = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
-                await using (body.ConfigureAwait(false))
-                {
-                    await CopyCappedAsync(body, destination, maxBytes, Shown(current), deadline.Token).ConfigureAwait(false);
-                }
-
-                return;
+                current = next;
             }
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -99,6 +104,47 @@ internal sealed class TarballDownload : ITarballDownload
             }
 
             await destination.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private static HttpMessageHandler ShippedHandler() =>
+        new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, CheckCertificateRevocationList = true };
+
+    /// <summary>
+    /// Where a redirect at hop <paramref name="hop"/> leads (resolved against <paramref name="current"/>), or null for
+    /// a 200; throws for any other status, a redirect without a Location or one past <see cref="MaxRedirects"/>.
+    /// </summary>
+    private static Uri? NextHop(HttpResponseMessage response, Uri url, Uri current, int hop)
+    {
+        int status = (int)response.StatusCode;
+        if (status is >= 300 and < 400)
+        {
+            Uri location = response.Headers.Location
+                ?? throw new LaunchException($"the package download {Shown(current)} answered {status.ToString(CultureInfo.InvariantCulture)} without a Location");
+            if (hop >= MaxRedirects)
+            {
+                throw new LaunchException($"the package download {Shown(url)} redirected more than {MaxRedirects.ToString(CultureInfo.InvariantCulture)} times");
+            }
+
+            return location.IsAbsoluteUri ? location : new Uri(current, location);
+        }
+
+        return status is 200
+            ? null
+            : throw new LaunchException($"the package download {Shown(current)} answered HTTP {status.ToString(CultureInfo.InvariantCulture)}");
+    }
+
+    private static async Task CopyBodyAsync(HttpResponseMessage response, Uri current, Stream destination, long maxBytes, CancellationToken cancellationToken)
+    {
+        if (response.Content.Headers.ContentLength is long declared && declared > maxBytes)
+        {
+            throw new LaunchException($"the package {Shown(current)} is {declared.ToString(CultureInfo.InvariantCulture)} bytes, above the cap of {maxBytes.ToString(CultureInfo.InvariantCulture)}");
+        }
+
+        Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await using (body.ConfigureAwait(false))
+        {
+            await CopyCappedAsync(body, destination, maxBytes, Shown(current), cancellationToken).ConfigureAwait(false);
         }
     }
 

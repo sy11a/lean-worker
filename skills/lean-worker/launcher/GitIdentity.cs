@@ -93,14 +93,23 @@ internal static class GitIdentity
     /// The operator's real home: the passwd entry's home (<c>getpwuid(geteuid())</c>), else an absolute
     /// <c>$HOME</c>; throws <see cref="LaunchException"/> when neither is known.
     /// </summary>
-    private static string OperatorHome()
+    private static string OperatorHome() =>
+        OperatorHome(() => OperatingSystem.IsLinux() ? NativeMethods.PasswdHome() : null, name => Environment.GetEnvironmentVariable(name));
+
+    /// <summary>
+    /// <see cref="OperatorHome()"/> with its sources handed in: <paramref name="passwdHome"/> gives the passwd entry's
+    /// home (null when unknown), <paramref name="env"/> an environment variable's value.
+    /// </summary>
+    internal static string OperatorHome(Func<string?> passwdHome, Func<string, string?> env)
     {
-        if (OperatingSystem.IsLinux() && NativeMethods.PasswdHome() is { } passwd && Path.IsPathFullyQualified(passwd))
+        ArgumentNullException.ThrowIfNull(passwdHome);
+        ArgumentNullException.ThrowIfNull(env);
+        if (passwdHome() is { } passwd && Path.IsPathFullyQualified(passwd))
         {
             return passwd;
         }
 
-        return Environment.GetEnvironmentVariable("HOME") is { } home && Path.IsPathFullyQualified(home)
+        return env("HOME") is { } home && Path.IsPathFullyQualified(home)
             ? home
             : throw new LaunchException("the home directory is not known (no passwd entry home and no absolute HOME), so the operator's git identity (plan G2) cannot be read");
     }
