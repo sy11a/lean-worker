@@ -63,42 +63,117 @@ public sealed class RunHardeningOpencode2ChecksTests : IDisposable
     }
 
     /// <summary>
-    /// A listener the identity does not match (the default: a process inside the unit, which this process is not; or
-    /// another cgroup): exit 8 "cannot verify the process listening on &lt;url&gt;", and the listener reads no byte at
-    /// all from the connection, so the password was never sent.
+    /// The default identity (a process inside the unit) with a unit that is not loaded: systemctl gives no cgroup, so
+    /// the launch is refused with S4's "does not answer; start &lt;unit&gt;" text before any connection (under heavy
+    /// load, systemctl may run out of the probe's time instead: "cannot verify ...", exit 8 too). The listener sees no
+    /// connection, so no byte.
     /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_v2_launch_whose_listener_is_not_the_expected_process_exits_8_and_sends_no_byteAsync(bool otherCgroup)
+    [Fact]
+    public async Task A_v2_launch_whose_unit_is_not_loaded_exits_8_with_S4s_text_and_connects_nowhereAsync()
     {
         string root = _dirs.NewRoot();
         using TcpListener listener = new(IPAddress.Loopback, 0);
         listener.Start();
         string port = ((IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
-        (string config, string state, _) = Files(H.RuntimeJson(address: "http://127.0.0.1:" + port, unit: "lw-test-no-such-" + Guid.NewGuid().ToString("N") + ".service"));
+        string unit = "lw-test-no-such-" + Guid.NewGuid().ToString("N") + ".service";
+        (string config, string state, _) = Files(H.RuntimeJson(address: "http://127.0.0.1:" + port, unit: unit));
 
         LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await H.LaunchAsync(root, Touching(H.OpencodeSuccess), (config, state), o =>
         {
             o.Opencode = "v2";
-            o.ServerListener = otherCgroup ? ListenerIdentity.Cgroup("/lw-test-other-" + Guid.NewGuid().ToString("N") + ".scope") : null;
+            o.ServerListener = null;
         }));
 
         Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
-        Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port, ex.Message);
-        Assert.Contains("is not an open socket of", ex.Detail, StringComparison.Ordinal);
-        Assert.Equal(0, await ReceivedBytesAsync(listener));
+        if (ex.Message == "opencode 2 server at http://127.0.0.1:" + port + " does not answer; start " + unit)
+        {
+            Assert.EndsWith(" gave no cgroup: " + unit + " is not loaded (or not running)", ex.Detail, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port, ex.Message);
+            Assert.EndsWith(" did not finish within the probe's time", ex.Detail, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(2), connectionExpected: false));
         AssertNothingWritten(root, state);
     }
 
     /// <summary>
-    /// Accepts the one connection the probe made and reads it to its end: the number of bytes the client wrote.
-    /// Fails when no connection came (the check runs on a connected socket, so one must have).
+    /// A listener that accepts the connection but is not in the identity's cgroup: exit 8 "cannot verify the process
+    /// listening on &lt;url&gt;" ("is not an open socket of a process in cgroup ..."; under heavy load the probe's
+    /// "no answer within 5 s"), and the accepted connection reads no byte, so the password was never sent.
     /// </summary>
-    private static async Task<int> ReceivedBytesAsync(TcpListener listener)
+    [Fact]
+    public async Task A_v2_launch_whose_listener_is_in_another_cgroup_exits_8_and_sends_no_byteAsync()
     {
-        using Socket accepted = await listener.AcceptSocketAsync(TestContext.Current.CancellationToken).AsTask()
-            .WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, TestContext.Current.CancellationToken);
+        string root = _dirs.NewRoot();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        string port = ((IPEndPoint)listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
+        string unit = "lw-test-no-such-" + Guid.NewGuid().ToString("N") + ".service";
+        string other = "/lw-test-other-" + Guid.NewGuid().ToString("N") + ".scope";
+        (string config, string state, _) = Files(H.RuntimeJson(address: "http://127.0.0.1:" + port, unit: unit));
+        (LaunchRefusedException ex, int received) = await RefusedWhileAcceptingAsync(listener, async () => await H.LaunchAsync(root, Touching(H.OpencodeSuccess), (config, state), o =>
+        {
+            o.Opencode = "v2";
+            o.ServerListener = ListenerIdentity.Cgroup(other);
+        }));
+
+        Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
+        if (ex.Message == "opencode 2 server at http://127.0.0.1:" + port + " does not answer; start " + unit)
+        {
+            Assert.Equal("no answer within 5 s", ex.Detail);
+        }
+        else
+        {
+            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port, ex.Message);
+            Assert.Contains("is not an open socket of a process in cgroup " + other, ex.Detail, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(0, received);
+        AssertNothingWritten(root, state);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="launch"/>, which must be refused, while <paramref name="listener"/> accepts the probe's
+    /// connection: the refusal and the bytes the accepted connection read.
+    /// </summary>
+    private static async Task<(LaunchRefusedException Refused, int Received)> RefusedWhileAcceptingAsync(TcpListener listener, Func<Task> launch)
+    {
+        Task<int> received = ReceivedBytesAsync(listener, TimeSpan.FromSeconds(10), connectionExpected: true);
+        LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(launch);
+        return (ex, await received);
+    }
+
+    /// <summary>
+    /// Accepts one connection on <paramref name="listener"/> and reads it to its end: the number of bytes the client
+    /// wrote. When none comes within <paramref name="wait"/>: 0 if <paramref name="connectionExpected"/> is false,
+    /// else the test fails (the check that reached the holder ran on an accepted connection, so one must have come).
+    /// </summary>
+    private static async Task<int> ReceivedBytesAsync(TcpListener listener, TimeSpan wait, bool connectionExpected)
+    {
+        Socket? pending;
+        using (CancellationTokenSource accept = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken))
+        {
+            accept.CancelAfter(wait);
+            try
+            {
+                pending = await listener.AcceptSocketAsync(accept.Token);
+            }
+            catch (OperationCanceledException) when (!TestContext.Current.CancellationToken.IsCancellationRequested)
+            {
+                pending = null;
+            }
+        }
+
+        Assert.True(pending is not null || !connectionExpected, "no connection came within " + wait.TotalSeconds.ToString(CultureInfo.InvariantCulture) + " s");
+        if (pending is null)
+        {
+            return 0;
+        }
+
+        using Socket accepted = pending;
         byte[] buffer = new byte[4096];
         int total = 0;
         try

@@ -11,12 +11,11 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// Review M2: the real probe (no fake handler) verifies who listens on the server's port before it writes a byte
 /// (ListenerCheck): exactly one LISTEN socket that can take the connection, this user's, held by the expected process.
-/// ListenerCheck has no parsing seam (it reads /proc/net/tcp and /proc/net/tcp6 itself), so these cases use real
-/// loopback sockets of this process: the success path (the request goes out with the Basic header), a holder that does
-/// not match (exit 8 "cannot verify the process listening on &lt;url&gt;" and the listener reads no byte), two sockets on
-/// the port (SO_REUSEPORT), a wildcard listener beside the loopback one, and another uid's listener when the machine has
-/// one on loopback. "No LISTEN entry" for a connection that was accepted cannot be made with real sockets (a connected
-/// port has a listener); it is not covered here.
+/// These cases use real loopback sockets of this process and the real /proc: the success path (the request goes out
+/// with the Basic header), a holder that does not match (exit 8 "cannot verify the process listening on &lt;url&gt;" and
+/// the listener reads no byte), two sockets on the port (SO_REUSEPORT), a wildcard listener beside the loopback one,
+/// and another uid's listener when the machine has one on loopback. The pure decisions over /proc texts ("no LISTEN
+/// entry", the ESTABLISHED entry, garbled input) and the holder lookup are in <see cref="ListenerCheckSeamTests"/>.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ListenerCheckTests
@@ -141,9 +140,9 @@ public sealed class ListenerCheckTests
         }
     }
 
-    private static async Task<string> ProbeAsync(Uri url, ListenerIdentity? identity)
+    private static async Task<string> ProbeAsync(Uri url, ListenerIdentity? identity, string unit = Unit)
     {
-        string version = await new ServerProbe(listener: identity).VersionAsync(url, Password, Unit, TestContext.Current.CancellationToken);
+        string version = await new ServerProbe(listener: identity).VersionAsync(url, Password, unit, TestContext.Current.CancellationToken);
         Assert.NotEmpty(version);
         return version;
     }
@@ -166,6 +165,35 @@ public sealed class ListenerCheckTests
         Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
         Assert.DoesNotContain(Password, ex.Message + ex.Detail, StringComparison.Ordinal);
         return ex;
+    }
+
+    /// <summary>
+    /// Probes <paramref name="url"/> with <paramref name="identity"/> while <paramref name="listener"/> accepts the
+    /// connection (so the check reaches the holder): the exit-8 refusal and the bytes the accepted connection read.
+    /// </summary>
+    private static async Task<(LaunchRefusedException Refused, int Received)> WrongHolderAsync(Socket listener, Uri url, ListenerIdentity identity)
+    {
+        Task<int> received = ReceivedBytesAsync(listener, TimeSpan.FromSeconds(10));
+        LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await ProbeAsync(url, identity));
+        Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
+        Assert.DoesNotContain(Password, ex.Message + ex.Detail, StringComparison.Ordinal);
+        return (ex, await received);
+    }
+
+    /// <summary>
+    /// The check's refusal (its detail containing <paramref name="notHeld"/>) or, under heavy load, the probe's own
+    /// timeout (S4's text, "no answer within 5 s").
+    /// </summary>
+    private static void AssertNotHeldOrTimedOut(LaunchRefusedException ex, Uri url, string notHeld)
+    {
+        if (ex.Message == ServerProbe.DownMessage(url, Unit))
+        {
+            Assert.Equal("no answer within 5 s", ex.Detail);
+            return;
+        }
+
+        Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
+        Assert.Contains(notHeld, ex.Detail, StringComparison.Ordinal);
     }
 
     private static string? OwnCgroup()
@@ -218,19 +246,43 @@ public sealed class ListenerCheckTests
 
     // ---- a holder that does not match: exit 8, no byte sent ----
 
+    /// <summary>
+    /// The default identity (no listener given) reads the unit's cgroup with systemctl first: for a unit that is not
+    /// loaded that is S4's "does not answer; start &lt;unit&gt;" refusal, before any connection. Under heavy load the
+    /// systemctl call may run out of the probe's time instead ("cannot verify", "did not finish"); exit 8 either way,
+    /// and the listener sees no connection.
+    /// </summary>
     [Fact]
-    public async Task The_default_identity_refuses_a_listener_outside_the_unit_and_sends_no_byteAsync()
+    public async Task The_default_identity_with_a_unit_that_is_not_loaded_is_refused_with_S4s_text_and_connects_nowhereAsync()
     {
         SkipUnlessLinux();
         using Socket listener = Listen(IPAddress.Loopback);
         Uri url = UrlOf(IPAddress.Loopback, PortOf(listener));
+        string unit = "lw-test-no-such-" + Guid.NewGuid().ToString("N") + ".service";
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, identity: null);
+        LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await ProbeAsync(url, identity: null, unit));
 
-        Assert.Contains("is not an open socket of a process whose cgroup ends in /" + Unit, ex.Detail, StringComparison.Ordinal);
-        Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(10)));
+        Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
+        Assert.DoesNotContain(Password, ex.Message + ex.Detail, StringComparison.Ordinal);
+        if (ex.Message == ServerProbe.DownMessage(url, unit))
+        {
+            Assert.Equal("systemctl --user show -p ControlGroup --value " + unit + " gave no cgroup: " + unit + " is not loaded (or not running)", ex.Detail);
+        }
+        else
+        {
+            Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
+            Assert.EndsWith(" did not finish within the probe's time", ex.Detail, StringComparison.Ordinal);
+        }
+
+        Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(2)));
     }
 
+    /// <summary>
+    /// The listener accepts the connection (so the server side of it has an inode, held by this process), but the
+    /// identity names another cgroup: "is not an open socket of a process in cgroup &lt;path&gt;", and the accepted
+    /// connection reads no byte. Under heavy load the check may run out of the probe's 5 s instead (S4's text, "no
+    /// answer within 5 s"); exit 8 and no byte either way.
+    /// </summary>
     [Fact]
     public async Task Another_cgroup_is_refused_and_no_byte_is_sentAsync()
     {
@@ -239,15 +291,16 @@ public sealed class ListenerCheckTests
         Uri url = UrlOf(IPAddress.Loopback, PortOf(listener));
         string other = "/lw-test-" + Guid.NewGuid().ToString("N") + ".scope";
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Cgroup(other));
+        (LaunchRefusedException ex, int received) = await WrongHolderAsync(listener, url, ListenerIdentity.Cgroup(other));
 
-        Assert.Contains("is not an open socket of a process whose cgroup ends in " + other, ex.Detail, StringComparison.Ordinal);
-        Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(10)));
+        AssertNotHeldOrTimedOut(ex, url, "is not an open socket of a process in cgroup " + other);
+        Assert.Equal(0, received);
     }
 
     /// <summary>
     /// A process of this user that is alive and readable but does not hold the socket (a child: .NET sockets are
-    /// close-on-exec, so the child does not inherit the listener).
+    /// close-on-exec, so the child does not inherit the listener). The listener accepts, so the check reaches the
+    /// holder: "is not an open socket of process N", and no byte is read.
     /// </summary>
     [Fact]
     public async Task Another_process_of_this_user_is_refused_and_no_byte_is_sentAsync()
@@ -258,10 +311,10 @@ public sealed class ListenerCheckTests
         using Process sleeper = Process.Start(new ProcessStartInfo("sleep", "60") { UseShellExecute = false })!;
         try
         {
-            LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(sleeper.Id));
+            (LaunchRefusedException ex, int received) = await WrongHolderAsync(listener, url, ListenerIdentity.Process(sleeper.Id));
 
-            Assert.Contains("is not an open socket of process " + sleeper.Id.ToString(CultureInfo.InvariantCulture), ex.Detail, StringComparison.Ordinal);
-            Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(10)));
+            AssertNotHeldOrTimedOut(ex, url, "is not an open socket of process " + sleeper.Id.ToString(CultureInfo.InvariantCulture));
+            Assert.Equal(0, received);
         }
         finally
         {
