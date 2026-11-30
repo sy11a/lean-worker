@@ -1,0 +1,57 @@
+// One opencode 2 session as the launcher reads it (Session.Info of the 2.4.2 openapi.json; api.json's
+// "GET /api/session/<id>"; MEASURED.md's shapes): the keys it uses, checked; every other key ignored. Required: id
+// (Session.ID, "ses..."), location.directory, time.created and time.updated. Optional: time.archived (a number when
+// set; R3 archives by PATCH {archived: true}) and metadata (an object, opaque to opencode; JSON null counts as none).
+// 2.4.2 has no "lost" state: outcome is succeeded, failed or interrupted, and time has created, updated, busy, idle,
+// viewed and archived, nothing else.
+
+using System.Text.Json.Nodes;
+
+namespace LeanWorker;
+
+internal sealed record SessionInfo(string Id, string Directory, bool Archived, JsonObject? Metadata)
+{
+    /// <summary>
+    /// The session in <paramref name="node"/>; a missing required key or a value of another type is a
+    /// <see cref="LaunchException"/> naming <paramref name="what"/> (the call it came from).
+    /// </summary>
+    public static SessionInfo Read(JsonNode? node, string what)
+    {
+        if (node is not JsonObject o)
+        {
+            throw Bad(what, "a session is not a JSON object");
+        }
+
+        string id = Str(o, "id") is { } s && s.StartsWith("ses", StringComparison.Ordinal) ? s : throw Bad(what, "a session has no id \"ses...\"");
+        string directory = o["location"] is JsonObject location && Str(location, "directory") is { Length: > 0 } dir
+            ? dir
+            : throw Bad(what, $"session {ContextLine.Escape(id)} has no location.directory");
+        if (o["time"] is not JsonObject time || !IsNumber(time["created"]) || !IsNumber(time["updated"]))
+        {
+            throw Bad(what, $"session {ContextLine.Escape(id)} has no time.created and time.updated");
+        }
+
+        bool archived = time.TryGetPropertyValue("archived", out JsonNode? at) && at is not null;
+        if (archived && !IsNumber(at))
+        {
+            throw Bad(what, $"session {ContextLine.Escape(id)} has a time.archived that is not a number");
+        }
+
+        JsonObject? metadata = o.TryGetPropertyValue("metadata", out JsonNode? m) && m is not null
+            ? m as JsonObject ?? throw Bad(what, $"session {ContextLine.Escape(id)} has metadata that is not an object")
+            : null;
+        return new SessionInfo(id, directory, archived, metadata);
+    }
+
+    /// <summary>
+    /// The metadata's <c>track</c> when it is a string (any session may hold any metadata; null otherwise).
+    /// </summary>
+    public string? MetadataTrack => Metadata is { } m ? Str(m, "track") : null;
+
+    internal static LaunchException Bad(string what, string problem) =>
+        new($"the opencode 2 server's answer to {what} does not have the expected shape: {problem}");
+
+    private static string? Str(JsonObject o, string key) => o[key] is JsonValue v && v.TryGetValue(out string? s) ? s : null;
+
+    private static bool IsNumber(JsonNode? node) => node is JsonValue v && v.GetValueKind() is System.Text.Json.JsonValueKind.Number;
+}

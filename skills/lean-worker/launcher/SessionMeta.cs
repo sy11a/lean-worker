@@ -1,0 +1,205 @@
+// The metadata the launcher puts on every opencode 2 session it creates (spec I4, I6, plan G6), read and written
+// strictly: {track, role, run, owner, generation, runDir?, handoff?, predecessor?}. A worker carries runDir (the guard
+// needs its report.md path), an orchestrator carries handoff (R2 reads the handoff path from here); a successor (I6)
+// carries predecessor. Opencode keeps metadata opaque, so a session made by someone else (a TUI's own session, another
+// tool) may hold anything: TrackSessions reads this shape only for sessions whose metadata names the track it looks
+// for. Unknown keys are refused; the keys later slices add (W2's blocked, R4's reloadFailed) are added here with them.
+//
+// The session id is chosen by the launcher (I4): "ses_lw" + the first 24 hex digits of SHA-256 of "<track>/<run>", the
+// input and digits of K2's message id ("msg_lw" + the same digits). POST /api/session with an id that exists returns
+// that session unchanged, so a create is always confirmed against this metadata (Opencode2Api.CreateConfirmedAsync).
+
+using System.Security.Cryptography;
+using System.Text.Json.Nodes;
+
+namespace LeanWorker;
+
+internal sealed record SessionMeta(string Track, string Role, string Run, string Owner, int Generation, string? RunDir, string? Handoff, string? Predecessor)
+{
+    public const string Worker = "worker";
+    public const string Orchestrator = "orchestrator";
+
+    /// <summary>
+    /// The prefix of a launcher-chosen session id (I4, measured on 2.4.2 in HX-R3-succession).
+    /// </summary>
+    public const string SessionIdPrefix = "ses_lw";
+
+    /// <summary>
+    /// The prefix of a launcher-chosen message id (K2).
+    /// </summary>
+    public const string MessageIdPrefix = "msg_lw";
+
+    private const int HashDigits = 24;
+
+    private static readonly HashSet<string> _keys = new(StringComparer.Ordinal)
+    {
+        "track", "role", "run", "owner", "generation", "runDir", "handoff", "predecessor",
+    };
+
+    /// <summary>
+    /// A worker session's metadata (I4): its track is the owner track (the role tells a worker from the orchestrator
+    /// of the same track, I3 and K3 match <c>role: orchestrator</c>).
+    /// </summary>
+    public static SessionMeta ForWorker(string ownerTrack, string run, int generation, string runDir) =>
+        Checked(new SessionMeta(ownerTrack, Worker, run, ownerTrack, generation, runDir, Handoff: null, Predecessor: null));
+
+    /// <summary>
+    /// An orchestrator session's metadata (I2, G6, G7): an orchestrator owns its own track.
+    /// </summary>
+    public static SessionMeta ForOrchestrator(string track, string run, int generation, string handoff, string? predecessor = null) =>
+        Checked(new SessionMeta(track, Orchestrator, run, track, generation, RunDir: null, handoff, predecessor));
+
+    /// <summary>
+    /// The session id of this metadata: <see cref="SessionId(string, string)"/> of its track and run.
+    /// </summary>
+    public string SessionId() => SessionId(Track, Run);
+
+    /// <summary>
+    /// <c>ses_lw</c> + the first 24 hex digits (lower case) of SHA-256 of <c>&lt;track&gt;/&lt;run&gt;</c> (I4, as K2).
+    /// </summary>
+    public static string SessionId(string track, string run) => SessionIdPrefix + Hash(track, run);
+
+    /// <summary>
+    /// <c>msg_lw</c> + the same digits (K2): the id of the wake for run <paramref name="run"/> of owner track
+    /// <paramref name="track"/>.
+    /// </summary>
+    public static string MessageId(string track, string run) => MessageIdPrefix + Hash(track, run);
+
+    private static string Hash(string track, string run)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        ArgumentNullException.ThrowIfNull(run);
+        return Convert.ToHexString(SHA256.HashData(Json.Utf8.GetBytes(track + "/" + run)))[..HashDigits].ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// The metadata object as it is sent: the five keys, then the optional ones that are set.
+    /// </summary>
+    public JsonObject ToJson()
+    {
+        JsonObject o = new()
+        {
+            ["track"] = Track,
+            ["role"] = Role,
+            ["run"] = Run,
+            ["owner"] = Owner,
+            ["generation"] = Generation,
+        };
+        if (RunDir is not null)
+        {
+            o["runDir"] = RunDir;
+        }
+
+        if (Handoff is not null)
+        {
+            o["handoff"] = Handoff;
+        }
+
+        if (Predecessor is not null)
+        {
+            o["predecessor"] = Predecessor;
+        }
+
+        return o;
+    }
+
+    /// <summary>
+    /// The metadata in <paramref name="o"/>, checked as <see cref="Checked"/> does; any other key, a missing required
+    /// key or a value of another type is a <see cref="LaunchException"/> naming <paramref name="session"/>.
+    /// </summary>
+    public static SessionMeta Read(JsonObject o, string session)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        string where = $"the metadata of session {ContextLine.Escape(session)}";
+        foreach ((string key, JsonNode? _) in o)
+        {
+            if (!_keys.Contains(key))
+            {
+                throw new LaunchException($"{where} has the unknown key \"{ContextLine.Escape(key)}\"");
+            }
+        }
+
+        if (o["generation"] is not JsonValue g || !g.TryGetValue(out int generation))
+        {
+            throw new LaunchException($"{where} has no integer \"generation\"");
+        }
+
+        try
+        {
+            return Checked(new SessionMeta(Required(o, "track"), Required(o, "role"), Required(o, "run"),
+                Required(o, "owner"), generation, Optional(o, "runDir"), Optional(o, "handoff"), Optional(o, "predecessor")));
+        }
+        catch (LaunchException ex)
+        {
+            throw new LaunchException($"{where} is not the launcher's: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="meta"/> when it holds: track and owner are track names (I1), role is worker or orchestrator,
+    /// run is a run id (<see cref="OwnerKeys.RunId"/>), generation is 1 or more; a worker has an absolute runDir and no
+    /// handoff, an orchestrator an absolute handoff and no runDir; a predecessor is a session id and comes only with a
+    /// generation above 1.
+    /// </summary>
+    public static SessionMeta Checked(SessionMeta meta)
+    {
+        ArgumentNullException.ThrowIfNull(meta);
+        if (!OwnerKeys.ValidTrack(meta.Track) || !OwnerKeys.ValidTrack(meta.Owner))
+        {
+            throw new LaunchException("track and owner must be track names <repo> or <repo>/<name> (I1)");
+        }
+
+        if (OwnerKeys.RunId(meta.Run) is null)
+        {
+            throw new LaunchException($"the run \"{ContextLine.Escape(meta.Run)}\" is not a run id (letters, digits, '.', '_' and '-')");
+        }
+
+        if (meta.Generation < 1)
+        {
+            throw new LaunchException("the generation must be 1 or more");
+        }
+
+        CheckRole(meta);
+        if (meta.Predecessor is { } predecessor && (meta.Generation < 2 || !predecessor.StartsWith("ses", StringComparison.Ordinal)))
+        {
+            throw new LaunchException("a predecessor is a session id (ses...) and comes with a generation above 1 (I6)");
+        }
+
+        return meta;
+    }
+
+    /// <summary>
+    /// G6: a worker carries an absolute runDir and no handoff, an orchestrator an absolute handoff and no runDir.
+    /// </summary>
+    private static void CheckRole(SessionMeta meta)
+    {
+        switch (meta.Role)
+        {
+            case Worker when !Absolute(meta.RunDir) || meta.Handoff is not null:
+                throw new LaunchException("a worker session carries an absolute runDir and no handoff (G6)");
+            case Orchestrator when !Absolute(meta.Handoff) || meta.RunDir is not null:
+                throw new LaunchException("an orchestrator session carries an absolute handoff and no runDir (G6)");
+            case Worker or Orchestrator:
+                break;
+            default:
+                throw new LaunchException($"the role \"{ContextLine.Escape(meta.Role)}\" is not {Worker} or {Orchestrator}");
+        }
+    }
+
+    private static bool Absolute(string? path) => path is not null && Path.IsPathFullyQualified(path);
+
+    private static string Required(JsonObject o, string key) =>
+        Optional(o, key) ?? throw new LaunchException($"it has no string \"{key}\"");
+
+    private static string? Optional(JsonObject o, string key)
+    {
+        if (!o.TryGetPropertyValue(key, out JsonNode? node))
+        {
+            return null;
+        }
+
+        return node is JsonValue v && v.TryGetValue(out string? s) && s is not null
+            ? s
+            : throw new LaunchException($"its \"{key}\" is not a string");
+    }
+}

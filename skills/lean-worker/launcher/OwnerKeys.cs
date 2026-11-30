@@ -53,6 +53,11 @@ internal static class OwnerKeys
     /// </summary>
     public const string NoTrackWarning = "WARNING: no owner track: pass --owner-track or set " + TrackVariable;
 
+    /// <summary>
+    /// The refusal of an opencode 2 launch without an owner track (exit 2 before any side effect; spec I5).
+    /// </summary>
+    public const string NoTrackRefusal = "an opencode 2 launch needs an owner track (spec I5): pass --owner-track <repo>[/<name>] or set " + TrackVariable;
+
     public const string SourceOption = "option";
     public const string SourceOwnerEnv = "owner-env";
     public const string SourceParentRun = "parent-run";
@@ -152,10 +157,13 @@ internal static class OwnerKeys
     /// <summary>
     /// <see cref="TrackAtLaunch"/> for this process: its environment, /proc, the name of the
     /// repository <paramref name="root"/> is in (looked up only when the option and the variable
-    /// give no track) and the warnings written to <paramref name="warnings"/>.
+    /// give no track) and the warnings written to <paramref name="warnings"/>. With <paramref name="required"/> (an
+    /// opencode 2 launch, spec I5) no track is a <see cref="LaunchException"/> with <see cref="NoTrackRefusal"/> instead
+    /// of <see cref="NoTrackWarning"/>; v1 keeps the warning.
     /// </summary>
-    public static async Task<string?> TrackAtLaunchAsync(string? option, string? ownerOption, string root, TextWriter warnings)
+    public static async Task<string?> TrackAtLaunchAsync(string? option, string? ownerOption, string root, TextWriter warnings, bool required = false)
     {
+        ArgumentNullException.ThrowIfNull(warnings);
         static string? Env(string variable) => Environment.GetEnvironmentVariable(variable);
         string? repoName = option is null && !ValidTrack(Env(TrackVariable)) && root.Length > 0
             ? await Git.RepositoryNameAsync(root).ConfigureAwait(false)
@@ -163,12 +171,12 @@ internal static class OwnerKeys
         List<string> found = [];
         RunOwner owner = AtLaunch(ownerOption, variable => Env(variable), ProcFs.Host);
         string? track = TrackAtLaunch(option, variable => Env(variable), owner, repoName, warning => found.Add(warning));
-        foreach (string warning in found)
+        foreach (string warning in found.Where(w => !required || w is not NoTrackWarning))
         {
             await warnings.WriteLineAsync(warning).ConfigureAwait(false);
         }
 
-        return track;
+        return track is null && required ? throw new LaunchException(NoTrackRefusal) : track;
     }
 
     private static bool TrackPart(string part) =>

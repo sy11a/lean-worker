@@ -1,7 +1,8 @@
 // The opencode 2 runtime (spec section 1, 9, 10), behind the flag: an opencode run with --opencode v2 (or
 // opencodeDefault "v2" in runtime.json). Phase 3, slice P3-01 builds only the checks every v2 launch makes before
-// anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); a run that passes them stops at NotBuiltYet until the client lands
-// (P3-04).
+// anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); P3-03 creates and confirms the worker
+// session (I4, L1) through the verified connection; a run that passes them stops at NotBuiltYet after that until the
+// client lands (P3-04).
 
 namespace LeanWorker;
 
@@ -20,7 +21,15 @@ internal static class Opencode2Runtime
     /// in-process seams of <see cref="ServerProbe"/>.
     /// </summary>
     public static async Task<string> CheckServerAsync(RuntimeConfig config, IReadOnlyList<string> v1Folders, OpencodeVersions accepted,
-                                                      HttpMessageHandler? handler, ListenerIdentity? listener, CancellationToken cancellationToken = default)
+                                                      HttpMessageHandler? handler, ListenerIdentity? listener, CancellationToken cancellationToken = default) =>
+        (await ConnectAsync(config, v1Folders, accepted, handler, listener, cancellationToken).ConfigureAwait(false)).Server.Version;
+
+    /// <summary>
+    /// <see cref="CheckServerAsync"/>, returning the verified server (every later call goes through it,
+    /// <see cref="Opencode2Api"/>) and the checked v2 home (the TUI line of <c>opencode2 orchestrator</c> names its binary).
+    /// </summary>
+    public static async Task<(V2Connection Server, V2Home Home)> ConnectAsync(RuntimeConfig config, IReadOnlyList<string> v1Folders, OpencodeVersions accepted,
+                                                                             HttpMessageHandler? handler, ListenerIdentity? listener, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(config);
         ArgumentNullException.ThrowIfNull(accepted);
@@ -30,10 +39,31 @@ internal static class Opencode2Runtime
         V2Home home = V2Home.Create(server.Home, v1Folders);
         RefusePasswordInsideHome(server.PasswordFile, home);
         string password = ServerPassword.Read(server.PasswordFile);
-        string version = await new ServerProbe(handler, listener: listener).VersionAsync(server.Url, password, server.Unit, cancellationToken).ConfigureAwait(false);
+        V2Connection connection = await new ServerProbe(handler, listener: listener).ConnectAsync(server.Url, password, server.Unit, cancellationToken).ConfigureAwait(false);
+        string version = connection.Version;
         ServerProbe.CheckVersion(version, accepted, server.Url);
         PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
-        return version;
+        return (connection, home);
+    }
+
+    /// <summary>
+    /// The worker session of a v2 run (I4, L1): created with the launcher's id (<see cref="SessionMeta.SessionId()"/>)
+    /// and metadata <c>{track: owner, role: worker, run, owner, generation, runDir}</c> in <paramref name="worktree"/>
+    /// (<c>location.directory</c>; the run's worktree, or its workspace without one), then confirmed with a get. Returns
+    /// the session id. The continuation's generation (W4: previous + 1) comes with P3-07; until then every worker
+    /// session is generation 1.
+    /// </summary>
+    public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(runDir);
+        string full = Path.GetFullPath(runDir);
+        string run = OwnerKeys.RunId(Path.GetFileName(Path.TrimEndingDirectorySeparator(full)))
+            ?? throw new LaunchException($"the run dir name of {ContextLine.Escape(full)} is not a run id, so it cannot name an opencode 2 session");
+        SessionMeta meta = SessionMeta.ForWorker(ownerTrack, run, generation: 1, full);
+        using Opencode2Api api = new(server);
+        SessionInfo session = await api.CreateConfirmedAsync(meta, Path.GetFullPath(worktree), cancellationToken).ConfigureAwait(false);
+        return session.Id;
     }
 
     /// <summary>

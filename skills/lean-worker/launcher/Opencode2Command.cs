@@ -1,8 +1,9 @@
-// `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]` and `LeanWorker opencode2
-// check` (spec 0.5, S1, V3): the operator's commands for the opencode 2 server. install fills the v2 home
-// (Opencode2Install); unit prints or writes the systemd user unit (UnitText); check runs the home and V3 checks without
-// a server (the unit's ExecStartPre). None runs systemctl, starts the binary or prints the password. A refusal exits 2
-// with the reason on stderr.
+// `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]`, `LeanWorker opencode2
+// check` (spec 0.5, S1, V3) and `LeanWorker opencode2 orchestrator` (I2, I3): the operator's commands for the opencode 2
+// server. install fills the v2 home (Opencode2Install); unit prints or writes the systemd user unit (UnitText); check
+// runs the home and V3 checks without a server (the unit's ExecStartPre); orchestrator creates an orchestrator's
+// session (OrchestratorCommand). None runs systemctl, starts the binary or prints the password. A refusal exits 2
+// with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
 
 using System.Globalization;
 
@@ -14,6 +15,7 @@ internal static class Opencode2Command
         Usage: LeanWorker opencode2 install <version>
                LeanWorker opencode2 unit [--output <file>]
                LeanWorker opencode2 check --home <v2 home>
+               LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
                               into the v2 home of runtime.json's opencode2 block: the package's integrity checked
@@ -26,6 +28,11 @@ internal static class Opencode2Command
           check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
                               without a server (the unit runs it before every start); refuses unless <dir> is
                               runtime.json's v2 home; exit 0 or 2
+          orchestrator        starts an orchestrator: after the checks of a v2 launch (exit 2, 8 or 9), creates its
+                              session on the server (track: --track, else the repository's name; handoff: --handoff,
+                              else <git root>/.lean-worker/handoff.md) in the git root, and prints the session id and
+                              the TUI command <v2 home>/bin/opencode --server <url> -s <id>; refused (exit 2) while
+                              the track has a live orchestrator session; starts no binary itself
         """;
 
     /// <summary>
@@ -33,10 +40,12 @@ internal static class Opencode2Command
     /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/>, <paramref name="unit"/> and
     /// <paramref name="check"/> are the in-process seams (default: <see cref="Opencode2Install.ForHost"/>,
     /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> takes the <c>--home</c> argument
-    /// and returns the checked version).
+    /// and returns the checked version). <c>orchestrator</c> is <see cref="OrchestratorCommand.RunAsync"/> (its own exit
+    /// codes: 0, 2, 8 or 9) with <paramref name="orchestrator"/> as its host (null: <see cref="OrchestratorCommand.ForHost"/>).
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
-                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null)
+                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null,
+                                           OrchestratorCommand.Host? orchestrator = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -66,6 +75,8 @@ internal static class Opencode2Command
                         return 0;
                     }
 
+                case "orchestrator":
+                    return await OrchestratorCommand.RunAsync(args[1..], output, error, orchestrator).ConfigureAwait(false);
                 case "-h" or "--help" or "help":
                     {
                         await output.WriteLineAsync(Usage).ConfigureAwait(false);

@@ -79,6 +79,7 @@ internal sealed class RunStatus
     private StatusSignals? _signals;
     private int? _gateMaxRounds;
     private JsonObject? _worker;
+    private string? _sessionId;
     private Meter? _meter;
     private Outcome? _outcome;
     private IRuntime? _runtime;
@@ -422,6 +423,23 @@ internal sealed class RunStatus
             _outcome = outcome;
             _runtime = runtime;
         }
+    }
+
+    /// <summary>
+    /// The worker's opencode 2 session exists and is confirmed (spec I4, L1): its id is recorded as
+    /// <c>session_id</c>, an added top-level key (the schema stays lean-worker.status/1; the reader ignores keys it does
+    /// not know, and a run without a v2 session has no such key).
+    /// </summary>
+    public void SessionCreated(string id)
+    {
+        BestEffort(() =>
+        {
+            lock (_lock)
+            {
+                _sessionId = id;
+                WriteUnlessHeld();
+            }
+        });
     }
 
     /// <summary>
@@ -831,7 +849,7 @@ internal sealed class RunStatus
             live["gate_max_rounds"] = maxRounds;
         }
 
-        return new JsonObject
+        JsonObject status = new()
         {
             ["schema"] = Schema,
             ["seq"] = _seq,
@@ -854,6 +872,12 @@ internal sealed class RunStatus
             ["live"] = live,
             ["end"] = (_signalEnd ?? _end)?.DeepClone(),
         };
+        if (_sessionId is not null)
+        {
+            status["session_id"] = _sessionId;
+        }
+
+        return status;
     }
 
     /// <summary>
