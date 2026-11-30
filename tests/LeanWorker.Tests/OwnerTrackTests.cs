@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -327,5 +328,162 @@ public sealed class OwnerTrackTests : IDisposable
         string outside = _dirs.Create("lw-track-outside");
 
         Assert.Null(await Git.RepositoryNameAsync(outside));
+    }
+
+    // ---- I5 on opencode 2 (P3-03): no owner track is exit 2 after the server checks, before any side effect
+
+    /// <summary>
+    /// The environment of a launch with no owner track: no track variable and no calling session (so the repository
+    /// name is not used either).
+    /// </summary>
+    private static (string Name, string? Value)[] NoTrack => [.. EnvScope.OwnerVariables.Select(v => (v, (string?)null)), (OwnerKeys.TrackVariable, null)];
+
+    /// <summary>
+    /// A git repository with one commit whose .lean-worker folder is the runs root.
+    /// </summary>
+    private async Task<(string Repo, string Root)> NewRepoAsync()
+    {
+        string repo = _dirs.Create("lw-track-v2repo");
+        _ = await RunGitAsync(repo, "init", "-q", "-b", "main");
+        _ = await RunGitAsync(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base");
+        string root = Directory.CreateDirectory(Path.Combine(repo, ".lean-worker")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(root, "project.md"), RunAsyncGolden.Notes, TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(root, "task.md"), "do nothing", TestContext.Current.CancellationToken);
+        return (repo, root);
+    }
+
+    /// <summary>
+    /// A v2 launch (a worktree asked for) of <paramref name="root"/> against <paramref name="server"/> whose worker
+    /// would touch <paramref name="marker"/>; what the launcher writes to stderr goes to <paramref name="stderr"/>.
+    /// </summary>
+    [UnsupportedOSPlatform("windows")]
+    private static async Task<LaunchException> RefusedV2Async(string root, string marker, (string Config, string State) folders, FakeV2Server server,
+        StringWriter stderr, Action<Options>? configure = null, params (string Name, string? Value)[] environment)
+    {
+        TextWriter oldError = Console.Error;
+        Console.SetError(stderr);
+        try
+        {
+            return await Assert.ThrowsAnyAsync<LaunchException>(async () => await RunHardeningOpencode2Tests.LaunchAsync(root, "touch '" + marker + "'\n" + RunHardeningOpencode2Tests.OpencodeSuccess, folders, o =>
+            {
+                o.Name = "job";
+                o.Worktree = "oc2-wt";
+                o.WorktreeBase = "HEAD";
+                o.Opencode = "v2";
+                o.ServerHandler = server;
+                o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
+                configure?.Invoke(o);
+            }, environment: environment));
+        }
+        finally
+        {
+            Console.SetError(oldError);
+        }
+    }
+
+    [UnsupportedOSPlatform("windows")]
+    private (string Config, string State) V2Folders()
+    {
+        (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
+        Opencode2WorkerSessionTests.WriteValidGlobalConfig(home);
+        return (config, state);
+    }
+
+    private static async Task AssertOnlyTheMainWorktreeAsync(string repo)
+    {
+        string list = await RunGitAsync(repo, "worktree", "list", "--porcelain");
+        _ = Assert.Single(list.Split('\n'), l => l.StartsWith("worktree ", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_v2_launch_without_an_owner_track_exits_2_after_the_server_checks_and_before_any_side_effectAsync()
+    {
+        (string repo, string root) = await NewRepoAsync();
+        (string Config, string State) folders = V2Folders();
+        string marker = Path.Combine(_dirs.Create("lw-track-mark"), "worker-ran");
+        using FakeV2Server server = new();
+        await using StringWriter stderr = new();
+
+        LaunchException ex = await RefusedV2Async(root, marker, folders, server, stderr, environment: NoTrack);
+
+        Assert.IsNotType<LaunchRefusedException>(ex);
+        Assert.Equal(OwnerKeys.NoTrackRefusal, ex.Message);
+        Assert.Equal("an opencode 2 launch needs an owner track (spec I5): pass --owner-track <repo>[/<name>] or set LEAN_WORKER_TRACK", ex.Message);
+        // The server checks ran (S4, V1), and no session route was asked: no session exists.
+        Assert.Equal(["GET /api/info"], server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
+        Assert.Empty(server.Sessions);
+        Assert.DoesNotContain(OwnerKeys.NoTrackWarning, stderr.ToString(), StringComparison.Ordinal);
+        RunHardeningOpencode2Tests.AssertNothingWritten(marker, root, folders.State);
+        await AssertOnlyTheMainWorktreeAsync(repo);
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_v2_launch_without_an_owner_track_whose_server_refuses_exits_8_the_checks_come_firstAsync()
+    {
+        (string repo, string root) = await NewRepoAsync();
+        (string Config, string State) folders = V2Folders();
+        string marker = Path.Combine(_dirs.Create("lw-track-mark"), "worker-ran");
+        using FakeV2Server server = new() { Before = (_, _) => Task.FromResult<HttpResponseMessage?>(FakeV2Server.Answer(System.Net.HttpStatusCode.Unauthorized, "{}")) };
+        await using StringWriter stderr = new();
+
+        LaunchException ex = await RefusedV2Async(root, marker, folders, server, stderr, environment: NoTrack);
+
+        Assert.Equal(LaunchRefused.ServerDown, Assert.IsType<LaunchRefusedException>(ex).ExitCode);
+        Assert.Empty(server.SessionCalls);
+        RunHardeningOpencode2Tests.AssertNothingWritten(marker, root, folders.State);
+        await AssertOnlyTheMainWorktreeAsync(repo);
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_v2_launch_with_the_track_variable_passes_I5_and_its_session_carries_that_trackAsync()
+    {
+        (string repo, string root) = await NewRepoAsync();
+        // The run's worktree goes beside the repository (Workspace); removed with the temp folders.
+        _dirs.Track(Path.Combine(Path.GetDirectoryName(repo)!, ".worktrees", Path.GetFileName(repo)));
+        (string Config, string State) folders = V2Folders();
+        string marker = Path.Combine(_dirs.Create("lw-track-mark"), "worker-ran");
+        using FakeV2Server server = new();
+        await using StringWriter stderr = new();
+
+        LaunchException ex = await RefusedV2Async(root, marker, folders, server, stderr, environment: [.. NoTrack, (OwnerKeys.TrackVariable, "env/x")]);
+
+        Assert.StartsWith("the opencode 2 runtime is not built yet (phase 3)", ex.Message, StringComparison.Ordinal);
+        JsonObject session = Assert.Single(server.Sessions);
+        Assert.Equal("env/x", session["metadata"]!["track"]!.GetValue<string>());
+        Assert.Equal("env/x", session["metadata"]!["owner"]!.GetValue<string>());
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public async Task A_v1_opencode_launch_without_an_owner_track_still_runs_with_the_warning_and_a_null_owner_trackAsync()
+    {
+        string root = _dirs.NewRoot();
+        (string config, string state, _) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, runtimeJson: null, password: false);
+        await using StringWriter stderr = new();
+        TextWriter oldError = Console.Error;
+        Console.SetError(stderr);
+        int code;
+        string stdout;
+        try
+        {
+            (code, stdout) = await RunHardeningOpencode2Tests.LaunchAsync(root, RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o => o.Opencode = "v1", environment: NoTrack);
+        }
+        finally
+        {
+            Console.SetError(oldError);
+        }
+
+        Assert.Equal(0, code);
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+        JsonObject summary = RunAsyncGolden.Summary(runDir);
+        Assert.Equal("success", summary["status"]!.GetValue<string>());
+        Assert.True(summary.ContainsKey("owner_track"));
+        Assert.Null(summary["owner_track"]);
+        Assert.Null(StatusFileAssert.Read(runDir)["owner_track"]);
+        Assert.False(StatusFileAssert.Read(runDir).ContainsKey("session_id"));
+        Assert.Contains(OwnerKeys.NoTrackWarning, stderr.ToString().Split('\n'), StringComparer.Ordinal);
     }
 }

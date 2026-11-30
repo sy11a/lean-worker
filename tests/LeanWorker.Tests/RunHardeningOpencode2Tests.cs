@@ -11,8 +11,8 @@ namespace LeanWorker.Tests;
 /// The run hardening of P3-01 (spec 0.4, S2, S4, V1): the opencode runtime version is resolved after the model is
 /// picked and before the first side effect. A v2 launch refused by the server checks exits 8 or 9 with no worktree, run
 /// dir, status.json, index pointer or ledger line; a broken runtime.json refuses only an opencode run; a claude run
-/// never reads it; v1 is untouched by a missing one; a v2 run that passes the checks stops at the "not built yet" stub
-/// (exit 2). The server is a fake HTTP handler (Options.ServerHandler) in-process, and a loopback listener for the two
+/// never reads it; v1 is untouched by a missing one; a v2 run that passes the checks creates its worker session (P3-03)
+/// and stops at the "not built yet" stub (exit 2). The server is a fake HTTP handler (Options.ServerHandler) in-process, and a loopback listener for the two
 /// launcher processes that show Program's exit codes. runtime.json, the password file and the v2 home live in temp
 /// folders of the test. (A class of its own beside RunHardeningTests, whose coupling is at its limit.)
 /// </summary>
@@ -22,7 +22,6 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
 {
     private const string V2Url = "http://127.0.0.1:4296";
     private const string V2Down = "opencode 2 server at http://127.0.0.1:4296 does not answer; start lean-worker-opencode2.service";
-    private const string NotBuiltYet = "the opencode 2 runtime is not built yet (phase 3)";
     private const string Branch = "oc2-wt";
     internal const string PasswordText = "pw-test";
 
@@ -64,9 +63,9 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     /// <summary>
     /// A git repository with one commit, whose .lean-worker folder is the runs root (task and project notes in it).
     /// </summary>
-    private async Task<(string Repo, string Root)> NewRepoAsync()
+    internal static async Task<(string Repo, string Root)> NewRepoAsync(TempDirs dirs)
     {
-        string repo = _dirs.Create("lw-oc2-repo");
+        string repo = dirs.Create("lw-oc2-repo");
         await GitAsync(repo, "init", "-b", "main");
         await File.WriteAllTextAsync(Path.Combine(repo, "README.md"), "base\n", TestContext.Current.CancellationToken);
         await GitAsync(repo, "add", "--", "README.md");
@@ -190,7 +189,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     [Fact]
     public async Task A_v2_launch_whose_server_refuses_the_password_exits_8_before_any_side_effectAsync()
     {
-        (string repo, string root) = await NewRepoAsync();
+        (string repo, string root) = await NewRepoAsync(_dirs);
         (string Config, string State) folders = Opencode2Files(RuntimeJson());
         using InfoHandler server = new(HttpStatusCode.Unauthorized, "{}");
 
@@ -211,7 +210,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     [Fact]
     public async Task A_v2_launch_whose_server_does_not_answer_exits_8_before_any_side_effectAsync()
     {
-        (string repo, string root) = await NewRepoAsync();
+        (string repo, string root) = await NewRepoAsync(_dirs);
         string port = FreePort();
         (string Config, string State) folders = Opencode2Files(RuntimeJson(address: "http://127.0.0.1:" + port));
 
@@ -249,7 +248,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     [Fact]
     public async Task A_v2_launch_whose_server_version_is_not_shipped_exits_9_before_any_side_effectAsync()
     {
-        (string repo, string root) = await NewRepoAsync();
+        (string repo, string root) = await NewRepoAsync(_dirs);
         (string Config, string State) folders = Opencode2Files(RuntimeJson());
         using InfoHandler server = Version("2.4.2");
 
@@ -299,36 +298,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         Assert.Equal(0, server.Calls);
     }
 
-    // ---- the stub after the checks ----
-
-    [Fact]
-    public async Task A_v2_launch_that_passes_the_checks_stops_at_the_not_built_yet_stub_before_any_side_effectAsync()
-    {
-        (string repo, string root) = await NewRepoAsync();
-        (string config, string state, string home) = Opencode2Files(_dirs, RuntimeJson());
-        (string Config, string State) folders = (config, state);
-        // V3: the home's global config is valid (update disabled, no plugin).
-        string configFolder = Path.Combine(home, ".config", "opencode");
-        _ = Directory.CreateDirectory(configFolder);
-        await File.WriteAllTextAsync(Path.Combine(configFolder, "opencode.json"), "{\"update\":\"disable\"}\n", TestContext.Current.CancellationToken);
-        using InfoHandler server = Version("2.4.2");
-
-        // A LaunchException that is not a refusal: exit 2 (Program).
-        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(root, Touching(OpencodeSuccess), folders, o =>
-        {
-            Worktree(o);
-            o.Opencode = "v2";
-            o.ServerHandler = server;
-            o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
-        }));
-
-        Assert.IsNotType<LaunchRefusedException>(ex);
-        Assert.StartsWith(NotBuiltYet, ex.Message, StringComparison.Ordinal);
-        Assert.Contains("2.4.2", ex.Message, StringComparison.Ordinal);
-        Assert.Equal(1, server.Calls);
-        AssertNothingWritten(root, folders.State);
-        await AssertNoWorktreeAsync(repo);
-    }
+    // (A v2 launch that passes the checks: Opencode2WorkerSessionTests, P3-03.)
 
     // ---- refusals of a v2 launch with exit 2 ----
 
