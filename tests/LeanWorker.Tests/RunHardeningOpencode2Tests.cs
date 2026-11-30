@@ -305,7 +305,12 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
     public async Task A_v2_launch_that_passes_the_checks_stops_at_the_not_built_yet_stub_before_any_side_effectAsync()
     {
         (string repo, string root) = await NewRepoAsync();
-        (string Config, string State) folders = Opencode2Files(RuntimeJson());
+        (string config, string state, string home) = Opencode2Files(_dirs, RuntimeJson());
+        (string Config, string State) folders = (config, state);
+        // V3: the home's global config is valid (update disabled, no plugin).
+        string configFolder = Path.Combine(home, ".config", "opencode");
+        _ = Directory.CreateDirectory(configFolder);
+        await File.WriteAllTextAsync(Path.Combine(configFolder, "opencode.json"), "{\"update\":\"disable\"}\n", TestContext.Current.CancellationToken);
         using InfoHandler server = Version("2.4.2");
 
         // A LaunchException that is not a refusal: exit 2 (Program).

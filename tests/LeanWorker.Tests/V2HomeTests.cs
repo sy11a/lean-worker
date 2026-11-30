@@ -58,10 +58,23 @@ public sealed class V2HomeTests : IDisposable
         IReadOnlyDictionary<string, string> env = Create(root).Environment();
 
         Assert.Equal(
-            ["HOME", "OPENCODE_DISABLE_AUTOUPDATE", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"],
+            [
+                "BUN_RUNTIME_TRANSPILER_CACHE_PATH", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "HOME",
+                "OPENCODE_DISABLE_AUTOUPDATE", "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+                "OPENCODE_DISABLE_EXTERNAL_SKILLS", "OPENCODE_DISABLE_PROJECT_CONFIG",
+                "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+            ],
             env.Keys.Order(StringComparer.Ordinal),
             StringComparer.Ordinal);
         Assert.Equal("true", env["OPENCODE_DISABLE_AUTOUPDATE"]);
+        Assert.Equal("1", env["OPENCODE_DISABLE_PROJECT_CONFIG"]);
+        Assert.Equal("1", env["OPENCODE_DISABLE_CLAUDE_CODE"]);
+        Assert.Equal("1", env["OPENCODE_DISABLE_EXTERNAL_SKILLS"]);
+        Assert.Equal("1", env["OPENCODE_DISABLE_DEFAULT_PLUGINS"]);
+        Assert.Equal("0", env["BUN_RUNTIME_TRANSPILER_CACHE_PATH"]);
+        Assert.Equal("1", env["GIT_CONFIG_NOSYSTEM"]);
+        Assert.Equal("0", env["GIT_CONFIG_COUNT"]);
+        Assert.Equal(root + "/.gitconfig", env["GIT_CONFIG_GLOBAL"]);
         Assert.Equal(["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"], V2Home.IsolatedVariables, StringComparer.Ordinal);
     }
 

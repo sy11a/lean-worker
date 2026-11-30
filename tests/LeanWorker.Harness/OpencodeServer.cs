@@ -147,6 +147,18 @@ internal sealed class OpencodeServer : IAsyncDisposable
     public static OpencodeServer StartWith(HarnessHome home, string binary, int port, IReadOnlyList<string> args, IReadOnlyDictionary<string, string?> environment)
     {
         ArgumentNullException.ThrowIfNull(home);
+        return StartIn(home, binary, port, args, environment, home.Work, home.Password);
+    }
+
+    /// <summary>
+    /// <see cref="StartWith"/> in the working directory <paramref name="workingDirectory"/> (under the home's root, checked
+    /// by <see cref="HarnessHome.StartInfo"/>; HX-V3-pins starts the server in the v2 home, as the unit does), the API
+    /// authenticated with <paramref name="password"/> (a <c>serve --service</c> server reads its own from service.json).
+    /// </summary>
+    public static OpencodeServer StartIn(HarnessHome home, string binary, int port, IReadOnlyList<string> args, IReadOnlyDictionary<string, string?> environment,
+                                         string workingDirectory, string password)
+    {
+        ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(environment);
         foreach (string name in environment.Keys)
         {
@@ -156,7 +168,7 @@ internal sealed class OpencodeServer : IAsyncDisposable
             }
         }
 
-        ProcessStartInfo psi = home.StartInfo(binary, args, home.Work);
+        ProcessStartInfo psi = home.StartInfo(binary, args, workingDirectory);
         foreach ((string name, string? value) in environment)
         {
             if (value is null)
@@ -172,7 +184,7 @@ internal sealed class OpencodeServer : IAsyncDisposable
         return new OpencodeServer(
             Process.Start(psi) ?? throw new InvalidOperationException("opencode serve did not start"),
             new Uri("http://127.0.0.1:" + port.ToString(CultureInfo.InvariantCulture)),
-            home.Password);
+            password);
     }
 
     /// <summary>

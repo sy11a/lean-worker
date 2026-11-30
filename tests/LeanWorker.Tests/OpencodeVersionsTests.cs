@@ -95,27 +95,178 @@ public sealed class OpencodeVersionsTests
 
     // ---- the file ----
 
+    /// <summary>
+    /// A valid integrity: <c>sha512-</c> and the base64 of 64 bytes.
+    /// </summary>
+    private static readonly string _integrity = "sha512-" + Convert.ToBase64String(Enumerable.Range(0, 64).Select(i => (byte)i).ToArray());
+
+    /// <summary>
+    /// A valid plugin folder hash: <c>sha256-</c> and the base64 of 32 bytes.
+    /// </summary>
+    private static readonly string _pluginHash = "sha256-" + Convert.ToBase64String(Enumerable.Range(0, 32).Select(i => (byte)(i + 1)).ToArray());
+
+    /// <summary>
+    /// One full entry (section 13 shape) of <paramref name="version"/>, its <c>plugins</c> object <paramref name="plugins"/>.
+    /// </summary>
+    private static string EntryJson(string version, string plugins = "{}") =>
+        "{\"version\":\"" + version + "\",\"integrity\":\"" + _integrity + "\",\"battery\":\"https://example.invalid/run/1\",\"added\":\"2026-11-30\",\"plugins\":" + plugins + "}";
+
+    private static string FileJson(params string[] entries) => "{\"schema\":1,\"accepted\":[" + string.Join(',', entries) + "]}";
+
     [Fact]
     public void A_file_with_full_entries_is_read_in_order()
     {
-        OpencodeVersions list = OpencodeVersions.Parse(
-            """{"schema":1,"accepted":[{"version":"2.4.2","integrity":"sha512-x","battery":"b","added":"2026-11-30","plugins":{}},{"version":"2.5.0"}]}""",
-            Source);
+        OpencodeVersions list = OpencodeVersions.Parse(FileJson(EntryJson("2.4.2", "{\"lean-worker\":\"" + _pluginHash + "\"}"), EntryJson("2.5.0")), Source);
 
         Assert.Equal(["2.4.2", "2.5.0"], list.Accepted, StringComparer.Ordinal);
+        OpencodeVersion entry = list.Entry("2.4.2")!;
+        Assert.Equal(_integrity, entry.Integrity);
+        Assert.Equal("https://example.invalid/run/1", entry.Battery);
+        Assert.Equal("2026-11-30", entry.Added);
+        Assert.Equal(_pluginHash, entry.Plugins["lean-worker"]);
+        Assert.Empty(list.Entry("2.5.0")!.Plugins);
+        Assert.Null(list.Entry("2.4.3"));
     }
 
     [Fact]
     public void A_version_listed_twice_is_refused()
     {
-        LaunchException ex = Refused("""{"schema":1,"accepted":[{"version":"2.4.2"},{"version":"2.4.2"}]}""");
+        LaunchException ex = Refused(FileJson(EntryJson("2.4.2"), EntryJson("2.4.2")));
 
         Assert.Contains("accepted[1].version \"2.4.2\" is listed twice", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public void Two_versions_differing_in_case_are_not_a_duplicate() =>
-        Assert.Equal(2, OpencodeVersions.Parse("""{"schema":1,"accepted":[{"version":"2.4.2-rc"},{"version":"2.4.2-RC"}]}""", Source).Accepted.Count);
+        Assert.Equal(2, OpencodeVersions.Parse(FileJson(EntryJson("2.4.2-rc"), EntryJson("2.4.2-RC")), Source).Accepted.Count);
+
+    // ---- the entry shape (section 13) ----
+
+    [Theory]
+    [InlineData("integrity")]
+    [InlineData("battery")]
+    [InlineData("added")]
+    public void An_entry_missing_a_required_text_key_is_refused(string key)
+    {
+        System.Text.Json.Nodes.JsonObject entry = System.Text.Json.Nodes.JsonNode.Parse(EntryJson("2.4.2"))!.AsObject();
+        _ = entry.Remove(key);
+
+        LaunchException ex = Refused(FileJson(entry.ToJsonString()));
+
+        Assert.Contains("accepted[0]." + key + " must be a non-empty string, got nothing (it is required)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void An_entry_missing_plugins_is_refused()
+    {
+        System.Text.Json.Nodes.JsonObject entry = System.Text.Json.Nodes.JsonNode.Parse(EntryJson("2.4.2"))!.AsObject();
+        _ = entry.Remove("plugins");
+
+        LaunchException ex = Refused(FileJson(entry.ToJsonString()));
+
+        Assert.Contains("accepted[0].plugins must be an object (possibly empty), got nothing (it is required)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("\"none\"")]
+    [InlineData("null")]
+    public void Plugins_that_is_not_an_object_is_refused(string plugins) =>
+        Assert.Contains("accepted[0].plugins must be an object", Refused(FileJson(EntryJson("2.4.2", plugins))).Message, StringComparison.Ordinal);
+
+    [Theory]
+    [InlineData("integrity")]
+    [InlineData("battery")]
+    [InlineData("added")]
+    public void An_empty_text_key_is_refused(string key)
+    {
+        System.Text.Json.Nodes.JsonObject entry = System.Text.Json.Nodes.JsonNode.Parse(EntryJson("2.4.2"))!.AsObject();
+        entry[key] = string.Empty;
+
+        Assert.Contains("accepted[0]." + key + " must be a non-empty string", Refused(FileJson(entry.ToJsonString())).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void An_unknown_key_next_to_full_entry_keys_is_refused()
+    {
+        System.Text.Json.Nodes.JsonObject entry = System.Text.Json.Nodes.JsonNode.Parse(EntryJson("2.4.2"))!.AsObject();
+        entry["npm"] = "@opencode/cli";
+
+        Assert.Contains("unknown key \"npm\" at accepted[0]", Refused(FileJson(entry.ToJsonString())).Message, StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string> BadIntegrities()
+    {
+        return
+        [
+            "sha512-x",
+            "sha256-" + Convert.ToBase64String(new byte[64]),
+            "sha1-" + Convert.ToBase64String(new byte[64]),
+            Convert.ToBase64String(new byte[64]),
+            "sha512-" + Convert.ToBase64String(new byte[32]),
+            "sha512-" + Convert.ToBase64String(new byte[64]).TrimEnd('='),
+            "SHA512-" + Convert.ToBase64String(new byte[64]),
+            "sha512-" + Convert.ToBase64String(new byte[64]) + " ",
+        ];
+    }
+
+    [Theory]
+    [MemberData(nameof(BadIntegrities))]
+    public void An_integrity_that_is_not_sha512_of_64_bytes_is_refused(string integrity)
+    {
+        System.Text.Json.Nodes.JsonObject entry = System.Text.Json.Nodes.JsonNode.Parse(EntryJson("2.4.2"))!.AsObject();
+        entry["integrity"] = integrity;
+
+        Assert.Contains("accepted[0].integrity must be \"sha512-\"", Refused(FileJson(entry.ToJsonString())).Message, StringComparison.Ordinal);
+    }
+
+    public static TheoryData<string> BadPluginHashes()
+    {
+        return
+        [
+            "\"sha512-" + Convert.ToBase64String(new byte[64]) + "\"",
+            "\"sha256-" + Convert.ToBase64String(new byte[31]) + "\"",
+            "\"sha256-x\"",
+            "\"" + Convert.ToBase64String(new byte[32]) + "\"",
+            "\"\"",
+            "32",
+            "null",
+            "{}",
+        ];
+    }
+
+    [Theory]
+    [MemberData(nameof(BadPluginHashes))]
+    public void A_plugin_hash_that_is_not_sha256_of_32_bytes_is_refused(string value)
+    {
+        LaunchException ex = Refused(FileJson(EntryJson("2.4.2", "{\"lean-worker\":" + value + "}")));
+
+        Assert.Contains("accepted[0].plugins.lean-worker must be \"sha256-\"", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Lean")]
+    [InlineData("-x")]
+    [InlineData("a/b")]
+    [InlineData("node_modules")]
+    [InlineData("package.json")]
+    public void A_plugin_name_that_is_not_a_folder_name_is_refused(string name)
+    {
+        LaunchException ex = Refused(FileJson(EntryJson("2.4.2", "{\"" + name + "\":\"" + _pluginHash + "\"}")));
+
+        Assert.Contains("is not a plugin folder name", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_test_list_of_entries_keeps_integrity_and_plugins()
+    {
+        OpencodeVersion entry = new("2.4.2", _integrity, "b", "a", new Dictionary<string, string>(StringComparer.Ordinal) { ["p"] = _pluginHash });
+        OpencodeVersions list = OpencodeVersions.ForTestEntries([entry]);
+
+        Assert.True(list.Accepts("2.4.2"));
+        Assert.Same(entry, list.Entry("2.4.2"));
+        Assert.Empty(OpencodeVersions.ForTest(["2.4.2"]).Entry("2.4.2")!.Integrity);
+    }
 
     [Fact]
     public void A_schema_other_than_1_is_refused() =>

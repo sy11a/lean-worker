@@ -107,6 +107,11 @@ public sealed class LaunchCheckCases : IAsyncDisposable
         Assert.Equal("opencode 2 server at " + shown + " runs version " + OpencodeBinary.Version + ", which is not accepted (opencode-versions.json accepts: none yet)", refused.Message);
         AssertNoRun();
 
+        // P3-02 (V3): a passing launch needs a global config of the allowed keys only; the stub provider block the server
+        // started with is not one of them (the server has read it already). If the server's own writes into the home
+        // (.cache, .local) are refused by an allow-list, the launch below fails with that entry named: a production
+        // finding, not a case to bend.
+        await File.WriteAllTextAsync(_home.ConfigFile, "{\"update\":\"disable\"}\n", TestContext.Current.CancellationToken);
         LaunchException passed = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(OpencodeVersions.ForTest([OpencodeBinary.Version])));
 
         Assert.IsNotType<LaunchRefusedException>(passed);
