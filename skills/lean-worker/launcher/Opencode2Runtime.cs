@@ -55,7 +55,8 @@ internal static class Opencode2Runtime
     /// <summary>
     /// The version <c>&lt;home&gt;/bin/opencode</c> points at: the link (not followed) must lead exactly to
     /// <c>&lt;home&gt;/lib/&lt;version&gt;/package/bin/opencode</c>, the path <c>opencode2 install</c> writes, a regular
-    /// file, and <paramref name="accepted"/> must accept the version (V1).
+    /// file with no symlink on any component below the home (<see cref="PluginPins.NoLinkDown"/>), and
+    /// <paramref name="accepted"/> must accept the version (V1).
     /// </summary>
     internal static string InstalledVersion(V2Home home, OpencodeVersions accepted)
     {
@@ -92,11 +93,9 @@ internal static class Opencode2Runtime
             throw new LaunchException($"{ContextLine.Escape(bin)} leads to version {ContextLine.Escape(version)}, which opencode-versions.json does not accept (V1)");
         }
 
-        if (PluginPins.Entry(target) is not { Type: EntryType.Regular })
-        {
-            throw new LaunchException($"{ContextLine.Escape(target)} (the target of {ContextLine.Escape(bin)}) is missing or not a regular file (0.5); run LeanWorker opencode2 install {ContextLine.Escape(version)}");
-        }
-
+        // No link on any component below the home: lib, lib/<version>, package or package/bin could lead to another tree.
+        PluginPins.NoLinkDown(home.Root, target, EntryType.Regular,
+            $"the target of {ContextLine.Escape(bin)} (0.5; run LeanWorker opencode2 install {ContextLine.Escape(version)})");
         return version;
     }
 

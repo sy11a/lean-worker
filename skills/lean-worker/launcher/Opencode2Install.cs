@@ -116,7 +116,7 @@ internal sealed class Opencode2Install
 
         V2Home home = V2Home.Create(server.Home, V1Folders);
         Opencode2Runtime.RefusePasswordInsideHome(server.PasswordFile, home);
-        PluginPins.RefuseUnlistedConfig(home, "the install is refused");
+        PluginPins.RefuseUnlistedEntries(home, entry, "the install is refused");
         string gitText = await GitIdentity.ConfigTextAsync(GitConfig).ConfigureAwait(false);
         SortedDictionary<string, IReadOnlyList<PluginFile>> sources = Sources(entry);
         CreateFolders(home);
@@ -134,7 +134,7 @@ internal sealed class Opencode2Install
         }
 
         bool kept = WriteSettings(home, server, [.. plugins.Select(p => p.Folder)]);
-        string gitConfig = Path.Combine(home.Root, ".gitconfig");
+        string gitConfig = Path.Combine(home.Root, PluginPins.GitConfigName);
         V2HomeFiles.WriteAtomic(gitConfig, Json.Utf8.GetBytes(gitText), V2HomeFiles.Mode600);
 
         home.Check();

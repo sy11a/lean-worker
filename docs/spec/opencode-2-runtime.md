@@ -47,16 +47,25 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `opencode2 install` writes: the port from `runtime.json`'s url, the password made once (32 random bytes, base64url)
   and kept on a later install. The unit sets no password variable (`OPENCODE_PASSWORD` and
   `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server sees no
-  password (operator ruling G2, `HX-M7-plugin-load`). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check` runs the
-  home and V3 checks before every start, a restart after a crash included (V3). Its `Environment=` lines are the
+  password (operator ruling G2, `HX-M7-plugin-load`). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
+  home>` runs the home and V3 checks before every start, a restart after a crash included (V3); `check` refuses
+  unless `--home` resolves to the same real path as `runtime.json`'s v2 home, and `ExecStart=` and
+  `WorkingDirectory=` use that same root, so a `runtime.json` edited after the unit was generated stops the server
+  instead of passing a home it does not run from. `check` guards the v2 home against the v1 folders under the passwd
+  entry's home only (the unit points `HOME` and the XDG variables into the v2 home); a custom `XDG_*` v1 folder is
+  guarded by the check every launch makes from its own environment (accepted, review 3 minor-6). Its `Environment=` lines are the
   five of 0.3, `OPENCODE_DISABLE_AUTOUPDATE=true`, the three project-config switches of V3
   (`OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`),
   `LEAN_WORKER_CONFIG_DIR=<the real lean-worker config dir>` and
   `LEAN_WORKER_BIN=<the launcher's own executable>` (for the plugins, plan G18), and
   `NUGET_PACKAGES=<real home>/.nuget/packages` (the caller's `NUGET_PACKAGES` when set; ruling G2); then
-  `UnsetEnvironment=OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD
-  OPENCODE_SERVER_PASSWORD` (the user manager's environment could carry them and point the server at config V3 never
-  reads; no v2 process built from the v2 home's environment passes them through either),
+  `UnsetEnvironment=` with the cleared variables, none of which the unit sets: `OPENCODE_CONFIG OPENCODE_CONFIG_DIR
+  OPENCODE_CONFIG_CONTENT OPENCODE_PERMISSION OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
+  NODE_PATH NODE_OPTIONS BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY BUN_CONFIG_NO_VERIFY NPM_CONFIG_REGISTRY LD_PRELOAD
+  LD_LIBRARY_PATH DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS` (the user manager's environment could carry them and
+  point the server at config V3 never reads, change its permissions or login, resolve or preload unhashed modules, or
+  inject code into the server or into the `ExecStartPre=` check; `DOTNET_ROOT` stays, the launcher may need it; no v2
+  process built from the v2 home's environment passes them through either),
   `Restart=on-failure`, `MemoryMax=8G`, `WantedBy=default.target`. A path or value with a character outside
   `A-Z a-z 0-9 / . _ @ + -` refuses the unit (nothing is quoted). The install also writes `<v2 home>/.gitconfig`
   holding only `[user] name` and `email`, read from the operator's global git config (git from `/usr/bin` or `/bin`);
@@ -327,19 +336,30 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `.gitignore` included: opencode runs `bun install` in a config folder with a `package.json`, whose lifecycle
   scripts run and whose lockfile can point anywhere). `<v2 home>/.opencode` (a second global config folder, the
   server's `HOME` being the v2 home) must be absent or an empty folder; install creates nothing in it. The server
-  runs in the v2 home, so opencode reads it as a project: `<v2 home>/opencode.json`, `<v2 home>/opencode.jsonc` and
-  `<v2 home>/.claude` must not exist, and neither may `<v2 home>/package.json`, `<v2 home>/node_modules`,
-  `<v2 home>/plugins/package.json` or `<v2 home>/plugins/node_modules` (where a plugin's bare import would resolve);
-  each refuses with its name, whatever its type. The unit and every v2 process built from the v2 home's environment
+  runs in the v2 home, so opencode reads it as a project and the binary's runtime may read its own files there
+  (`bunfig.toml` can preload code, `.env` can set variables the unit clears); the rest of the home is closed to
+  allow-lists too, each entry of any type, a symlink included, and anything else refuses with its name:
+  `<v2 home>/` may hold only `bin`, `lib`, `plugins`, `.config`, `.local`, `.cache` (folders), `.opencode` (absent or
+  an empty folder) and `.gitconfig` (a regular file whose text is exactly the `[user]` name and email install writes),
+  so `bunfig.toml`, `.env`, `AGENTS.md`, `CLAUDE.md`, `.agents`, `.claude`, `opencode.json`, `package.json`,
+  `node_modules` and the like refuse; `<v2 home>/.config/` may hold only `opencode` (so `.bunfig.toml` there refuses);
+  `<v2 home>/plugins/` only folders with a valid plugin name that the version's entry pins (`node_modules`,
+  `package.json` or an unlisted folder refuses); `<v2 home>/lib/` only version folders (a valid version name, accepted
+  or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link. The contents of `.local` and `.cache` are
+  opencode's own data, covered by the 0.3 link walk. No ancestor of the v2 home, up to `/`, along its path as written
+  and its real path, may hold a `node_modules` of any type: a plugin's bare import that its own folder does not
+  satisfy would climb to it (whether 2.4.2 reads `bunfig.toml`/`.env` from its working directory or auto-installs a
+  missing bare import is measured by `HX-V3-pins`). The unit and every v2 process built from the v2 home's environment
   also set the project-config switches v1 sets: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`
   and `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, so neither the server's own folder and its ancestors nor a client's
   directory adds config, plugins, agents or skills; whether 2.4.2 honours them is measured by `HX-V3-pins`. (A worker
-  directory's `.opencode/` stays P3-05's, plan section 9.) `opencode2 install` makes the same folder and home-root
-  checks before it writes. `LeanWorker opencode2 check` runs the 0.3 home check and this check without a server: the
-  version is the one `<v2 home>/bin/opencode` links to (exactly `<v2 home>/lib/<version>/package/bin/opencode`, a
-  regular file), which must be accepted (V1); it reads `runtime.json` and the v1 folders from the passwd entry's home
-  (the unit points `HOME` and the XDG variables into the v2 home) and exits 0 or 2. The unit runs it before every
-  start (S1). The **folder hash** (`sha256-<base64>`), used by the install and by
+  directory's `.opencode/` stays P3-05's, plan section 9.) `opencode2 install` makes the same allow-list and ancestor
+  checks, against the entry of the version it installs, before it writes. `LeanWorker opencode2 check --home <v2
+  home>` runs the 0.3 home check and this check without a server, refusing unless `--home` is `runtime.json`'s v2
+  home (S1): the version is the one `<v2 home>/bin/opencode` links to (exactly
+  `<v2 home>/lib/<version>/package/bin/opencode`, a regular file, no symlink on any component below the home), which
+  must be accepted (V1); it reads `runtime.json` and the v1 folders from the passwd entry's home (the unit points
+  `HOME` and the XDG variables into the v2 home) and exits 0 or 2. The unit runs it before every start (S1). The **folder hash** (`sha256-<base64>`), used by the install and by
   this check alike: walk the folder without following a link; any entry that is not a regular file or a folder (a
   symlink included) refuses; for each regular file, in ordinal order of its relative path (`/` separators), feed
   `<relative path>\0<lowercase sha256 hex of the file>\n` into one SHA-256. The plugin sources ship embedded in the

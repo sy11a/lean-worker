@@ -13,7 +13,7 @@ internal static class Opencode2Command
     public const string Usage = """
         Usage: LeanWorker opencode2 install <version>
                LeanWorker opencode2 unit [--output <file>]
-               LeanWorker opencode2 check
+               LeanWorker opencode2 check --home <v2 home>
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
                               into the v2 home of runtime.json's opencode2 block: the package's integrity checked
@@ -23,18 +23,20 @@ internal static class Opencode2Command
                               the server
           unit                prints the systemd user unit of the server (serve --service) from runtime.json, or
                               writes it to --output <file> (mode 644); never runs systemctl
-          check               checks the v2 home and its global config (V3) for the version bin/opencode links to,
-                              without a server (the unit runs it before every start); exit 0 or 2
+          check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
+                              without a server (the unit runs it before every start); refuses unless <dir> is
+                              runtime.json's v2 home; exit 0 or 2
         """;
 
     /// <summary>
     /// Runs the subcommand in <paramref name="args"/> (after <c>opencode2</c>): 0 when done, 2 on a usage error or a
     /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/>, <paramref name="unit"/> and
     /// <paramref name="check"/> are the in-process seams (default: <see cref="Opencode2Install.ForHost"/>,
-    /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> returns the checked version).
+    /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> takes the <c>--home</c> argument
+    /// and returns the checked version).
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
-                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string>? check = null)
+                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -57,9 +59,9 @@ internal static class Opencode2Command
 
                 case "unit":
                     return await UnitAsync(args[1..], output, (unit ?? UnitForHost)()).ConfigureAwait(false);
-                case "check" when args.Length is 1:
+                case "check" when args.Length is 3 && args[1] is "--home" && args[2].Length > 0:
                     {
-                        string version = (check ?? CheckForHost)();
+                        string version = (check ?? CheckForHost)(args[2]);
                         await output.WriteLineAsync($"opencode2 check: the v2 home and its global config pass for version {ContextLine.Escape(version)} (V3)").ConfigureAwait(false);
                         return 0;
                     }
@@ -108,10 +110,19 @@ internal static class Opencode2Command
     /// list). It runs under the unit's environment, whose <c>HOME</c> and XDG variables point into the v2 home, so it
     /// ignores <c>HOME</c> and the four XDG variables and takes the passwd entry's home instead: runtime.json is found
     /// through <see cref="ConfigDir.OverrideVariable"/> (which the unit sets) or under that home, and the home is
-    /// guarded against the v1 folders under it. A launch still checks against every v1 folder of its own environment.
+    /// guarded against the v1 folders under it (a custom XDG v1 folder is guarded by the launch-time check, which reads
+    /// the launching environment). <paramref name="expectedHome"/> (the unit's <c>--home</c>, the root its
+    /// <c>ExecStart=</c> runs from) must resolve to the same real path as runtime.json's home, else the check refuses:
+    /// runtime.json edited after the unit was generated would otherwise pass a home the server does not run from.
     /// </summary>
-    public static string CheckForHost()
+    public static string CheckForHost(string expectedHome)
     {
+        ArgumentNullException.ThrowIfNull(expectedHome);
+        if (!Path.IsPathFullyQualified(expectedHome))
+        {
+            throw new LaunchException($"--home must be an absolute path, got \"{ContextLine.Escape(expectedHome)}\"");
+        }
+
         string home = (OperatingSystem.IsLinux() ? NativeMethods.PasswdHome() : null) is { } passwd && Path.IsPathFullyQualified(passwd)
             ? passwd
             : throw new LaunchException("the passwd entry has no absolute home, so opencode2 check cannot find runtime.json or the v1 folders");
@@ -119,7 +130,15 @@ internal static class Opencode2Command
         Opencode2Config server = config.Opencode2 ?? throw new LaunchException(config.Present
             ? $"opencode2 check needs the opencode2 block (with its url) in {config.File}"
             : $"opencode2 check needs {config.File} with an opencode2 block (with its url); the file does not exist");
-        return Opencode2Runtime.CheckInstalled(V2Home.Create(server.Home, home), OpencodeVersions.Shipped());
+        V2Home v2 = V2Home.Create(server.Home, home);
+        string expected = ResolvedPath.Of(Path.GetFullPath(expectedHome));
+        string actual = ResolvedPath.Of(v2.Root);
+        if (!string.Equals(expected, actual, StringComparison.Ordinal))
+        {
+            throw new LaunchException($"--home {ContextLine.Escape(expectedHome)} (real path {ContextLine.Escape(expected)}) is not runtime.json's v2 home {ContextLine.Escape(server.Home)} (real path {ContextLine.Escape(actual)}): the unit runs a home the check would not cover; regenerate it with LeanWorker opencode2 unit (S1, V3)");
+        }
+
+        return Opencode2Runtime.CheckInstalled(v2, OpencodeVersions.Shipped());
     }
 
     /// <summary>

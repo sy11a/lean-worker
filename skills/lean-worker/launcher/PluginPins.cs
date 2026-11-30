@@ -3,7 +3,8 @@
 // opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would
 // install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed top-level
 // keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the home root
-// holds no project config or package manifest (RefusedHomeEntries); a plugin folder is self-contained. The folder hash is one
+// holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, version folders under lib, the pinned
+// plugin folders), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
 //   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
@@ -52,31 +53,59 @@ internal static class PluginPins
     public static readonly string[] ConfigFolderEntries = ["opencode.json", "service.json"];
 
     /// <summary>
-    /// The entries, relative to the v2 home, that must not exist at all (any type, a symlink included; V3), each
-    /// refusing an install and a launch:
+    /// The only entries the v2 home root may hold (V3); any other one, of any type (<c>bunfig.toml</c>, <c>.env</c>,
+    /// <c>AGENTS.md</c>, <c>CLAUDE.md</c>, <c>.agents</c>, <c>.claude</c>, <c>opencode.json</c>, <c>package.json</c>,
+    /// <c>node_modules</c>, ...), refuses an install and a launch. The server's working directory is the home, so
+    /// opencode reads it as a project and the binary's runtime may read its own files there (<c>bunfig.toml</c> can
+    /// preload code, <c>.env</c> can set variables the unit clears); a list of known dangers cannot be complete:
     /// <list type="bullet">
-    /// <item><c>opencode.json</c>, <c>opencode.jsonc</c>, <c>.claude</c>: the server runs in the home, so opencode reads
-    /// them as the project config of its own directory (MAJOR-A; <c>.opencode</c> is checked to be absent or empty).</item>
-    /// <item><c>package.json</c>, <c>node_modules</c>, <c>plugins/package.json</c>, <c>plugins/node_modules</c>: a bare
-    /// import in a pinned plugin would resolve to unhashed code there (plugin folders must be self-contained), and a
-    /// <c>package.json</c> invites a package install.</item>
+    /// <item><c>bin</c>, <c>lib</c>, <c>plugins</c>: folders, each closed to its own list (<see cref="BinEntries"/>,
+    /// version folders, the pinned plugin folders).</item>
+    /// <item><c>.config</c>: a folder holding only <see cref="ConfigHomeEntries"/>.</item>
+    /// <item><c>.local</c>, <c>.cache</c>: folders of opencode's own data, covered by the 0.3 link walk.</item>
+    /// <item><c>.opencode</c>: absent or an empty folder (a second global config folder).</item>
+    /// <item><c>.gitconfig</c>: a regular file holding exactly the <c>[user]</c> name and email install writes
+    /// (<see cref="GitIdentity.IsWrittenText"/>).</item>
     /// </list>
     /// </summary>
-    public static readonly string[] RefusedHomeEntries =
-    [
-        "opencode.json",
-        "opencode.jsonc",
-        ".claude",
-        "package.json",
-        "node_modules",
-        Path.Combine("plugins", "package.json"),
-        Path.Combine("plugins", "node_modules"),
-    ];
+    public static readonly string[] HomeEntries = ["bin", "lib", "plugins", ".config", ".local", ".cache", ".opencode", GitConfigName];
 
     /// <summary>
-    /// The names a plugin folder may not have, as they would sit at a refused <see cref="RefusedHomeEntries"/> path.
+    /// The git identity file of the v2 home (operator ruling G2), the only regular file <see cref="HomeEntries"/> allows.
+    /// </summary>
+    public const string GitConfigName = ".gitconfig";
+
+    /// <summary>
+    /// The only entry <c>&lt;home&gt;/.config/</c> (the server's <c>XDG_CONFIG_HOME</c>) may hold (V3): the global config
+    /// folder <c>opencode</c>, itself closed to <see cref="ConfigFolderEntries"/>. Anything else (<c>.bunfig.toml</c>
+    /// included) refuses.
+    /// </summary>
+    public static readonly string[] ConfigHomeEntries = ["opencode"];
+
+    /// <summary>
+    /// The only entry <c>&lt;home&gt;/bin/</c> may hold (V3): <c>opencode</c>, the link install writes to
+    /// <c>lib/&lt;version&gt;/package/bin/opencode</c>. <c>&lt;home&gt;/lib/</c> holds only version folders (any valid
+    /// version name, accepted or not, a folder and no link); <c>&lt;home&gt;/plugins/</c> only folders named in the
+    /// version entry's <c>plugins</c> map.
+    /// </summary>
+    public static readonly string[] BinEntries = ["opencode"];
+
+    /// <summary>
+    /// The entry that must not exist in any ancestor of the v2 home, up to <c>/</c> (V3): a bare import in a pinned
+    /// plugin that its own folder does not satisfy climbs every ancestor's <c>node_modules</c>, unhashed code.
+    /// </summary>
+    public const string AncestorRefusedName = "node_modules";
+
+    /// <summary>
+    /// The names a plugin folder may not have: a bare import or a package install would use them in
+    /// <c>&lt;home&gt;/plugins/</c>.
     /// </summary>
     private static readonly string[] _reservedNames = ["package.json", "node_modules"];
+
+    /// <summary>
+    /// The largest <c>.gitconfig</c> the check reads.
+    /// </summary>
+    private const int MaxGitConfigBytes = 4096;
 
     /// <summary>
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
@@ -142,8 +171,8 @@ internal static class PluginPins
     /// <summary>
     /// The V3 check of the v2 home's global config against <paramref name="entry"/> (the accepted entry of the
     /// server's version), each failure a <see cref="LaunchException"/> (exit 2): the config folder holds only
-    /// <see cref="ConfigFolderEntries"/>, <c>&lt;home&gt;/.opencode</c> is absent or empty and no
-    /// <see cref="RefusedHomeEntries"/> exists (<see cref="RefuseUnlistedConfig"/>); <c>opencode.json</c> present as a
+    /// <see cref="ConfigFolderEntries"/> and the home only its allow-listed entries (<see cref="RefuseUnlistedEntries"/>);
+    /// <c>opencode.json</c> present as a
     /// regular file and strict JSON (no duplicate key at any level, no comment, no trailing comma) with only the
     /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
     /// <c>plugins</c> each absent or an array of strings, every one exactly (no npm plugin, D16)
@@ -157,7 +186,7 @@ internal static class PluginPins
         ArgumentNullException.ThrowIfNull(entry);
         string file = home.ConfigFile;
         RequireLinux(file);
-        RefuseUnlistedConfig(home, "the launch is refused");
+        RefuseUnlistedEntries(home, entry, "the launch is refused");
         JsonObject doc = ReadConfig(file, entry.Version);
         if (doc.Select(p => p.Key).FirstOrDefault(k => !ConfigKeys.Contains(k, StringComparer.Ordinal)) is { } other)
         {
@@ -216,21 +245,61 @@ internal static class PluginPins
     }
 
     /// <summary>
-    /// Refuses when the global config folder of <paramref name="home"/> holds an entry (of any type, a symlink
-    /// included) not in <see cref="ConfigFolderEntries"/>, when one of <see cref="RefusedHomeEntries"/> exists (any type,
-    /// a symlink included), or when <c>&lt;home&gt;/.opencode</c> is anything but absent or an empty folder (opencode
-    /// reads it as a second global config folder); a missing config folder passes. <paramref name="consequence"/> says
-    /// what is refused.
+    /// The allow-lists of the v2 home (V3), each failure a <see cref="LaunchException"/> naming the entry; an entry of
+    /// any type, a symlink included, counts, and a missing folder passes. <paramref name="consequence"/> says what is
+    /// refused. In order: no ancestor of the home (its path as written and its real path, up to <c>/</c>) holds a
+    /// <see cref="AncestorRefusedName"/>; the home root holds only <see cref="HomeEntries"/>, each a folder but for
+    /// <c>.gitconfig</c>, a regular file whose text is exactly what install writes; <c>.config/</c> holds only
+    /// <see cref="ConfigHomeEntries"/> and <c>.config/opencode/</c> only <see cref="ConfigFolderEntries"/>;
+    /// <c>.opencode</c> is absent or empty; <c>plugins/</c> holds only folders named in
+    /// <paramref name="entry"/>'s <c>plugins</c> map; <c>lib/</c> only folders with a valid version name;
+    /// <c>bin/</c> only <see cref="BinEntries"/>, a link.
     /// </summary>
-    internal static void RefuseUnlistedConfig(V2Home home, string consequence)
+    internal static void RefuseUnlistedEntries(V2Home home, OpencodeVersion entry, string consequence)
     {
         ArgumentNullException.ThrowIfNull(home);
-        foreach (string relative in RefusedHomeEntries)
+        ArgumentNullException.ThrowIfNull(entry);
+        RefuseAncestorNodeModules(home, consequence);
+        RefuseHomeRoot(home, consequence);
+        RefuseConfigFolders(home, consequence);
+        RefusePluginFolders(home, entry, consequence);
+        RefuseLibAndBin(home, consequence);
+    }
+
+    /// <summary>
+    /// The home root holds only <see cref="HomeEntries"/>, each of its type, and <c>.gitconfig</c> is what install writes.
+    /// </summary>
+    private static void RefuseHomeRoot(V2Home home, string consequence)
+    {
+        foreach (string path in Listing(home.Root, consequence))
         {
-            string path = Path.Combine(home.Root, relative);
-            if (Entry(path) is not null)
+            string name = Path.GetFileName(path);
+            if (!HomeEntries.Contains(name, StringComparer.Ordinal))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may not hold {string.Join(", ", RefusedHomeEntries)} (V3: opencode reads the server's own folder as a project, and a bare import of a pinned plugin, which must be self-contained, would resolve to unhashed code there), so {consequence}; remove it");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env), so {consequence}; remove it");
+            }
+
+            EntryType expected = name is GitConfigName ? EntryType.Regular : EntryType.Directory;
+            if (Entry(path)?.Type != expected)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} is a symlink or not a {(expected is EntryType.Directory ? "folder" : "regular file")} (V3), so {consequence}; remove it");
+            }
+        }
+
+        RefuseGitConfig(Path.Combine(home.Root, GitConfigName), consequence);
+    }
+
+    /// <summary>
+    /// <c>.config/</c> holds only <see cref="ConfigHomeEntries"/>, <c>.config/opencode/</c> only
+    /// <see cref="ConfigFolderEntries"/>, and <c>.opencode</c> is absent or empty.
+    /// </summary>
+    private static void RefuseConfigFolders(V2Home home, string consequence)
+    {
+        foreach (string path in Listing(home.ConfigHome, consequence))
+        {
+            if (!ConfigHomeEntries.Contains(Path.GetFileName(path), StringComparer.Ordinal))
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.ConfigHome)} (the server's XDG_CONFIG_HOME) may hold only {string.Join(", ", ConfigHomeEntries)} (V3), so {consequence}; remove it");
             }
         }
 
@@ -251,6 +320,128 @@ internal static class PluginPins
         }
 
         throw new LaunchException($"{ContextLine.Escape(inside)} exists: opencode reads {ContextLine.Escape(dot)} as a second global config folder (plugins, agents, commands, config), which must be absent or empty (V3), so {consequence}; remove it");
+    }
+
+    /// <summary>
+    /// <c>plugins/</c> holds only folders <paramref name="entry"/> pins (no <c>node_modules</c> or <c>package.json</c>).
+    /// </summary>
+    private static void RefusePluginFolders(V2Home home, OpencodeVersion entry, string consequence)
+    {
+        foreach (string path in Listing(home.Plugins, consequence))
+        {
+            string name = Path.GetFileName(path);
+            if (_reservedNames.Contains(name, StringComparer.Ordinal))
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: a bare import of a pinned plugin would resolve to unhashed code there, or a package install would run (V3), so {consequence}; remove it");
+            }
+
+            if (!ValidName(name) || !entry.Plugins.ContainsKey(name))
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.Plugins)} may hold only the plugin folders opencode-versions.json pins for version {ContextLine.Escape(entry.Version)} ({(entry.Plugins.Count is 0 ? "none" : string.Join(", ", entry.Plugins.Keys.Order(StringComparer.Ordinal)))}; V3), so {consequence}; remove it");
+            }
+
+            if (Entry(path)?.Type is not EntryType.Directory)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} is a symlink or not a folder (V3: a plugin folder is pinned by its hash), so {consequence}; remove it");
+            }
+        }
+    }
+
+    /// <summary>
+    /// <c>lib/</c> holds only version folders and <c>bin/</c> only <see cref="BinEntries"/>, a link.
+    /// </summary>
+    private static void RefuseLibAndBin(V2Home home, string consequence)
+    {
+        string lib = Path.Combine(home.Root, "lib");
+        foreach (string path in Listing(lib, consequence))
+        {
+            if (!Opencode2Install.ValidVersion(Path.GetFileName(path)) || Entry(path)?.Type is not EntryType.Directory)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(lib)} may hold only version folders (a valid version name, a folder, no symlink; V3), so {consequence}; remove it");
+            }
+        }
+
+        string bin = Path.Combine(home.Root, "bin");
+        foreach (string path in Listing(bin, consequence))
+        {
+            if (!BinEntries.Contains(Path.GetFileName(path), StringComparer.Ordinal) || Entry(path)?.Type is not EntryType.Symlink)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(bin)} may hold only {string.Join(", ", BinEntries)}, the link install writes (V3), so {consequence}; remove it");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Refuses a <see cref="AncestorRefusedName"/> entry (any type) in any ancestor of the home root, up to and
+    /// including <c>/</c>, along the root as written and along its real path (a missing root resolves as far as it
+    /// exists).
+    /// </summary>
+    private static void RefuseAncestorNodeModules(V2Home home, string consequence)
+    {
+        string root = Path.TrimEndingDirectorySeparator(home.Root);
+        string[] starts = [.. new[] { root, Path.TrimEndingDirectorySeparator(ResolvedPath.Of(root)) }.Distinct(StringComparer.Ordinal)];
+        foreach (string start in starts)
+        {
+            for (string? dir = Path.GetDirectoryName(start); dir is not null; dir = Path.GetDirectoryName(dir))
+            {
+                string path = Path.Combine(dir, AncestorRefusedName);
+                if (Entry(path) is not null)
+                {
+                    throw new LaunchException($"{ContextLine.Escape(path)} exists above the v2 home {ContextLine.Escape(home.Root)}: a bare import of a pinned plugin would climb to it and run unhashed code (V3), so {consequence}; remove or move it");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// When <paramref name="path"/> exists, it is a regular file (opened without following a link) of at most
+    /// <see cref="MaxGitConfigBytes"/> bytes of UTF-8 whose text is exactly what install writes
+    /// (<see cref="GitIdentity.IsWrittenText"/>).
+    /// </summary>
+    private static void RefuseGitConfig(string path, string consequence)
+    {
+        if (Entry(path) is null)
+        {
+            return;
+        }
+
+        byte[] buffer = new byte[MaxGitConfigBytes + 1];
+        int n;
+        try
+        {
+            int fd = NativeMethods.OpenNonBlocking(path, noFollow: true);
+            try
+            {
+                if (!NativeMethods.StatOf(fd).Regular)
+                {
+                    throw new LaunchException($"{ContextLine.Escape(path)} is not a regular file (V3), so {consequence}; remove it");
+                }
+
+                n = NativeMethods.ReadFully(fd, buffer);
+            }
+            finally
+            {
+                NativeMethods.Close(fd);
+            }
+        }
+        catch (IOException ex)
+        {
+            throw new LaunchException($"cannot read {ContextLine.Escape(path)} (V3), so {consequence}: {ContextLine.Escape(ex.Message)}");
+        }
+
+        string? text = null;
+        if (n <= MaxGitConfigBytes)
+        {
+            try { text = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(buffer, 0, n); }
+            catch (DecoderFallbackException) { text = null; }
+        }
+
+        if (text is not null && GitIdentity.IsWrittenText(text))
+        {
+            return;
+        }
+
+        throw new LaunchException($"{ContextLine.Escape(path)} holds more than the [user] name and email opencode2 install writes (plan G2, V3), so {consequence}; remove it and install again");
     }
 
     /// <summary>
@@ -347,7 +538,7 @@ internal static class PluginPins
     /// Every component from below <paramref name="from"/> down to <paramref name="path"/> exists and is not a symlink
     /// (lstat); the intermediate ones are folders and the last is <paramref name="last"/>.
     /// </summary>
-    private static void NoLinkDown(string from, string path, EntryType last, string where)
+    internal static void NoLinkDown(string from, string path, EntryType last, string where)
     {
         string current = from;
         string[] parts = Path.GetRelativePath(from, path).Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -362,7 +553,7 @@ internal static class PluginPins
 
             if (e.Type is EntryType.Symlink)
             {
-                throw new LaunchException($"{where}: {ContextLine.Escape(current)} is a symlink; no link may sit on a pinned plugin's path (V3)");
+                throw new LaunchException($"{where}: {ContextLine.Escape(current)} is a symlink; no link may sit on this path (V3)");
             }
 
             if (e.Type != expected)

@@ -43,11 +43,28 @@ internal sealed class V2Home
     };
 
     /// <summary>
-    /// The variables no v2 process may inherit (S1's <c>UnsetEnvironment=</c>, V3): the config overrides, which would
-    /// point opencode at config the V3 check never reads, and the password variables (G2).
+    /// The variables no v2 process may inherit (S1's <c>UnsetEnvironment=</c>, which covers the unit's
+    /// <c>ExecStartPre=</c> check as well; V3), none of which the unit sets itself:
+    /// <list type="bullet">
+    /// <item>the config overrides, which would point opencode at config the V3 check never reads, and the
+    /// opencode variables that change permissions or the server's login (<c>OPENCODE_PERMISSION</c>,
+    /// <c>OPENCODE_SERVER_USERNAME</c>);</item>
+    /// <item>the password variables (G2);</item>
+    /// <item>the runtime's module and install settings, which would resolve a bare import to or preload unhashed code
+    /// (<c>NODE_PATH</c>, <c>NODE_OPTIONS</c>, <c>BUN_OPTIONS</c>, <c>BUN_INSTALL</c>, <c>BUN_CONFIG_REGISTRY</c>,
+    /// <c>BUN_CONFIG_NO_VERIFY</c>, <c>NPM_CONFIG_REGISTRY</c>);</item>
+    /// <item>the loader and .NET hooks that inject code into the server or into the check itself (<c>LD_PRELOAD</c>,
+    /// <c>LD_LIBRARY_PATH</c>, <c>DOTNET_STARTUP_HOOKS</c>, <c>DOTNET_ADDITIONAL_DEPS</c>; not <c>DOTNET_ROOT</c>, which
+    /// the launcher may need).</item>
+    /// </list>
     /// </summary>
     public static readonly string[] ClearedVariables =
-        ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+    [
+        "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_PERMISSION", "OPENCODE_SERVER_USERNAME",
+        "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
+        "NODE_PATH", "NODE_OPTIONS", "BUN_OPTIONS", "BUN_INSTALL", "BUN_CONFIG_REGISTRY", "BUN_CONFIG_NO_VERIFY", "NPM_CONFIG_REGISTRY",
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS",
+    ];
 
     /// <summary>
     /// The real home's v1 folders (spec 0.2, H2), relative to the real home.

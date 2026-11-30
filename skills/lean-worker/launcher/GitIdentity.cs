@@ -119,6 +119,35 @@ internal static class GitIdentity
         return $"[user]\n\tname = \"{name}\"\n\temail = \"{email}\"\n";
     }
 
+    /// <summary>
+    /// Whether <paramref name="text"/> is exactly what <see cref="ConfigTextAsync"/> writes: the <c>[user]</c> line, a
+    /// quoted <c>name</c> and a quoted <c>email</c>, each a value it would take, and nothing else (V3: the v2 home's
+    /// <c>.gitconfig</c> is checked at every launch, as git reads it in every tool shell).
+    /// </summary>
+    public static bool IsWrittenText(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        if (!text.EndsWith('\n'))
+        {
+            return false;
+        }
+
+        string[] lines = text[..^1].Split('\n');
+        return lines.Length is 3 && lines[0] is "[user]"
+            && Quoted(lines[1], "\tname = ") is { } name && Allowed(name)
+            && Quoted(lines[2], "\temail = ") is { } email && Allowed(email);
+    }
+
+    private static string? Quoted(string line, string prefix)
+    {
+        return line.Length >= prefix.Length + 2 && line.StartsWith(prefix, StringComparison.Ordinal) && line[prefix.Length] is '"' && line.EndsWith('"')
+            ? line[(prefix.Length + 1)..^1]
+            : null;
+    }
+
+    private static bool Allowed(string value) =>
+        !string.IsNullOrWhiteSpace(value) && !value.Any(c => c is '\n' or '\r' or '"' or '\\' || char.IsControl(c) || ContextLine.Refused(c));
+
     private static string Checked(string key, string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -126,7 +155,7 @@ internal static class GitIdentity
             throw new LaunchException($"the operator's global git config has no {key}; set it (git config --global {key} ...) and install again: v2 workers get only this identity (plan G2)");
         }
 
-        if (value.Any(c => c is '\n' or '\r' or '"' or '\\' || char.IsControl(c) || ContextLine.Refused(c)))
+        if (!Allowed(value))
         {
             throw new LaunchException($"the operator's global git {key} holds a line break, a quote, a backslash or a control character, which the v2 home's .gitconfig does not take (plan G2)");
         }

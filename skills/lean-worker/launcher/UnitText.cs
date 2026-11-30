@@ -2,8 +2,8 @@
 // and written by nothing else. The server runs as `<home>/bin/opencode serve --service`: it reads its port and
 // password from <home>/.config/opencode/service.json (mode 600, written by `opencode2 install`), so the unit carries no
 // password variable and no EnvironmentFile, and a tool shell under the server sees neither (plan G2, section 9); it
-// unsets the password and config override variables it could inherit, and runs `LeanWorker opencode2 check` before
-// every start (V3). The unit is never installed, enabled or started from here (no systemctl).
+// unsets the password, config override and code-injection variables it could inherit (V2Home.ClearedVariables), and
+// runs `LeanWorker opencode2 check --home <home>` before every start (V3). The unit is never installed, enabled or started from here (no systemctl).
 
 using System.Text;
 
@@ -38,8 +38,9 @@ internal static class UnitText
 
     /// <summary>
     /// The unit text for the v2 home <paramref name="home"/>: <c>[Unit]</c> Description; <c>[Service]</c>
-    /// <c>Type=exec</c>, <c>ExecStartPre=&lt;launcher&gt; opencode2 check</c> (the home and V3 checks before every start,
-    /// a restart after a crash included), <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c>,
+    /// <c>Type=exec</c>, <c>ExecStartPre=&lt;launcher&gt; opencode2 check --home &lt;home&gt;</c> (the home and V3 checks
+    /// before every start, a restart after a crash included; refused unless the home is runtime.json's),
+    /// <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c> (the same root),
     /// <c>WorkingDirectory=&lt;home&gt;</c>, one <c>Environment=</c> per variable of <see cref="V2Home.Environment"/>
     /// (which runs the home check first; the five isolated variables, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
     /// <see cref="V2Home.ProjectConfigSwitches"/>), then <see cref="ConfigDirVariable"/>
@@ -83,9 +84,12 @@ internal static class UnitText
         b.Append('\n');
         b.Append("[Service]\n");
         b.Append("Type=exec\n");
-        b.Append("ExecStartPre=").Append(launcherPath).Append(" opencode2 check\n");
-        b.Append("ExecStart=").Append(Value(home.Binary, "ExecStart")).Append(" serve --service\n");
-        b.Append("WorkingDirectory=").Append(Value(root, "WorkingDirectory")).Append('\n');
+        // One root for the check, the binary and the working directory (V3: check refuses unless --home is
+        // runtime.json's home, so the server never starts from a home the check did not cover).
+        string plainRoot = Value(root, "WorkingDirectory");
+        b.Append("ExecStartPre=").Append(launcherPath).Append(" opencode2 check --home ").Append(plainRoot).Append('\n');
+        b.Append("ExecStart=").Append(Value(Path.Combine(plainRoot, "bin", "opencode"), "ExecStart")).Append(" serve --service\n");
+        b.Append("WorkingDirectory=").Append(plainRoot).Append('\n');
         foreach ((string name, string value) in variables)
         {
             b.Append("Environment=").Append(Value(name, "a variable name")).Append('=').Append(Value(value, name)).Append('\n');
