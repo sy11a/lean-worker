@@ -146,7 +146,11 @@ internal sealed class HarnessHome : IDisposable
     /// .opencode. Every path is compared by its real path (<see cref="RealPath"/>, issue #203: a symlink in any
     /// component resolved), so a root reached through a symlink into a protected folder is refused. Throws
     /// <see cref="InvalidOperationException"/> otherwise, and when a path cannot be resolved (a symlink loop, an
-    /// unreadable component).
+    /// unreadable component). Also refused: a protected folder whose real path is under <paramref name="root"/>, and an
+    /// isolated variable whose real path is under a protected folder.
+    /// The check is made at one moment (TOCTOU): a path swapped after it, or a symlink created later inside the root
+    /// (e.g. <c>root/data/opencode</c> pointing to the real home's v1 folder), is caught only by the read-only bwrap
+    /// mounts of tests/harness/run.sh (layer 2).
     /// </summary>
     public static void Guard(IReadOnlyDictionary<string, string> environment, string root, string realHome)
     {
@@ -163,6 +167,7 @@ internal sealed class HarnessHome : IDisposable
             throw new InvalidOperationException("harness guard: the temp directory " + fullRoot + " contains the real home; nothing is started");
         }
 
+        List<string> protectedDirs = [];
         foreach (string folder in ProtectedHomeFolders)
         {
             string protectedDir = RealPath.Resolve(Path.Combine(fullRealHome, folder));
@@ -170,6 +175,13 @@ internal sealed class HarnessHome : IDisposable
             {
                 throw new InvalidOperationException("harness guard: the temp directory " + fullRoot + " is under " + protectedDir + "; nothing is started");
             }
+
+            if (IsUnder(protectedDir, fullRoot))
+            {
+                throw new InvalidOperationException("harness guard: the temp directory " + fullRoot + " contains " + protectedDir + "; nothing is started");
+            }
+
+            protectedDirs.Add(protectedDir);
         }
 
         foreach (string name in IsolatedVariables)
@@ -179,9 +191,16 @@ internal sealed class HarnessHome : IDisposable
                 throw new InvalidOperationException("harness guard: " + name + " is not an absolute path; nothing is started");
             }
 
-            if (!IsUnder(RealPath.Resolve(value), fullRoot))
+            string resolved = RealPath.Resolve(value);
+            if (!IsUnder(resolved, fullRoot))
             {
                 throw new InvalidOperationException("harness guard: " + name + "=" + value + " is not under the temp directory " + fullRoot + "; nothing is started");
+            }
+
+            string? hit = protectedDirs.Find(protectedDir => IsUnder(resolved, protectedDir));
+            if (hit is not null)
+            {
+                throw new InvalidOperationException("harness guard: " + name + "=" + value + " is under " + hit + "; nothing is started");
             }
         }
     }
@@ -258,13 +277,25 @@ internal sealed class HarnessHome : IDisposable
     /// <summary>
     /// A start info for <paramref name="fileName"/> with exactly this home's environment. Runs
     /// <see cref="V1ReadOnlyBelt.Require(string)"/> on the real home and then <see cref="Guard"/> first: when either
-    /// throws, nothing is started.
+    /// throws, nothing is started. <paramref name="workingDirectory"/> must be an absolute path whose real path is under
+    /// <see cref="Root"/> (opencode reads and writes the project <c>.opencode</c> there); otherwise it throws
+    /// <see cref="InvalidOperationException"/> and nothing is started.
+    /// The checks are made here, once (TOCTOU): the child gets the original spelling, and the returned start info can
+    /// still be changed. A path swapped after the check, or a symlink created later inside the root, is caught only by
+    /// the read-only bwrap mounts of tests/harness/run.sh (layer 2).
     /// </summary>
     public ProcessStartInfo StartInfo(string fileName, IEnumerable<string> args, string workingDirectory)
     {
         ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(workingDirectory);
         V1ReadOnlyBelt.Require(RealHome);
         Guard(_environment, Root, RealHome);
+        string fullRoot = RealPath.Resolve(Root);
+        if (!Path.IsPathFullyQualified(workingDirectory) || !IsUnder(RealPath.Resolve(workingDirectory), fullRoot))
+        {
+            throw new InvalidOperationException("harness guard: the working directory " + workingDirectory + " is not under the temp directory " + fullRoot + "; nothing is started");
+        }
+
         ProcessStartInfo psi = new(fileName)
         {
             UseShellExecute = false,
@@ -305,6 +336,12 @@ internal sealed class HarnessHome : IDisposable
     private static bool IsUnder(string path, string dir)
     {
         string trimmed = Path.TrimEndingDirectorySeparator(dir);
+        if (Path.EndsInDirectorySeparator(trimmed))
+        {
+            // The file system root ("/") keeps its separator: every absolute path is under it.
+            return path.StartsWith(trimmed, StringComparison.Ordinal);
+        }
+
         return string.Equals(path, trimmed, StringComparison.Ordinal)
             || path.StartsWith(trimmed + Path.DirectorySeparatorChar, StringComparison.Ordinal);
     }

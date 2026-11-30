@@ -51,8 +51,9 @@ internal static class V1ReadOnlyBelt
     /// <summary>
     /// <see cref="Require(string)"/> with the probe file created by <paramref name="createProbe"/> and the mount table
     /// (the text of a mountinfo file) given by <paramref name="mountInfo"/>, asked once and only when a folder exists
-    /// (test seams). The checks run in this order: every existing folder refuses a probe, every existing folder is on a
-    /// read-only mount, no folder is missing.
+    /// (test seams). The checks run in this order: every existing folder is on a read-only mount, every existing folder
+    /// refuses a probe, no folder is missing. A folder is probed only once the mount table puts it on a read-only mount,
+    /// so the harness itself never writes a probe into a real v1 folder outside run.sh.
     /// </summary>
     public static void Require(string realHome, Func<string, Stream> createProbe, Func<string> mountInfo)
     {
@@ -60,19 +61,19 @@ internal static class V1ReadOnlyBelt
         string[] dirs = [.. Folders.Select(folder => Path.GetFullPath(Path.Combine(realHome, folder)))];
         string[] missing = [.. dirs.Where(dir => !Directory.Exists(dir))];
         string[] existing = [.. dirs.Except(missing, StringComparer.Ordinal)];
+        string mounts = existing.Length is 0 ? string.Empty : mountInfo();
+        string? notReadOnlyMount = existing.FirstOrDefault(dir => !IsOnReadOnlyMount(RealPath.Resolve(dir), mounts));
+        if (notReadOnlyMount is not null)
+        {
+            throw new InvalidOperationException("harness guard: " + notReadOnlyMount + " is not on a read-only mount: run the harness through tests/harness/run.sh; nothing is started");
+        }
+
         foreach (string dir in existing)
         {
             if (!IsReadOnly(dir, createProbe))
             {
                 throw new InvalidOperationException("harness guard: " + dir + " is writable: run the harness through tests/harness/run.sh; nothing is started");
             }
-        }
-
-        string mounts = existing.Length is 0 ? string.Empty : mountInfo();
-        string? notReadOnlyMount = existing.FirstOrDefault(dir => !IsOnReadOnlyMount(RealPath.Resolve(dir), mounts));
-        if (notReadOnlyMount is not null)
-        {
-            throw new InvalidOperationException("harness guard: " + notReadOnlyMount + " is not on a read-only mount: run the harness through tests/harness/run.sh; nothing is started");
         }
 
         if (missing.Length is 0)
@@ -126,17 +127,18 @@ internal static class V1ReadOnlyBelt
 
     /// <summary>
     /// True when the mount of <paramref name="dir"/> (an absolute real path) in <paramref name="mountInfo"/> (the text
-    /// of a mountinfo file) is read-only: the mount is the line whose mount point (field 5, octal escapes such as
-    /// <c>\040</c> decoded) is the longest one that is <paramref name="dir"/> or a parent of it (the later line when
-    /// two are equal, the one on top), and its per-mount options (field 6) must contain <c>ro</c>. False when no line
-    /// matches.
+    /// of a mountinfo file) is read-only. The lines are read in order and a line counts when its mount point (field 5,
+    /// octal escapes such as <c>\040</c> decoded) is <paramref name="dir"/> or a parent of it. A later counting line is
+    /// on top of the current best match and replaces it: a mount at the same point or a deeper parent covers it, and a
+    /// mount at a strict parent of the best match hides the earlier, deeper mount (in <c>/a/b ro</c> then <c>/a rw</c>,
+    /// <c>/a/b/c</c> is reached through the rw mount). So the last counting line decides, and its per-mount options
+    /// (field 6) must contain <c>ro</c>. False when no line matches.
     /// </summary>
     public static bool IsOnReadOnlyMount(string dir, string mountInfo)
     {
         ArgumentNullException.ThrowIfNull(dir);
         ArgumentNullException.ThrowIfNull(mountInfo);
         string target = Path.TrimEndingDirectorySeparator(dir);
-        int bestLength = -1;
         bool readOnly = false;
         foreach (string line in mountInfo.Split('\n'))
         {
@@ -146,13 +148,14 @@ internal static class V1ReadOnlyBelt
                 continue;
             }
 
+            // Every later line that contains the folder is on top of the best match so far: at the same point or a
+            // deeper parent it covers it, at a strict parent of it it hides it.
             string mountPoint = Path.TrimEndingDirectorySeparator(Unescape(fields[4]));
-            if (!Contains(mountPoint, target) || mountPoint.Length < bestLength)
+            if (!Contains(mountPoint, target))
             {
                 continue;
             }
 
-            bestLength = mountPoint.Length;
             readOnly = fields[5].Split(',').Contains("ro", StringComparer.Ordinal);
         }
 
