@@ -43,7 +43,8 @@ internal static class UnitText
     /// <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c> (the same root),
     /// <c>WorkingDirectory=&lt;home&gt;</c>, one <c>Environment=</c> per variable of <see cref="V2Home.Environment"/>
     /// (which runs the home check first; the five isolated variables, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
-    /// <see cref="V2Home.ProjectConfigSwitches"/>), then <see cref="ConfigDirVariable"/>
+    /// <see cref="V2Home.ProjectConfigSwitches"/>, the <see cref="V2Home.CodeLoadSwitches"/> and
+    /// <c>GIT_CONFIG_GLOBAL</c>), then <see cref="ConfigDirVariable"/>
     /// = <paramref name="configDir"/>, <see cref="LauncherVariable"/> = <paramref name="launcher"/>,
     /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>UnsetEnvironment=</c> with the
     /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,

@@ -56,14 +56,20 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   guarded by the check every launch makes from its own environment (accepted, review 3 minor-6). Its `Environment=` lines are the
   five of 0.3, `OPENCODE_DISABLE_AUTOUPDATE=true`, the three project-config switches of V3
   (`OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`),
+  the code-load switches of V3 (`BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`, `GIT_CONFIG_COUNT=0`,
+  `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`, `GIT_CONFIG_NOSYSTEM=1`, `OPENCODE_DISABLE_DEFAULT_PLUGINS=1`),
   `LEAN_WORKER_CONFIG_DIR=<the real lean-worker config dir>` and
   `LEAN_WORKER_BIN=<the launcher's own executable>` (for the plugins, plan G18), and
   `NUGET_PACKAGES=<real home>/.nuget/packages` (the caller's `NUGET_PACKAGES` when set; ruling G2); then
   `UnsetEnvironment=` with the cleared variables, none of which the unit sets: `OPENCODE_CONFIG OPENCODE_CONFIG_DIR
   OPENCODE_CONFIG_CONTENT OPENCODE_PERMISSION OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
-  NODE_PATH NODE_OPTIONS BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY BUN_CONFIG_NO_VERIFY NPM_CONFIG_REGISTRY LD_PRELOAD
+  NODE_PATH NODE_OPTIONS BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY BUN_CONFIG_NO_VERIFY NPM_CONFIG_REGISTRY
+  npm_config_registry BUN_INSTALL_CACHE_DIR BUN_INSTALL_GLOBAL_DIR BUN_CONFIG_TOKEN NPM_CONFIG_TOKEN
+  GIT_CONFIG_PARAMETERS GIT_EXEC_PATH GIT_SSH_COMMAND GIT_DIR GIT_WORK_TREE LD_PRELOAD
   LD_LIBRARY_PATH DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS` (the user manager's environment could carry them and
-  point the server at config V3 never reads, change its permissions or login, resolve or preload unhashed modules, or
+  point the server at config V3 never reads, change its permissions or login, resolve or preload unhashed modules,
+  override the checked `.gitconfig` or run a program for the git the server runs (the set `GIT_CONFIG_GLOBAL` and
+  `GIT_CONFIG_COUNT=0` override inherited ones and leave inherited `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` unread), or
   inject code into the server or into the `ExecStartPre=` check; `DOTNET_ROOT` stays, the launcher may need it; no v2
   process built from the v2 home's environment passes them through either),
   `Restart=on-failure`, `MemoryMax=8G`, `WantedBy=default.target`. A path or value with a character outside
@@ -345,14 +351,31 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `node_modules` and the like refuse; `<v2 home>/.config/` may hold only `opencode` (so `.bunfig.toml` there refuses);
   `<v2 home>/plugins/` only folders with a valid plugin name that the version's entry pins (`node_modules`,
   `package.json` or an unlisted folder refuses); `<v2 home>/lib/` only version folders (a valid version name, accepted
-  or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link. The contents of `.local` and `.cache` are
-  opencode's own data, covered by the 0.3 link walk. No ancestor of the v2 home, up to `/`, along its path as written
+  or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link; `<v2 home>/.cache/` only the folder `opencode` (bun's install
+  and transpiler caches would hand the server unhashed code), and `<v2 home>/.cache/opencode/` none of `node_modules`,
+  `package.json`, `bun.lock` and `bun`, of any type (opencode installs its default npm plugins and provider SDKs there
+  and imports them at every start); `<v2 home>/.local/share/opencode/bin` (tools opencode downloads and the server
+  runs, such as `rg`) refuses, of any type. A refused entry with one of install's own temp names (`lib/.download-*`,
+  `lib/.unpack-*`, `plugins/.<name>.new-*`, `.<name>.old-*`, `.<name>.tmp-*`) is named as a crashed install's
+  leftover to delete by hand; install never deletes it itself. The other contents of `.local` and `.cache` are
+  opencode's own data, covered by the 0.3 link walk. **Stated limit:** these file checks cover what install writes and
+  the known code-load points; the server's data folders as a whole (`.local/share/opencode`, such as the snapshot git
+  folders the server runs git on, and the rest of `.cache/opencode`) are protected by P3-05's floor (tool shells do
+  not write the v2 home, plan section 9), not by `Check`. The unit and every v2 process built from the v2 home's
+  environment also set the code-load switches: `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` (no default npm plugins),
+  `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` (no transpiler cache), and `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`,
+  `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_COUNT=0` (git reads the checked `.gitconfig` and no system or environment
+  config). No ancestor of the v2 home, up to `/`, along its path as written
   and its real path, may hold a `node_modules` of any type: a plugin's bare import that its own folder does not
   satisfy would climb to it (whether 2.4.2 reads `bunfig.toml`/`.env` from its working directory or auto-installs a
   missing bare import is measured by `HX-V3-pins`). The unit and every v2 process built from the v2 home's environment
   also set the project-config switches v1 sets: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`
   and `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, so neither the server's own folder and its ancestors nor a client's
-  directory adds config, plugins, agents or skills; whether 2.4.2 honours them is measured by `HX-V3-pins`. (A worker
+  directory adds config, plugins, agents or skills; whether 2.4.2 honours them is measured by `HX-V3-pins`.
+  **Stated limit:** the folders above the v2 home are checked for `node_modules` only; their `opencode.json(c)`,
+  `.opencode/`, `AGENTS.md` and `CLAUDE.md` (with the default home, the operator's real `~` among them) are kept out
+  by these switches alone, so `HX-V3-pins` measuring that 2.4.2 honours `OPENCODE_DISABLE_PROJECT_CONFIG` is a hard
+  gate before the server runs. (A worker
   directory's `.opencode/` stays P3-05's, plan section 9.) `opencode2 install` makes the same allow-list and ancestor
   checks, against the entry of the version it installs, before it writes. `LeanWorker opencode2 check --home <v2
   home>` runs the 0.3 home check and this check without a server, refusing unless `--home` is `runtime.json`'s v2

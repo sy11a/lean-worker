@@ -3,8 +3,8 @@
 // opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would
 // install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed top-level
 // keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the home root
-// holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, version folders under lib, the pinned
-// plugin folders), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
+// holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
+// lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
 //   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
@@ -62,7 +62,10 @@ internal static class PluginPins
     /// <item><c>bin</c>, <c>lib</c>, <c>plugins</c>: folders, each closed to its own list (<see cref="BinEntries"/>,
     /// version folders, the pinned plugin folders).</item>
     /// <item><c>.config</c>: a folder holding only <see cref="ConfigHomeEntries"/>.</item>
-    /// <item><c>.local</c>, <c>.cache</c>: folders of opencode's own data, covered by the 0.3 link walk.</item>
+    /// <item><c>.local</c>, <c>.cache</c>: folders of opencode's own data, covered by the 0.3 link walk;
+    /// <c>.cache</c> holds only <see cref="CacheHomeEntries"/> and <c>.cache/opencode</c> none of
+    /// <see cref="CacheRefusedNames"/>, and <c>.local/share/opencode/bin</c> is absent. The rest of the server's data
+    /// folders is protected by P3-05's floor (tool shells do not write the v2 home), not by this check.</item>
     /// <item><c>.opencode</c>: absent or an empty folder (a second global config folder).</item>
     /// <item><c>.gitconfig</c>: a regular file holding exactly the <c>[user]</c> name and email install writes
     /// (<see cref="GitIdentity.IsWrittenText"/>).</item>
@@ -89,6 +92,21 @@ internal static class PluginPins
     /// version entry's <c>plugins</c> map.
     /// </summary>
     public static readonly string[] BinEntries = ["opencode"];
+
+    /// <summary>
+    /// The only entry <c>&lt;home&gt;/.cache/</c> (the server's <c>XDG_CACHE_HOME</c>) may hold (V3): the folder
+    /// <c>opencode</c>. Bun's install cache and transpiler cache (<c>.cache/bun</c>) would hand the server code nothing
+    /// hashes; the unit sets <c>BUN_RUNTIME_TRANSPILER_CACHE_PATH=0</c> as well.
+    /// </summary>
+    public static readonly string[] CacheHomeEntries = ["opencode"];
+
+    /// <summary>
+    /// The entries <c>&lt;home&gt;/.cache/opencode/</c> may not hold, of any type (V3): opencode installs its default
+    /// npm plugins and provider SDKs there with bun and imports them at every start (the unit sets
+    /// <c>OPENCODE_DISABLE_DEFAULT_PLUGINS=1</c> as well). Its other entries are opencode's data, covered by the 0.3
+    /// link walk.
+    /// </summary>
+    public static readonly string[] CacheRefusedNames = ["node_modules", "package.json", "bun.lock", "bun"];
 
     /// <summary>
     /// The entry that must not exist in any ancestor of the v2 home, up to <c>/</c> (V3): a bare import in a pinned
@@ -253,7 +271,10 @@ internal static class PluginPins
     /// <see cref="ConfigHomeEntries"/> and <c>.config/opencode/</c> only <see cref="ConfigFolderEntries"/>;
     /// <c>.opencode</c> is absent or empty; <c>plugins/</c> holds only folders named in
     /// <paramref name="entry"/>'s <c>plugins</c> map; <c>lib/</c> only folders with a valid version name;
-    /// <c>bin/</c> only <see cref="BinEntries"/>, a link.
+    /// <c>bin/</c> only <see cref="BinEntries"/>, a link; <c>.cache/</c> only <see cref="CacheHomeEntries"/>, a
+    /// folder, and <c>.cache/opencode/</c> none of <see cref="CacheRefusedNames"/>; <c>.local/share/opencode/bin</c> is
+    /// absent. A refused entry with one of install's own temp names says it is a crashed install's leftover
+    /// (<see cref="LeftoverNote"/>); install never deletes it itself.
     /// </summary>
     internal static void RefuseUnlistedEntries(V2Home home, OpencodeVersion entry, string consequence)
     {
@@ -264,6 +285,51 @@ internal static class PluginPins
         RefuseConfigFolders(home, consequence);
         RefusePluginFolders(home, entry, consequence);
         RefuseLibAndBin(home, consequence);
+        RefuseCacheAndDataCode(home, consequence);
+    }
+
+    /// <summary>
+    /// <c>.cache/</c> holds only <see cref="CacheHomeEntries"/> (a folder), <c>.cache/opencode/</c> none of
+    /// <see cref="CacheRefusedNames"/> (any type), and <c>.local/share/opencode/bin</c> is absent (any type).
+    /// </summary>
+    private static void RefuseCacheAndDataCode(V2Home home, string consequence)
+    {
+        if (FirstUnlisted(home.CacheHome, CacheHomeEntries, EntryType.Directory, consequence) is { } unlisted)
+        {
+            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(", ", CacheHomeEntries)} (V3: bun keeps its install and transpiler caches there, code the server would load unhashed), so {consequence}; remove it");
+        }
+
+        string cache = Path.Combine(home.CacheHome, "opencode");
+        foreach (string path in Listing(cache, consequence))
+        {
+            if (CacheRefusedNames.Contains(Path.GetFileName(path), StringComparer.Ordinal))
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode installs and imports npm packages (default plugins, provider SDKs) from {ContextLine.Escape(cache)}, code nothing hashes (V3, D16), so {consequence}; remove it");
+            }
+        }
+
+        string bin = Path.Combine(home.DataHome, "opencode", "bin");
+        if (Entry(bin) is null)
+        {
+            return;
+        }
+
+        throw new LaunchException($"{ContextLine.Escape(bin)} exists: the server runs the tools opencode downloads there (such as rg), programs nothing pins (V3), so {consequence}; remove it");
+    }
+
+    /// <summary>
+    /// When <paramref name="name"/> is one of the temp names install and its file operations write (<c>.download-*</c>,
+    /// <c>.unpack-*</c>, <c>.&lt;name&gt;.new-*</c>, <c>.&lt;name&gt;.old-*</c>, <c>.&lt;name&gt;.tmp-*</c>), the
+    /// sentence a refusal ends with: a crashed install's leftover, to be deleted by hand; otherwise <c>"remove it"</c>.
+    /// </summary>
+    private static string LeftoverNote(string name)
+    {
+        bool leftover = name.StartsWith(".download-", StringComparison.Ordinal)
+            || name.StartsWith(".unpack-", StringComparison.Ordinal)
+            || (name.StartsWith('.') && (name.Contains(".new-", StringComparison.Ordinal) || name.Contains(".old-", StringComparison.Ordinal) || name.Contains(".tmp-", StringComparison.Ordinal)));
+        return leftover
+            ? "it has the temp name of an install that crashed or was killed (opencode2 install leaves none behind when it ends); delete it by hand, install does not delete it, then run the command again"
+            : "remove it";
     }
 
     /// <summary>
@@ -276,7 +342,7 @@ internal static class PluginPins
             string name = Path.GetFileName(path);
             if (!HomeEntries.Contains(name, StringComparer.Ordinal))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env), so {consequence}; remove it");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env), so {consequence}; {LeftoverNote(name)}");
             }
 
             EntryType expected = name is GitConfigName ? EntryType.Regular : EntryType.Directory;
@@ -309,7 +375,9 @@ internal static class PluginPins
             string name = Path.GetFileName(path);
             if (!ConfigFolderEntries.Contains(name, StringComparer.Ordinal))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config, plugin, agent, command or tool code next to opencode.json, and the folder may hold only {string.Join(", ", ConfigFolderEntries)} (V3), so {consequence}; remove it (move what it holds into your own notes, not into the v2 home)");
+                string note = LeftoverNote(name);
+                string action = note is "remove it" ? "remove it (move what it holds into your own notes, not into the v2 home)" : note;
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config, plugin, agent, command or tool code next to opencode.json, and the folder may hold only {string.Join(", ", ConfigFolderEntries)} (V3), so {consequence}; {action}");
             }
         }
 
@@ -337,7 +405,7 @@ internal static class PluginPins
 
             if (!ValidName(name) || !entry.Plugins.ContainsKey(name))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.Plugins)} may hold only the plugin folders opencode-versions.json pins for version {ContextLine.Escape(entry.Version)} ({(entry.Plugins.Count is 0 ? "none" : string.Join(", ", entry.Plugins.Keys.Order(StringComparer.Ordinal)))}; V3), so {consequence}; remove it");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.Plugins)} may hold only the plugin folders opencode-versions.json pins for version {ContextLine.Escape(entry.Version)} ({(entry.Plugins.Count is 0 ? "none" : string.Join(", ", entry.Plugins.Keys.Order(StringComparer.Ordinal)))}; V3), so {consequence}; {LeftoverNote(name)}");
             }
 
             if (Entry(path)?.Type is not EntryType.Directory)
@@ -357,19 +425,25 @@ internal static class PluginPins
         {
             if (!Opencode2Install.ValidVersion(Path.GetFileName(path)) || Entry(path)?.Type is not EntryType.Directory)
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(lib)} may hold only version folders (a valid version name, a folder, no symlink; V3), so {consequence}; remove it");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(lib)} may hold only version folders (a valid version name, a folder, no symlink; V3), so {consequence}; {LeftoverNote(Path.GetFileName(path))}");
             }
         }
 
         string bin = Path.Combine(home.Root, "bin");
-        foreach (string path in Listing(bin, consequence))
+        if (FirstUnlisted(bin, BinEntries, EntryType.Symlink, consequence) is not { } unlisted)
         {
-            if (!BinEntries.Contains(Path.GetFileName(path), StringComparer.Ordinal) || Entry(path)?.Type is not EntryType.Symlink)
-            {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(bin)} may hold only {string.Join(", ", BinEntries)}, the link install writes (V3), so {consequence}; remove it");
-            }
+            return;
         }
+
+        throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(bin)} may hold only {string.Join(", ", BinEntries)}, the link install writes (V3), so {consequence}; {LeftoverNote(Path.GetFileName(unlisted))}");
     }
+
+    /// <summary>
+    /// The first entry of <paramref name="folder"/> (<see cref="Listing"/> order) whose name is not one of
+    /// <paramref name="names"/> or which is not of <paramref name="type"/>; <see langword="null"/> when there is none.
+    /// </summary>
+    private static string? FirstUnlisted(string folder, string[] names, EntryType type, string consequence) =>
+        Listing(folder, consequence).FirstOrDefault(path => !names.Contains(Path.GetFileName(path), StringComparer.Ordinal) || Entry(path)?.Type != type);
 
     /// <summary>
     /// Refuses a <see cref="AncestorRefusedName"/> entry (any type) in any ancestor of the home root, up to and
