@@ -103,10 +103,12 @@ internal static class PluginPins
     /// <summary>
     /// The entries <c>&lt;home&gt;/.cache/opencode/</c> may not hold, of any type (V3): opencode installs its default
     /// npm plugins and provider SDKs there with bun and imports them at every start (the unit sets
-    /// <c>OPENCODE_DISABLE_DEFAULT_PLUGINS=1</c> as well). Its other entries are opencode's data, covered by the 0.3
-    /// link walk.
+    /// <c>OPENCODE_DISABLE_DEFAULT_PLUGINS=1</c> as well), and bun reads its install config there
+    /// (<c>bunfig.toml</c>, <c>.bunfig.toml</c>, <c>.npmrc</c> could redirect the registry). Its other entries are
+    /// opencode's data, covered by the 0.3 link walk.
     /// </summary>
-    public static readonly string[] CacheRefusedNames = ["node_modules", "package.json", "bun.lock", "bun"];
+    public static readonly string[] CacheRefusedNames =
+        ["node_modules", "package.json", "bun.lock", "bun", "bunfig.toml", ".bunfig.toml", ".npmrc"];
 
     /// <summary>
     /// The entry that must not exist in any ancestor of the v2 home, up to <c>/</c> (V3): a bare import in a pinned

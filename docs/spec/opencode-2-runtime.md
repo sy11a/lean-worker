@@ -65,13 +65,15 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   OPENCODE_CONFIG_CONTENT OPENCODE_PERMISSION OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
   NODE_PATH NODE_OPTIONS BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY BUN_CONFIG_NO_VERIFY NPM_CONFIG_REGISTRY
   npm_config_registry BUN_INSTALL_CACHE_DIR BUN_INSTALL_GLOBAL_DIR BUN_CONFIG_TOKEN NPM_CONFIG_TOKEN
-  GIT_CONFIG_PARAMETERS GIT_EXEC_PATH GIT_SSH_COMMAND GIT_DIR GIT_WORK_TREE LD_PRELOAD
+  GIT_CONFIG_PARAMETERS GIT_EXEC_PATH GIT_SSH_COMMAND GIT_SSH GIT_ASKPASS SSH_ASKPASS GIT_PROXY_COMMAND
+  GIT_EXTERNAL_DIFF GIT_TEMPLATE_DIR GIT_DIR GIT_WORK_TREE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+  GIT_INDEX_FILE LD_PRELOAD
   LD_LIBRARY_PATH DOTNET_STARTUP_HOOKS DOTNET_ADDITIONAL_DEPS` (the user manager's environment could carry them and
   point the server at config V3 never reads, change its permissions or login, resolve or preload unhashed modules,
-  override the checked `.gitconfig` or run a program for the git the server runs (the set `GIT_CONFIG_GLOBAL` and
+  override the checked `.gitconfig`, run a program for the git the server runs or point that git at other data (the set `GIT_CONFIG_GLOBAL` and
   `GIT_CONFIG_COUNT=0` override inherited ones and leave inherited `GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*` unread), or
-  inject code into the server or into the `ExecStartPre=` check; `DOTNET_ROOT` stays, the launcher may need it; no v2
-  process built from the v2 home's environment passes them through either),
+  inject code into the server or into the `ExecStartPre=` check; `DOTNET_ROOT` stays, the launcher may need it; nor does
+  any later client built from `Environment()` pass them through),
   `Restart=on-failure`, `MemoryMax=8G`, `WantedBy=default.target`. A path or value with a character outside
   `A-Z a-z 0-9 / . _ @ + -` refuses the unit (nothing is quoted). The install also writes `<v2 home>/.gitconfig`
   holding only `[user] name` and `email`, read from the operator's global git config (git from `/usr/bin` or `/bin`);
@@ -353,23 +355,27 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `package.json` or an unlisted folder refuses); `<v2 home>/lib/` only version folders (a valid version name, accepted
   or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link; `<v2 home>/.cache/` only the folder `opencode` (bun's install
   and transpiler caches would hand the server unhashed code), and `<v2 home>/.cache/opencode/` none of `node_modules`,
-  `package.json`, `bun.lock` and `bun`, of any type (opencode installs its default npm plugins and provider SDKs there
-  and imports them at every start); `<v2 home>/.local/share/opencode/bin` (tools opencode downloads and the server
+  `package.json`, `bun.lock`, `bun`, `bunfig.toml`, `.bunfig.toml` and `.npmrc`, of any type (opencode installs its
+  default npm plugins and provider SDKs there with bun, which reads its install config there, and imports them at
+  every start). **Stated limit:** `OPENCODE_DISABLE_DEFAULT_PLUGINS` does not stop provider SDK installs, so a
+  provider whose SDK opencode installs at run time writes `.cache/opencode/node_modules`, which the next `opencode2
+  check` refuses (fails closed: the server stops restarting); only providers bundled in the binary are supported
+  until a later slice pins SDKs, and `HX-V3-pins` records which providers 2.4.2 bundles if it can; `<v2 home>/.local/share/opencode/bin` (tools opencode downloads and the server
   runs, such as `rg`) refuses, of any type. A refused entry with one of install's own temp names (`lib/.download-*`,
   `lib/.unpack-*`, `plugins/.<name>.new-*`, `.<name>.old-*`, `.<name>.tmp-*`) is named as a crashed install's
   leftover to delete by hand; install never deletes it itself. The other contents of `.local` and `.cache` are
   opencode's own data, covered by the 0.3 link walk. **Stated limit:** these file checks cover what install writes and
   the known code-load points; the server's data folders as a whole (`.local/share/opencode`, such as the snapshot git
   folders the server runs git on, and the rest of `.cache/opencode`) are protected by P3-05's floor (tool shells do
-  not write the v2 home, plan section 9), not by `Check`. The unit and every v2 process built from the v2 home's
-  environment also set the code-load switches: `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` (no default npm plugins),
+  not write the v2 home, plan section 9), not by `Check`. The unit (and any later client built from `Environment()`)
+  also sets the code-load switches: `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` (no default npm plugins),
   `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` (no transpiler cache), and `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`,
   `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_COUNT=0` (git reads the checked `.gitconfig` and no system or environment
   config). No ancestor of the v2 home, up to `/`, along its path as written
   and its real path, may hold a `node_modules` of any type: a plugin's bare import that its own folder does not
   satisfy would climb to it (whether 2.4.2 reads `bunfig.toml`/`.env` from its working directory or auto-installs a
-  missing bare import is measured by `HX-V3-pins`). The unit and every v2 process built from the v2 home's environment
-  also set the project-config switches v1 sets: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`
+  missing bare import is measured by `HX-V3-pins`). The unit (and any later client built from `Environment()`)
+  also sets the project-config switches v1 sets: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`
   and `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, so neither the server's own folder and its ancestors nor a client's
   directory adds config, plugins, agents or skills; whether 2.4.2 honours them is measured by `HX-V3-pins`.
   **Stated limit:** the folders above the v2 home are checked for `node_modules` only; their `opencode.json(c)`,

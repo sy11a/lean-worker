@@ -74,9 +74,11 @@ internal sealed class V2Home
     /// (<c>NODE_PATH</c>, <c>NODE_OPTIONS</c>, <c>BUN_OPTIONS</c>, <c>BUN_INSTALL</c>, <c>BUN_CONFIG_REGISTRY</c>,
     /// <c>BUN_CONFIG_NO_VERIFY</c>, <c>NPM_CONFIG_REGISTRY</c>, <c>npm_config_registry</c>, <c>BUN_INSTALL_CACHE_DIR</c>,
     /// <c>BUN_INSTALL_GLOBAL_DIR</c>, <c>BUN_CONFIG_TOKEN</c>, <c>NPM_CONFIG_TOKEN</c>);</item>
-    /// <item>the git variables that override the checked <c>.gitconfig</c> or run a program for git the server runs
-    /// (<c>GIT_CONFIG_PARAMETERS</c>, <c>GIT_EXEC_PATH</c>, <c>GIT_SSH_COMMAND</c>, <c>GIT_DIR</c>,
-    /// <c>GIT_WORK_TREE</c>; <c>GIT_CONFIG_GLOBAL</c> and <c>GIT_CONFIG_COUNT</c> are set instead, see
+    /// <item>the git variables that override the checked <c>.gitconfig</c>, run a program for git the server runs or
+    /// point it at other data (<c>GIT_CONFIG_PARAMETERS</c>, <c>GIT_EXEC_PATH</c>, <c>GIT_SSH_COMMAND</c>,
+    /// <c>GIT_SSH</c>, <c>GIT_ASKPASS</c>, <c>SSH_ASKPASS</c>, <c>GIT_PROXY_COMMAND</c>, <c>GIT_EXTERNAL_DIFF</c>,
+    /// <c>GIT_TEMPLATE_DIR</c>, <c>GIT_DIR</c>, <c>GIT_WORK_TREE</c>, <c>GIT_OBJECT_DIRECTORY</c>,
+    /// <c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>, <c>GIT_INDEX_FILE</c>; <c>GIT_CONFIG_GLOBAL</c> and <c>GIT_CONFIG_COUNT</c> are set instead, see
     /// <see cref="CodeLoadSwitches"/>, which also makes any inherited <c>GIT_CONFIG_KEY_*</c>/<c>GIT_CONFIG_VALUE_*</c>
     /// unread);</item>
     /// <item>the loader and .NET hooks that inject code into the server or into the check itself (<c>LD_PRELOAD</c>,
@@ -90,7 +92,9 @@ internal sealed class V2Home
         "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD",
         "NODE_PATH", "NODE_OPTIONS", "BUN_OPTIONS", "BUN_INSTALL", "BUN_CONFIG_REGISTRY", "BUN_CONFIG_NO_VERIFY", "NPM_CONFIG_REGISTRY",
         "npm_config_registry", "BUN_INSTALL_CACHE_DIR", "BUN_INSTALL_GLOBAL_DIR", "BUN_CONFIG_TOKEN", "NPM_CONFIG_TOKEN",
-        "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_DIR", "GIT_WORK_TREE",
+        "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "GIT_ASKPASS", "SSH_ASKPASS",
+        "GIT_PROXY_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE",
         "LD_PRELOAD", "LD_LIBRARY_PATH", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS",
     ];
 
