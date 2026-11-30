@@ -23,9 +23,6 @@ metric_debt:
     symbol: "M:LeanWorker.Commands.OpencodeCalls(System.String)"
     cyclomatic_complexity: 16
   - project: "LeanWorker"
-    symbol: "M:LeanWorker.LaunchRun.PrintHeaderAsync"
-    cyclomatic_complexity: 16
-  - project: "LeanWorker"
     symbol: "M:LeanWorker.LaunchRun.ResolveOptions"
     cyclomatic_complexity: 19
   - project: "LeanWorker"

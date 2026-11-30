@@ -108,6 +108,48 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
         }
     }
 
+    /// <summary>
+    /// Whether the launcher stopped the worker for the C6 rule (<see cref="StopForNoUsage"/>).
+    /// </summary>
+    public bool NoUsageStopped
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _noUsageStopped;
+            }
+        }
+    }
+
+    private bool _noUsageStopped;
+
+    /// <summary>
+    /// The C6 stop (spec C6, W6): true, once, when <see cref="NoUsageRule.EndRun"/> is on and the gauge's streak
+    /// of steps without token numbers has reached <see cref="NoUsageRule.Steps"/>; the caller then stops the worker
+    /// the way it does at the hard cap. False once the cap was reached (that stop is already under way and the
+    /// run is <c>budget-exceeded</c>). Called on the stream thread after the line fed the gauge; the gauge is read
+    /// before the meter's lock is taken, so the two locks are never held together.
+    /// </summary>
+    public bool StopForNoUsage()
+    {
+        if (!NoUsageRule.EndRun || Fill is not { } gauge || !gauge.NoUsageRun)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            if (_noUsageStopped || CapReached)
+            {
+                return false;
+            }
+
+            _noUsageStopped = true;
+            return true;
+        }
+    }
+
     public List<Usage> Calls()
     {
         lock (_lock)
