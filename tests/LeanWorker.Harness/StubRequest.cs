@@ -6,11 +6,13 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// One chat completion request to the <see cref="StubModel"/> and the answer it gets: a tool call when the last user
-/// message asks for one and no tool result came back yet, else <see cref="StubModel.AnswerText"/>; usage unless
-/// <c>NO_USAGE</c>. <see cref="FailureKey"/> groups the requests a <c>FAIL_TIMES</c> marker counts: the same last user
-/// message and the same kind (an agent turn with tools, or a side call such as a title request).
+/// message asks for one and no tool result came back yet (with <c>TOOL_STEPS=&lt;n&gt;</c>: fewer than n tool results
+/// follow the last user message), else <see cref="StubModel.AnswerText"/>; usage unless <c>NO_USAGE</c>.
+/// <see cref="FailureKey"/> groups the requests a <c>FAIL_TIMES</c> marker counts: the same last user message and the
+/// same kind (an agent turn with tools, or a side call such as a title request). <see cref="ToolCallNumber"/> numbers
+/// the tool call of this turn (its id is <c>call_stub_&lt;n&gt;</c>).
 /// </summary>
-internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey)
+internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey, int ToolCallNumber = 1)
 {
     /// <summary>
     /// Reads a request body; null when it is not a JSON object.
@@ -37,15 +39,35 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
         string userText = TextOf(lastUser?["content"]);
         StubMarkers markers = StubMarkers.Parse(userText);
         bool afterTool = StringOf(messages.LastOrDefault()?["role"]) is "tool";
+        int toolResults = ToolResultsAfterLastUser(messages);
         bool stream = request["stream"] is JsonValue s && s.TryGetValue(out bool streamed) && streamed;
         bool tools = request["tools"] is JsonArray { Count: > 0 };
+        bool again = markers.ToolSteps is int steps ? toolResults < steps : !afterTool;
         return new StubRequest(
             markers,
-            CallTool: markers.ToolName is not null && !afterTool,
+            CallTool: markers.ToolName is not null && again,
             stream,
             StringOf(request["model"]) ?? HarnessHome.StubModelId,
             "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture),
-            FailureKey: (tools ? "agent\n" : "side\n") + userText);
+            FailureKey: (tools ? "agent\n" : "side\n") + userText,
+            ToolCallNumber: toolResults + 1);
+    }
+
+    /// <summary>
+    /// The tool results (<c>role: "tool"</c> messages) after the last user message: the tool steps of this turn so far.
+    /// </summary>
+    private static int ToolResultsAfterLastUser(JsonArray messages)
+    {
+        int count = 0;
+        for (int i = messages.Count - 1; i >= 0 && StringOf(messages[i]?["role"]) is not "user"; i--)
+        {
+            if (StringOf(messages[i]?["role"]) is "tool")
+            {
+                count++;
+            }
+        }
+
+        return count;
     }
 
     /// <summary>
@@ -135,7 +157,7 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
         return new JsonObject
         {
             ["index"] = 0,
-            ["id"] = "call_stub_1",
+            ["id"] = "call_stub_" + ToolCallNumber.ToString(CultureInfo.InvariantCulture),
             ["type"] = "function",
             ["function"] = new JsonObject { ["name"] = Markers.ToolName, ["arguments"] = Markers.ToolArguments },
         };

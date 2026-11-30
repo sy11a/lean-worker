@@ -93,6 +93,8 @@ public sealed class StatusWaitOutputTests : IDisposable
     [InlineData("success", 0, "1 of 1 runs ended success")]
     [InlineData("wrapped-up", 3, "1 of 1 runs ended, 1 wrapped up near the budget")]
     [InlineData("error", 1, "1 of 1 runs ended not success")]
+    [InlineData("budget-exceeded", 1, "1 of 1 runs ended not success")]
+    [InlineData("no-usage", 1, "1 of 1 runs ended not success")]
     public async Task The_closing_line_says_how_the_runs_ended_and_repeats_the_exit_codeAsync(string how, int code, string outcome)
     {
         StatusLiveRig.Live a = _rig.Add("one");

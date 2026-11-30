@@ -2,7 +2,7 @@ namespace LeanWorker.Tests;
 
 /// <summary>
 /// What happens to a run of a StatusLiveRig, by a short name, so a table of scenarios reads as one line each:
-/// how the run ends (success, error, timeout, wrapped-up, signalled), how it disappears (gone, lost, orphaned),
+/// how the run ends (success, error, timeout, wrapped-up, budget-exceeded, no-usage, signalled), how it disappears (gone, lost, orphaned),
 /// how a success end records its exit code (exit0, exit4, exit5, noexit).
 /// </summary>
 internal static class StatusWaitScenarios
@@ -12,7 +12,7 @@ internal static class StatusWaitScenarios
     /// </summary>
     public static void Apply(StatusLiveRig rig, StatusLiveRig.Live run, string how)
     {
-        if (how is "success" or "error" or "timeout" or "wrapped-up")
+        if (how is "success" or "error" or "timeout" or "wrapped-up" or "budget-exceeded" or "no-usage")
         {
             rig.End(run, how);
         }
