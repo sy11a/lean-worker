@@ -126,11 +126,12 @@ public sealed class FillGaugeTests
     }
 
     [Fact]
-    public void A_no_usage_run_is_only_flagged_and_does_not_end_the_run()
+    public void A_no_usage_run_ends_the_run_the_rule_is_switched_on_at_three_steps()
     {
         const bool EndRun = NoUsageRule.EndRun;
 
-        Assert.False(EndRun);
+        Assert.True(EndRun);
+        Assert.Equal(3, NoUsageRule.Steps);
     }
 
     [Fact]

@@ -74,31 +74,50 @@ public sealed class StepTokensTests
         Assert.Equal(new StepTokens(0, 0, 0, 0, 0), StepTokens.FromClaudeUsage([]));
     }
 
-    [Theory]
-    [InlineData("\"5\"")]
-    [InlineData("1.5")]
-    [InlineData("-1")]
-    [InlineData("null")]
-    [InlineData("true")]
-    [InlineData("[1]")]
-    [InlineData("{}")]
-    public void A_value_that_is_not_a_non_negative_integer_gives_null_for_every_field(string value)
+    // The five opencode fields set to 7, the one named set to the raw JSON value instead.
+    private static string OpencodeTokens(string field, string value)
     {
-        foreach (string field in new[] { "input", "output", "reasoning" })
+        string F(string name) => name == field ? value : "7";
+        return "{\"input\":" + F("input") + ",\"output\":" + F("output") + ",\"reasoning\":" + F("reasoning")
+            + ",\"cache\":{\"read\":" + F("read") + ",\"write\":" + F("write") + "}}";
+    }
+
+    // The five fields 7, the one named <paramref name="expected"/>.
+    private static StepTokens Sevens(string field, long expected)
+    {
+        return new(field is "input" or "input_tokens" ? expected : 7, field is "output" or "output_tokens" ? expected : 7,
+            field is "reasoning" ? expected : 7, field is "read" or "cache_read_input_tokens" ? expected : 7,
+            field is "write" or "cache_creation_input_tokens" ? expected : 7);
+    }
+
+    /// <summary>
+    /// M1 (issue #185): a field that is not a non-negative integer reads as 0 (a fraction truncated, as the meter's
+    /// Json.Num reads it), and the step's other fields still count; the step is never null for it.
+    /// </summary>
+    [Theory]
+    [InlineData("\"5\"", 0)]
+    [InlineData("1.5", 1)]
+    [InlineData("-1", 0)]
+    [InlineData("null", 0)]
+    [InlineData("true", 0)]
+    [InlineData("[1]", 0)]
+    [InlineData("{}", 0)]
+    public void A_value_that_is_not_a_non_negative_integer_reads_as_0_and_the_other_fields_count(string value, long expected)
+    {
+        foreach (string field in new[] { "input", "output", "reasoning", "read", "write" })
         {
-            Assert.Null(StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"" + field + "\":" + value + "}}}")));
-            Assert.Null(StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":{\"" + field + "\":" + value + "}}}")));
+            string tokens = OpencodeTokens(field, value);
+            Assert.Equal(Sevens(field, expected), StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":" + tokens + "}}")));
+            Assert.Equal(Sevens(field, expected), StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":" + tokens + "}}")));
         }
 
-        foreach (string field in new[] { "read", "write" })
+        string[] claude = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+        foreach (string field in claude)
         {
-            Assert.Null(StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"cache\":{\"" + field + "\":" + value + "}}}}")));
-            Assert.Null(StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":{\"cache\":{\"" + field + "\":" + value + "}}}}")));
-        }
-
-        foreach (string field in new[] { "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens" })
-        {
-            Assert.Null(StepTokens.FromClaudeUsage(L("{\"" + field + "\":" + value + "}")));
+            string usage = "{" + string.Join(',', claude.Select(k => "\"" + k + "\":" + (k == field ? value : "7"))) + "}";
+            Assert.Equal(Sevens(field, expected) with { Reasoning = 0 }, StepTokens.FromClaudeUsage(L(usage)));
+            // The transcript fill's reader keeps the old rule: such a line is skipped (null).
+            Assert.Null(StepTokens.FromClaudeUsageStrict(L(usage)));
         }
     }
 
@@ -106,12 +125,85 @@ public sealed class StepTokensTests
     [InlineData("null")]
     [InlineData("5")]
     [InlineData("\"x\"")]
-    public void A_cache_that_is_not_an_object_gives_null(string cache) =>
-        Assert.Null(StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":1,\"cache\":" + cache + "}}}")));
+    [InlineData("[1]")]
+    public void A_cache_that_is_not_an_object_reads_as_no_cache(string cache)
+    {
+        Assert.Equal(new StepTokens(1, 2, 0, 0, 0), StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":1,\"output\":2,\"cache\":" + cache + "}}}")));
+        Assert.Equal(new StepTokens(1, 2, 0, 0, 0), StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":{\"input\":1,\"output\":2,\"cache\":" + cache + "}}}")));
+    }
 
     [Fact]
-    public void One_bad_field_spoils_a_step_with_good_ones() =>
-        Assert.Null(StepTokens.FromV1StepFinish(L("""{"part":{"tokens":{"input":100,"output":"7","reasoning":0,"cache":{"read":1,"write":1}}}}""")));
+    public void One_bad_field_does_not_spoil_a_step_with_good_ones()
+    {
+        StepTokens t = StepTokens.FromV1StepFinish(L("""{"part":{"tokens":{"input":100,"output":"7","reasoning":0,"cache":{"read":1,"write":1}}}}"""))!;
+
+        Assert.Equal(new StepTokens(100, 0, 0, 1, 1), t);
+        Assert.False(t.IsEmpty);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("-1000000")]
+    [InlineData("-0.5")]
+    public void A_negative_field_reads_as_0(string value)
+    {
+        Assert.Equal(new StepTokens(0, 5, 0, 0, 0), StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":" + value + ",\"output\":5}}}")));
+        Assert.Equal(new StepTokens(0, 5, 0, 0, 0), StepTokens.FromClaudeUsage(L("{\"input_tokens\":" + value + ",\"output_tokens\":5}")));
+        // Alone, it leaves a step without numbers.
+        Assert.True(StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":{\"input\":" + value + "}}}"))!.IsEmpty);
+    }
+
+    [Theory]
+    [InlineData("0.5")]
+    [InlineData("0.001")]
+    [InlineData("1e-3")]
+    public void A_positive_fraction_below_1_makes_a_step_with_numbers(string value)
+    {
+        StepTokens v1 = StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":0,\"output\":" + value + "}}}"))!;
+        StepTokens v2 = StepTokens.FromV2StepEnded(L("{\"data\":{\"tokens\":{\"cache\":{\"read\":" + value + "}}}}"))!;
+        StepTokens claude = StepTokens.FromClaudeUsage(L("{\"input_tokens\":0,\"cache_creation_input_tokens\":" + value + "}"))!;
+
+        Assert.Equal(new StepTokens(0, 1, 0, 0, 0), v1);
+        Assert.Equal(new StepTokens(0, 0, 0, 1, 0), v2);
+        Assert.Equal(new StepTokens(0, 0, 0, 0, 1), claude);
+        Assert.False(v1.IsEmpty || v2.IsEmpty || claude.IsEmpty);
+    }
+
+    [Theory]
+    [InlineData("2.9", 2)]
+    [InlineData("1000000.5", 1000000)]
+    [InlineData("1e3", 1000)]
+    [InlineData("1e30", long.MaxValue)]
+    public void A_fraction_or_exponent_above_1_is_truncated(string value, long expected) =>
+        Assert.Equal(new StepTokens(expected, 0, 0, 0, 0), StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":" + value + "}}}")));
+
+    [Fact]
+    public void Claude_usage_with_only_bad_fields_is_an_empty_step_not_null()
+    {
+        StepTokens? t = StepTokens.FromClaudeUsage(L("""{"input_tokens":null,"output_tokens":"9","cache_read_input_tokens":-3,"cache_creation_input_tokens":[1]}"""));
+
+        Assert.Equal(new StepTokens(0, 0, 0, 0, 0), t);
+        Assert.True(t!.IsEmpty);
+    }
+
+    [Theory]
+    [InlineData("""{"input_tokens":5,"output_tokens":6,"cache_read_input_tokens":7,"cache_creation_input_tokens":8}""")]
+    [InlineData("""{"output_tokens":6}""")]
+    [InlineData("{}")]
+    public void The_strict_claude_reader_gives_what_the_lenient_one_gives_for_a_good_usage(string usage) =>
+        Assert.Equal(StepTokens.FromClaudeUsage(L(usage)), StepTokens.FromClaudeUsageStrict(L(usage)));
+
+    [Theory]
+    [InlineData("""{"input_tokens":5,"output_tokens":null}""")]
+    [InlineData("""{"input_tokens":5,"cache_read_input_tokens":"7"}""")]
+    [InlineData("""{"input_tokens":5,"cache_creation_input_tokens":0.5}""")]
+    [InlineData("""{"input_tokens":-5}""")]
+    [InlineData("""{"input_tokens":1e30}""")]
+    public void The_strict_claude_reader_gives_null_on_any_bad_field(string usage)
+    {
+        Assert.Null(StepTokens.FromClaudeUsageStrict(L(usage)));
+        Assert.NotNull(StepTokens.FromClaudeUsage(L(usage)));
+    }
 
     [Fact]
     public void A_zero_is_a_number_and_gives_an_empty_step()

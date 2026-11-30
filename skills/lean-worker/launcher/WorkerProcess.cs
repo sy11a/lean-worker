@@ -15,6 +15,9 @@ internal static class WorkerProcess
     /// signalled after the worker exits: the processes it leaves behind are reparented to init then and
     /// out of a tree kill's reach (issue #116). <paramref name="live"/> (the run's status file, when
     /// there is one) records the worker's pid and group once it runs, before the first stdout line.
+    /// Once the stream is done, <see cref="Prepared.FirstStop"/> holds why the stream thread first stopped the
+    /// worker (onLine asked for it, or metering failed); later stops change nothing (the worker is killed once, by
+    /// the first, and the first keeps its reason).
     /// </summary>
     internal static async Task<(int ExitCode, bool TimedOut, bool CapKilled)> RunAsync(Prepared prep, string stdin,
         string streamPath, string stderrPath, int timeoutMinutes, Func<string, bool> record, Func<string, bool> onLine,
@@ -32,7 +35,7 @@ internal static class WorkerProcess
         TaskCompletionSource errDone = new();
         MeterState state = new();
         Task pumpTask = PumpStdoutAsync(p.StandardOutput, line => TryMeter(state, stream, record, onLine, line),
-            ex => FailClosed(state, stderrPath, ex), () => StopOnce(state, p), cts.Token);
+            ex => FailClosed(state, stderrPath, ex), reason => StopOnce(state, p, reason), cts.Token);
         p.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null)
@@ -67,7 +70,7 @@ internal static class WorkerProcess
         await cts.CancelAsync().ConfigureAwait(false);
         await pumpTask.ConfigureAwait(false);
         bool capKilled;
-        lock (state.Gate) { capKilled = state.CapKilled; }
+        lock (state.Gate) { (capKilled, prep.FirstStop) = (state.CapKilled, state.FirstStop); }
         return (p.ExitCode, timedOut, capKilled);
     }
 
@@ -76,15 +79,21 @@ internal static class WorkerProcess
         public readonly object Gate = new();
         public bool Closed;
         public bool CapKilled;
+        public WorkerStop? FirstStop;
     }
 
-    private static void StopOnce(MeterState state, Process p)
+    /// <summary>
+    /// The one kill of the stream thread's stops: the first keeps its reason and kills the worker; later stops
+    /// (a line metered after the kill can ask again) change nothing.
+    /// </summary>
+    private static void StopOnce(MeterState state, Process p, WorkerStop reason)
     {
         lock (state.Gate)
         {
             if (!state.CapKilled)
             {
                 state.CapKilled = true;
+                state.FirstStop = reason;
                 KillQuietly(p);
             }
         }
@@ -92,11 +101,12 @@ internal static class WorkerProcess
 
     /// <summary>
     /// Reads the worker's stdout line by line and meters every line via the supplied callback; a true return from
-    /// meter, or a caught launch-failure exception from meter, triggers stop (which sets the cap-killed flag and
-    /// kills the worker) but every subsequent line is still metered until the stream closes or cancellation ends
-    /// the loop normally. An uncaught exception calls stop from the finally and propagates to the caller.
+    /// meter (<see cref="WorkerStop.Meter"/>), or a caught launch-failure exception from meter
+    /// (<see cref="WorkerStop.MeteringFailure"/>), triggers stop (which sets the cap-killed flag and kills the
+    /// worker) but every subsequent line is still metered until the stream closes or cancellation ends the loop
+    /// normally. An uncaught exception calls stop from the finally (a metering failure) and propagates to the caller.
     /// </summary>
-    private static async Task PumpStdoutAsync(TextReader stdout, Func<string, bool> meter, Action<Exception> failClosed, Action stop, CancellationToken token)
+    private static async Task PumpStdoutAsync(TextReader stdout, Func<string, bool> meter, Action<Exception> failClosed, Action<WorkerStop> stop, CancellationToken token)
     {
         bool completed = false;
         try
@@ -116,23 +126,23 @@ internal static class WorkerProcess
                 {
                     break;
                 }
-                bool stopLine = false;
+                WorkerStop? stopLine = null;
                 try
                 {
                     if (meter(line))
                     {
-                        stopLine = true;
+                        stopLine = WorkerStop.Meter;
                     }
                 }
                 catch (Exception ex) when (ex is LaunchException or System.Text.Json.JsonException or FormatException or OverflowException
                                                or IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     failClosed(ex);
-                    stopLine = true;
+                    stopLine = WorkerStop.MeteringFailure;
                 }
-                if (stopLine)
+                if (stopLine is { } reason)
                 {
-                    stop();
+                    stop(reason);
                 }
             }
             completed = true;
@@ -141,7 +151,7 @@ internal static class WorkerProcess
         {
             if (!completed)
             {
-                stop();
+                stop(WorkerStop.MeteringFailure);
             }
         }
     }

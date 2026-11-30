@@ -208,4 +208,30 @@ public sealed class StatusCommandWindowTests : IDisposable
 
         Assert.EndsWith("1 live, 1 ended, 1 needs attention", Lines(plain)[0], StringComparison.Ordinal);
     }
+
+    /// <summary>
+    /// T8 (issue #185): a no-usage run, like a budget-exceeded one, needs attention in the default table, without a
+    /// flag: it is counted in the header, listed first, and marked in the JSON listing; a success beside it is not.
+    /// </summary>
+    [Theory]
+    [InlineData("no-usage")]
+    [InlineData("budget-exceeded")]
+    public async Task T8_a_no_usage_or_budget_exceeded_run_needs_attention_in_the_default_tableAsync(string status)
+    {
+        Ended("fine", "success", TimeSpan.FromMinutes(5));
+        Ended("stopped", status, TimeSpan.FromMinutes(20));
+
+        (int code, string plain) = await HereAsync();
+        (_, string json) = await HereAsync("--json");
+
+        Assert.Equal(0, code);
+        string[] lines = Lines(plain);
+        Assert.Equal($"lean-worker status: {_root}, 0 live, 2 ended, 1 needs attention", lines[0]);
+        Assert.Equal(3, lines.Length);
+        Assert.StartsWith(status, lines[1], StringComparison.Ordinal);
+        Assert.Contains("stopped", lines[1], StringComparison.Ordinal);
+        Assert.StartsWith("success", lines[2], StringComparison.Ordinal);
+        JsonObject row = JsonNode.Parse(json)!["runs"]!.AsArray().Select(r => r!.AsObject()).Single(r => r["run"]?["name"]?.GetValue<string>() is "stopped");
+        Assert.Equal(status, row["state"]!.GetValue<string>());
+    }
 }

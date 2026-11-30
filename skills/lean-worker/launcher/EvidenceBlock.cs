@@ -24,7 +24,7 @@ internal static class EvidenceBlock
 
     /// <summary>
     /// The evidence lines of one run, in the order they appear in the block: the run's status, exit
-    /// code, terminal reason and duration; one line per gate command (its outcome, exit code and
+    /// code, terminal reason and duration; for a <c>no-usage</c> run why it ended; one line per gate command (its outcome, exit code and
     /// duration) with its report path on a line of its own when it has one, or a single "not run"
     /// line when no gate ran; then one line per changed file, one line per file outside the write
     /// scope and one line per file the launcher could not read; then the files of the repository's
@@ -47,6 +47,7 @@ internal static class EvidenceBlock
             $"- terminal_reason: {terminalReason}",
             $"- duration_ms: {durationMs}",
         ];
+        lines.AddRange(NoUsageLines(summary, status));
         lines.AddRange(GateLines(summary["gate"] as JsonObject));
         lines.AddRange(ChangedLines(summary));
         lines.AddRange(UnverifiedLines(unverified));
@@ -54,6 +55,22 @@ internal static class EvidenceBlock
         lines.AddRange(WorktreeLines(summary["worktree"] as JsonObject));
         lines.AddRange(LeftoverLines(leftovers));
         return lines;
+    }
+
+    /// <summary>
+    /// Why a <c>no-usage</c> run ended (spec C6): the longest streak of steps without token numbers
+    /// (<c>no_usage_steps_max</c>), which reached the rule's count when the launcher stopped the worker. Any
+    /// other status has no line.
+    /// </summary>
+    private static List<string> NoUsageLines(JsonObject summary, string status)
+    {
+        if (status is not "no-usage")
+        {
+            return [];
+        }
+
+        string steps = Json.Num(summary["no_usage_steps_max"]).ToString(CultureInfo.InvariantCulture);
+        return [$"- no-usage: {steps} steps in a row without token numbers"];
     }
 
     /// <summary>

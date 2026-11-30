@@ -177,7 +177,7 @@ internal static class ClaudeTranscriptFill
                 return;
             }
 
-            if (StepTokens.FromClaudeUsage(usage) is not { } tokens)
+            if (StepTokens.FromClaudeUsageStrict(usage) is not { } tokens)
             {
                 _skipped++;
                 return;

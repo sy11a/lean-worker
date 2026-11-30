@@ -1,6 +1,7 @@
 # What opencode 2.4.2 does: measured by the harness (issue #181)
 
-Measured by `MeasureCases.cs` (and, for issue #186, `LimitCases.cs` and `UsageLimitCases.cs`) with the 2.4.2 binary in a guarded temp home against the in-process stub model
+Measured by `MeasureCases.cs` (and, for issue #186, `LimitCases.cs` and `UsageLimitCases.cs`; for #183 and #185,
+`FillCases.cs` and `NoUsageCases.cs`, which also run 1.19.6) with the 2.4.2 binary in a guarded temp home against the in-process stub model
 (spec section 11). Each section below lists what the case runs and what it saw; the case asserts each of these
 observations, so a later version that behaves differently turns the case red. The spec is not edited here; S1's
 mode, L3 and K5 are decided from these notes in the pull requests that port them. Each case writes what it saw to
@@ -181,6 +182,28 @@ CACHED=20000` for two prompts.
 Consequence: a usage limit shows as `session.execution.failed` with `error.type: "provider.quota"` (the event to
 read, together with `outcome: "failed"`); a rate limit shows only as `session.retry.scheduled` while the session
 stays `running`, and does not end by itself.
+
+## HX-C6-no-usage (the no-usage rule, issue #185)
+
+Run (`NoUsageCases.cs`): one session, three prompts. The first, `NO_USAGE TOOL_STEPS=2 USE_TOOL=<shell or bash>`, is
+one turn of three steps (two tool steps and the answer), and the stub sends no `usage` in any of its answers. The
+second, `PROMPT_TOKENS=300`, reports usage. The third, `NO_USAGE`, is one step without usage again. On 2.4.2 the
+prompts go through `POST /api/session/<id>/prompt` (the shell tool allowed) and the steps are the
+`session.step.ended` events. On 1.19.6 they are three `run --format json` runs (`--continue`) and the steps are the
+`step_finish` lines.
+- **Both versions:** a step whose answer had no usage **still carries its tokens, all zero**. 2.4.2 sends
+  `data.tokens = {input: 0, output: 0, reasoning: 0, cache: {read: 0, write: 0}}` and `cost: 0`. 1.19.6 sends
+  `part.tokens = {input: 0, output: 0, reasoning: 0, cache: {write: 0, read: 0}}` and `cost: 0`, without the
+  `total` key that a step with usage has (`{total: 305, input: 300, output: 5, ...}`). Neither version leaves
+  `tokens` out, so C6's "no tokens" form is not what these versions emit; the all-zero form is.
+- The turn still ends normally: 2.4.2 `outcome: "succeeded"`, with the session's cumulative `tokens` all zero after it;
+  1.19.6 exit 0. The finish reasons are `tool-calls`, `tool-calls`, `stop`.
+- Fed through the launcher's parsers (`StepTokens`, `FillGauge`, and on 1.19.6 `OpencodeRuntime.Parse`), the streak
+  after each of the five steps is 1, 2, 3, 0, 1. `Meter.StopForNoUsage` fires after the third step and after no
+  other, and `no_usage_steps_max` is 3.
+
+Consequence for C6: on these versions a no-usage step reaches the launcher as a usage line with all-zero tokens, so
+the stop comes from the usage branch of the stream handler (after the cap check), not from the "no tokens" branch.
 
 ## Measuring on a live machine
 

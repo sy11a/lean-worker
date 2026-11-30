@@ -134,9 +134,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **C5** A model with no known limit (none from the server, no `window` entry) is an error row in `status` and
   refuses a launch (exit 2). (D10) `unit`, `HX-C5-unknown-limit`
 - **C6** A finished step without token numbers (no `tokens`, or all of them zero) keeps the last fill, sets
-  `fillStale`, and increments `noUsageSteps` in the run record; a step with numbers resets it. Three in a row end
-  the run as `no-usage`. The rule is switched on only after the count of open item 4. (D14) `unit`,
-  `HX-C6-no-usage`
+  `fillStale`, and increments `noUsageSteps` in the run record; a step with numbers resets it. A step counts as
+  without numbers only when `tokens` (Claude: `usage`) is missing, or no field is a positive number: a field that
+  is not a number (null, a string) counts as 0, so a step with any positive field resets the streak, and its fill
+  reads the fields the way the meter does (a field that is not a number as 0). Three in a row end the run as
+  `no-usage`. The rule is on since the count of open item 4 (#185): over 49,030 opencode steps the longest
+  stretch without numbers was 1. (D14) `unit`, `HX-C6-no-usage`
 
 ## 5. Reload of an opencode orchestrator (R)
 

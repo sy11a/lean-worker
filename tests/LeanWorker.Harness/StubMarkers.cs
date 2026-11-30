@@ -10,6 +10,9 @@ namespace LeanWorker.Harness;
 /// a provider failure (issue #186): <c>FAIL_STATUS=&lt;code&gt;</c> (100-599) with an optional
 /// <c>FAIL_BODY=&lt;json&gt;</c>, <c>FAIL_TIMES=&lt;n&gt;</c> (fail the first n requests of the same message and kind,
 /// then answer; absent: fail every one) and <c>RETRY_AFTER=&lt;s&gt;</c> (the <c>Retry-After</c> header).
+/// <c>TOOL_STEPS=&lt;n&gt;</c> (n &gt; 0, with <c>USE_TOOL</c>) makes one turn n tool steps: the stub calls the tool until
+/// n tool results follow the last user message, then answers with text (issue #185, so <c>NO_USAGE</c> can cover
+/// three steps); without it the tool is called once.
 /// </summary>
 internal sealed record StubMarkers(
     int PromptTokens,
@@ -22,7 +25,8 @@ internal sealed record StubMarkers(
     int? FailStatus = null,
     string? FailBody = null,
     int? FailTimes = null,
-    int? RetryAfterSeconds = null)
+    int? RetryAfterSeconds = null,
+    int? ToolSteps = null)
 {
     /// <summary>
     /// The prompt tokens reported when the message has no PROMPT_TOKENS marker.
@@ -56,7 +60,8 @@ internal sealed record StubMarkers(
             FailStatus: IntAfter(text, "FAIL_STATUS=") is int status and >= 100 and <= 599 ? status : null,
             FailBody: JsonAfter(text, "FAIL_BODY="),
             FailTimes: IntAfter(text, "FAIL_TIMES="),
-            RetryAfterSeconds: IntAfter(text, "RETRY_AFTER="));
+            RetryAfterSeconds: IntAfter(text, "RETRY_AFTER="),
+            ToolSteps: IntAfter(text, "TOOL_STEPS=") is int steps and > 0 ? steps : null);
     }
 
     /// <summary>

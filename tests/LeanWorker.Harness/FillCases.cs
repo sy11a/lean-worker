@@ -166,12 +166,12 @@ public sealed class FillCases
         return (steps, ModelLimits.FromV1ProviderBlock(entry), steps.Sum(s => s.Sum));
     }
 
-    private static JsonObject Payload(JsonObject e) => e["payload"] as JsonObject ?? e;
+    internal static JsonObject Payload(JsonObject e) => e["payload"] as JsonObject ?? e;
 
-    private static List<JsonObject> Ended(EventStream events, string id) =>
+    internal static List<JsonObject> Ended(EventStream events, string id) =>
         [.. events.Events.Where(e => ContractCases.SessionIdOf(e) == id && EventStream.TypeOf(e) is "session.step.ended")];
 
-    private static async Task WaitStepsAsync(MeasureRig rig, EventStream events, string id, int count, CancellationToken cancel)
+    internal static async Task WaitStepsAsync(MeasureRig rig, EventStream events, string id, int count, CancellationToken cancel)
     {
         long start = TimeProvider.System.GetTimestamp();
         while (Ended(events, id).Count < count)

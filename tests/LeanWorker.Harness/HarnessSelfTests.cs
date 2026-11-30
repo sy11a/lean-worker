@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -356,6 +357,54 @@ public sealed class HarnessSelfTests : IDisposable
     }
 
     /// <summary>
+    /// TOOL_STEPS=3 (issue #185): three tool calls in one turn, numbered call_stub_1 to 3, one per tool result back
+    /// since the last user message, then text; with NO_USAGE none of the four answers has usage.
+    /// </summary>
+    [Fact]
+    public async Task Stub_calls_the_tool_TOOL_STEPS_times_in_one_turn_then_answers_with_textAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        const string User = "NO_USAGE TOOL_STEPS=3 USE_TOOL=bash:{\"command\":\"ls\"}";
+        List<(string Role, string Content)> messages = [("user", User)];
+        List<JsonNode> answers = [];
+
+        for (int step = 0; step < 4; step++)
+        {
+            (_, string text) = await PostAsync(stub, Body(stream: false, tools: true, [.. messages]));
+            answers.Add(JsonNode.Parse(text)!);
+            messages.AddRange([("assistant", "calling"), ("tool", "out")]);
+        }
+
+        for (int step = 0; step < 3; step++)
+        {
+            JsonNode choice = answers[step]["choices"]![0]!;
+            Assert.Equal("tool_calls", (string)choice["finish_reason"]!);
+            Assert.Equal("call_stub_" + (step + 1).ToString(CultureInfo.InvariantCulture), (string)choice["message"]!["tool_calls"]![0]!["id"]!);
+        }
+
+        JsonNode last = answers[3]["choices"]![0]!;
+        Assert.Equal("stop", (string)last["finish_reason"]!);
+        Assert.Equal(StubModel.AnswerText, (string)last["message"]!["content"]!);
+        Assert.All(answers, answer => Assert.Null(answer["usage"]));
+    }
+
+    /// <summary>
+    /// TOOL_STEPS counts only the tool results after the last user message: a new user message starts the count again.
+    /// </summary>
+    [Fact]
+    public async Task Stub_counts_tool_steps_from_the_last_user_messageAsync()
+    {
+        await using StubModel stub = StubModel.Start();
+        const string User = "TOOL_STEPS=1 USE_TOOL=bash:{}";
+
+        (_, string text) = await PostAsync(stub, Body(stream: true, tools: true, ("user", User), ("assistant", "calling"), ("tool", "out"), ("assistant", "done"), ("user", User)));
+
+        List<JsonObject> chunks = Chunks(text);
+        JsonNode call = chunks.Single(chunk => chunk["choices"]!.AsArray().Count > 0 && chunk["choices"]![0]!["delta"]!["tool_calls"] is not null)["choices"]![0]!["delta"]!["tool_calls"]![0]!;
+        Assert.Equal("call_stub_1", (string)call["id"]!);
+    }
+
+    /// <summary>
     /// A USE_TOOL without an argument object calls the tool with <c>{}</c>.
     /// </summary>
     [Fact]
@@ -654,6 +703,19 @@ public sealed class HarnessSelfTests : IDisposable
         Assert.True(StubMarkers.Parse("FAIL_STATUS=429").FailsAfter(int.MaxValue));
         Assert.False(StubMarkers.Parse("FAIL_STATUS=429 FAIL_TIMES=0").FailsAfter(0));
     }
+
+    /// <summary>
+    /// TOOL_STEPS (issue #185) is a count above zero; absent, zero or malformed it is null (one tool call).
+    /// </summary>
+    [Theory]
+    [InlineData("TOOL_STEPS=3 USE_TOOL=bash:{}", 3)]
+    [InlineData("USE_TOOL=bash:{} TOOL_STEPS=1", 1)]
+    [InlineData("USE_TOOL=bash:{}", null)]
+    [InlineData("TOOL_STEPS=0", null)]
+    [InlineData("TOOL_STEPS=-2", null)]
+    [InlineData("TOOL_STEPS=two", null)]
+    [InlineData("TOOL_STEPS=", null)]
+    public void Markers_tool_steps(string text, int? steps) => Assert.Equal(steps, StubMarkers.Parse(text).ToolSteps);
 
     /// <summary>
     /// The stub answers a FAIL_STATUS request with the status, the FAIL_BODY (or the default body) as JSON and the

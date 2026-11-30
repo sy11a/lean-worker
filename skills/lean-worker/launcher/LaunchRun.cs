@@ -96,6 +96,9 @@ internal sealed class LaunchRun
     private int _exitCode;
     private bool _timedOut;
     private bool _capKilled;
+
+    // The worker was stopped because NoUsageRule.Steps steps in a row had no token numbers (spec C6, W6).
+    private bool _noUsageKilled;
     private TimeSpan _elapsed;
     private List<string>? _changed;
     private List<string>? _outOfScope;
@@ -1164,7 +1167,7 @@ internal sealed class LaunchRun
         _reportedModel = reportedModel ?? string.Empty;
         _exitCode = exitCode;
         _timedOut = timedOut;
-        _capKilled = capKilled;
+        RecordKill(capKilled, prepared.StoppedByMeter, meter);
         // The processes the worker left behind: its own group was signalled right after it exited.
         _leftovers = prepared.Leftovers;
         if (prepared.GroupNote() is { } groupNote)
@@ -1187,6 +1190,35 @@ internal sealed class LaunchRun
             catch (Exception ex) when (Quota.IsReadFailure(ex)) { _notes.Add($"quota re-read failed: {ex.Message}"); }
         }
         _quotaAfter = quotaAfter;
+    }
+
+    /// <summary>
+    /// Why the launcher stopped the worker, if it did. One kill covers every stop the stream thread asks for
+    /// (<c>WorkerProcess.StopOnce</c>): the budget cap, the no-usage rule (C6) and a metering failure; the first
+    /// stop's reason decides. When the meter callback stopped first, the kill is no-usage's exactly when the meter
+    /// granted its no-usage stop: on the line that reached the cap the cap wins (W6, checked first on that line),
+    /// and once the cap is reached the meter grants no no-usage stop, so a later grant means no-usage came first.
+    /// A metering failure's kill stays the cap's, whatever later lines do (they are still metered after the kill).
+    /// A worker that finished on its own at the third step still reads no-usage: the stop is asked on that line,
+    /// as the cap's is.
+    /// </summary>
+    private void RecordKill(bool killed, bool stoppedByMeter, Meter meter)
+    {
+        _noUsageKilled = stoppedByMeter && meter.NoUsageStopped;
+        _capKilled = killed && !_noUsageKilled;
+    }
+
+    /// <summary>
+    /// The result block's note on a stop: at the budget, or for steps without token numbers (C6).
+    /// </summary>
+    private string StopText()
+    {
+        if (_capKilled)
+        {
+            return ", STOPPED at the budget";
+        }
+
+        return _noUsageKilled ? ", STOPPED: no token numbers" : string.Empty;
     }
 
     /// <summary>
@@ -1474,9 +1506,16 @@ internal sealed class LaunchRun
             return false;
         }
 
+        // Parse feeds the fill gauge with a finished step (C1, C6), so the no-usage streak is current after it.
         Usage? u = runtime.Parse(obj, outcome);
         if (u is null)
         {
+            // A step without token numbers can carry no usage at all (opencode's step_finish without tokens).
+            if (meter.StopForNoUsage())
+            {
+                return true;
+            }
+
             live?.OnLine(runtime, obj, usage: false);
             return false;
         }
@@ -1486,13 +1525,16 @@ internal sealed class LaunchRun
             reportedModel = u.Model;
         }
         bool capReached = meter.Add(u.Model.Length > 0 ? u : u with { Model = model });
-        // At the cap the stop comes first: this line's status write is skipped (finishing and done show the final counters).
-        if (!capReached)
+        // The cap is checked first (W6: budget-exceeded before no-usage); a step with all-zero numbers is a usage
+        // line and can complete the no-usage streak. At either stop this line's status write is skipped
+        // (finishing and done show the final counters), and the stop goes through the cap path's one kill.
+        bool stop = capReached || meter.StopForNoUsage();
+        if (!stop)
         {
             live?.OnLine(runtime, obj, usage: true);
         }
 
-        return capReached;
+        return stop;
     }
 
     private async Task SnapshotTrustAsync()
@@ -2005,6 +2047,13 @@ internal sealed class LaunchRun
         if (_capKilled)
         {
             status = "budget-exceeded";
+        }
+        else if (_noUsageKilled)
+        {
+            // C6: the launcher stopped the worker after NoUsageRule.Steps steps in a row without token numbers.
+            // A worker that ended on its own at that step reads no-usage too: the stop is asked on the line
+            // that completes the streak, as the cap's is on the line that reaches it.
+            status = "no-usage";
         }
         else if (_outcome.Truncated)
         {
@@ -2602,7 +2651,7 @@ internal sealed class LaunchRun
         string reported = _outcome.ReportedCost is { } rc && Math.Abs(rc - meter.Spent) > Math.Max(0.0005m, meter.Spent * 0.05m) ? string.Create(CultureInfo.InvariantCulture, $"; runtime reported ${rc:0.0000}") : string.Empty;
         await w.WriteLineAsync($"cost:     ${meter.Spent.ToString("0.0000", ic)} ({costNote}{reported})").ConfigureAwait(false);
         string wrapUpText = _wrapUp ? string.Create(CultureInfo.InvariantCulture, $"wrap-up at ${(_budget * _wrapUpAt).ToString("0.####", ic)}{(meter.WrappedUp ? " (triggered)" : string.Empty)}, {_hookChecks} hook checks") : "wrap-up off";
-        await w.WriteLineAsync($"budget:   ${_budget.ToString("0.####", ic)}, {wrapUpText}{(_capKilled ? ", STOPPED at the budget" : string.Empty)}").ConfigureAwait(false);
+        await w.WriteLineAsync($"budget:   ${_budget.ToString("0.####", ic)}, {wrapUpText}{StopText()}").ConfigureAwait(false);
         string? gateLine = FormatGateLine(ic);
         if (gateLine is not null)
         {

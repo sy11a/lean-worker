@@ -267,6 +267,11 @@ cgroup).
   Offer it to the user in one sentence; run it only on their go.
 - `status: budget-exceeded`: the launcher stopped the worker at the budget before it could hand off.
   Check the state with `git status`, then lower `wrapUpAt` for that profile or raise its budget.
+- `status: no-usage` (exit 1): the launcher stopped the worker after three steps in a row without
+  token numbers (the provider sent no usage, or only zeros), so neither its cost nor its context fill
+  could be metered. The evidence block says so (`- no-usage: 3 steps in a row without token numbers`)
+  and `summary.json` records `no_usage_steps_max`. Check the state with `git status`, then run again
+  on another model or provider; `status` lists the run as needing attention, and it gets no gate round.
 - `status: truncated` (exit 1): the provider's output limit cut the worker's last step off and that
   step produced nothing, so the run is not a success even when the worker exited cleanly — the
   result block's `reason=length` says so. Nothing new was written: check `git status`, then run

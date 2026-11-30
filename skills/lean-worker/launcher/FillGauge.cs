@@ -4,7 +4,8 @@ namespace LeanWorker;
 /// The fill of one session, step by step (spec C1, C6). A step with numbers sets the fill and resets the streak;
 /// a step without numbers (no tokens, or all zero) keeps the last fill, marks it stale and extends the streak.
 /// The highest fill and the longest streak are kept for the run's record. Thread-safe: the stream thread feeds it
-/// while the status writer reads it. Recording only: nothing ends a run on it yet (slice P6).
+/// while the status writer reads it. The gauge only records: the meter reads its streak
+/// (<see cref="Meter.StopForNoUsage"/>) and the launcher ends the run as <c>no-usage</c>.
 /// </summary>
 internal sealed class FillGauge(ModelLimit limit, string model, double line)
 {
@@ -84,7 +85,9 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     public double Line { get; } = line;
 
     /// <summary>
-    /// Takes one finished step's tokens (null when the step had no token numbers) and returns the new reading.
+    /// Takes one finished step's tokens (null when the step had no <c>tokens</c>/<c>usage</c>) and returns the new
+    /// reading. A null step and an empty one (<see cref="StepTokens.IsEmpty"/>: no field a positive number) extend
+    /// the streak; any other resets it.
     /// </summary>
     public FillReading Step(StepTokens? tokens)
     {
