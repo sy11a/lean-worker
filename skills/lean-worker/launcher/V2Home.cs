@@ -30,6 +30,26 @@ internal sealed class V2Home
     public static readonly string[] IsolatedVariables = ["HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"];
 
     /// <summary>
+    /// The switches that keep a v2 process from loading project config (V3, MAJOR-A), with the values v1 uses
+    /// (<c>OpencodeRuntime</c>): the server runs in the home, and every client passes a worker's directory, whose
+    /// <c>opencode.json</c>, <c>.opencode/</c>, <c>CLAUDE.md</c> and skills it would otherwise read. Whether 2.4.2 honours
+    /// them is measured by <c>HX-V3-pins</c>.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> ProjectConfigSwitches = new Dictionary<string, string>(StringComparer.Ordinal)
+    {
+        ["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1",
+        ["OPENCODE_DISABLE_CLAUDE_CODE"] = "1",
+        ["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1",
+    };
+
+    /// <summary>
+    /// The variables no v2 process may inherit (S1's <c>UnsetEnvironment=</c>, V3): the config overrides, which would
+    /// point opencode at config the V3 check never reads, and the password variables (G2).
+    /// </summary>
+    public static readonly string[] ClearedVariables =
+        ["OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT", "OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
+
+    /// <summary>
     /// The real home's v1 folders (spec 0.2, H2), relative to the real home.
     /// </summary>
     public static readonly string[] V1Folders =
@@ -560,16 +580,20 @@ internal sealed class V2Home
     /// <summary>
     /// The environment of a v2 process, the only way to get it: runs <see cref="Check"/> first (its
     /// <see cref="LaunchException"/> passes through, so a caller that gets no environment starts no process), then
-    /// returns the five <see cref="IsolatedVariables"/> inside the home and <c>OPENCODE_DISABLE_AUTOUPDATE=true</c>
-    /// (V3). No password variable (operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a
-    /// client from the password file). The caller adds PATH and the rest, and calls this immediately before
-    /// <c>Process.Start</c> (P3-02's install and server start, P3-04's client): what changes between this call and the
-    /// process's own first access is not seen.
+    /// returns the five <see cref="IsolatedVariables"/> inside the home, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
+    /// <see cref="ProjectConfigSwitches"/> (V3). None of the <see cref="ClearedVariables"/> (no password variable,
+    /// operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a client from the password
+    /// file; no config override). The caller adds PATH and the rest, never passes a <see cref="ClearedVariables"/> one
+    /// through from its own environment, and calls this immediately before <c>Process.Start</c> (P3-02's install and
+    /// server start, P3-04's client): what changes between this call and the process's own first access is not seen.
     /// </summary>
     public IReadOnlyDictionary<string, string> Environment()
     {
         Check();
-        return Variables();
+        Dictionary<string, string> variables = Variables();
+        return variables.Keys.Any(k => ClearedVariables.Contains(k, StringComparer.Ordinal))
+            ? throw new LaunchException("the v2 environment would carry a config override or password variable (V3, S1)")
+            : variables;
     }
 
     /// <summary>
@@ -577,7 +601,7 @@ internal sealed class V2Home
     /// </summary>
     private Dictionary<string, string> Variables()
     {
-        return new Dictionary<string, string>(StringComparer.Ordinal)
+        Dictionary<string, string> variables = new(StringComparer.Ordinal)
         {
             ["HOME"] = Root,
             ["XDG_DATA_HOME"] = DataHome,
@@ -586,6 +610,12 @@ internal sealed class V2Home
             ["XDG_CACHE_HOME"] = CacheHome,
             ["OPENCODE_DISABLE_AUTOUPDATE"] = "true",
         };
+        foreach ((string name, string value) in ProjectConfigSwitches)
+        {
+            variables[name] = value;
+        }
+
+        return variables;
     }
 
     /// <summary>

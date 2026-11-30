@@ -1,8 +1,9 @@
 // Spec S1: the systemd user unit of the opencode 2 server, generated from runtime.json by `LeanWorker opencode2 unit`
 // and written by nothing else. The server runs as `<home>/bin/opencode serve --service`: it reads its port and
 // password from <home>/.config/opencode/service.json (mode 600, written by `opencode2 install`), so the unit carries no
-// password variable and no EnvironmentFile, and a tool shell under the server sees neither (plan G2, section 9). The
-// unit is never installed, enabled or started from here (no systemctl).
+// password variable and no EnvironmentFile, and a tool shell under the server sees neither (plan G2, section 9); it
+// unsets the password and config override variables it could inherit, and runs `LeanWorker opencode2 check` before
+// every start (V3). The unit is never installed, enabled or started from here (no systemctl).
 
 using System.Text;
 
@@ -37,11 +38,14 @@ internal static class UnitText
 
     /// <summary>
     /// The unit text for the v2 home <paramref name="home"/>: <c>[Unit]</c> Description; <c>[Service]</c>
-    /// <c>Type=exec</c>, <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c>, <c>WorkingDirectory=&lt;home&gt;</c>,
-    /// one <c>Environment=</c> per variable of <see cref="V2Home.Environment"/> (which runs the home check first; the
-    /// five isolated variables and <c>OPENCODE_DISABLE_AUTOUPDATE=true</c>), then <see cref="ConfigDirVariable"/>
+    /// <c>Type=exec</c>, <c>ExecStartPre=&lt;launcher&gt; opencode2 check</c> (the home and V3 checks before every start,
+    /// a restart after a crash included), <c>ExecStart=&lt;home&gt;/bin/opencode serve --service</c>,
+    /// <c>WorkingDirectory=&lt;home&gt;</c>, one <c>Environment=</c> per variable of <see cref="V2Home.Environment"/>
+    /// (which runs the home check first; the five isolated variables, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
+    /// <see cref="V2Home.ProjectConfigSwitches"/>), then <see cref="ConfigDirVariable"/>
     /// = <paramref name="configDir"/>, <see cref="LauncherVariable"/> = <paramref name="launcher"/>,
-    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>Restart=on-failure</c>,
+    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>UnsetEnvironment=</c> with the
+    /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,
     /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. Every path and value
     /// must be made of <c>A-Z a-z 0-9 / . _ @ + -</c> only (no quoting, no specifier <c>%</c>, no <c>$</c>, space, quote,
     /// backslash or line break), and the three paths plain absolute paths (no <c>.</c> or <c>..</c> part); anything else throws <see cref="LaunchException"/>.
@@ -64,12 +68,13 @@ internal static class UnitText
         }
 
         variables.Add((ConfigDirVariable, AbsolutePath(configDir, ConfigDirVariable)));
-        variables.Add((LauncherVariable, AbsolutePath(launcher, LauncherVariable)));
+        string launcherPath = AbsolutePath(launcher, LauncherVariable);
+        variables.Add((LauncherVariable, launcherPath));
         variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
 
-        if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal)))
+        if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal) || V2Home.ClearedVariables.Contains(v.Name, StringComparer.Ordinal)))
         {
-            throw new LaunchException("the unit would carry a password variable; the server reads its password from service.json only (plan G2)");
+            throw new LaunchException("the unit would carry a password or config override variable; the server reads its password from service.json only (plan G2) and its config from the v2 home only (V3)");
         }
 
         StringBuilder b = new();
@@ -78,12 +83,15 @@ internal static class UnitText
         b.Append('\n');
         b.Append("[Service]\n");
         b.Append("Type=exec\n");
+        b.Append("ExecStartPre=").Append(launcherPath).Append(" opencode2 check\n");
         b.Append("ExecStart=").Append(Value(home.Binary, "ExecStart")).Append(" serve --service\n");
         b.Append("WorkingDirectory=").Append(Value(root, "WorkingDirectory")).Append('\n');
         foreach ((string name, string value) in variables)
         {
             b.Append("Environment=").Append(Value(name, "a variable name")).Append('=').Append(Value(value, name)).Append('\n');
         }
+
+        b.Append("UnsetEnvironment=").AppendJoin(' ', V2Home.ClearedVariables.Select(v => Value(v, "a variable name"))).Append('\n');
 
         b.Append("Restart=on-failure\n");
         b.Append("MemoryMax=").Append(MemoryMax).Append('\n');

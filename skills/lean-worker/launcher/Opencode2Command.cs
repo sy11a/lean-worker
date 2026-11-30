@@ -1,7 +1,8 @@
-// `LeanWorker opencode2 install <version>` and `LeanWorker opencode2 unit [--output <file>]` (spec 0.5, S1, V3): the
-// operator's two commands for the opencode 2 server. install fills the v2 home (Opencode2Install); unit prints or
-// writes the systemd user unit (UnitText). Neither runs systemctl, starts the binary or prints the password. A refusal
-// exits 2 with the reason on stderr.
+// `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]` and `LeanWorker opencode2
+// check` (spec 0.5, S1, V3): the operator's commands for the opencode 2 server. install fills the v2 home
+// (Opencode2Install); unit prints or writes the systemd user unit (UnitText); check runs the home and V3 checks without
+// a server (the unit's ExecStartPre). None runs systemctl, starts the binary or prints the password. A refusal exits 2
+// with the reason on stderr.
 
 using System.Globalization;
 
@@ -12,6 +13,7 @@ internal static class Opencode2Command
     public const string Usage = """
         Usage: LeanWorker opencode2 install <version>
                LeanWorker opencode2 unit [--output <file>]
+               LeanWorker opencode2 check
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
                               into the v2 home of runtime.json's opencode2 block: the package's integrity checked
@@ -21,15 +23,18 @@ internal static class Opencode2Command
                               the server
           unit                prints the systemd user unit of the server (serve --service) from runtime.json, or
                               writes it to --output <file> (mode 644); never runs systemctl
+          check               checks the v2 home and its global config (V3) for the version bin/opencode links to,
+                              without a server (the unit runs it before every start); exit 0 or 2
         """;
 
     /// <summary>
     /// Runs the subcommand in <paramref name="args"/> (after <c>opencode2</c>): 0 when done, 2 on a usage error or a
-    /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/> and <paramref name="unit"/> are the
-    /// in-process seams (default: <see cref="Opencode2Install.ForHost"/>, <see cref="UnitForHost"/>).
+    /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/>, <paramref name="unit"/> and
+    /// <paramref name="check"/> are the in-process seams (default: <see cref="Opencode2Install.ForHost"/>,
+    /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> returns the checked version).
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
-                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null)
+                                           Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string>? check = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -52,6 +57,13 @@ internal static class Opencode2Command
 
                 case "unit":
                     return await UnitAsync(args[1..], output, (unit ?? UnitForHost)()).ConfigureAwait(false);
+                case "check" when args.Length is 1:
+                    {
+                        string version = (check ?? CheckForHost)();
+                        await output.WriteLineAsync($"opencode2 check: the v2 home and its global config pass for version {ContextLine.Escape(version)} (V3)").ConfigureAwait(false);
+                        return 0;
+                    }
+
                 case "-h" or "--help" or "help":
                     {
                         await output.WriteLineAsync(Usage).ConfigureAwait(false);
@@ -92,6 +104,25 @@ internal static class Opencode2Command
     }
 
     /// <summary>
+    /// <c>opencode2 check</c> on this host (<see cref="Opencode2Runtime.CheckInstalled"/> with the shipped accepted
+    /// list). It runs under the unit's environment, whose <c>HOME</c> and XDG variables point into the v2 home, so it
+    /// ignores <c>HOME</c> and the four XDG variables and takes the passwd entry's home instead: runtime.json is found
+    /// through <see cref="ConfigDir.OverrideVariable"/> (which the unit sets) or under that home, and the home is
+    /// guarded against the v1 folders under it. A launch still checks against every v1 folder of its own environment.
+    /// </summary>
+    public static string CheckForHost()
+    {
+        string home = (OperatingSystem.IsLinux() ? NativeMethods.PasswdHome() : null) is { } passwd && Path.IsPathFullyQualified(passwd)
+            ? passwd
+            : throw new LaunchException("the passwd entry has no absolute home, so opencode2 check cannot find runtime.json or the v1 folders");
+        RuntimeConfig config = RuntimeConfig.Load(ConfigDir.Resolve(name => OperatorVariable(name), home), name => OperatorVariable(name), home);
+        Opencode2Config server = config.Opencode2 ?? throw new LaunchException(config.Present
+            ? $"opencode2 check needs the opencode2 block (with its url) in {config.File}"
+            : $"opencode2 check needs {config.File} with an opencode2 block (with its url); the file does not exist");
+        return Opencode2Runtime.CheckInstalled(V2Home.Create(server.Home, home), OpencodeVersions.Shipped());
+    }
+
+    /// <summary>
     /// The launcher's own executable (plan G18): the apphost <c>LeanWorker</c> next to the running assembly, else the
     /// process's path when it is that apphost, resolved to its real path (<see cref="ResolvedPath.Of"/>: the unit pins
     /// the file, not a link to it). Throws <see cref="LaunchException"/> when neither is found (a run through
@@ -109,6 +140,13 @@ internal static class Opencode2Command
             ? ResolvedPath.Of(process)
             : throw new LaunchException($"the launcher's own executable is not found ({ContextLine.Escape(beside)} is missing), so {UnitText.LauncherVariable} cannot be set; build the launcher with its apphost");
     }
+
+    /// <summary>
+    /// A variable of this process's environment, except <c>HOME</c> and the <c>XDG_</c> ones, which the unit points
+    /// into the v2 home (<see cref="CheckForHost"/>).
+    /// </summary>
+    private static string? OperatorVariable(string name) =>
+        name is "HOME" || name.StartsWith("XDG_", StringComparison.Ordinal) ? null : Environment.GetEnvironmentVariable(name);
 
     private static async Task<int> UnitAsync(string[] args, TextWriter output, UnitInputs inputs)
     {

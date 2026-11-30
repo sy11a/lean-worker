@@ -37,6 +37,70 @@ internal static class Opencode2Runtime
     }
 
     /// <summary>
+    /// The check without a server (<c>LeanWorker opencode2 check</c>, the unit's <c>ExecStartPre=</c>; V3, S1):
+    /// <paramref name="home"/> has passed <see cref="V2Home.Check"/> (<see cref="V2Home.Create(string, IReadOnlyList{string})"/>),
+    /// the installed version is read from the <c>bin/opencode</c> link (<see cref="InstalledVersion"/>) and must be
+    /// accepted, and the global config passes <see cref="PluginPins.Check"/> against that version's entry. Returns the
+    /// version; each failure is a <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    public static string CheckInstalled(V2Home home, OpencodeVersions accepted)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(accepted);
+        string version = InstalledVersion(home, accepted);
+        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+        return version;
+    }
+
+    /// <summary>
+    /// The version <c>&lt;home&gt;/bin/opencode</c> points at: the link (not followed) must lead exactly to
+    /// <c>&lt;home&gt;/lib/&lt;version&gt;/package/bin/opencode</c>, the path <c>opencode2 install</c> writes, a regular
+    /// file, and <paramref name="accepted"/> must accept the version (V1).
+    /// </summary>
+    internal static string InstalledVersion(V2Home home, OpencodeVersions accepted)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(accepted);
+        string bin = home.Binary;
+        if (PluginPins.Entry(bin) is not { Type: EntryType.Symlink })
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} is missing or not a link to lib/<version>/package/bin/opencode (0.5); run LeanWorker opencode2 install <version>");
+        }
+
+        string? target;
+        try { target = new FileInfo(bin).LinkTarget; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"cannot read the link {ContextLine.Escape(bin)}: {ContextLine.Escape(ex.Message)}");
+        }
+
+        target ??= string.Empty;
+        string lib = Path.TrimEndingDirectorySeparator(Path.Combine(home.Root, "lib")) + "/";
+        const string suffix = "/" + Opencode2Install.BinaryInPackage;
+        string version = target.Length > lib.Length + suffix.Length
+            && target.StartsWith(lib, StringComparison.Ordinal) && target.EndsWith(suffix, StringComparison.Ordinal)
+            ? target[lib.Length..^suffix.Length]
+            : string.Empty;
+        if (!Opencode2Install.ValidVersion(version)
+            || !string.Equals(target, Path.Combine(home.Lib(version), "package", "bin", "opencode"), StringComparison.Ordinal))
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} leads to {ContextLine.Escape(target)}, not to {ContextLine.Escape(lib)}<version>/{Opencode2Install.BinaryInPackage} (0.5); run LeanWorker opencode2 install <version>");
+        }
+
+        if (!accepted.Accepts(version))
+        {
+            throw new LaunchException($"{ContextLine.Escape(bin)} leads to version {ContextLine.Escape(version)}, which opencode-versions.json does not accept (V1)");
+        }
+
+        if (PluginPins.Entry(target) is not { Type: EntryType.Regular })
+        {
+            throw new LaunchException($"{ContextLine.Escape(target)} (the target of {ContextLine.Escape(bin)}) is missing or not a regular file (0.5); run LeanWorker opencode2 install {ContextLine.Escape(version)}");
+        }
+
+        return version;
+    }
+
+    /// <summary>
     /// The stub a v2 run reaches after its checks until the v2 client exists (P3-04): exit 2.
     /// </summary>
     public static LaunchException NotBuiltYet(string version) =>

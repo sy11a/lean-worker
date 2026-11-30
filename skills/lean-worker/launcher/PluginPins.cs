@@ -1,7 +1,9 @@
 // Spec V3: the plugins of the v2 home's global config are pinned. Every entry of `plugin` and `plugins` (2.4.2 reads
-// both) is an exact npm version or a local plugin folder <home>/plugins/<name> whose content hash is listed for the
-// server's version in opencode-versions.json; the config has "update": "disable" and only the allowed top-level keys,
-// its folder holds only an allow-listed set of entries, and <home>/.opencode is absent or empty. The folder hash is one
+// both) is a local plugin folder <home>/plugins/<name> whose content hash is listed for the server's version in
+// opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would
+// install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed top-level
+// keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the home root
+// holds no project config or package manifest (RefusedHomeEntries); a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
 //   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
@@ -12,11 +14,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 
 namespace LeanWorker;
 
-internal static partial class PluginPins
+internal static class PluginPins
 {
     /// <summary>
     /// The longest plugin folder name.
@@ -43,12 +44,39 @@ internal static partial class PluginPins
     /// <list type="bullet">
     /// <item><c>opencode.json</c>: the global config, written by <c>opencode2 install</c> and checked here (V3).</item>
     /// <item><c>service.json</c>: the server's port and password, written by <c>opencode2 install</c> (plan section 9).</item>
-    /// <item><c>package.json</c>, <c>bun.lock</c>, <c>node_modules</c>, <c>.gitignore</c>: what opencode itself writes
-    /// to install the exact npm pins of <c>plugin</c>/<c>plugins</c> (its own package manifest, lockfile, the installed
-    /// packages and the ignore file for them); no loader reads them as config or plugin code.</item>
+    /// </list>
+    /// <c>package.json</c>, <c>bun.lock</c>, <c>node_modules</c> and <c>.gitignore</c> refuse like any other entry:
+    /// opencode runs <c>bun install</c> in a config folder holding a <c>package.json</c> (its lifecycle scripts run, a
+    /// lockfile can point anywhere, and nothing hashes <c>node_modules</c>), and no npm plugin is allowed (D16).
+    /// </summary>
+    public static readonly string[] ConfigFolderEntries = ["opencode.json", "service.json"];
+
+    /// <summary>
+    /// The entries, relative to the v2 home, that must not exist at all (any type, a symlink included; V3), each
+    /// refusing an install and a launch:
+    /// <list type="bullet">
+    /// <item><c>opencode.json</c>, <c>opencode.jsonc</c>, <c>.claude</c>: the server runs in the home, so opencode reads
+    /// them as the project config of its own directory (MAJOR-A; <c>.opencode</c> is checked to be absent or empty).</item>
+    /// <item><c>package.json</c>, <c>node_modules</c>, <c>plugins/package.json</c>, <c>plugins/node_modules</c>: a bare
+    /// import in a pinned plugin would resolve to unhashed code there (plugin folders must be self-contained), and a
+    /// <c>package.json</c> invites a package install.</item>
     /// </list>
     /// </summary>
-    public static readonly string[] ConfigFolderEntries = ["opencode.json", "service.json", "package.json", "bun.lock", "node_modules", ".gitignore"];
+    public static readonly string[] RefusedHomeEntries =
+    [
+        "opencode.json",
+        "opencode.jsonc",
+        ".claude",
+        "package.json",
+        "node_modules",
+        Path.Combine("plugins", "package.json"),
+        Path.Combine("plugins", "node_modules"),
+    ];
+
+    /// <summary>
+    /// The names a plugin folder may not have, as they would sit at a refused <see cref="RefusedHomeEntries"/> path.
+    /// </summary>
+    private static readonly string[] _reservedNames = ["package.json", "node_modules"];
 
     /// <summary>
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
@@ -71,27 +99,16 @@ internal static partial class PluginPins
     };
 
     /// <summary>
-    /// An exact npm pin: <c>name@1.2.3</c> or <c>@scope/name@1.2.3</c>, a prerelease allowed; no range, tag, url, git
-    /// or <c>file:</c> specifier, no build metadata.
-    /// </summary>
-    [GeneratedRegex(@"\A(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*@(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z", RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 1000)]
-    private static partial Regex NpmPin();
-
-    /// <summary>
     /// Whether <paramref name="name"/> is a plugin folder name: a-z, 0-9 and <c>._-</c>, starting with a letter or a
-    /// digit, at most <see cref="MaxNameLength"/> characters.
+    /// digit, at most <see cref="MaxNameLength"/> characters, and not <c>package.json</c> or <c>node_modules</c>.
     /// </summary>
     public static bool ValidName(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
         return name.Length is > 0 and <= MaxNameLength && (char.IsAsciiLetterLower(name[0]) || char.IsAsciiDigit(name[0]))
-            && name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '.' or '_' or '-');
+            && name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '.' or '_' or '-')
+            && !_reservedNames.Contains(name, StringComparer.Ordinal);
     }
-
-    /// <summary>
-    /// Whether <paramref name="entry"/> is an exact npm pin (<see cref="NpmPin"/>).
-    /// </summary>
-    public static bool IsNpmPin(string entry) => entry.Length <= 260 && NpmPin().IsMatch(entry);
 
     /// <summary>
     /// The folder hash of <paramref name="folder"/> (this file's header). Throws <see cref="LaunchException"/> when the
@@ -125,11 +142,11 @@ internal static partial class PluginPins
     /// <summary>
     /// The V3 check of the v2 home's global config against <paramref name="entry"/> (the accepted entry of the
     /// server's version), each failure a <see cref="LaunchException"/> (exit 2): the config folder holds only
-    /// <see cref="ConfigFolderEntries"/> and <c>&lt;home&gt;/.opencode</c> is absent or empty
-    /// (<see cref="RefuseUnlistedConfig"/>); <c>opencode.json</c> present as a regular file and strict JSON (no
-    /// duplicate key at any level, no comment, no trailing comma) with only the top-level <see cref="ConfigKeys"/>;
-    /// <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
-    /// <c>plugins</c> each absent or an array of strings, every one an exact npm pin (<see cref="IsNpmPin"/>) or exactly
+    /// <see cref="ConfigFolderEntries"/>, <c>&lt;home&gt;/.opencode</c> is absent or empty and no
+    /// <see cref="RefusedHomeEntries"/> exists (<see cref="RefuseUnlistedConfig"/>); <c>opencode.json</c> present as a
+    /// regular file and strict JSON (no duplicate key at any level, no comment, no trailing comma) with only the
+    /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
+    /// <c>plugins</c> each absent or an array of strings, every one exactly (no npm plugin, D16)
     /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
     /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
     /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>.
@@ -191,7 +208,7 @@ internal static partial class PluginPins
             string where = $"{key}[{i.ToString(CultureInfo.InvariantCulture)}]";
             if (list[i] is not JsonValue v || v.GetValueKind() is not JsonValueKind.String || !v.TryGetValue(out string? plugin))
             {
-                throw new LaunchException($"{file}: {where} must be a string, an exact npm pin or a pinned plugin folder (V3; an object-form entry is refused), got {ContextLine.Kind(list[i])}");
+                throw new LaunchException($"{file}: {where} must be a string naming a pinned plugin folder (V3; an object-form entry is refused), got {ContextLine.Kind(list[i])}");
             }
 
             CheckPlugin(plugin, home, entry, file, where);
@@ -200,13 +217,23 @@ internal static partial class PluginPins
 
     /// <summary>
     /// Refuses when the global config folder of <paramref name="home"/> holds an entry (of any type, a symlink
-    /// included) not in <see cref="ConfigFolderEntries"/>, or when <c>&lt;home&gt;/.opencode</c> is anything but absent
-    /// or an empty folder (opencode reads it as a second global config folder); a missing config folder passes.
-    /// <paramref name="consequence"/> says what is refused.
+    /// included) not in <see cref="ConfigFolderEntries"/>, when one of <see cref="RefusedHomeEntries"/> exists (any type,
+    /// a symlink included), or when <c>&lt;home&gt;/.opencode</c> is anything but absent or an empty folder (opencode
+    /// reads it as a second global config folder); a missing config folder passes. <paramref name="consequence"/> says
+    /// what is refused.
     /// </summary>
     internal static void RefuseUnlistedConfig(V2Home home, string consequence)
     {
         ArgumentNullException.ThrowIfNull(home);
+        foreach (string relative in RefusedHomeEntries)
+        {
+            string path = Path.Combine(home.Root, relative);
+            if (Entry(path) is not null)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may not hold {string.Join(", ", RefusedHomeEntries)} (V3: opencode reads the server's own folder as a project, and a bare import of a pinned plugin, which must be self-contained, would resolve to unhashed code there), so {consequence}; remove it");
+            }
+        }
+
         string folder = Path.GetDirectoryName(home.ConfigFile)!;
         foreach (string path in Listing(folder, consequence))
         {
@@ -251,16 +278,11 @@ internal static partial class PluginPins
 
     private static void CheckPlugin(string plugin, V2Home home, OpencodeVersion entry, string file, string where)
     {
-        if (IsNpmPin(plugin))
-        {
-            return;
-        }
-
         string shown = ContextLine.Escape(plugin);
         string prefix = home.Plugins + "/";
         if (!plugin.StartsWith('/'))
         {
-            throw new LaunchException($"{file}: {where} \"{shown}\" is neither an exact npm pin (name@1.2.3 or @scope/name@1.2.3; no range, tag, url, git or file: specifier) nor a plugin folder {ContextLine.Escape(prefix)}<name> (V3)");
+            throw new LaunchException($"{file}: {where} \"{shown}\" is not a plugin folder {ContextLine.Escape(prefix)}<name>: npm plugins are not allowed in the v2 home (V3, D16: opencode would install them with bun into code nothing hashes); only the pinned local plugin folders are");
         }
 
         string name = plugin.StartsWith(prefix, StringComparison.Ordinal) ? plugin[prefix.Length..] : string.Empty;

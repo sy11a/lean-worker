@@ -47,10 +47,16 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `opencode2 install` writes: the port from `runtime.json`'s url, the password made once (32 random bytes, base64url)
   and kept on a later install. The unit sets no password variable (`OPENCODE_PASSWORD` and
   `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server sees no
-  password (operator ruling G2, `HX-M7-plugin-load`). Its `Environment=` lines are the five of 0.3,
-  `OPENCODE_DISABLE_AUTOUPDATE=true`, `LEAN_WORKER_CONFIG_DIR=<the real lean-worker config dir>` and
+  password (operator ruling G2, `HX-M7-plugin-load`). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check` runs the
+  home and V3 checks before every start, a restart after a crash included (V3). Its `Environment=` lines are the
+  five of 0.3, `OPENCODE_DISABLE_AUTOUPDATE=true`, the three project-config switches of V3
+  (`OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, `OPENCODE_DISABLE_PROJECT_CONFIG=1`),
+  `LEAN_WORKER_CONFIG_DIR=<the real lean-worker config dir>` and
   `LEAN_WORKER_BIN=<the launcher's own executable>` (for the plugins, plan G18), and
   `NUGET_PACKAGES=<real home>/.nuget/packages` (the caller's `NUGET_PACKAGES` when set; ruling G2); then
+  `UnsetEnvironment=OPENCODE_CONFIG OPENCODE_CONFIG_DIR OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD
+  OPENCODE_SERVER_PASSWORD` (the user manager's environment could carry them and point the server at config V3 never
+  reads; no v2 process built from the v2 home's environment passes them through either),
   `Restart=on-failure`, `MemoryMax=8G`, `WantedBy=default.target`. A path or value with a character outside
   `A-Z a-z 0-9 / . _ @ + -` refuses the unit (nothing is quoted). The install also writes `<v2 home>/.gitconfig`
   holding only `[user] name` and `email`, read from the operator's global git config (git from `/usr/bin` or `/bin`);
@@ -302,23 +308,38 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `OPENCODE_DISABLE_AUTOUPDATE=true`. Before every v2 launch, after S4 and V1 (it needs the server's version) and
   before any side effect, the launcher reads that file strictly (a missing file, a duplicate key at any level, a
   comment or a trailing comma refuses) and refuses (exit 2) unless `update` is the string `"disable"` and each of
-  `plugin` and `plugins` (2.4.2 reads both) is absent or an array of strings, every entry either an exact npm pin
-  (`name@1.2.3` or `@scope/name@1.2.3`, a prerelease allowed; no range, tag, url, git or `file:` specifier) or a
-  local plugin folder given exactly as `<v2 home>/plugins/<name>`, with no symlink on its path, holding a
-  `package.json` whose `main` names a regular file inside the folder (2.4.2 drops an entry that names a file, with
-  `configured plugin path must be a directory`, `HX-M7-plugin-load`), and whose folder hash equals the
-  `plugins[<name>]` of the server's version's entry in `opencode-versions.json`. An object-form entry refuses. A range,
-  `@latest`, a branch or a bare name is refused (the plugin updater runs every 24 h). `opencode.json` holds only the
+  `plugin` and `plugins` (2.4.2 reads both) is absent or an array of strings, every entry a local plugin folder given
+  exactly as `<v2 home>/plugins/<name>` (`name` not `package.json` or `node_modules`), with no symlink on its path,
+  holding a `package.json` whose `main` names a regular file inside the folder (2.4.2 drops an entry that names a
+  file, with `configured plugin path must be a directory`, `HX-M7-plugin-load`), and whose folder hash equals the
+  `plugins[<name>]` of the server's version's entry in `opencode-versions.json`. No npm plugin is allowed in the v2
+  home: an npm entry (`name@1.2.3`, a range, `@latest`, a tag, url, git or `file:` specifier, a bare name) refuses,
+  as opencode would install it with `bun install` into a `node_modules` nothing hashes (and the plugin updater runs
+  every 24 h). An object-form entry refuses. A plugin folder is self-contained: it imports nothing but its own files
+  and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
   top-level keys `$schema`, `update`, `plugin` and `plugins` (`opencode2 install` writes no other); any other key
   refuses, as several run programs or install unpinned packages (`provider.<id>.npm`, `mcp`, `formatter`, `lsp`,
   `experimental.hook`). opencode also reads other files of its config folders, among them any `.ts`/`.js` under
   `plugin/` or `plugins/` with no config entry (`HX-M7-plugin-load`, A2), other config files (`opencode.jsonc`,
   `config.json`) and `agent/`, `command/`, `mode/` and `tool/` folders, so the folder is closed to an allow-list
-  rather than checked for known dangers: `<v2 home>/.config/opencode/` may hold only `opencode.json`,
-  `service.json`, and what opencode itself writes to install the npm pins (`package.json`, `bun.lock`,
-  `node_modules/`, `.gitignore`); any other entry, of any type, refuses with its name. `<v2 home>/.opencode` (a
-  second global config folder, the server's `HOME` being the v2 home) must be absent or an empty folder; install
-  creates nothing in it. `opencode2 install` makes the same folder check before it writes. The **folder hash** (`sha256-<base64>`), used by the install and by
+  rather than checked for known dangers: `<v2 home>/.config/opencode/` may hold only `opencode.json` and
+  `service.json`; any other entry, of any type, refuses with its name (`package.json`, `bun.lock`, `node_modules/` and
+  `.gitignore` included: opencode runs `bun install` in a config folder with a `package.json`, whose lifecycle
+  scripts run and whose lockfile can point anywhere). `<v2 home>/.opencode` (a second global config folder, the
+  server's `HOME` being the v2 home) must be absent or an empty folder; install creates nothing in it. The server
+  runs in the v2 home, so opencode reads it as a project: `<v2 home>/opencode.json`, `<v2 home>/opencode.jsonc` and
+  `<v2 home>/.claude` must not exist, and neither may `<v2 home>/package.json`, `<v2 home>/node_modules`,
+  `<v2 home>/plugins/package.json` or `<v2 home>/plugins/node_modules` (where a plugin's bare import would resolve);
+  each refuses with its name, whatever its type. The unit and every v2 process built from the v2 home's environment
+  also set the project-config switches v1 sets: `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`
+  and `OPENCODE_DISABLE_EXTERNAL_SKILLS=1`, so neither the server's own folder and its ancestors nor a client's
+  directory adds config, plugins, agents or skills; whether 2.4.2 honours them is measured by `HX-V3-pins`. (A worker
+  directory's `.opencode/` stays P3-05's, plan section 9.) `opencode2 install` makes the same folder and home-root
+  checks before it writes. `LeanWorker opencode2 check` runs the 0.3 home check and this check without a server: the
+  version is the one `<v2 home>/bin/opencode` links to (exactly `<v2 home>/lib/<version>/package/bin/opencode`, a
+  regular file), which must be accepted (V1); it reads `runtime.json` and the v1 folders from the passwd entry's home
+  (the unit points `HOME` and the XDG variables into the v2 home) and exits 0 or 2. The unit runs it before every
+  start (S1). The **folder hash** (`sha256-<base64>`), used by the install and by
   this check alike: walk the folder without following a link; any entry that is not a regular file or a folder (a
   symlink included) refuses; for each regular file, in ordinal order of its relative path (`/` separators), feed
   `<relative path>\0<lowercase sha256 hex of the file>\n` into one SHA-256. The plugin sources ship embedded in the
