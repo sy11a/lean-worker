@@ -25,4 +25,10 @@
     <None Include="opencode-plugin.ts" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Spec V1, plan G15: the accepted opencode 2 versions are built into the launcher and never read from disk. -->
+    <None Remove="opencode-versions.json" />
+    <EmbeddedResource Include="opencode-versions.json" LogicalName="LeanWorker.opencode-versions.json" />
+  </ItemGroup>
+
 </Project>

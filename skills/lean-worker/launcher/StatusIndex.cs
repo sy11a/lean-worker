@@ -28,19 +28,26 @@ internal static class StatusIndex
     /// not an absolute path is passed over (as the XDG rules say for XDG_STATE_HOME); null when no
     /// value gives one.
     /// </summary>
-    public static string? Folder(Func<string, string?> env)
+    public static string? Folder(Func<string, string?> env) => StateRoot(env) is { } root ? Path.Combine(root, "runs") : null;
+
+    /// <summary>
+    /// The launcher's state directory (the plan's <c>&lt;state&gt;</c>): LEAN_WORKER_STATE_DIR, else
+    /// &lt;XDG_STATE_HOME&gt;/lean-worker, else ~/.local/state/lean-worker. A value that is not an absolute path is
+    /// passed over; null when no value gives one.
+    /// </summary>
+    public static string? StateRoot(Func<string, string?> env)
     {
         if (Absolute(env(StateDirVariable)) is { } stateDir)
         {
-            return Path.Combine(stateDir, "runs");
+            return stateDir;
         }
 
         if (Absolute(env("XDG_STATE_HOME")) is { } xdg)
         {
-            return Path.Combine(xdg, "lean-worker", "runs");
+            return Path.Combine(xdg, "lean-worker");
         }
 
-        return Absolute(env("HOME")) is { } home ? Path.Combine(home, ".local", "state", "lean-worker", "runs") : null;
+        return Absolute(env("HOME")) is { } home ? Path.Combine(home, ".local", "state", "lean-worker") : null;
     }
 
     private static string? Absolute(string? path) => path is { Length: > 0 } && Path.IsPathFullyQualified(path) ? path : null;

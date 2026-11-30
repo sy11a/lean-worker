@@ -12,7 +12,9 @@
 // Exit codes: 0 = worker finished without error (or a gate chain ended clean), 1 = worker reported an error
 // (or the provider's output limit truncated the run),
 // 2 = launcher failed, 3 = worker wrapped up near its budget and left a handoff (continue with
-// --continue-from <run-dir>), 4 = a gate chain ended stuck, 5 = a gate chain ended in an error.
+// --continue-from <run-dir>), 4 = a gate chain ended stuck, 5 = a gate chain ended in an error,
+// 8 = the opencode 2 server does not answer (or refuses the password, or gives no version), 9 = its version is not
+// accepted (opencode-versions.json).
 
 namespace LeanWorker;
 
@@ -36,6 +38,18 @@ internal static class Program
                 "sweep-worktrees" => await WorktreeSweep.RunAsync(args[1..]).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };
+        }
+        catch (LaunchRefusedException ex)
+        {
+            // Spec S4, V1, W6 (plan G19): the server checks of a v2 launch exit with their own code, 8 or 9; the reason
+            // goes to the error stream, the spec's fixed text to the result stream.
+            await Console.Out.WriteLineAsync($"LEAN-WORKER LAUNCH FAILED: {ex.Message}").ConfigureAwait(false);
+            if (ex.Detail is { } detail)
+            {
+                await Console.Error.WriteLineAsync($"lean-worker: {detail}").ConfigureAwait(false);
+            }
+
+            return ex.ExitCode;
         }
         catch (Exception ex) when (ex is LaunchException or System.Text.Json.JsonException or FormatException or OverflowException
                                        or IOException or UnauthorizedAccessException or InvalidOperationException
