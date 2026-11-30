@@ -175,7 +175,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **W2** At the dollar budget the launcher sets `blocked: "budget"` in the session's `metadata`; the guard plugin
   (P2) then refuses every tool but writing `report.md`, and the launcher sends one steering message asking for the
   report. After that turn the run ends as `budget-exceeded` (exit 1). (`PATCH /api/session/<id>` with a deny-all
-  `permissions` array is the other route; whether it applies mid-run is unconfirmed, `HX-W2-budget-cap`.) (D13)
+  `permissions` array is the other route. It applies mid-run (`HX-M7-session-config`): a tool call already chosen
+  in the running step fails `permission.rejected`, and from the next step on the denied tool is not offered.) (D13)
   `unit`, `HX-W2-budget-cap`
 - **W3** A run with a refused permission request ends as `permission-denied` (exit 1) unless the worker ended with
   `success`, at least one gate is configured and every gate passes, and `report.md` has a `## Refused actions`

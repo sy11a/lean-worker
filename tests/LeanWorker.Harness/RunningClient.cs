@@ -60,6 +60,29 @@ internal sealed class RunningClient : IDisposable
     }
 
     /// <summary>
+    /// <see cref="Start(HarnessHome, string, IEnumerable{string})"/> with <paramref name="extra"/> added to the home's
+    /// environment (for example <c>OPENCODE_CONFIG_CONTENT</c>, HX-M7-session-config). PATH and the isolated variables
+    /// of spec 0.3 cannot be changed this way: naming one throws and nothing is started.
+    /// </summary>
+    public static RunningClient Start(HarnessHome home, string binary, IEnumerable<string> args, IReadOnlyDictionary<string, string> extra)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(extra);
+        ProcessStartInfo psi = home.StartInfo(binary, args, home.Work);
+        foreach ((string name, string value) in extra)
+        {
+            if (name is "PATH" || HarnessHome.IsolatedVariables.Contains(name, StringComparer.Ordinal))
+            {
+                throw new InvalidOperationException("harness guard: " + name + " cannot be set for one client; nothing is started");
+            }
+
+            psi.Environment[name] = value;
+        }
+
+        return new RunningClient(Process.Start(psi) ?? throw new InvalidOperationException("opencode did not start"));
+    }
+
+    /// <summary>
     /// SIGKILL of the client process alone (not its tree).
     /// </summary>
     public async Task KillHardAsync(CancellationToken cancel)

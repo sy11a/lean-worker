@@ -125,6 +125,52 @@ internal sealed class MeasureRig : IAsyncDisposable
     }
 
     /// <summary>
+    /// Starts <c>serve --port &lt;free port&gt;</c> and waits up to 60 s for <c>GET /api/info</c>; unlike
+    /// <see cref="StartAsync"/> a server that exits or does not answer is noted with its output, not a failure: the
+    /// server and null (HX-M7, a config whose keys are being measured).
+    /// </summary>
+    public async Task<OpencodeServer?> TryStartAsync(CancellationToken cancel)
+    {
+        OpencodeServer server = OpencodeServer.StartOnPort(Home, Binary, LoopbackPort.Free());
+        _servers.Add(server);
+        long start = TimeProvider.System.GetTimestamp();
+        while (TimeProvider.System.GetElapsedTime(start) <= TimeSpan.FromSeconds(60))
+        {
+            if (server.HasExited)
+            {
+                Note("server exited before /api/info answered:\n" + server.Output);
+                return null;
+            }
+
+            (int status, string? version) = await server.InfoAsync(withPassword: true, cancel);
+            if (status is 200 && version is { Length: > 0 })
+            {
+                Note("server started (serve --port) pid " + Num(server.ProcessId) + " at " + server.Url + ", version " + version);
+                return server;
+            }
+
+            await Task.Delay(_poll, TimeProvider.System, cancel);
+        }
+
+        Note("server did not answer /api/info within 60 s:\n" + server.Output);
+        server.Kill();
+        return null;
+    }
+
+    /// <summary>
+    /// Starts the opencode client command <paramref name="args"/> with <paramref name="extra"/> added to the home's
+    /// environment (none when null) and leaves it running.
+    /// </summary>
+    public RunningClient Client(IReadOnlyList<string> args, IReadOnlyDictionary<string, string>? extra)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        RunningClient client = extra is null ? RunningClient.Start(Home, Binary, args) : RunningClient.Start(Home, Binary, args, extra);
+        _clients.Add(client);
+        Note("client started: " + string.Join(' ', args) + (extra is null ? string.Empty : " with " + string.Join(", ", extra.Keys)));
+        return client;
+    }
+
+    /// <summary>
     /// <c>POST /api/session</c> with <paramref name="id"/> and optional <paramref name="metadata"/>; fails unless 200.
     /// </summary>
     public async Task<JsonNode?> CreateSessionAsync(OpencodeApi api, string id, JsonObject? metadata, CancellationToken cancel)
