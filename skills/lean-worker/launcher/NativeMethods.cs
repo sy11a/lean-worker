@@ -18,6 +18,10 @@ internal static partial class NativeMethods
     private const int ORdOnly = 0;
     private const int ONoCtty = 0x100;
     private const int ONonBlock = 0x800;
+
+    // O_NOFOLLOW is the one flag here that differs: 0400000 on x86_64 (the generic value), 0100000 on arm and aarch64.
+    private const int ONoFollowGeneric = 0x20000;
+    private const int ONoFollowArm = 0x8000;
     private const int OCloExec = 0x80000;
 
     // <sys/stat.h>, <linux/stat.h>.
@@ -65,14 +69,25 @@ internal static partial class NativeMethods
 
     /// <summary>
     /// Opens <paramref name="path"/> read-only with <c>O_NONBLOCK</c> (a FIFO or a device does not block the open),
-    /// <c>O_NOCTTY</c> and <c>O_CLOEXEC</c>; returns the descriptor, which the caller closes (<see cref="Close"/>).
-    /// Throws <see cref="IOException"/> naming the errno when the open fails.
+    /// <c>O_NOCTTY</c> and <c>O_CLOEXEC</c>, and with <c>O_NOFOLLOW</c> when <paramref name="noFollow"/> (a symlink
+    /// as the last component fails the open with <c>ELOOP</c>); returns the descriptor, which the caller closes
+    /// (<see cref="Close"/>). Throws <see cref="IOException"/> naming the errno when the open fails.
     /// </summary>
-    public static int OpenNonBlocking(string path)
+    public static int OpenNonBlocking(string path, bool noFollow = false)
     {
         ArgumentNullException.ThrowIfNull(path);
-        int fd = open(path, ORdOnly | ONonBlock | ONoCtty | OCloExec);
+        int fd = open(path, ORdOnly | ONonBlock | ONoCtty | OCloExec | (noFollow ? NoFollowFlag() : 0));
         return fd >= 0 ? fd : throw Failed("open");
+    }
+
+    private static int NoFollowFlag()
+    {
+        return RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 or Architecture.X86 => ONoFollowGeneric,
+            Architecture.Arm64 or Architecture.Arm => ONoFollowArm,
+            Architecture other => throw new IOException($"O_NOFOLLOW is not known for the {other} architecture"),
+        };
     }
 
     /// <summary>

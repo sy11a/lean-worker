@@ -307,9 +307,18 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   local plugin folder given exactly as `<v2 home>/plugins/<name>`, with no symlink on its path, holding a
   `package.json` whose `main` names a regular file inside the folder (2.4.2 drops an entry that names a file, with
   `configured plugin path must be a directory`, `HX-M7-plugin-load`), and whose folder hash equals the
-  `plugins[<name>]` of the server's version's entry in `opencode-versions.json`. An object-form entry refuses, and so
-  does an `opencode.jsonc` or `config.json` next to `opencode.json`. A range, `@latest`, a branch or a bare name is
-  refused (the plugin updater runs every 24 h). The **folder hash** (`sha256-<base64>`), used by the install and by
+  `plugins[<name>]` of the server's version's entry in `opencode-versions.json`. An object-form entry refuses. A range,
+  `@latest`, a branch or a bare name is refused (the plugin updater runs every 24 h). `opencode.json` holds only the
+  top-level keys `$schema`, `update`, `plugin` and `plugins` (`opencode2 install` writes no other); any other key
+  refuses, as several run programs or install unpinned packages (`provider.<id>.npm`, `mcp`, `formatter`, `lsp`,
+  `experimental.hook`). opencode also reads other files of its config folders, among them any `.ts`/`.js` under
+  `plugin/` or `plugins/` with no config entry (`HX-M7-plugin-load`, A2), other config files (`opencode.jsonc`,
+  `config.json`) and `agent/`, `command/`, `mode/` and `tool/` folders, so the folder is closed to an allow-list
+  rather than checked for known dangers: `<v2 home>/.config/opencode/` may hold only `opencode.json`,
+  `service.json`, and what opencode itself writes to install the npm pins (`package.json`, `bun.lock`,
+  `node_modules/`, `.gitignore`); any other entry, of any type, refuses with its name. `<v2 home>/.opencode` (a
+  second global config folder, the server's `HOME` being the v2 home) must be absent or an empty folder; install
+  creates nothing in it. `opencode2 install` makes the same folder check before it writes. The **folder hash** (`sha256-<base64>`), used by the install and by
   this check alike: walk the folder without following a link; any entry that is not a regular file or a folder (a
   symlink included) refuses; for each regular file, in ordinal order of its relative path (`/` separators), feed
   `<relative path>\0<lowercase sha256 hex of the file>\n` into one SHA-256. The plugin sources ship embedded in the

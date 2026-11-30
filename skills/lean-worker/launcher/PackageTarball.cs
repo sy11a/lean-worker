@@ -38,10 +38,23 @@ internal static class PackageTarball
     /// symlink, hard link, device, FIFO or any other type refuses. Every name is a <see cref="SafeRelative"/> path that
     /// stays inside the folder, no file is written twice, a header with a bad checksum or a size not in octal refuses,
     /// and at most <see cref="MaxEntries"/> entries and <see cref="MaxUnpackedBytes"/> bytes are read. File modes keep
-    /// only the bits of 755 (no setuid, setgid, sticky, group or other write), plus the owner's read and write. Each
-    /// refusal is a <see cref="LaunchException"/>.
+    /// only the bits of 755 (no setuid, setgid, sticky, group or other write), plus the owner's read and write; folders
+    /// are created with mode 755. Each refusal is a <see cref="LaunchException"/>, invalid UTF-8 in a name or pax
+    /// record and a number out of range included.
     /// </summary>
     public static void Unpack(Stream tgz, string destination)
+    {
+        try
+        {
+            UnpackEntries(tgz, destination);
+        }
+        catch (Exception ex) when (ex is ArgumentException or OverflowException)
+        {
+            throw new LaunchException($"the package is malformed (an invalid name, pax record or number): {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    private static void UnpackEntries(Stream tgz, string destination)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -95,6 +108,11 @@ internal static class PackageTarball
     /// </summary>
     private static long Extract(Stream stream, byte[] header, string name, long size, string destination, long total)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            throw V2HomeFiles.Unsupported();
+        }
+
         char type = (char)header[156];
         switch (type)
         {
@@ -106,7 +124,7 @@ internal static class PackageTarball
 
             case '5':
                 {
-                    _ = Directory.CreateDirectory(Inside(destination, name));
+                    _ = Directory.CreateDirectory(Inside(destination, name), V2HomeFiles.Mode755);
                     Skip(stream, Padded(size));
                     return total;
                 }
@@ -229,7 +247,7 @@ internal static class PackageTarball
         {
             int space = Array.IndexOf(data, (byte)' ', pos);
             if (space < 0 || !int.TryParse(Encoding.ASCII.GetString(data, pos, space - pos), NumberStyles.None, CultureInfo.InvariantCulture, out int length)
-                || length <= space - pos + 1 || pos + length > data.Length || data[pos + length - 1] is not (byte)'\n')
+                || length <= space - pos + 1 || length > data.Length - pos || data[pos + length - 1] is not (byte)'\n')
             {
                 throw new LaunchException("the package has a malformed pax header");
             }
@@ -280,7 +298,7 @@ internal static class PackageTarball
             throw V2HomeFiles.Unsupported();
         }
 
-        _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!, V2HomeFiles.Mode755);
         FileStreamOptions options = new() { Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = (mode & V2HomeFiles.Mode755) | V2HomeFiles.Mode600 };
         using (FileStream file = new(path, options))
         {

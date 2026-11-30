@@ -1,5 +1,6 @@
 // Operator ruling G2: v2 workers' tools get a git identity and nothing else from the operator. `opencode2 install`
 // reads user.name and user.email from the operator's global git config (git from /usr/bin or /bin only, never PATH)
+// with a cleared environment (only HOME, the operator's real home, and PATH=/usr/bin:/bin; no GIT_* passes through)
 // and writes them, and only them, to <v2 home>/.gitconfig. No other key, no credential helper, no gh login, no NuGet
 // credentials.
 
@@ -12,6 +13,10 @@ namespace LeanWorker;
 
 internal static class GitIdentity
 {
+    /// <summary>
+    /// The only PATH git runs with (its environment is otherwise cleared but for HOME).
+    /// </summary>
+    public const string SafePath = "/usr/bin:/bin";
     /// <summary>
     /// Where git is looked for, in order (never through PATH).
     /// </summary>
@@ -46,6 +51,12 @@ internal static class GitIdentity
             start.ArgumentList.Add(arg);
         }
 
+        // A cleared environment: no GIT_CONFIG_GLOBAL, GIT_CONFIG_PARAMETERS/COUNT, XDG_CONFIG_HOME or other GIT_* can
+        // move where --global reads from; only the operator's real home and a fixed PATH pass.
+        start.Environment.Clear();
+        start.Environment["HOME"] = OperatorHome();
+        start.Environment["PATH"] = SafePath;
+
         using CancellationTokenSource deadline = new(CallTimeout);
         try
         {
@@ -76,6 +87,22 @@ internal static class GitIdentity
         {
             throw new LaunchException($"{git} could not be started: {ContextLine.Escape(ex.Message)}");
         }
+    }
+
+    /// <summary>
+    /// The operator's real home: the passwd entry's home (<c>getpwuid(geteuid())</c>), else an absolute
+    /// <c>$HOME</c>; throws <see cref="LaunchException"/> when neither is known.
+    /// </summary>
+    private static string OperatorHome()
+    {
+        if (OperatingSystem.IsLinux() && NativeMethods.PasswdHome() is { } passwd && Path.IsPathFullyQualified(passwd))
+        {
+            return passwd;
+        }
+
+        return Environment.GetEnvironmentVariable("HOME") is { } home && Path.IsPathFullyQualified(home)
+            ? home
+            : throw new LaunchException("the home directory is not known (no passwd entry home and no absolute HOME), so the operator's git identity (plan G2) cannot be read");
     }
 
     /// <summary>

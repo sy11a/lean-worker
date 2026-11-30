@@ -107,14 +107,22 @@ run_cmd="dotnet run --project \"$launcher\" -c Release --"
 
 # The runtime default (spec 0.4, section 13): opencode runs stay on v1. Written only when absent; never a v2 install
 # and never a systemd unit (LeanWorker opencode2 install / opencode2 unit are the operator's steps).
-lw_config="${XDG_CONFIG_HOME:-$HOME/.config}/lean-worker"
+# A relative XDG_CONFIG_HOME is treated as unset, as the launcher's ConfigDir does (XDG spec).
+case "${XDG_CONFIG_HOME:-}" in
+    /*) lw_config="$XDG_CONFIG_HOME/lean-worker" ;;
+    *) lw_config="$HOME/.config/lean-worker" ;;
+esac
 runtime_json="$lw_config/runtime.json"
 step "Runtime default at $runtime_json"
 if [ -e "$runtime_json" ] || [ -L "$runtime_json" ]; then ok "runtime.json exists, left unchanged"
 else
     mkdir -p "$lw_config"
-    printf '{"schema": 1, "opencodeDefault": "v1"}\n' > "$runtime_json"
-    ok "runtime.json created (opencodeDefault v1)"
+    # noclobber in a subshell: an entry (a symlink included) created after the check above is never written through.
+    if ( set -C; printf '{"schema": 1, "opencodeDefault": "v1"}\n' > "$runtime_json" ) 2>/dev/null; then
+        ok "runtime.json created (opencodeDefault v1)"
+    elif [ -e "$runtime_json" ] || [ -L "$runtime_json" ]; then ok "runtime.json appeared meanwhile, left unchanged"
+    else die "cannot write $runtime_json"
+    fi
 fi
 
 # Appends the delegation rule to an instruction file once; a symlinked file already covered is skipped.

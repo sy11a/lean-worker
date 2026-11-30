@@ -1,7 +1,8 @@
 // Spec V3: the plugins of the v2 home's global config are pinned. Every entry of `plugin` and `plugins` (2.4.2 reads
 // both) is an exact npm version or a local plugin folder <home>/plugins/<name> whose content hash is listed for the
-// server's version in opencode-versions.json; the config has "update": "disable" and no other config file sits next
-// to it. The folder hash is one definition shared by `opencode2 install` and the launch check:
+// server's version in opencode-versions.json; the config has "update": "disable" and only the allowed top-level keys,
+// its folder holds only an allow-listed set of entries, and <home>/.opencode is absent or empty. The folder hash is one
+// definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
 //   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
 //   "<relative path>\0<lowercase sha256 hex of the file>\n" into one SHA-256; the hash is "sha256-<base64>".
@@ -33,10 +34,28 @@ internal static partial class PluginPins
     public const int MaxDepth = 32;
 
     /// <summary>
-    /// The config files opencode would read next to <c>opencode.json</c> in the global config folder; one present
-    /// refuses an install and a launch (it could carry a plugin or an update setting this check never reads).
+    /// The only entries the global config folder (<c>&lt;home&gt;/.config/opencode/</c>) may hold; any other one
+    /// refuses an install and a launch. opencode reads more than <c>opencode.json</c> from this folder: other config
+    /// files (<c>opencode.jsonc</c>, <c>config.json</c>), any <c>.ts</c>/<c>.js</c> file under <c>plugin/</c> or
+    /// <c>plugins/</c> with no config entry (<c>HX-M7-plugin-load</c>, A2), and <c>agent/</c>, <c>command/</c>,
+    /// <c>mode/</c> and <c>tool/</c> folders that change an agent's tools and permissions. So the folder is closed to
+    /// a fixed list instead of a list of known dangers:
+    /// <list type="bullet">
+    /// <item><c>opencode.json</c>: the global config, written by <c>opencode2 install</c> and checked here (V3).</item>
+    /// <item><c>service.json</c>: the server's port and password, written by <c>opencode2 install</c> (plan section 9).</item>
+    /// <item><c>package.json</c>, <c>bun.lock</c>, <c>node_modules</c>, <c>.gitignore</c>: what opencode itself writes
+    /// to install the exact npm pins of <c>plugin</c>/<c>plugins</c> (its own package manifest, lockfile, the installed
+    /// packages and the ignore file for them); no loader reads them as config or plugin code.</item>
+    /// </list>
     /// </summary>
-    public static readonly string[] OtherConfigFiles = ["opencode.jsonc", "config.json"];
+    public static readonly string[] ConfigFolderEntries = ["opencode.json", "service.json", "package.json", "bun.lock", "node_modules", ".gitignore"];
+
+    /// <summary>
+    /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
+    /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>formatter</c>, <c>lsp</c>,
+    /// <c>experimental.hook</c>). <c>opencode2 install</c> writes no other key.
+    /// </summary>
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins"];
 
     /// <summary>
     /// The two plugin list keys of the global config (2.4.2 reads both).
@@ -105,13 +124,15 @@ internal static partial class PluginPins
 
     /// <summary>
     /// The V3 check of the v2 home's global config against <paramref name="entry"/> (the accepted entry of the
-    /// server's version), each failure a <see cref="LaunchException"/> (exit 2): no <see cref="OtherConfigFiles"/> in
-    /// the config folder; <c>opencode.json</c> present as a regular file and strict JSON (no duplicate key at any
-    /// level, no comment, no trailing comma); <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
+    /// server's version), each failure a <see cref="LaunchException"/> (exit 2): the config folder holds only
+    /// <see cref="ConfigFolderEntries"/> and <c>&lt;home&gt;/.opencode</c> is absent or empty
+    /// (<see cref="RefuseUnlistedConfig"/>); <c>opencode.json</c> present as a regular file and strict JSON (no
+    /// duplicate key at any level, no comment, no trailing comma) with only the top-level <see cref="ConfigKeys"/>;
+    /// <c>update</c> the string <c>"disable"</c>; <c>plugin</c> and
     /// <c>plugins</c> each absent or an array of strings, every one an exact npm pin (<see cref="IsNpmPin"/>) or exactly
     /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
     /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
-    /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>. Other keys are not read here.
+    /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>.
     /// </summary>
     public static void Check(V2Home home, OpencodeVersion entry)
     {
@@ -119,8 +140,12 @@ internal static partial class PluginPins
         ArgumentNullException.ThrowIfNull(entry);
         string file = home.ConfigFile;
         RequireLinux(file);
-        RefuseOtherConfigs(Path.GetDirectoryName(file)!, "the launch is refused");
+        RefuseUnlistedConfig(home, "the launch is refused");
         JsonObject doc = ReadConfig(file, entry.Version);
+        if (doc.Select(p => p.Key).FirstOrDefault(k => !ConfigKeys.Contains(k, StringComparer.Ordinal)) is { } other)
+        {
+            throw new LaunchException($"{file}: the key \"{ContextLine.Escape(other)}\" is not allowed (V3: the global config holds only {string.Join(", ", ConfigKeys)}; another key can run a program or install an unpinned package); remove it");
+        }
 
         if (doc["update"] is not JsonValue uv || uv.GetValueKind() is not JsonValueKind.String || !uv.TryGetValue(out string? update) || update is not "disable")
         {
@@ -174,18 +199,53 @@ internal static partial class PluginPins
     }
 
     /// <summary>
-    /// Refuses when one of <see cref="OtherConfigFiles"/> exists (as anything, a symlink included) in
-    /// <paramref name="folder"/>; <paramref name="consequence"/> says what is refused.
+    /// Refuses when the global config folder of <paramref name="home"/> holds an entry (of any type, a symlink
+    /// included) not in <see cref="ConfigFolderEntries"/>, or when <c>&lt;home&gt;/.opencode</c> is anything but absent
+    /// or an empty folder (opencode reads it as a second global config folder); a missing config folder passes.
+    /// <paramref name="consequence"/> says what is refused.
     /// </summary>
-    internal static void RefuseOtherConfigs(string folder, string consequence)
+    internal static void RefuseUnlistedConfig(V2Home home, string consequence)
     {
-        foreach (string name in OtherConfigFiles)
+        ArgumentNullException.ThrowIfNull(home);
+        string folder = Path.GetDirectoryName(home.ConfigFile)!;
+        foreach (string path in Listing(folder, consequence))
         {
-            string path = Path.Combine(folder, name);
-            if (Entry(path) is not null)
+            string name = Path.GetFileName(path);
+            if (!ConfigFolderEntries.Contains(name, StringComparer.Ordinal))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config next to opencode.json, which only lean-worker writes (V3), so {consequence}; remove it (move what it holds into your own notes, not into the v2 home)");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config, plugin, agent, command or tool code next to opencode.json, and the folder may hold only {string.Join(", ", ConfigFolderEntries)} (V3), so {consequence}; remove it (move what it holds into your own notes, not into the v2 home)");
             }
+        }
+
+        string dot = Path.Combine(home.Root, ".opencode");
+        if (Listing(dot, consequence).FirstOrDefault() is not { } inside)
+        {
+            return;
+        }
+
+        throw new LaunchException($"{ContextLine.Escape(inside)} exists: opencode reads {ContextLine.Escape(dot)} as a second global config folder (plugins, agents, commands, config), which must be absent or empty (V3), so {consequence}; remove it");
+    }
+
+    /// <summary>
+    /// The entries of <paramref name="folder"/>; empty when it does not exist; refuses when it is a symlink or not a
+    /// folder, or cannot be read.
+    /// </summary>
+    private static string[] Listing(string folder, string consequence)
+    {
+        switch (Entry(folder)?.Type)
+        {
+            case null:
+                return [];
+            case EntryType.Directory:
+                break;
+            default:
+                throw new LaunchException($"{ContextLine.Escape(folder)} is a symlink or not a folder (V3), so {consequence}");
+        }
+
+        try { return [.. Directory.EnumerateFileSystemEntries(folder, "*", _listing).Order(StringComparer.Ordinal)]; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            throw new LaunchException($"cannot read {ContextLine.Escape(folder)} (V3), so {consequence}: {ContextLine.Escape(ex.Message)}");
         }
     }
 
@@ -342,13 +402,14 @@ internal static partial class PluginPins
 
     /// <summary>
     /// The sha256 of the regular file at <paramref name="path"/>, read through one handle opened non-blocking (a FIFO
-    /// swapped in cannot hang the check) whose type is checked on the handle.
+    /// swapped in cannot hang the check) and without following a symlink (one swapped in after the walk's lstat fails
+    /// the open), whose type is checked on the handle.
     /// </summary>
     private static byte[] FileSha256(string path)
     {
         try
         {
-            int fd = NativeMethods.OpenNonBlocking(path);
+            int fd = NativeMethods.OpenNonBlocking(path, noFollow: true);
             try
             {
                 if (!NativeMethods.StatOf(fd).Regular)

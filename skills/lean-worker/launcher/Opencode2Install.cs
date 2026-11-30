@@ -116,7 +116,7 @@ internal sealed class Opencode2Install
 
         V2Home home = V2Home.Create(server.Home, V1Folders);
         Opencode2Runtime.RefusePasswordInsideHome(server.PasswordFile, home);
-        PluginPins.RefuseOtherConfigs(Path.GetDirectoryName(home.ConfigFile)!, "the install is refused");
+        PluginPins.RefuseUnlistedConfig(home, "the install is refused");
         string gitText = await GitIdentity.ConfigTextAsync(GitConfig).ConfigureAwait(false);
         SortedDictionary<string, IReadOnlyList<PluginFile>> sources = Sources(entry);
         CreateFolders(home);
@@ -268,8 +268,11 @@ internal sealed class Opencode2Install
             File.SetUnixFileMode(binary, File.GetUnixFileMode(binary) | UnixFileMode.UserExecute);
             V2HomeFiles.Swap(unpacked, home.Lib(version));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or FormatException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or FormatException
+                                       or ArgumentException or OverflowException)
         {
+            // ArgumentException: invalid UTF-8 in a tar name or pax record (DecoderFallbackException); OverflowException:
+            // an octal field or a pax length out of range. Both are a malformed package, refused like the rest.
             throw new LaunchException($"cannot install the package {url}: {ContextLine.Escape(ex.Message)}");
         }
         finally

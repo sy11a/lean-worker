@@ -93,7 +93,8 @@ internal static class Opencode2Command
 
     /// <summary>
     /// The launcher's own executable (plan G18): the apphost <c>LeanWorker</c> next to the running assembly, else the
-    /// process's path when it is that apphost. Throws <see cref="LaunchException"/> when neither is found (a run through
+    /// process's path when it is that apphost, resolved to its real path (<see cref="ResolvedPath.Of"/>: the unit pins
+    /// the file, not a link to it). Throws <see cref="LaunchException"/> when neither is found (a run through
     /// <c>dotnet LeanWorker.dll</c> with no apphost).
     /// </summary>
     public static string LauncherPath()
@@ -101,11 +102,11 @@ internal static class Opencode2Command
         string beside = Path.Combine(AppContext.BaseDirectory, "LeanWorker");
         if (PluginPins.Entry(beside) is { Type: EntryType.Regular })
         {
-            return beside;
+            return ResolvedPath.Of(beside);
         }
 
         return Environment.ProcessPath is { } process && string.Equals(Path.GetFileName(process), "LeanWorker", StringComparison.Ordinal)
-            ? process
+            ? ResolvedPath.Of(process)
             : throw new LaunchException($"the launcher's own executable is not found ({ContextLine.Escape(beside)} is missing), so {UnitText.LauncherVariable} cannot be set; build the launcher with its apphost");
     }
 
