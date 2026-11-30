@@ -3,7 +3,8 @@
 // without these five variables pointing into it. The home must never be, contain or sit inside one of the user's v1
 // folders (0.2), compared by real path, and no folder from the home down to its opencode folders may be a symlink
 // (one could lead into a v1 folder after the home itself was checked). Inside the opencode folders and the plugins
-// folder there is no symlink and no hard-linked file either (review F1), and a v2 process's environment is handed out
+// folder a symlink must lead inside the home and away from the v1 folders, and a hard-linked file is refused outside
+// the package caches (review F1), and a v2 process's environment is handed out
 // only after that check has passed again (review f4).
 
 using System.Globalization;
@@ -193,7 +194,9 @@ internal sealed class V2Home
     /// component from <see cref="Root"/> down to the five <see cref="OpencodeFolders"/> (the root included) is a
     /// symlink (lstat; a component that does not exist yet is fine); and each of the five, resolved, is not at, under or
     /// above a v1 folder; and inside the five and <see cref="Plugins"/> (review F1), walked without following a link,
-    /// there is no symlink and no regular file with more than one hard link (either could lead to v1 data). A path that
+    /// every symlink leads (by real path) to something that exists inside the home and is not at, under or above a v1
+    /// folder (it is not descended), and no regular file in <see cref="HardLinkFreeFolders"/> has more than one hard
+    /// link (hard links are allowed in the package caches, <see cref="HardLinkFolders"/>). A path that
     /// cannot be resolved or examined, or a folder that cannot be read, also refuses. The walk is bounded: more than
     /// <see cref="MaxWalkDepth"/> levels below a walked folder, or more than <see cref="MaxWalkEntries"/> entries in all,
     /// refuses instead of walking on.
@@ -240,19 +243,61 @@ internal sealed class V2Home
             }
         }
 
+        WalkRules rules = new(realRoot, v1);
         int entries = 0;
-        foreach (string folder in (string[])[.. OpencodeFolders, Plugins])
+        foreach (string folder in HardLinkFreeFolders)
         {
-            Walk(folder, ref entries);
+            Walk(folder, rules, hardLinksAllowed: false, ref entries);
+        }
+
+        foreach (string folder in HardLinkFolders)
+        {
+            Walk(folder, rules, hardLinksAllowed: true, ref entries);
         }
     }
 
     /// <summary>
-    /// Walks <paramref name="top"/> (when it exists) without following a link, refusing a symlink, a regular file with
-    /// more than one hard link, an entry that cannot be examined, a folder that cannot be read, and a walk past the
-    /// bounds. An entry that disappears during the walk is skipped (it can lead nowhere).
+    /// The walked folders where a hard-linked file refuses: <c>DataHome/opencode</c>, <c>StateHome/opencode</c>,
+    /// <c>ConfigHome/opencode</c> and <c>Root/.opencode</c>, where v1 keeps its credentials, its database and its
+    /// config, so a second name for one of their files could be the v1 file itself.
     /// </summary>
-    private static void Walk(string top, ref int entries)
+    private string[] HardLinkFreeFolders
+    {
+        get
+        {
+            return
+            [
+                Path.Combine(DataHome, "opencode"),
+                Path.Combine(StateHome, "opencode"),
+                Path.Combine(ConfigHome, "opencode"),
+                Path.Combine(Root, ".opencode"),
+            ];
+        }
+    }
+
+    /// <summary>
+    /// The walked folders where a hard-linked file is allowed: <c>CacheHome/opencode</c> and <see cref="Plugins"/>.
+    /// Both are package caches (opencode 2 installs provider packages into its cache folder; package managers hard-link
+    /// from their own store), so refusing hard links there would refuse every launch after the server's first use. A
+    /// hard link cannot point at a folder, the files there are package contents rather than v1 data, and plugins are
+    /// pinned by hash (V3, P3-02).
+    /// </summary>
+    private string[] HardLinkFolders => [Path.Combine(CacheHome, "opencode"), Plugins];
+
+    /// <summary>
+    /// What a symlink inside the walk may lead to: the home's real root (<paramref name="RealRoot"/>) and the real v1
+    /// folders (<paramref name="V1"/>).
+    /// </summary>
+    private sealed record WalkRules(string RealRoot, string[] V1);
+
+    /// <summary>
+    /// Walks <paramref name="top"/> (when it exists) without following a link, refusing a symlink that leads out of
+    /// the home or to a v1 folder (<see cref="CheckLink"/>), a regular file with more than one hard link unless
+    /// <paramref name="hardLinksAllowed"/>, an entry that cannot be examined, a folder that cannot be read, and a walk
+    /// past the bounds. An allowed symlink is not descended (its target is inside the home). An entry that disappears
+    /// during the walk is skipped (it can lead nowhere).
+    /// </summary>
+    private static void Walk(string top, WalkRules rules, bool hardLinksAllowed, ref int entries)
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -264,14 +309,14 @@ internal sealed class V2Home
             return;
         }
 
-        Visit(top, top, 0, ref entries);
+        Visit(top, top, 0, rules, hardLinksAllowed, ref entries);
     }
 
     /// <summary>
     /// One entry of <see cref="Walk"/> at <paramref name="depth"/> below <paramref name="top"/>, then (a folder) its
     /// entries one level deeper. The recursion is at most <see cref="MaxWalkDepth"/> deep.
     /// </summary>
-    private static void Visit(string path, string top, int depth, ref int entries)
+    private static void Visit(string path, string top, int depth, WalkRules rules, bool hardLinksAllowed, ref int entries)
     {
         if (Examine(path) is not { } entry)
         {
@@ -280,12 +325,13 @@ internal sealed class V2Home
 
         if (entry.Type is EntryType.Symlink)
         {
-            throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)}: nothing inside its opencode folders or plugins may be one, as it could lead into a v1 folder (spec 0.2, 0.3)");
+            CheckLink(path, rules);
+            return;
         }
 
-        if (entry is { Type: EntryType.Regular, Links: > 1 })
+        if (!hardLinksAllowed && entry is { Type: EntryType.Regular, Links: > 1 })
         {
-            throw new LaunchException($"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: nothing inside its opencode folders or plugins may have more than one, as another could be v1 data (spec 0.2, 0.3)");
+            throw new LaunchException($"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: nothing inside its data, state or config opencode folders or .opencode may have more than one, as another could be v1 data (spec 0.2, 0.3)");
         }
 
         if (entry.Type is not EntryType.Directory)
@@ -305,7 +351,39 @@ internal sealed class V2Home
                 throw new LaunchException($"the v2 home has an entry more than {MaxWalkDepth.ToString(CultureInfo.InvariantCulture)} levels below {ContextLine.Escape(top)}, so it cannot be checked for links within the bound (at {ContextLine.Escape(child)})");
             }
 
-            Visit(child, top, depth + 1, ref entries);
+            Visit(child, top, depth + 1, rules, hardLinksAllowed, ref entries);
+        }
+    }
+
+    /// <summary>
+    /// Refuses the symlink at <paramref name="path"/> unless its real path (<see cref="ResolvedPath.Of"/>, which fails
+    /// closed) exists, is at or under the home's real root, and is not at, under or above any real v1 folder. A dangling
+    /// link refuses (its target could be created later, anywhere).
+    /// </summary>
+    private static void CheckLink(string path, WalkRules rules)
+    {
+        string real = ResolvedPath.Of(path);
+        if (Examine(real) is null)
+        {
+            if (Examine(path) is null)
+            {
+                return; // the link itself vanished during the walk: it leads nowhere
+            }
+
+            throw new LaunchException($"the v2 home has a dangling symlink at {ContextLine.Escape(path)} (it leads to {ContextLine.Escape(real)}, which does not exist): a link inside its opencode folders or plugins must lead to something inside the home (spec 0.2, 0.3)");
+        }
+
+        if (!ResolvedPath.IsAtOrUnder(real, rules.RealRoot))
+        {
+            throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, outside the home {ContextLine.Escape(rules.RealRoot)}: a link inside its opencode folders or plugins must stay inside the home (spec 0.2, 0.3)");
+        }
+
+        foreach (string folder in rules.V1)
+        {
+            if (ResolvedPath.IsAtOrUnder(real, folder) || ResolvedPath.IsAtOrUnder(folder, real))
+            {
+                throw new LaunchException($"the v2 home has a symlink at {ContextLine.Escape(path)} that leads to {ContextLine.Escape(real)}, which is, is inside or contains the v1 folder {ContextLine.Escape(folder)} (spec 0.2, 0.3)");
+            }
         }
     }
 
