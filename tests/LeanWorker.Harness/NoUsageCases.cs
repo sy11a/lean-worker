@@ -5,12 +5,16 @@ using Xunit;
 namespace LeanWorker.Harness;
 
 /// <summary>
-/// The no-usage rule (spec C6; issue #185) against the real binaries: the stub model omits the usage (<c>NO_USAGE</c>)
-/// for one turn of three steps (<c>TOOL_STEPS=2</c>: two tool steps and the answer), then reports usage for one prompt,
-/// then omits it again for one more. What opencode 2.4.2 and 1.19.6 emit for those steps is fed through the launcher's
-/// own parsers (<see cref="StepTokens"/>, <see cref="FillGauge"/>, <see cref="OpencodeRuntime"/>) and the meter's stop
-/// (<see cref="Meter.StopForNoUsage"/>): the streak reaches 3 and the stop fires there once, and the step with numbers
-/// resets it. A tree without the stop does not compile this case, so it is red there by construction.
+/// The no-usage rule (spec C6; issue #185), measured shapes + counting: the stub model omits the usage
+/// (<c>NO_USAGE</c>) for one turn of three steps (<c>TOOL_STEPS=2</c>: two tool steps and the answer), then reports
+/// usage for one prompt, then omits it again for one more. The case measures what opencode 2.4.2 and 1.19.6 emit for
+/// those steps (both send all-zero <c>tokens</c>, never none, so on these versions the launcher's stop comes from its
+/// all-zero usage-line branch) and counts them with the launcher's own parsers (<see cref="StepTokens"/>,
+/// <see cref="FillGauge"/>, <see cref="OpencodeRuntime"/>) and the meter's stop decision
+/// (<see cref="Meter.StopForNoUsage"/>): the streak reaches 3 and the stop decision fires there once, and the step
+/// with numbers resets it. It does not run the launcher: the stream handler's loop (HandleUsageLine,
+/// WorkerProcess's kill, the run's status) is re-implemented by <see cref="Rule"/>, and is covered by the stub-worker
+/// launch tests (NoUsageLaunchTests).
 /// </summary>
 public sealed class NoUsageCases
 {

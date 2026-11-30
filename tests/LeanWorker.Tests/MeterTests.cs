@@ -111,7 +111,11 @@ public class MeterTests
     /// <summary>
     /// The stream thread completes the streak and asks for the stop while status writes read the gauge and the meter:
     /// many threads each take a step without numbers and ask, the writers read in a fixed number of rounds, and all
-    /// start at one signal (no sleeps). The stop is granted exactly once whatever the interleaving.
+    /// start at one signal (no sleeps). The stop is granted exactly once whatever the interleaving; each writer's
+    /// reads of the live <c>no_usage_steps</c> never go down (a streak without a step with numbers only grows); and
+    /// a writer that sees the stop granted then reads a streak of at least <see cref="NoUsageRule.Steps"/> (the stop
+    /// is granted only after the step that completes the streak). The last two hold for every interleaving, so a
+    /// gauge that published a step in two writes, or a meter that granted the stop early, can fail them.
     /// </summary>
     [Fact]
     public async Task The_stop_fires_once_when_stream_steps_and_status_writes_raceAsync()
@@ -122,7 +126,8 @@ public class MeterTests
         FillGauge gauge = Gauge();
         Meter meter = WithGauge(gauge);
         int granted = 0;
-        int torn = 0;
+        int wentDown = 0;
+        int stoppedEarly = 0;
 
         await RunTogetherAsync(Steppers + Writers, thread =>
         {
@@ -137,20 +142,29 @@ public class MeterTests
                 return;
             }
 
+            int last = 0;
             for (int i = 0; i < Reads; i++)
             {
                 JsonObject live = [];
                 meter.AddLiveFillTo(live);
-                FillReading r = meter.FillReading;
-                if (live["no_usage_steps"] is null || r.NoUsageRun != (r.NoUsageSteps >= NoUsageRule.Steps))
+                int steps = live["no_usage_steps"]!.GetValue<int>();
+                if (steps < last)
                 {
-                    _ = Interlocked.Increment(ref torn);
+                    _ = Interlocked.Increment(ref wentDown);
+                }
+
+                last = steps;
+                // The stop flag first, the streak after it: the streak only grows, so a granted stop must see >= 3.
+                if (meter.NoUsageStopped && meter.FillReading.NoUsageSteps < NoUsageRule.Steps)
+                {
+                    _ = Interlocked.Increment(ref stoppedEarly);
                 }
             }
         });
 
         Assert.Equal(1, granted);
-        Assert.Equal(0, torn);
+        Assert.Equal(0, wentDown);
+        Assert.Equal(0, stoppedEarly);
         Assert.True(meter.NoUsageStopped);
         Assert.Equal(Steppers, gauge.NoUsageSteps);
         Assert.False(meter.StopForNoUsage());

@@ -164,8 +164,31 @@ public sealed class FillStreamTests : IDisposable
         Assert.Null(outcome.Fill);
     }
 
+    /// <summary>
+    /// M1 (issue #185): a step with one bad field and a real number elsewhere is a step with numbers: it resets the
+    /// streak and sets a fill from its good fields (the bad one reads as 0, as the meter prices it).
+    /// </summary>
     [Theory]
-    [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":"12","output":1}}}""")]
+    [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":"12","output":1}}}""", 1)]
+    [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":1000,"output":null,"reasoning":"n/a","cache":{"read":0.5,"write":-4}}}}""", 1001)]
+    [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":2.9,"output":3,"cache":"none"}}}""", 5)]
+    public void A_step_finish_with_one_bad_field_and_numbers_resets_the_streak_and_sets_the_fill(string line, long tokens)
+    {
+        FillGauge gauge = ClaudeGauge();
+        Outcome outcome = new() { Fill = gauge };
+        OpencodeRuntime runtime = new();
+        _ = runtime.Parse(L(StepFinishNoTokens), outcome);
+        Assert.Equal(1, gauge.NoUsageSteps);
+
+        _ = runtime.Parse(L(line), outcome);
+
+        Assert.Equal(0, gauge.NoUsageSteps);
+        Assert.Equal(tokens, gauge.Last!.Fill!.Tokens);
+        Assert.False(gauge.Stale);
+    }
+
+    [Theory]
+    [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":"12","output":null}}}""")]
     [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":-1}}}""")]
     [InlineData("""{"type":"step_finish","part":{"id":"x","tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}}""")]
     [InlineData("""{"type":"step_finish","part":{"id":"x"}}""")]
