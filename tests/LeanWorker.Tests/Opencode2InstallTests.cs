@@ -80,10 +80,12 @@ public sealed class Opencode2InstallTests : IDisposable
 
         _ = await _rig.RunAsync();
 
-        // opencode.json: update disabled, the plugin folders listed, mode 600.
+        // opencode.json: update disabled, formatter, lsp and snapshots exactly false (P3-05: M5, F2), the plugin folders
+        // listed, mode 600.
         JsonObject config = JsonNode.Parse(await File.ReadAllTextAsync(_rig.ConfigFile, TestContext.Current.CancellationToken))!.AsObject();
-        Assert.Equal(["update", "plugins"], config.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal(["update", "formatter", "lsp", "snapshots", "plugins"], config.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal("disable", config["update"]!.GetValue<string>());
+        Assert.All(PluginPins.OffKeys, k => Assert.Equal(System.Text.Json.JsonValueKind.False, config[k]!.GetValueKind()));
         Assert.Equal([_rig.ProbeFolder], config["plugins"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);
         Assert.Equal(V2HomeFiles.Mode600, Mode(_rig.ConfigFile));
 

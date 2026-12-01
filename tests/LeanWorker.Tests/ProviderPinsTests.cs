@@ -22,7 +22,7 @@ public sealed class ProviderPinsTests : IDisposable
 
     private static void CheckText(string text) => ProviderPins.CheckText(text, JsonNode.Parse(text)!.AsObject(), File);
 
-    private static string Provider(string id, string entry) => "{\"update\":\"disable\",\"provider\":{\"" + id + "\":" + entry + "}}";
+    private static string Provider(string id, string entry) => V2Fixture.WithOffKeys("{\"update\":\"disable\",\"provider\":{\"" + id + "\":" + entry + "}}");
 
     // ---- the substitution check ----
 

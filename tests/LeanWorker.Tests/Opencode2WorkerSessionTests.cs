@@ -32,13 +32,13 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     public void Dispose() => _dirs.Dispose();
 
     /// <summary>
-    /// The v2 home's global config passes V3 (update disabled, no plugin).
+    /// The v2 home's global config passes V3 (update disabled, the off keys false, no plugin).
     /// </summary>
     internal static void WriteValidGlobalConfig(string home)
     {
         string configFolder = Path.Combine(home, ".config", "opencode");
         _ = Directory.CreateDirectory(configFolder);
-        File.WriteAllText(Path.Combine(configFolder, "opencode.json"), "{\"update\":\"disable\"}\n");
+        File.WriteAllText(Path.Combine(configFolder, "opencode.json"), V2Fixture.MinimalConfig + "\n");
     }
 
     /// <summary>
@@ -67,7 +67,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// </summary>
     private static void AssertCreateBody(JsonObject body, string id, string run, string runDir, string worktrees)
     {
-        Assert.Equal(["id", "metadata", "location", "agent", "model"], body.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal(["id", "metadata", "location", "agent", "model", "permissions"], body.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(["directory"], body["location"]!.AsObject().Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(id, body["id"]!.GetValue<string>());
         Assert.Equal(WorkerSessionBody.WorkerAgent, body["agent"]!.GetValue<string>());
@@ -148,22 +148,26 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
             o.WorktreeBase = "HEAD";
             o.Opencode = "v2";
             o.OwnerTrack = Track;
-            o.ServerHandler = server;
-            o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
+            V2Fixture.Launch(o, server, home);
         });
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         return new Launched(repo, runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code);
     }
 
     /// <summary>
-    /// The server's calls in order: the check's info, create, confirm, the instruction entry, the identity read and
-    /// the event stream; the create body and the instructions.
+    /// The server's calls in order: the check's info, the plugin list (D16 item 2), create, confirm, the instruction
+    /// entry, the plugin list for the session's location (M1), the identity read and the event stream; the create body
+    /// (with the floor, echoed on the confirm) and the instructions.
     /// </summary>
     private static void AssertCalls(FakeV2Server server, Launched run)
     {
         string[] calls = [.. server.Requests.Select(r => r.Method + " " + r.PathAndQuery)];
         string put = "PUT /api/experimental/session/" + run.Id + "/instructions/entries/" + Opencode2Runtime.InstructionKey;
-        Assert.Equal(["GET /api/info", "POST /api/session", "GET /api/session/" + run.Id, put, "GET /api/info", "GET /api/event"], calls.Take(6), StringComparer.Ordinal);
+        string directory = JsonNode.Parse(server.Creates[0].Body!)!["location"]!["directory"]!.GetValue<string>();
+        string at = "GET /api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(directory);
+        Assert.Equal(["GET /api/info", "GET /api/plugin", "POST /api/session", "GET /api/session/" + run.Id, put, at, "GET /api/info", "GET /api/event"], calls.Take(8), StringComparer.Ordinal);
+        Assert.Equal(at, calls[^1]);
+        Assert.NotNull(JsonNode.Parse(server.Creates[0].Body!)!["permissions"]);
         Assert.False(server.Creates[0].DirectoryHeader, "the x-opencode-directory header was sent");
         AssertCreateBody(JsonNode.Parse(server.Creates[0].Body!)!.AsObject(), run.Id, Path.GetFileName(run.RunDir), run.RunDir, WorktreesOf(run.Repo));
         Assert.Contains(RunAsyncGolden.Notes, Assert.Single(server.Instructions!).Value, StringComparison.Ordinal);

@@ -124,8 +124,7 @@ public sealed class V2ClientOwnEndTests : IDisposable
             o.WorktreeBase = "HEAD";
             o.Opencode = "v2";
             o.OwnerTrack = Track;
-            o.ServerHandler = server;
-            o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
+            V2Fixture.Launch(o, server, home);
         });
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         string logFile = Path.Combine(runDir, "stderr.txt.launcher");

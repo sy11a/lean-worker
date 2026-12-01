@@ -34,7 +34,7 @@ public sealed class OrchestratorCommandTests : IDisposable
         _realHome = Directory.CreateDirectory(Path.Combine(_base, "realhome")).FullName;
         _home = Path.Combine(_base, "v2");
         string configFolder = Directory.CreateDirectory(Path.Combine(_home, ".config", "opencode")).FullName;
-        File.WriteAllText(Path.Combine(configFolder, "opencode.json"), "{\"update\":\"disable\"}\n");
+        File.WriteAllText(Path.Combine(configFolder, "opencode.json"), V2Fixture.MinimalConfig + "\n");
         _passwordFile = Path.Combine(_base, "state", "opencode2", "server.password");
         _ = Directory.CreateDirectory(Path.GetDirectoryName(_passwordFile)!);
         File.WriteAllText(_passwordFile, PasswordText + "\n");

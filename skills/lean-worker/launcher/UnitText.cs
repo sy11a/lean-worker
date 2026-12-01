@@ -32,6 +32,25 @@ internal static class UnitText
     public const string NugetVariable = "NUGET_PACKAGES";
 
     /// <summary>
+    /// The server's shell variable: the user manager would otherwise pass on the login shell (fish, zsh, ...), and the
+    /// guard's <c>'\''</c> quoting holds only in a POSIX shell.
+    /// </summary>
+    public const string ShellVariable = "SHELL";
+
+    /// <summary>
+    /// The shell the unit pins (<see cref="ShellVariable"/>).
+    /// </summary>
+    public const string ServerShell = "/bin/bash";
+
+    /// <summary>
+    /// The variable that gives git the number of environment config pairs (<see cref="V2Home.ServerGitPins"/>).
+    /// </summary>
+    public const string GitConfigCountVariable = "GIT_CONFIG_COUNT";
+
+    // The prefix of a git pin's value variable; only such a variable may be written with an empty value.
+    private const string GitConfigValuePrefix = "GIT_CONFIG_VALUE_";
+
+    /// <summary>
     /// The variables a unit must never set: the server reads its password from <c>service.json</c> only.
     /// </summary>
     public static readonly string[] PasswordVariables = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
@@ -46,7 +65,9 @@ internal static class UnitText
     /// <see cref="V2Home.ProjectConfigSwitches"/>, the <see cref="V2Home.CodeLoadSwitches"/> and
     /// <c>GIT_CONFIG_GLOBAL</c>), then <see cref="ConfigDirVariable"/>
     /// = <paramref name="configDir"/>, <see cref="LauncherVariable"/> = <paramref name="launcher"/>,
-    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>UnsetEnvironment=</c> with the
+    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>SHELL=/bin/bash</c>, the server's git pins
+    /// (<c>GIT_CONFIG_COUNT</c> = the number of <see cref="V2Home.ServerGitPins"/> in place of the home's <c>0</c>, then
+    /// <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c> for each), <c>UnsetEnvironment=</c> with the
     /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,
     /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. Every path and value
     /// must be made of <c>A-Z a-z 0-9 / . _ @ + -</c> only (no quoting, no specifier <c>%</c>, no <c>$</c>, space, quote,
@@ -73,6 +94,11 @@ internal static class UnitText
         string launcherPath = AbsolutePath(launcher, LauncherVariable);
         variables.Add((LauncherVariable, launcherPath));
         variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
+        // The shell 2.4.2 runs a tool shell's (wrapped) command with is pinned: the guard's quoting is POSIX, and the
+        // guard refuses every shell call when the server's SHELL is not bash or sh (spec 8a).
+        variables.Add((ShellVariable, ServerShell));
+
+        AddGitPins(variables);
 
         if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal) || V2Home.ClearedVariables.Contains(v.Name, StringComparer.Ordinal)))
         {
@@ -93,7 +119,9 @@ internal static class UnitText
         b.Append("WorkingDirectory=").Append(plainRoot).Append('\n');
         foreach ((string name, string value) in variables)
         {
-            b.Append("Environment=").Append(Value(name, "a variable name")).Append('=').Append(Value(value, name)).Append('\n');
+            // Only a git pin's value may be empty (core.fsmonitor=, git's false): `Environment=NAME=` sets it empty.
+            string shown = value.Length is 0 && name.StartsWith(GitConfigValuePrefix, StringComparison.Ordinal) ? string.Empty : Value(value, name);
+            b.Append("Environment=").Append(Value(name, "a variable name")).Append('=').Append(shown).Append('\n');
         }
 
         b.Append("UnsetEnvironment=").AppendJoin(' ', V2Home.ClearedVariables.Select(v => Value(v, "a variable name"))).Append('\n');
@@ -111,6 +139,28 @@ internal static class UnitText
     /// </summary>
     public static bool Plain(string value) =>
         value.Length > 0 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '.' or '_' or '@' or '+' or '-');
+
+    /// <summary>
+    /// Auto-review 5: pins the server's own git (<see cref="V2Home.ServerGitPins"/>) by environment pairs, which outrank
+    /// a repository's config: the home environment's <c>GIT_CONFIG_COUNT=0</c> becomes the pins' count, and each pin is
+    /// added as <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c>.
+    /// </summary>
+    private static void AddGitPins(List<(string Name, string Value)> variables)
+    {
+        int count = variables.FindIndex(v => v.Name is GitConfigCountVariable);
+        if (count < 0)
+        {
+            throw new LaunchException("the v2 environment has no " + GitConfigCountVariable + "; the unit cannot pin the server's git");
+        }
+
+        variables[count] = (GitConfigCountVariable, V2Home.ServerGitPins.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        for (int n = 0; n < V2Home.ServerGitPins.Count; n++)
+        {
+            string index = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            variables.Add(("GIT_CONFIG_KEY_" + index, V2Home.ServerGitPins[n].Key));
+            variables.Add((GitConfigValuePrefix + index, V2Home.ServerGitPins[n].Value));
+        }
+    }
 
     private static string Value(string value, string what)
     {

@@ -1,0 +1,24 @@
+namespace LeanWorker;
+
+/// <summary>
+/// The paths a v2 worker session's floor and tool-shell sandbox are built from (<see cref="FloorV2"/>): the session's
+/// directory (<paramref name="Worktree"/>, the run's worktree or workspace), the v2 home, the server's password file,
+/// the run dir and the user's uid.
+/// </summary>
+internal sealed record SandboxPaths(string Worktree, string V2Home, string PasswordFile, string RunDir, uint Uid)
+{
+    /// <summary>
+    /// The per-run sandbox folder: <c>&lt;runDir&gt;/sandbox</c>.
+    /// </summary>
+    public string Root => Path.Combine(Path.GetFullPath(RunDir), "sandbox");
+
+    /// <summary>
+    /// The tool shell's <c>HOME</c> (outside the v2 home): <c>&lt;runDir&gt;/sandbox/home</c>.
+    /// </summary>
+    public string Home => Path.Combine(Root, "home");
+
+    /// <summary>
+    /// The tool shell's <c>/tmp</c>: <c>&lt;runDir&gt;/sandbox/tmp</c>.
+    /// </summary>
+    public string Tmp => Path.Combine(Root, "tmp");
+}

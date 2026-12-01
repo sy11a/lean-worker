@@ -3,6 +3,8 @@
 // anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); P3-03 creates and confirms the worker
 // session (I4, L1) through the verified connection; P3-04 drives it: the create body's agent and model, the system
 // notes as an instruction entry, and the run client (ClientCommand), followed by SessionFollower and stopped by V2Stop.
+// P3-05 adds the explicit floor (PermissionFloor: FloorV2, spec P1) and the worker launch checks of V2WorkerChecks
+// (D16, the guard and its sandbox, spec P2 and section 8a).
 
 namespace LeanWorker;
 
@@ -94,22 +96,24 @@ internal static class Opencode2Runtime
     /// The worker's part of the create body: the <c>build</c> agent and the run's model by id (A8), and the
     /// permission floor of <see cref="PermissionFloor"/>.
     /// </summary>
-    public static WorkerSessionBody WorkerBody(RunSpec spec)
+    public static WorkerSessionBody WorkerBody(RunSpec spec, SandboxPaths paths)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        return new WorkerSessionBody(WorkerSessionBody.WorkerAgent, spec.Provider, spec.Model, spec.Variant, PermissionFloor(spec));
+        return new WorkerSessionBody(WorkerSessionBody.WorkerAgent, spec.Provider, spec.Model, spec.Variant, PermissionFloor(spec, paths));
     }
 
     /// <summary>
-    /// P3-05's hook point: the create body's <c>permissions</c> ruleset (the per-session floor, plan A1/G1, section 9).
-    /// Null until P3-05 builds it, so no <c>permissions</c> key is sent; no v2 launch is possible before then (V1's
-    /// accepted list is empty).
+    /// The create body's <c>permissions</c> ruleset (spec P1, plan A1/G1, section 9): <see cref="FloorV2.Build"/> of
+    /// the run's profile inputs and <paramref name="paths"/>, never null, so every worker session carries the explicit
+    /// floor and no default is relied on.
     /// </summary>
-    public static System.Text.Json.Nodes.JsonArray? PermissionFloor(RunSpec spec)
-    {
-        ArgumentNullException.ThrowIfNull(spec);
-        return null;
-    }
+    public static System.Text.Json.Nodes.JsonArray PermissionFloor(RunSpec spec, SandboxPaths paths) => FloorV2.Build(spec, paths);
+
+    /// <summary>
+    /// Spec P3: the flags that would let a v2 run skip the floor. <see cref="ClientCommand"/> never passes any of them;
+    /// it refuses (an <see cref="InvalidOperationException"/>) an argument list that holds one.
+    /// </summary>
+    public static readonly string[] ForbiddenFlags = ["--auto", "--yolo", "--dangerously-skip-permissions"];
 
     /// <summary>
     /// The run client of a v2 run (spec L1, L2): <c>&lt;home&gt;/bin/opencode run --server &lt;url&gt; -s &lt;id&gt; --format json</c>,
@@ -126,6 +130,11 @@ internal static class Opencode2Runtime
         Dictionary<string, string?> env = ClientEnvironment(home, server, System.Environment.GetEnvironmentVariables());
         string url = server.Url.ToString().TrimEnd('/');
         List<string> args = ["run", "--server", url, "-s", sessionId, "--format", "json"];
+        if (args.Exists(a => ForbiddenFlags.Contains(a, StringComparer.Ordinal)))
+        {
+            throw new InvalidOperationException("the run client's arguments hold a flag that skips the permission floor (spec P3)");
+        }
+
         return new Prepared(home.Binary, args, env, home.Binary + " " + string.Join(' ', args.Select(a => Runtimes.Quote(a))),
             ScratchDirectory: null, WorkingDirectory: workingDirectory);
     }

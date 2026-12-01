@@ -1399,6 +1399,15 @@ internal sealed class LaunchRun
             _notes.Add($"git-tamper: {EvidenceBlock.OneLine(path)}");
         }
 
+        // A symlink under the git folders a v2 sandbox may write (logs/, objects/): git outside the sandbox would follow
+        // it when it writes a reflog line or a loose object. Each one is an error note and a tamper finding, so the
+        // git-status pass is skipped (spec 8a).
+        foreach (string link in WriteScope.GitSymlinks(before, GitLabelBase()))
+        {
+            _notes.Add($"error: a symlink under the git dir's writable folders: {EvidenceBlock.OneLine(link)}");
+            AddGitTamper(GitSymlinkPrefix + link);
+        }
+
         // A watched file that was readable before the run and cannot be read after it: the
         // launcher cannot tell whether the run changed it, and that is a finding too.
         if (WriteScope.UnreadableNow(before, after).Count is 0)
@@ -1414,6 +1423,11 @@ internal sealed class LaunchRun
     /// after the run, so the launcher cannot tell whether the run changed it.
     /// </summary>
     private const string GitMetadataUnreadable = "git-metadata: unreadable after the run";
+
+    /// <summary>
+    /// The finding of a symlink under the git dir's writable folders (logs/, objects/; WriteScope.GitSymlinks).
+    /// </summary>
+    private const string GitSymlinkPrefix = "git-symlink: ";
 
     /// <summary>
     /// A finding of the git metadata watch, noted and kept once.
@@ -2537,6 +2551,12 @@ internal sealed class LaunchRun
     /// </summary>
     private void AddRecordTail()
     {
+        if (_outcome.RefusedItems() is { } refused)
+        {
+            // Spec P5: a v2 run's refused actions, itemised {action, resources, count}; absent for every other run.
+            _summary["refused"] = refused;
+        }
+
         AddRequested();
         AddGitMetadataVerified();
         NonNull(_meter).AddFillTo(_summary);
@@ -2789,6 +2809,11 @@ internal sealed class LaunchRun
         else if (_next is not null)
         {
             await Console.Out.WriteLineAsync($"escalate: --continue-from \"{Path.GetFullPath(RunDir)}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
+        }
+
+        foreach (string refusal in _outcome.RefusedLines())
+        {
+            await Console.Out.WriteLineAsync($"refused:  {refusal}").ConfigureAwait(false);
         }
 
         if (!meter.WrappedUp && _outcome.Denials > 0)

@@ -65,7 +65,11 @@ public sealed class V3PinsCases
     private static void NpmEntryRefused(V3Home v3)
     {
         PluginPins.Check(v3.Home, v3.Entry);
-        File.WriteAllText(v3.Home.ConfigFile, "{\"update\":\"disable\",\"plugins\":[\"x@^1\"]}");
+        // The installed config (update, the off keys formatter/lsp/snapshots = false) with only the plugin list swapped,
+        // so the npm entry is the one thing the check can refuse.
+        JsonObject npm = JsonNode.Parse(v3.InstalledConfig)!.AsObject();
+        npm["plugins"] = new JsonArray("x@^1");
+        File.WriteAllText(v3.Home.ConfigFile, npm.ToJsonString());
         LaunchException ex = Assert.Throws<LaunchException>(() => PluginPins.Check(v3.Home, v3.Entry));
         Assert.Contains("npm plugins are not allowed", ex.Message, StringComparison.Ordinal);
         v3.Rig.Note("[part 1] plugins [\"x@^1\"] refused: " + ex.Message);

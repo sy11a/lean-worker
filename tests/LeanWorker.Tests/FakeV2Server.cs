@@ -51,6 +51,41 @@ internal sealed class FakeV2Server : HttpMessageHandler
     public List<Seen> Requests { get; } = [];
 
     /// <summary>
+    /// P3-05 (D16 item 2): the v2 home whose pinned <c>lean-worker-guard</c> folder <c>GET /api/plugin</c> lists as
+    /// active (one local plugin; the answer's <c>location.directory</c> echoes the query's <c>location[directory]</c>,
+    /// absent without one). Null: the route answers 404 unless <see cref="Plugins"/> is set.
+    /// </summary>
+    public string? PluginHome { get; set; }
+
+    /// <summary>
+    /// The plugin list <c>GET /api/plugin</c> answers instead of <see cref="PluginHome"/>'s guard, read per request
+    /// (the query's directory, or null, given); null: the guard of <see cref="PluginHome"/>.
+    /// </summary>
+    public Func<string?, JsonArray>? Plugins { get; set; }
+
+    /// <summary>
+    /// The <c>location.directory</c> <c>GET /api/plugin</c> answers for the query's directory (or null); null: the query's
+    /// directory itself (no location without one).
+    /// </summary>
+    public Func<string?, string?>? PluginLocation { get; set; }
+
+    /// <summary>
+    /// The plugin list of the guard pinned under <paramref name="home"/>, active, as 2.4.2 answers it.
+    /// </summary>
+    public static JsonArray GuardListed(string home, string status = "active")
+    {
+        return
+        [
+            new JsonObject
+            {
+                ["name"] = V2WorkerChecks.GuardName,
+                ["source"] = new JsonObject { ["type"] = "local", ["path"] = Path.Combine(home, "plugins", V2WorkerChecks.GuardName) },
+                ["state"] = new JsonObject { ["status"] = status },
+            },
+        ];
+    }
+
+    /// <summary>
     /// The list route ignores the archived filter (it lists archived sessions too).
     /// </summary>
     public bool IgnoreFilters { get; set; }
@@ -127,6 +162,7 @@ internal sealed class FakeV2Server : HttpMessageHandler
         return (request.Method.Method, path) switch
         {
             ("GET", "/api/info") => Answer(HttpStatusCode.OK, Info().ToJsonString()),
+            ("GET", "/api/plugin") when PluginHome is not null || Plugins is not null => PluginList(Query(uri.Query)),
             ("PUT", _) when Instructions is not null && path.StartsWith("/api/experimental/session/", StringComparison.Ordinal) => Put(path, body),
             ("GET", "/api/event") when Events is not null => new HttpResponseMessage(HttpStatusCode.OK) { Content = new EventContent(Events) },
             ("GET", "/api/session/active") when Events is not null => Answer(HttpStatusCode.OK, "{\"data\":{}}"),
@@ -147,6 +183,20 @@ internal sealed class FakeV2Server : HttpMessageHandler
         }
 
         return info;
+    }
+
+    private HttpResponseMessage PluginList(Dictionary<string, string> query)
+    {
+        string? directory = query.GetValueOrDefault("location[directory]");
+        JsonArray data = Plugins is { } plugins ? plugins(directory) : GuardListed(PluginHome!);
+        JsonObject answer = new() { ["data"] = data };
+        string? location = PluginLocation is { } at ? at(directory) : directory;
+        if (location is not null)
+        {
+            answer["location"] = new JsonObject { ["directory"] = location };
+        }
+
+        return Answer(HttpStatusCode.OK, answer.ToJsonString());
     }
 
     private HttpResponseMessage Put(string path, string? body)
@@ -228,8 +278,23 @@ internal sealed class FakeV2Server : HttpMessageHandler
     {
         JsonObject asked = JsonNode.Parse(body!)!.AsObject();
         string id = asked["id"]!.GetValue<string>();
-        JsonObject session = Find(id) ?? Added(Session(id, asked["location"]!["directory"]!.GetValue<string>(), asked["metadata"]?.DeepClone().AsObject()));
+        JsonObject session = Find(id) ?? Added(Created(asked, id));
         return Answer(HttpStatusCode.OK, new JsonObject { ["data"] = session.DeepClone() }.ToJsonString());
+    }
+
+    /// <summary>
+    /// A new session from the create body; its <c>permissions</c> (a worker's floor, spec P1) kept as sent, as 2.4.2
+    /// echoes them on the get.
+    /// </summary>
+    private static JsonObject Created(JsonObject asked, string id)
+    {
+        JsonObject session = Session(id, asked["location"]!["directory"]!.GetValue<string>(), asked["metadata"]?.DeepClone().AsObject());
+        if (asked["permissions"] is { } permissions)
+        {
+            session["permissions"] = permissions.DeepClone();
+        }
+
+        return session;
     }
 
     private JsonObject Added(JsonObject session)

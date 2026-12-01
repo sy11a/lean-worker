@@ -26,8 +26,46 @@ internal static class Git
     /// These options stop the fsmonitor and the hooks only: a clean filter the worker planted
     /// (filter.&lt;x&gt;.clean) still runs under `git status`, which is why a run whose git
     /// metadata changed skips the git-status pass altogether (LaunchRun.SnapshotChangedAsync).
+    /// Submodule recursion is off as well (N2): a nested repository the worker wrote (a <c>sub/.git</c> of its own,
+    /// or an existing submodule repointed) carries a config of its own, whose filters no option here overrides, so
+    /// no call of the launcher may run git inside one (see <see cref="NoRecursion"/>).
     /// </summary>
-    private static readonly string[] _safe = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null"];
+    private static readonly string[] _safe = ["-c", "core.fsmonitor=", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false"];
+
+    /// <summary>
+    /// The subcommands that look into submodules' work trees unless told not to; each launcher call of one gets
+    /// <c>--ignore-submodules=all</c> right after the subcommand (<see cref="NoRecursion"/>).
+    /// </summary>
+    private static readonly string[] _recursing = ["status", "diff"];
+
+    /// <summary>
+    /// The option every <c>status</c> and <c>diff</c> of the launcher carries (N2).
+    /// </summary>
+    internal const string IgnoreSubmodules = "--ignore-submodules=all";
+
+    /// <summary>
+    /// <paramref name="args"/> with <see cref="IgnoreSubmodules"/> after a <c>status</c> or <c>diff</c> subcommand
+    /// (the first argument that is not a global option; <c>-c</c> and <c>-C</c> take a value). A call that names an
+    /// <c>--ignore-submodules=</c> of its own keeps it (a diff of two commits that must see gitlink changes reads no
+    /// work tree, so it cannot recurse).
+    /// </summary>
+    internal static string[] NoRecursion(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        int at = 0;
+        while (at < args.Length && args[at].StartsWith('-'))
+        {
+            at += args[at] is "-c" or "-C" ? 2 : 1;
+        }
+
+        if (at >= args.Length || !_recursing.Contains(args[at], StringComparer.Ordinal)
+            || args.Any(a => a.StartsWith("--ignore-submodules", StringComparison.Ordinal)))
+        {
+            return args;
+        }
+
+        return [.. args[..(at + 1)], IgnoreSubmodules, .. args[(at + 1)..]];
+    }
 
     /// <summary>
     /// The global config of the operator, read as an empty file: a pinned call must not pick up a
@@ -103,7 +141,7 @@ internal static class Git
         {
             psi.ArgumentList.Add(safe);
         }
-        foreach (string a in args)
+        foreach (string a in NoRecursion(args))
         {
             psi.ArgumentList.Add(a);
         }
@@ -162,7 +200,7 @@ internal static class Git
         {
             psi.ArgumentList.Add(safe);
         }
-        foreach (string a in args)
+        foreach (string a in NoRecursion(args))
         {
             psi.ArgumentList.Add(a);
         }

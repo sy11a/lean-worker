@@ -7,7 +7,17 @@ copies the folders that the version's entry in `opencode-versions.json` pins to 
 checks each against its listed `sha256-` folder hash and lists it in the v2 home's global config. A launch checks the
 hash again before every v2 run.
 
-No plugin lives here yet: the plugin folders land here in P3-05 and P3-11 (`lean-worker-guard` first). Change a plugin only in
-the same pull request that updates its hash in `opencode-versions.json`.
+- `lean-worker-guard/` (P3-05; spec P2, section 8a): the redirect guard, the `evaluate` hook (the only thing that
+  raises the floor's shell asks to allow, for the exact sandboxed text it issued per call, and the belt over the
+  floor), one tool call at a time per session, the blocked mode, and the tool-shell sandbox (every shell command
+  rewritten into a `bwrap` invocation). Every v2 worker launch refuses unless the server's version entry pins it and
+  `GET /api/plugin` lists it active, for the server's default location and for the session's own. Its redirect scanner
+  is kept text-identical to `launcher/opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines.
+- `lean-worker-reload/` lands in P3-11/P3-12.
+
+Change a plugin only in the same pull request that updates its hash in `opencode-versions.json`. The shipped list
+accepts no version yet (V2: a version is added only with a battery run), so the guard's hash is first written by the
+pull request that adds 2.4.2; until then a test or the harness pins it in-process with `PluginPins.FolderHash` of the
+installed folder.
 
 This README is not a plugin and is not embedded.
