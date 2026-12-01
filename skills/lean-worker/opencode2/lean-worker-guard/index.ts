@@ -17,7 +17,11 @@
 //    and then uses its paths. N1: each acquire gets its own token, mapped to the call's (session, id); only that
 //    mapping releases the lock, and the first release deletes it, so a late or second end event for the same id does
 //    nothing. A call id this session used before is refused (the set is never cleared; past MAX_CALL_IDS every call is
-//    refused), so no two calls ever share a mapping. Then:
+//    refused), so no two calls ever share a mapping. That check runs before the lock is waited for (F1), and the id is
+//    taken before the wait, so a duplicate never waits, never times out and never holds a token; a duplicate that
+//    arrives while the first call with its id is waiting or running taints the session (its end event carries the
+//    same id and may free the original's lock early): every later call of a tainted session is refused at once, and
+//    evaluate denies all its shell commands. Then:
 //    - while metadata.blocked is set: every tool but a write of <runDir>/report.md is refused (W2);
 //    - a tool name outside KNOWN_TOOLS is refused (m5); list, glob and grep are not in it (M2);
 //    - shell: only the input fields command, description and timeout pass (m1); the model's command must hold no
@@ -28,10 +32,10 @@
 //      recorded for the call id. If bwrap does not run here, the floor holds no sandbox prefix, or evaluate is not
 //      registered, every shell call is refused. Every find, rg and grep piece is also parsed into argv as bash does
 //      (quote removal, escapes): a piece with an expansion the parser does not model (`$`, a backtick, a substitution,
-//      brace expansion, a glob that could expand to a flag) is refused, as is any argument that is, or is a prefix of, a
-//      flag that runs or writes (find -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls; rg --pre,
-//      --pre-glob, -z, --search-zip), and a grep or rg -f/--file outside the worktree (auto-review 3; the floor's globs
-//      stay as the second belt);
+//      brace expansion, a glob that could expand to a flag) is refused, as is a NAME=value word before the tool (rg
+//      reads RIPGREP_CONFIG_PATH), any option outside the tool's allow-list (SEARCH_OPTIONS, auto-review 4: a long
+//      option only by its full name, a short cluster letter by letter), and a grep or rg -f/--file outside the worktree
+//      (auto-review 3; the floor's globs stay as the second belt);
 //    - read and the writing tools (edit, write, apply_patch, patch, multiedit): each path's real path (the deepest
 //      existing ancestor resolved, so a symlink in the worktree does not lead out) must lie in the worktree, and for a
 //      writing tool not under a .git or .opencode folder; a writing tool whose paths cannot be read is refused. These
@@ -833,17 +837,61 @@ const checkBwrap = (): boolean => {
   }
 }
 
-// Auto-review 3: the search commands a profile's Glob and Grep allow, by the name bash runs, and the flags of each that
-// run a program or write a file. An argument that is one of them, or a prefix of one (3 characters at least, so find's
-// `-o` and `-d` stay usable; neither tool takes a shorter one), is refused, however it was quoted or escaped.
+// Auto-review 3 and 4: the search commands a profile's Glob and Grep allow, by the name bash runs, and a positive
+// allow-list of each one's options (by how many values each takes; "opt" a long option whose value comes only after
+// `=`). Any other option is refused, however it was quoted or escaped: a long option only by its full name (no
+// abbreviation, so no prefix can expand to an option outside the list), a short cluster letter by letter (a letter
+// that takes a value ends the cluster; the value is the rest, or the next argument). find takes no abbreviation: its
+// primaries match exactly. What is on none of the lists (find's -exec, -execdir, -ok, -okdir, -delete, -fprint*, -fls,
+// -H/-L/-P/-D/-O; rg's --pre, --pre-glob, -z/--search-zip, --hostname-bin, --ignore-file, --type-add, every
+// abbreviation; grep's --exclude-from, every abbreviation) is refused.
 const SEARCH_TOOLS: Record<string, string> = { find: "find", rg: "rg", grep: "grep", egrep: "grep", fgrep: "grep" }
-const SEARCH_RUNNERS: Record<string, string[]> = {
-  find: ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
-  rg: ["--pre", "--pre-glob", "--search-zip"],
-  grep: [],
+type Arity = 0 | 1 | "opt"
+type OptionSet = { shorts: Record<string, Arity>; longs: Record<string, Arity> }
+const arities = (none: string[], one: string[], opt: string[] = []): Record<string, Arity> => {
+  const r: Record<string, Arity> = Object.create(null)
+  for (const k of none) r[k] = 0
+  for (const k of one) r[k] = 1
+  for (const k of opt) r[k] = "opt"
+  return r
 }
-// The short options that take a value (the rest of a cluster, or the next argument), by tool; -f reads a pattern file.
-const SEARCH_VALUE_SHORTS: Record<string, string> = { find: "", rg: "ABCEefgjMmrTtd", grep: "ABCDdefm" }
+const FIND_PRIMARIES = arities(
+  ["-print", "-print0", "-ls", "-true", "-false", "-empty", "-readable", "-writable", "-executable", "-prune", "-quit",
+    "-not", "-and", "-or", "-a", "-o", "-depth", "-mount", "-xdev", "-noleaf", "-daystart", "-nouser", "-nogroup"],
+  ["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-regextype", "-lname",
+    "-ilname", "-type", "-xtype", "-size", "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin", "-used", "-newer",
+    "-anewer", "-cnewer", "-maxdepth", "-mindepth", "-perm", "-user", "-group", "-uid", "-gid", "-links", "-inum",
+    "-samefile", "-fstype", "-printf"])
+const SEARCH_OPTIONS: Record<string, OptionSet> = {
+  rg: {
+    shorts: arities([..."isSFPwxvclnNHIoULaqu0.bhV"], [..."egtTABCmdfEMjr"]),
+    longs: arities(
+      ["--ignore-case", "--case-sensitive", "--smart-case", "--fixed-strings", "--pcre2", "--word-regexp",
+        "--line-regexp", "--invert-match", "--count", "--count-matches", "--files-with-matches", "--files-without-match",
+        "--files", "--line-number", "--no-line-number", "--with-filename", "--no-filename", "--only-matching",
+        "--multiline", "--multiline-dotall", "--follow", "--text", "--quiet", "--hidden", "--no-hidden", "--no-ignore",
+        "--no-ignore-vcs", "--no-ignore-dot", "--no-ignore-parent", "--no-ignore-global", "--no-ignore-exclude",
+        "--no-ignore-files", "--unrestricted", "--heading", "--no-heading", "--column", "--no-column", "--null",
+        "--json", "--trim", "--vimgrep", "--no-messages", "--type-list", "--byte-offset", "--crlf", "--no-config",
+        "--stats", "--one-file-system", "--help", "--version"],
+      ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--after-context", "--before-context",
+        "--context", "--max-count", "--max-depth", "--max-filesize", "--encoding", "--max-columns", "--threads",
+        "--replace", "--sort", "--sortr", "--color", "--engine", "--context-separator", "--path-separator"]),
+  },
+  grep: {
+    shorts: arities([..."iywxvclLnhHoqsFEGPrRaIZzTbUV0123456789"], [..."efABCmdD"]),
+    longs: arities(
+      ["--ignore-case", "--no-ignore-case", "--word-regexp", "--line-regexp", "--invert-match", "--count",
+        "--files-with-matches", "--files-without-match", "--line-number", "--no-filename", "--with-filename",
+        "--only-matching", "--quiet", "--silent", "--no-messages", "--fixed-strings", "--extended-regexp",
+        "--basic-regexp", "--perl-regexp", "--recursive", "--dereference-recursive", "--text", "--null", "--null-data",
+        "--initial-tab", "--byte-offset", "--binary", "--line-buffered", "--help", "--version"],
+      ["--regexp", "--file", "--after-context", "--before-context", "--context", "--max-count", "--include",
+        "--exclude", "--exclude-dir", "--label", "--binary-files", "--devices", "--directories"],
+      ["--color", "--colour"]),
+  },
+}
+const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/
 const GLOB_CHARS = new Set(["*", "?", "["])
 
 // `piece` as bash splits it into words (quote removal, escapes, a redirection and its target dropped, a comment ended),
@@ -946,7 +994,7 @@ const argvOf = (piece: string): { words: string[]; problem: string | null } => {
   return { words, problem }
 }
 
-// Auto-review 3: why a find, rg or grep in `piece` is refused (see SEARCH_RUNNERS and argvOf), or null. Every word whose
+// Auto-review 3 and 4: why a find, rg or grep in `piece` is refused (see SEARCH_OPTIONS and argvOf), or null. Every word whose
 // name is a search tool's is checked, with the words after it, so a wrapper before it (`time`, `nice`, `xargs`) does
 // not hide it. A -f/--file pattern file of grep or rg must lie in the worktree; a relative one only when no piece of
 // the command changes the directory.
@@ -964,35 +1012,57 @@ const searchRefusal = (piece: Piece, session: Session, changesDir: boolean): str
     const outside = pathsRefusal(false, [p], session)
     return outside === null ? null : `${name} -f ${outside}`
   }
+  const outside = (a: string, tool: string): string =>
+    `${JSON.stringify(a)} is not an option a search command may use here (${tool} takes only the options on the guard's allow-list, each by its full name)`
   for (const [k, tool] of at) {
-    const shorts = SEARCH_VALUE_SHORTS[tool]
+    // An assignment in the same simple command configures the tool outside its argv (rg reads RIPGREP_CONFIG_PATH).
+    const assignment = words.slice(0, k).find((w) => ASSIGNMENT_WORD.test(w))
+    if (assignment !== undefined) return `${JSON.stringify(assignment)} before ${tool} is refused (an environment variable can give a search command options the guard does not see)`
     const args = words.slice(k + 1)
+    if (tool === "find") {
+      // find's expression: every word starting with `-` is a primary (or a leading option), matched exactly; the
+      // values a primary takes are skipped; paths and ( ) ! , pass.
+      for (let j = 0; j < args.length; j++) {
+        const a = args[j]
+        if (!a.startsWith("-")) continue
+        const arity = FIND_PRIMARIES[a]
+        if (arity === undefined) return outside(a, tool)
+        if (arity === 1) j++
+      }
+      continue
+    }
+    const set = SEARCH_OPTIONS[tool]
     for (let j = 0; j < args.length; j++) {
       const a = args[j]
-      const flag = a.startsWith("--") ? a.split("=")[0] : a
-      for (const runner of SEARCH_RUNNERS[tool]) {
-        if (a === runner || flag === runner || (flag.length >= 3 && runner.startsWith(flag))) {
-          return `${JSON.stringify(a)} runs a program or writes a file (${tool} ${runner}), which a search command may not`
+      if (a === "--") break
+      if (!a.startsWith("-") || a === "-") continue
+      if (a.startsWith("--")) {
+        const eq = a.indexOf("=")
+        const name = eq < 0 ? a : a.slice(0, eq)
+        const arity = set.longs[name]
+        if (arity === undefined || (arity === 0 && eq >= 0)) return outside(a, tool)
+        let value: string | null = null
+        if (eq >= 0) value = a.slice(eq + 1)
+        else if (arity === 1) { value = args[j + 1] ?? ""; j++ }
+        if (name === "--file" && value !== null) {
+          const why = patternFile(value)
+          if (why !== null) return why
         }
-      }
-      if (tool === "find") continue
-      if (flag === "--file") {
-        const file = a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[j + 1] ?? ""
-        const why = patternFile(file)
-        if (why !== null) return why
         continue
       }
-      if (flag.length >= 3 && "--file".startsWith(flag)) return `${JSON.stringify(a)} is an ambiguous prefix of --file`
-      if (!/^-[^-]/.test(a)) continue
       for (let m = 1; m < a.length; m++) {
         const ch = a[m]
-        if (tool === "rg" && ch === "z") return `${JSON.stringify(a)} holds rg -z (--search-zip), which runs decompression programs`
+        const arity = set.shorts[ch]
+        if (arity === undefined) return outside(`-${ch}`, tool) + ` (in ${JSON.stringify(a)})`
+        if (arity === 0) continue
+        let value: string
+        if (m + 1 < a.length) value = a.slice(m + 1)
+        else { value = args[j + 1] ?? ""; j++ }
         if (ch === "f") {
-          const why = patternFile(m + 1 < a.length ? a.slice(m + 1) : args[j + 1] ?? "")
+          const why = patternFile(value)
           if (why !== null) return why
-          break
         }
-        if (shorts.includes(ch)) break
+        break
       }
     }
   }
@@ -1157,6 +1227,12 @@ const setup = async (ctx: any) => {
   // N1: the lock token each call holds (by callKey), deleted on its first release; and every call id each session used.
   const held = new Map<string, number>()
   const used = new Map<string, Set<string>>()
+  // Review round 3, F1: the calls (by callKey) whose execute.before is waiting for the lock, and the sessions in which a
+  // call id came again while its first call was waiting or running. A tainted session refuses every later call at
+  // once and evaluate denies all its shell resources: the duplicate's own end event (which carries the same id) may
+  // release the original's lock early, and nothing may then run beside the original.
+  const waiting = new Set<string>()
+  const tainted = new Set<string>()
 
   // The call's end (execute.after, its end event, a deny in evaluate, a throw in before): its own token is released and
   // its mapping and recorded text deleted, once; a second release of the same call finds nothing.
@@ -1174,23 +1250,37 @@ const setup = async (ctx: any) => {
     const sessionID = String(call?.sessionID ?? "")
     const callID = callIdOf(call)
     if (callID === null) throw new Error(PREFIX + "the call carries no id, so the guard cannot follow it")
-    const token = await locks.acquire(sessionID)
+    const key = callKey(sessionID, callID)
+    // F1: every check that refuses a call for its id or its session runs before the lock is waited for, so a refused
+    // call never waits, never times out and never holds a token. Its end event (same id) can only reach the token of
+    // the original call with that id; when that call is still waiting or running, the session is tainted first.
+    if (tainted.has(sessionID)) {
+      throw new Error(PREFIX + "a call id of this session came again while its first call was in flight; every further tool call of the session is refused")
+    }
+    let ids = used.get(sessionID)
+    if (ids === undefined) { ids = new Set<string>(); used.set(sessionID, ids) }
+    if (ids.has(callID)) {
+      if (held.has(key) || waiting.has(key)) tainted.add(sessionID)
+      throw new Error(PREFIX + `the call id ${JSON.stringify(callID)} was used before in this session; the guard follows calls by id, so a reused one is refused`)
+    }
+    if (ids.size >= MAX_CALL_IDS) {
+      throw new Error(PREFIX + `this session has made ${MAX_CALL_IDS} tool calls, the most the guard follows; every further call is refused`)
+    }
+    // The id is taken before the wait, so a second call with it, arriving while this one waits, is refused at once.
+    ids.add(callID)
+    waiting.add(key)
+    let token: number | null
+    try { token = await locks.acquire(sessionID) } finally { waiting.delete(key) }
+    // A timed-out wait holds no token and sets no mapping: its end event finds nothing to release (the lock's holder is
+    // matched by token in locks.release, never by id).
     if (token === null) {
       throw new Error(PREFIX + `another tool call of this session held it for ${LOCK_WAIT_MS / 1000} s; tool calls run one at a time`)
     }
-    // N1: checked with the lock held, so the earlier call with this id has released (and its mapping is gone): this
-    // refusal's own end event finds no mapping and frees nothing.
-    let ids = used.get(sessionID)
-    if (ids === undefined) { ids = new Set<string>(); used.set(sessionID, ids) }
-    const refusal = ids.has(callID)
-      ? `the call id ${JSON.stringify(callID)} was used before in this session; the guard follows calls by id, so a reused one is refused`
-      : ids.size >= MAX_CALL_IDS ? `this session has made ${MAX_CALL_IDS} tool calls, the most the guard follows; every further call is refused` : null
-    if (refusal !== null) {
+    if (tainted.has(sessionID)) {
       locks.release(sessionID, token)
-      throw new Error(PREFIX + refusal)
+      throw new Error(PREFIX + "a call id of this session came again while its first call was in flight; every further tool call of the session is refused")
     }
-    ids.add(callID)
-    held.set(callKey(sessionID, callID), token)
+    held.set(key, token)
     try {
       await checkCall(tool, sessionID, callID, call)
     } catch (e) {
@@ -1251,6 +1341,10 @@ const setup = async (ctx: any) => {
       request.message = PREFIX + why
       // The call will fail: release the lock taken by the call this request names (its own token only, once).
       for (const id of ids) if (held.has(callKey(sessionID, id))) releaseCall(sessionID, id)
+    }
+    // F1: a tainted session runs no further shell command, an in-flight one's request included.
+    if (tainted.has(sessionID) && String(request?.action ?? "") === "shell") {
+      return deny("a call id of this session came again while its first call was in flight; every shell command of the session is refused")
     }
     let session: Session
     try { session = await readSession(ctx, sessionID) } catch (e) {

@@ -130,18 +130,22 @@ internal static class PluginPins
 
     /// <summary>
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
-    /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>experimental.hook</c>). <c>formatter</c> and
-    /// <c>lsp</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>). <c>opencode2 install</c> writes no
-    /// other key.
+    /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>experimental.hook</c>). <c>formatter</c>,
+    /// <c>lsp</c> and <c>snapshots</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
+    /// <c>opencode2 install</c> writes no other key.
     /// </summary>
-    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp"];
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots"];
 
     /// <summary>
     /// The keys <c>opencode.json</c> must hold as exactly <c>false</c> (V3, M5): with them unset the server runs its
     /// built-in formatters and LSP servers on the files the model wrote, outside the tool-shell sandbox (a project's
-    /// <c>node_modules/.bin/prettier</c>, its <c>tsserver.js</c>). Any other value, or the key absent, refuses.
+    /// <c>node_modules/.bin/prettier</c>, its <c>tsserver.js</c>), and its snapshot git (review round 3, F2) runs
+    /// <c>add</c> over the worktree, which stages a nested <c>.git</c> the model planted as an embedded repository and
+    /// then recurses into it (its <c>core.fsmonitor</c>, its hooks) as the server user. 2.4.2 names the snapshot switch
+    /// <c>snapshots</c> (Config.InfoEncoded in the pinned openapi.json; 1.x's singular <c>snapshot</c> is not a key of
+    /// 2.4.2's config, so it would switch nothing off). Any other value, or the key absent, refuses.
     /// </summary>
-    public static readonly string[] OffKeys = ["formatter", "lsp"];
+    public static readonly string[] OffKeys = ["formatter", "lsp", "snapshots"];
 
     /// <summary>
     /// The two plugin list keys of the global config (2.4.2 reads both).
@@ -203,8 +207,8 @@ internal static class PluginPins
     /// <see cref="ConfigFolderEntries"/> and the home only its allow-listed entries (<see cref="RefuseUnlistedEntries"/>);
     /// <c>opencode.json</c> present as a
     /// regular file and strict JSON (no duplicate key at any level, no comment, no trailing comma) with only the
-    /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>formatter</c> and <c>lsp</c>
-    /// exactly <c>false</c>; <c>plugin</c> and
+    /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>formatter</c>, <c>lsp</c> and
+    /// <c>snapshots</c> exactly <c>false</c>; <c>plugin</c> and
     /// <c>plugins</c> each absent or an array of strings, every one exactly (no npm plugin, D16)
     /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
     /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
@@ -235,7 +239,7 @@ internal static class PluginPins
         {
             if (doc[key] is not JsonValue off || off.GetValueKind() is not JsonValueKind.False)
             {
-                throw new LaunchException($"{file}: {key} must be exactly false (V3: otherwise the server runs its {key} programs on the files a worker wrote, outside the tool-shell sandbox), got {(doc.ContainsKey(key) ? ContextLine.Shown(doc[key]) : "nothing")}; run LeanWorker opencode2 install");
+                throw new LaunchException($"{file}: {key} must be exactly false (V3: otherwise the server runs its {key} programs on the files a worker wrote, outside the tool-shell sandbox{(key is "snapshots" ? ", and its snapshot git recurses into a nested .git the worker planted" : string.Empty)}), got {(doc.ContainsKey(key) ? ContextLine.Shown(doc[key]) : "nothing")}; run LeanWorker opencode2 install");
             }
         }
 

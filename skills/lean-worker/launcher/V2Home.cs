@@ -58,6 +58,26 @@ internal sealed class V2Home
     };
 
     /// <summary>
+    /// The git settings the server's unit pins through <c>GIT_CONFIG_COUNT</c>/<c>GIT_CONFIG_KEY_n</c>/
+    /// <c>GIT_CONFIG_VALUE_n</c> (auto-review 5; <see cref="UnitText"/> writes them in place of
+    /// <see cref="CodeLoadSwitches"/>' <c>GIT_CONFIG_COUNT=0</c>). Environment pairs outrank every config file, a
+    /// repository's own <c>.git/config</c> included, so any git the server runs (or a tool shell under it, which keeps
+    /// them: worker git behaves the same) does not recurse into a submodule or a nested repository, runs no fsmonitor
+    /// command and no hook, fetches over no <c>file://</c> transport and keeps no untracked cache. An empty value is
+    /// git's false (<c>core.fsmonitor=</c> turns the monitor off).
+    /// </summary>
+    public static readonly IReadOnlyList<(string Key, string Value)> ServerGitPins =
+    [
+        ("submodule.recurse", "false"),
+        ("diff.ignoreSubmodules", "all"),
+        ("status.submoduleSummary", "false"),
+        ("core.fsmonitor", string.Empty),
+        ("core.hooksPath", "/dev/null"),
+        ("protocol.file.allow", "never"),
+        ("core.untrackedCache", "false"),
+    ];
+
+    /// <summary>
     /// The variable that points git at the home's checked <c>.gitconfig</c> (V3).
     /// </summary>
     public const string GitConfigGlobalVariable = "GIT_CONFIG_GLOBAL";

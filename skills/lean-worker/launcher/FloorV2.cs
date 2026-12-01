@@ -17,9 +17,10 @@
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
 // shell rules (`find`, `rg --files`; `rg`, `grep`) with the search tools' command runners denied (`find -exec`,
-// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`). These globs read the text as written, so a
-// quoted or escaped flag passes them: they are the second belt. The first is the guard, which parses every find, rg and
-// grep piece into argv as bash does and refuses a runner flag (or a prefix of one) however it is quoted.
+// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`, `--hostname-bin`, `--search-zip`, and a
+// `RIPGREP_CONFIG_PATH=` assignment). These globs read the text as written, so a quoted or escaped flag passes them:
+// they are the second belt. The first is the guard, which parses every find, rg and grep piece into argv as bash does
+// and allows only the options on its allow-list (auto-review 4), however they are quoted.
 //
 // Files: the read, edit and write tools run inside the server, not in the sandbox, so the floor covers them as a class:
 // every edit-like action is denied .git, .opencode (its plugin folders included), the whole v2 home; every read-like and
@@ -111,8 +112,16 @@ internal static class FloorV2
         ["Grep"] = ["rg", "rg *", "grep", "grep *"],
     };
 
+    // Auto-review 4: the guard holds a positive allow-list of each search tool's options; a glob cannot say "only these
+    // options", so the second belt denies, by text, the options outside it that run a program, write a file or read
+    // options from elsewhere, as far as a glob reaches (a long name anywhere in the command; not a short cluster such as
+    // rg's `-iz`, nor a quoted or escaped spelling, which only the guard sees).
     private static readonly string[] _searchDenies =
-        ["find *-exec*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*", "rg *--pre*"];
+    [
+        "find *-exec*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*",
+        "rg *--pre*", "rg *--hostname-bin*", "rg *--search-zip*",
+        "RIPGREP_CONFIG_PATH=*", "* RIPGREP_CONFIG_PATH=*",
+    ];
 
     // git subcommands that do not write the repository (v1's profiles allow only these); any other allowed git command,
     // or a bypass profile, makes the git allow-list writable in the sandbox.
@@ -233,7 +242,9 @@ internal static class FloorV2
     /// bind so none can uncover them: <c>/run/user/&lt;uid&gt;</c> hidden, the v2 home hidden under an empty read-only
     /// tmpfs (only its <c>.gitconfig</c> identity shown, read-only), the password file's folder hidden likewise, the
     /// protected user folders a writable bind holds bound read-only again, and the known sockets masked; the password
-    /// variables unset.
+    /// variables unset. The server's git pins (<c>GIT_CONFIG_COUNT</c>, <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c>,
+    /// V2Home.ServerGitPins) are kept, not cleared: worker git then recurses into no nested repository and runs no
+    /// fsmonitor or hook, as the server's git does (a repository's own hooks do not run for a worker commit).
     /// </summary>
     public static string SandboxPrefix(RunSpec spec, SandboxPaths paths)
     {
@@ -431,7 +442,13 @@ internal static class FloorV2
     /// <c>HEAD</c>, <c>index</c> (N2), <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>commondir</c>,
     /// <c>gitdir</c>, <c>worktrees/</c>, <c>modules/</c> and every other ref stay read-only, and an absent one cannot be
     /// created, as its folder is read-only. A <c>.git</c> deeper in the worktree is writable: no launcher git call
-    /// recurses into one (Git.NoRecursion), and a v2 run refuses a repository with submodules (V2WorkerChecks).
+    /// recurses into one (Git.NoRecursion), a v2 run refuses a repository with submodules (V2WorkerChecks), the server
+    /// runs no snapshot git (V3 requires <c>"snapshots": false</c>; a git that runs <c>add</c> over the worktree would
+    /// stage a nested <c>.git</c> as an embedded repository and recurse into it), and any other git the server runs is
+    /// pinned by the unit's environment pairs (V2Home.ServerGitPins: no recursion, no fsmonitor, no hooks). The tool
+    /// shell keeps those pairs (bwrap passes the server's environment on, and the prefix neither sets nor unsets them),
+    /// so worker git in the sandbox behaves as the server's does; a worker that unsets them affects only its own
+    /// sandboxed git.
     /// </summary>
     private static void AddGitBinds(string worktree, bool writable, List<string> a, List<string> writableBinds)
     {
