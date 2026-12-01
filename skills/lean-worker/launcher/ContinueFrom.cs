@@ -6,8 +6,10 @@
 // 1), in summary.json, status.json and, for a v2 run, its worker session's metadata.
 // A pointer is untrusted input (a worker of the same user can plant one), so the run dir it names is used only when it
 // is a real folder named for the run id, directly in a known runs root's runs/ or a track folder of <state>/runs/ (real
-// paths), whose own status.json names that run id; any other pointer is skipped. The report is handed on only when it
-// is a regular file, not a link, directly in the run dir, of at most ReportLimit (1 MiB) bytes; else exit 2.
+// paths), whose own status.json names that run id; any other pointer is skipped. The run dir used is the real path so
+// validated, never the pointer's own path. The report is handed on only when it is a regular file, not a link,
+// directly in the run dir, of at most ReportLimit (1 MiB) bytes; else exit 2. On Linux it is opened once without
+// following a link on its last part, checked on that descriptor and read from it (the cap on the bytes read).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -71,7 +73,9 @@ internal static class ContinueFrom
             .Where(p => string.Equals(p.RunId, run, StringComparison.Ordinal))
             .Select(p => p.RunDir)
             .Distinct(StringComparer.Ordinal)
-            .Where(dir => budget.Run(() => Accepted(dir, run, folder, runsRoots), out bool ok) && ok)
+            .Select(dir => budget.Run(() => AcceptedRun(dir, run, folder, runsRoots), out string? real) ? real : null)
+            .OfType<string>()
+            .Distinct(StringComparer.Ordinal)
             .ToList();
         List<string> dirs = [.. named];
         return dirs.Count switch
@@ -164,32 +168,108 @@ internal static class ContinueFrom
     {
         string path = Path.Combine(runDir, ReportFile);
         string shown = ContextLine.Escape(Path.GetFullPath(path));
+        (byte[]? bytes, string? reason) = OperatingSystem.IsLinux() ? ReadOnce(path) : ReadByPath(path);
+        if (bytes is not null)
+        {
+            problem = null;
+            return bytes;
+        }
+
+        problem = reason is null
+            ? $"--continue-from needs the previous run's {ReportFile}, and {shown} does not exist (W4): " +
+              "that run left no report to continue from; start a fresh run with --task instead"
+            : $"--continue-from: the previous run's {shown} {reason} (W4: the report is handed on only when it " +
+              $"is a regular file, not a link, directly in the run dir, of at most {ReportLimit.ToString(CultureInfo.InvariantCulture)} bytes); " +
+              "look at that run dir, or start a fresh run with --task instead";
+        return null;
+    }
+
+    // <errno.h> on Linux (the same values on x86_64 and aarch64).
+    private const int Enoent = 2;
+    private const int Enotdir = 20;
+    private const int Eloop = 40;
+
+    /// <summary>
+    /// Linux: report.md read through one descriptor, under a deadline: opened with <c>O_NOFOLLOW</c> (a link on its last
+    /// part fails the open) and <c>O_NONBLOCK</c>, checked on that descriptor to be a regular file, and read from it up
+    /// to <see cref="ReportLimit"/> + 1 bytes, the cap checked on the bytes actually read; no check by path precedes the
+    /// open. (bytes, null) is the report; (null, null) is none there; (null, reason) is a refusal.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadOnce(string path)
+    {
+        try
+        {
+            return ReadBudget.Default().Run(() => ReadHandle(path), out (byte[]? Bytes, string? Reason) read) ? read : (null, "did not answer in time");
+        }
+        catch (IOException)
+        {
+            return (null, "cannot be read");
+        }
+    }
+
+    private static (byte[]? Bytes, string? Reason) ReadHandle(string path)
+    {
+        int fd;
+        try
+        {
+            fd = NativeMethods.OpenNonBlocking(path, noFollow: true);
+        }
+        catch (NativeCallException ex) when (ex.Errno is Enoent or Enotdir)
+        {
+            return (null, null);
+        }
+        catch (NativeCallException ex) when (ex.Errno is Eloop)
+        {
+            return (null, "is a symbolic link");
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            return (null, "cannot be read");
+        }
+
+        try
+        {
+            if (!NativeMethods.StatOf(fd).Regular)
+            {
+                return (null, "is not a regular file");
+            }
+
+            byte[] buffer = new byte[ReportLimit + 1];
+            int total = NativeMethods.ReadFully(fd, buffer);
+            return total > ReportLimit ? (null, "is larger than 1 MiB") : (buffer[..total], null);
+        }
+        catch (IOException)
+        {
+            return (null, "cannot be read");
+        }
+        finally
+        {
+            NativeMethods.Close(fd);
+        }
+    }
+
+    /// <summary>
+    /// Elsewhere (.NET 8 has no <c>O_NOFOLLOW</c> or file-type check on a handle without P/Invoke): the layered checks
+    /// of <see cref="StatusFile"/>, which also re-check the length on the handle and stop the read one byte past it.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadByPath(string path)
+    {
         if (StatusFile.Exists(path) is false)
         {
-            problem = $"--continue-from needs the previous run's {ReportFile}, and {shown} does not exist (W4): " +
-                      "that run left no report to continue from; start a fresh run with --task instead";
-            return null;
+            return (null, null);
         }
 
         // An empty regular file (not a link) is a report with nothing in it; the status reader refuses empty files.
         FileInfo info = new(path);
         if (!StatusFile.IsLink(path) && info.Exists && info.Length is 0 && !info.Attributes.HasFlag(FileAttributes.Device))
         {
-            problem = null;
-            return [];
+            return ([], null);
         }
 
         StatusFile.Content content = StatusFile.Read(path);
-        if (content.Bytes is { } bytes)
-        {
-            problem = null;
-            return bytes;
-        }
-
-        problem = $"--continue-from: the previous run's {shown} {content.Problem ?? "does not exist"} (W4: the report is handed on only when it " +
-                  $"is a regular file, not a link, directly in the run dir, of at most {ReportLimit.ToString(CultureInfo.InvariantCulture)} bytes); " +
-                  "look at that run dir, or start a fresh run with --task instead";
-        return null;
+        return content.Bytes is { } bytes && bytes.Length <= ReportLimit
+            ? (bytes, null)
+            : (null, content.Bytes is not null ? "is larger than 1 MiB" : content.Problem ?? "does not exist");
     }
 
     /// <summary>
@@ -199,19 +279,27 @@ internal static class ContinueFrom
     /// (<see cref="RunRecords.TryTrackOf"/>) of the real <paramref name="indexFolder"/>, and whose own status.json (read
     /// as <see cref="StatusFile"/> reads it) names <paramref name="run"/> as its run id. Any failure is a no.
     /// </summary>
-    internal static bool Accepted(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
+    internal static bool Accepted(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots) =>
+        AcceptedRun(runDir, run, indexFolder, runsRoots) is not null;
+
+    /// <summary>
+    /// The real path <see cref="Accepted"/> validated for <paramref name="runDir"/>, or null when it is not accepted. The
+    /// caller uses this path, never <paramref name="runDir"/>: a folder above the pointer's path swapped for a link after
+    /// the check cannot lead the launcher into a run dir it never validated.
+    /// </summary>
+    internal static string? AcceptedRun(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
     {
         try
         {
             if (!string.Equals(Path.GetFileName(runDir), run, StringComparison.Ordinal) || StatusFile.IsLink(runDir) || !Directory.Exists(runDir))
             {
-                return false;
+                return null;
             }
 
             string real = ResolvedPath.Of(runDir);
             if (!string.Equals(Path.GetFileName(real), run, StringComparison.Ordinal) || Path.GetDirectoryName(real) is not { } parent)
             {
-                return false;
+                return null;
             }
 
             bool v1 = runsRoots.Any(root => Path.IsPathFullyQualified(root) && SamePath(parent, ResolvedPath.Of(Path.Combine(root, "runs"))));
@@ -219,16 +307,18 @@ internal static class ContinueFrom
                       && RunRecords.TryTrackOf(Path.GetFileName(parent), out _);
             if (!v1 && !v2)
             {
-                return false;
+                return null;
             }
 
             StatusFile.Content status = StatusFile.ReadHere(Path.Combine(real, RunStatus.FileName));
             return status.Bytes is { } bytes && StatusFile.ParseObject(bytes, out _) is { } doc
-                   && string.Equals(Json.Str(doc["run"] as JsonObject, "id"), run, StringComparison.Ordinal);
+                   && string.Equals(Json.Str(doc["run"] as JsonObject, "id"), run, StringComparison.Ordinal)
+                ? real
+                : null;
         }
         catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            return false;
+            return null;
         }
     }
 

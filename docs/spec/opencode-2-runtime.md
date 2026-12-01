@@ -329,10 +329,14 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `.lean-worker`, as `status --here` reads them) or in a track folder of the real `<state>/runs/`, and whose own
   `status.json` (read as the status reader reads run files) names that run id as `run.id`. Any other pointer is
   skipped as if absent; when none is left the value is used as given (its not-found error then names it). The
+  resolved run dir is the validated real path, never the pointer's own path (a folder above it swapped for a link
+  after the check cannot lead the read elsewhere); pointers whose real paths are one run dir count as one. The
   report, whether the run dir came from the index or was given, is handed on (the inbox copy and the task text) only
   when `report.md` is a regular file, not a link, directly in the run dir, of at most 1 MiB (1048576 bytes, the
   status reader's cap; an empty file counts as an empty report); otherwise the launch is refused (exit 2) with the
-  reason. The copy writes the bytes so read, never the file a link leads to.
+  reason. On Linux the report is read once through one descriptor: opened with `O_NOFOLLOW`, checked on that
+  descriptor to be a regular file and read from it, the cap checked on the bytes read (elsewhere the status reader's
+  layered path and handle checks stay). The copy writes the bytes so read, never the file a link leads to.
 - **W5** A launcher timeout interrupts the session through the API (L4), waits up to 30 s for `interrupted`, then
   SIGTERMs the `run` client. SIGKILL is used only after both. The run ends as `timed-out`. (D18; lab L10, L11)
   `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60). As built (P3-04), the same stop serves
