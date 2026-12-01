@@ -1,0 +1,42 @@
+using System.Text.Json.Nodes;
+
+namespace LeanWorker;
+
+/// <summary>
+/// The calls the v2 client of a run makes besides the create (spec L1-L4): the seam of <see cref="SessionFollower"/>
+/// and <see cref="V2Stop"/>. <see cref="Opencode2Api"/> is the real one (every call through the verified connection);
+/// a unit test gives a fake event source and a fake API.
+/// </summary>
+internal interface ISessionApi
+{
+    /// <summary>
+    /// <c>GET /api/event</c>: the server's live events, each an object with a string <c>type</c>, until the stream
+    /// ends (the enumeration ends) or drops (it throws).
+    /// </summary>
+    IAsyncEnumerable<JsonObject> EventsAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>GET /api/session/&lt;id&gt;</c> as the follower reads it; null when the server answers 404.
+    /// </summary>
+    Task<SessionState?> SessionStateAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>GET /api/session/&lt;id&gt;/message</c>, every page, oldest first (L3's re-read).
+    /// </summary>
+    Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The server's pid from <c>GET /api/info</c> (a changed pid after a stream drop is a restart, S6).
+    /// </summary>
+    Task<long> ServerPidAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Whether <c>GET /api/session/active</c> lists <paramref name="id"/> (running).
+    /// </summary>
+    Task<bool> IsActiveAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <c>POST /api/session/&lt;id&gt;/interrupt</c> (L4): its <c>interrupted</c> flag (false: nothing was running).
+    /// </summary>
+    Task<bool> InterruptAsync(string id, CancellationToken cancellationToken);
+}

@@ -206,6 +206,19 @@ internal static partial class NativeMethods
         throw Failed("rename");
     }
 
+    /// <summary>
+    /// <c>kill(2)</c> of the one process <paramref name="pid"/> (never a group: a pid of 0 or below is refused) with
+    /// <paramref name="signal"/>; false when it failed (the process is gone, or not this user's).
+    /// </summary>
+    public static bool Signal(int pid, int signal) => pid > 0 && kill(pid, signal) is 0;
+
+    /// <summary>
+    /// SIGTERM and SIGKILL on Linux.
+    /// </summary>
+    public const int SigTerm = 15;
+
+    public const int SigKill = 9;
+
     private static IOException Failed(string call) =>
         new($"{call} failed (errno {Marshal.GetLastPInvokeError().ToString(CultureInfo.InvariantCulture)})");
 
@@ -236,4 +249,8 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int rename(string oldpath, string newpath);
+
+    [LibraryImport(LibC, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int kill(int pid, int sig);
 }

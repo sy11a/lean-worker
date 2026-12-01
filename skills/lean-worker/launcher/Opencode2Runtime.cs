@@ -1,8 +1,8 @@
 // The opencode 2 runtime (spec section 1, 9, 10), behind the flag: an opencode run with --opencode v2 (or
 // opencodeDefault "v2" in runtime.json). Phase 3, slice P3-01 builds only the checks every v2 launch makes before
 // anything else (S2, S4, V1, 0.3's home guard; P3-02 adds V3's plugin pins); P3-03 creates and confirms the worker
-// session (I4, L1) through the verified connection; a run that passes them stops at NotBuiltYet after that until the
-// client lands (P3-04).
+// session (I4, L1) through the verified connection; P3-04 drives it: the create body's agent and model, the system
+// notes as an instruction entry, and the run client (ClientCommand), followed by SessionFollower and stopped by V2Stop.
 
 namespace LeanWorker;
 
@@ -53,7 +53,18 @@ internal static class Opencode2Runtime
     /// the session id. The continuation's generation (W4: previous + 1) comes with P3-07; until then every worker
     /// session is generation 1.
     /// </summary>
-    public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree, CancellationToken cancellationToken = default)
+    public static Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree, CancellationToken cancellationToken = default) =>
+        CreateWorkerSessionAsync(server, ownerTrack, runDir, worktree, worker: null, instructions: null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="CreateWorkerSessionAsync(V2Connection, string, string, string, CancellationToken)"/> with the worker's
+    /// agent, model and permission floor in the create body (<paramref name="worker"/>, plan A1/A8), then, once the
+    /// session is confirmed, <paramref name="instructions"/> (the text the v1 path puts into its config's
+    /// <c>instructions</c>) as the session's instruction entry <see cref="InstructionKey"/> (A1/G1). Nothing goes
+    /// through the client's <c>OPENCODE_CONFIG_CONTENT</c> (ignored under <c>--server</c>).
+    /// </summary>
+    public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree,
+                                                              WorkerSessionBody? worker, string? instructions, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(runDir);
@@ -62,8 +73,78 @@ internal static class Opencode2Runtime
             ?? throw new LaunchException($"the run dir name of {ContextLine.Escape(full)} is not a run id, so it cannot name an opencode 2 session");
         SessionMeta meta = SessionMeta.ForWorker(ownerTrack, run, generation: 1, full);
         using Opencode2Api api = new(server);
-        SessionInfo session = await api.CreateConfirmedAsync(meta, Path.GetFullPath(worktree), cancellationToken).ConfigureAwait(false);
+        SessionInfo session = await api.CreateConfirmedAsync(meta, Path.GetFullPath(worktree), worker, cancellationToken).ConfigureAwait(false);
+        if (instructions is { Length: > 0 })
+        {
+            await api.PutInstructionAsync(session.Id, InstructionKey, instructions, cancellationToken).ConfigureAwait(false);
+        }
+
         return session.Id;
+    }
+
+    /// <summary>
+    /// The instruction entry key of a worker session's system notes (project notes and the task's system file).
+    /// </summary>
+    public const string InstructionKey = "lean-worker";
+
+    /// <summary>
+    /// The worker's part of the create body: the <c>build</c> agent and the run's model by id (A8), and the
+    /// permission floor of <see cref="PermissionFloor"/>.
+    /// </summary>
+    public static WorkerSessionBody WorkerBody(RunSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        return new WorkerSessionBody(WorkerSessionBody.WorkerAgent, spec.Provider, spec.Model, spec.Variant, PermissionFloor(spec));
+    }
+
+    /// <summary>
+    /// P3-05's hook point: the create body's <c>permissions</c> ruleset (the per-session floor, plan A1/G1, section 9).
+    /// Null until P3-05 builds it, so no <c>permissions</c> key is sent; no v2 launch is possible before then (V1's
+    /// accepted list is empty).
+    /// </summary>
+    public static System.Text.Json.Nodes.JsonArray? PermissionFloor(RunSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        return null;
+    }
+
+    /// <summary>
+    /// The run client of a v2 run (spec L1, L2): <c>&lt;home&gt;/bin/opencode run --server &lt;url&gt; -s &lt;id&gt;
+    /// --format json</c>, the task on stdin as v1 delivers it, no <c>--agent</c> or <c>-m</c> (set on create, A8). Its
+    /// environment is <see cref="V2Home.Environment"/> plus PATH and LANG from the launcher's own, and nothing else:
+    /// every other variable of the launcher's environment is removed (none of <see cref="V2Home.ClearedVariables"/>, no
+    /// config content, no password variable). The client finds the server's password the way the v2 home gives it to
+    /// every client of that home (its <c>HOME</c> and XDG folders are the home's). Its stdout is kept as
+    /// <c>run.log</c>, never metered (L2).
+    /// </summary>
+    public static Prepared ClientCommand(V2Home home, V2Connection server, string sessionId, string workingDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(sessionId);
+        Dictionary<string, string?> env = new(StringComparer.Ordinal);
+        foreach (string name in System.Environment.GetEnvironmentVariables().Keys.OfType<string>())
+        {
+            env[name] = null;
+        }
+
+        foreach ((string name, string value) in home.Environment())
+        {
+            env[name] = value;
+        }
+
+        foreach (string name in (string[])["PATH", "LANG"])
+        {
+            if (System.Environment.GetEnvironmentVariable(name) is { Length: > 0 } value)
+            {
+                env[name] = value;
+            }
+        }
+
+        string url = server.Url.ToString().TrimEnd('/');
+        List<string> args = ["run", "--server", url, "-s", sessionId, "--format", "json"];
+        return new Prepared(home.Binary, args, env, home.Binary + " " + string.Join(' ', args.Select(a => Runtimes.Quote(a))),
+            ScratchDirectory: null, WorkingDirectory: workingDirectory);
     }
 
     /// <summary>
@@ -128,12 +209,6 @@ internal static class Opencode2Runtime
             $"the target of {ContextLine.Escape(bin)} (0.5; run LeanWorker opencode2 install {ContextLine.Escape(version)})");
         return version;
     }
-
-    /// <summary>
-    /// The stub a v2 run reaches after its checks until the v2 client exists (P3-04): exit 2.
-    /// </summary>
-    public static LaunchException NotBuiltYet(string version) =>
-        new($"the opencode 2 runtime is not built yet (phase 3); the server's version {ContextLine.Escape(version)} passed the checks, run with --opencode v1 meanwhile");
 
     /// <summary>
     /// Operator ruling G2: a tool shell runs with <c>HOME</c> set to the v2 home, so a password file at or under the

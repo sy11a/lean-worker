@@ -12,12 +12,14 @@
 
 using System.Globalization;
 using System.Net;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Opencode2Api : ISessionPages, IDisposable
+internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
 {
     /// <summary>
     /// The longest one call may take, a new connection's listener check included (up to
@@ -70,7 +72,14 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
     /// session the answer holds. An existing id is answered with that session unchanged, so the caller confirms it
     /// (<see cref="CreateConfirmedAsync"/>).
     /// </summary>
-    public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, CancellationToken cancellationToken)
+    public Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, CancellationToken cancellationToken) =>
+        CreateSessionAsync(id, meta, directory, worker: null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/> with a worker's
+    /// <c>agent</c>, <c>model</c> and, once P3-05 sets it, <c>permissions</c> in the body (plan A1/A8: ids only).
+    /// </summary>
+    public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(id);
         ArgumentNullException.ThrowIfNull(meta);
@@ -81,6 +90,7 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
             ["metadata"] = meta.ToJson(),
             ["location"] = new JsonObject { ["directory"] = directory },
         };
+        worker?.AddTo(body);
         const string what = "POST /api/session";
         JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session", body, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
         return SessionInfo.Read(Data(answer, what), what);
@@ -116,12 +126,19 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
     /// archived, with exactly this metadata and directory. A session that already had the id (the create returns it
     /// unchanged) passes only when it is this very session. Returns the confirmed session.
     /// </summary>
-    public async Task<SessionInfo> CreateConfirmedAsync(SessionMeta meta, string directory, CancellationToken cancellationToken)
+    public Task<SessionInfo> CreateConfirmedAsync(SessionMeta meta, string directory, CancellationToken cancellationToken) =>
+        CreateConfirmedAsync(meta, directory, worker: null, cancellationToken);
+
+    /// <summary>
+    /// <see cref="CreateConfirmedAsync(SessionMeta, string, CancellationToken)"/> with a worker's agent, model and
+    /// permissions in the create body (<see cref="WorkerSessionBody"/>).
+    /// </summary>
+    public async Task<SessionInfo> CreateConfirmedAsync(SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(meta);
         ArgumentNullException.ThrowIfNull(directory);
         string id = meta.SessionId();
-        SessionInfo created = await CreateSessionAsync(id, meta, directory, cancellationToken).ConfigureAwait(false);
+        SessionInfo created = await CreateSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
         if (!string.Equals(created.Id, id, StringComparison.Ordinal))
         {
             throw new LaunchException($"the opencode 2 server created session {ContextLine.Escape(created.Id)} instead of {id}");
@@ -133,6 +150,215 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
             ? throw new LaunchException($"the opencode 2 session {id} is not the one the launcher asked for ({problem}); an existing session with this id is answered unchanged")
             : confirmed;
     }
+
+    /// <inheritdoc/>
+    public async Task<SessionState?> SessionStateAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        string what = $"GET /api/session/{ContextLine.Escape(id)}";
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, cancellationToken).ConfigureAwait(false);
+        return answer is null ? null : SessionState.Read(Data(answer, what), what);
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        string what = $"GET /api/session/{ContextLine.Escape(id)}/message";
+        string limit = MessagePage.ToString(CultureInfo.InvariantCulture);
+        string path = "/api/session/" + Uri.EscapeDataString(id) + "/message";
+        List<JsonObject> messages = [];
+        string query = $"?order=asc&limit={limit}";
+        for (int page = 0; page < MaxMessagePages; page++)
+        {
+            JsonNode? answer = await SendAsync(HttpMethod.Get, path + query, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+            if (Data(answer, what) is not JsonArray items)
+            {
+                throw SessionInfo.Bad(what, "data is not an array");
+            }
+
+            foreach (JsonNode? item in items)
+            {
+                messages.Add(item as JsonObject ?? throw SessionInfo.Bad(what, "a message is not a JSON object"));
+            }
+
+            if (answer?["cursor"]?["next"] is not JsonValue next || !next.TryGetValue(out string? cursor) || cursor.Length is 0 || items.Count is 0)
+            {
+                return messages;
+            }
+
+            query = $"?cursor={Uri.EscapeDataString(cursor)}&limit={limit}";
+        }
+
+        throw new LaunchException($"the opencode 2 server's answer to {what} has more than {MaxMessagePages.ToString(CultureInfo.InvariantCulture)} pages");
+    }
+
+    /// <inheritdoc/>
+    public async Task<long> ServerPidAsync(CancellationToken cancellationToken)
+    {
+        const string what = "GET /api/info";
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/info", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return answer?["pid"] is JsonValue v && v.TryGetValue(out long pid) && pid > 0
+            ? pid
+            : throw SessionInfo.Bad(what, "no pid");
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> IsActiveAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        const string what = "GET /api/session/active";
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/active", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return Data(answer, what) is JsonObject active
+            ? active.ContainsKey(id)
+            : throw SessionInfo.Bad(what, "data is not an object");
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> InterruptAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        string what = $"POST /api/session/{ContextLine.Escape(id)}/interrupt";
+        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session/" + Uri.EscapeDataString(id) + "/interrupt", new JsonObject(), what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return answer?["interrupted"] is JsonValue v && v.TryGetValue(out bool interrupted)
+            ? interrupted
+            : throw SessionInfo.Bad(what, "no interrupted flag");
+    }
+
+    /// <summary>
+    /// <c>PUT /api/experimental/session/&lt;id&gt;/instructions/entries/&lt;key&gt;</c> with <c>{value}</c> (plan
+    /// A1/G1: the instructions the v1 path puts into its config; 2.4.2 has no instructions field on create).
+    /// </summary>
+    public async Task PutInstructionAsync(string id, string key, string value, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(key);
+        ArgumentNullException.ThrowIfNull(value);
+        string what = $"PUT /api/experimental/session/{ContextLine.Escape(id)}/instructions/entries/{ContextLine.Escape(key)}";
+        _ = await SendAsync(HttpMethod.Put, "/api/experimental/session/" + Uri.EscapeDataString(id) + "/instructions/entries/" + Uri.EscapeDataString(key),
+            new JsonObject { ["value"] = value }, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async IAsyncEnumerable<JsonObject> EventsAsync([EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        // Only the answer's headers are under the call's time limit; the stream itself lasts as long as the run.
+        string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
+        const string what = "GET /api/event";
+        using HttpRequestMessage request = V2Call.Request(HttpMethod.Get, _server.Url, "/api/event", _server.Password, body: null);
+        request.Headers.Accept.Clear();
+        request.Headers.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("text/event-stream"));
+        HttpResponseMessage response;
+        using (CancellationTokenSource headers = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        {
+            headers.CancelAfter(_timeout);
+            try
+            {
+                response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, headers.Token).ConfigureAwait(false);
+            }
+            catch (HttpRequestException ex) when (ex.InnerException is LaunchRefusedException refused)
+            {
+                throw new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{what}: no answer within {_timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s");
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                throw new LaunchRefusedException(LaunchRefused.ServerDown, down, what + ": " + ContextLine.Escape(ex.Message));
+            }
+        }
+
+        using (response)
+        {
+            if (response.StatusCode is not HttpStatusCode.OK)
+            {
+                throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(response.StatusCode)}");
+            }
+
+            Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using ConfiguredAsyncDisposable bodyDisposal = body.ConfigureAwait(false);
+            using StreamReader reader = new(body, Json.Utf8);
+            StringBuilder data = new();
+            while (true)
+            {
+                string? line = await ReadSseLineAsync(reader, cancellationToken).ConfigureAwait(false);
+                if (line is null)
+                {
+                    yield break;
+                }
+
+                if (line.Length is 0)
+                {
+                    if (data.Length > 0)
+                    {
+                        JsonObject evt = EventOf(data.ToString());
+                        _ = data.Clear();
+                        yield return evt;
+                    }
+
+                    continue;
+                }
+
+                if (line.StartsWith("data:", StringComparison.Ordinal))
+                {
+                    string part = line[5..];
+                    if (data.Length > 0)
+                    {
+                        _ = data.Append('\n');
+                    }
+
+                    _ = data.Append(part.StartsWith(' ') ? part[1..] : part);
+                    if (data.Length > MaxBody)
+                    {
+                        throw new LaunchException($"an event of {what} is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes");
+                    }
+                }
+
+                // event:, id:, retry: and comments carry nothing the follower reads: the type is in the data.
+            }
+        }
+    }
+
+    /// <summary>
+    /// One SSE line; a line longer than <see cref="MaxBody"/> is an error (the stream is not read into memory without end).
+    /// </summary>
+    private static async Task<string?> ReadSseLineAsync(StreamReader reader, CancellationToken cancellationToken)
+    {
+        string? line = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false);
+        return line is { Length: > MaxBody }
+            ? throw new LaunchException($"a line of GET /api/event is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes")
+            : line;
+    }
+
+    /// <summary>
+    /// The event in one SSE data field: strict JSON (no duplicate key), an object with a string <c>type</c>.
+    /// </summary>
+    internal static JsonObject EventOf(string data)
+    {
+        const string what = "GET /api/event";
+        JsonNode? node;
+        try
+        {
+            node = StrictJson.Parse(Json.Utf8.GetBytes(data));
+        }
+        catch (JsonException)
+        {
+            throw SessionInfo.Bad(what, "an event is not JSON (or has a duplicate key)");
+        }
+
+        return node is JsonObject o && o["type"] is JsonValue t && t.TryGetValue(out string? _)
+            ? o
+            : throw SessionInfo.Bad(what, "an event is not an object with a type");
+    }
+
+    /// <summary>
+    /// The messages asked for per page of the L3 re-read, and the most pages read.
+    /// </summary>
+    public const int MessagePage = 200;
+
+    public const int MaxMessagePages = 100;
 
     /// <summary>
     /// Why <paramref name="confirmed"/> is not the session asked for, or null when it is.
@@ -178,7 +404,7 @@ internal sealed class Opencode2Api : ISessionPages, IDisposable
         cts.CancelAfter(_timeout);
         using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body);
         V2Call.Answer answer = await V2Call.SendAsync(_client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
-        if (notFoundIsNull && answer.Status is HttpStatusCode.NotFound)
+        if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || answer.Status is HttpStatusCode.NoContent)
         {
             return null;
         }

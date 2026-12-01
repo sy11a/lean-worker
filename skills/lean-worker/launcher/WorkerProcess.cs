@@ -21,7 +21,7 @@ internal static class WorkerProcess
     /// </summary>
     internal static async Task<(int ExitCode, bool TimedOut, bool CapKilled)> RunAsync(Prepared prep, string stdin,
         string streamPath, string stderrPath, int timeoutMinutes, Func<string, bool> record, Func<string, bool> onLine,
-        RunStatus? live = null)
+        RunStatus? live = null, V2Drive? v2 = null)
     {
         ProcessStartInfo psi = StartInfo(prep);
         using Process p = Process.Start(psi) ?? throw new LaunchException($"could not start {prep.Executable}");
@@ -53,7 +53,9 @@ internal static class WorkerProcess
         {
             await p.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
             p.StandardInput.Close();
-            timedOut = await WaitForExitAsync(p, timeoutMinutes).ConfigureAwait(false);
+            timedOut = v2 is null
+                ? await WaitForExitAsync(p, timeoutMinutes).ConfigureAwait(false)
+                : await WaitForSessionAsync(p, timeoutMinutes, v2, state).ConfigureAwait(false);
         }
         finally
         {
@@ -213,6 +215,51 @@ internal static class WorkerProcess
             KillQuietly(p);
             await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
         }
+        return timedOut;
+    }
+
+    /// <summary>
+    /// The v2 wait (spec L1-L4, W5): the run goes on until the session ends, whatever the client does (a client that
+    /// exits early does not end it, L3). A stop the follower asked for, or the timeout, runs the drive's stop (interrupt
+    /// first) instead of a kill. After the end the client gets <see cref="V2Drive.ClientGrace"/> to exit on its own,
+    /// then a SIGTERM, and a SIGKILL only if that does not end it either.
+    /// </summary>
+    private static async Task<bool> WaitForSessionAsync(Process p, int timeoutMinutes, V2Drive v2, MeterState state)
+    {
+        ClientProcess client = new(p);
+        using CancellationTokenSource timer = new();
+        Task timeout = Task.Delay(TimeSpan.FromMinutes(timeoutMinutes), TimeProvider.System, timer.Token);
+        Task first = await Task.WhenAny(v2.SessionEnded, v2.Requested, timeout).ConfigureAwait(false);
+        await timer.CancelAsync().ConfigureAwait(false);
+        bool timedOut = false;
+        if (first != v2.SessionEnded)
+        {
+            string why;
+            if (first == v2.Requested)
+            {
+                WorkerStop reason = await v2.Requested.ConfigureAwait(false);
+                lock (state.Gate) { (state.CapKilled, state.FirstStop) = (true, reason); }
+                why = reason is WorkerStop.MeteringFailure ? "metering failure" : "budget or no-usage";
+            }
+            else
+            {
+                timedOut = true;
+                why = "timeout";
+            }
+
+            await v2.Stop(client, why).ConfigureAwait(false);
+        }
+
+        if (!client.HasExited && !p.WaitForExit(V2Drive.ClientGrace))
+        {
+            client.Terminate();
+            if (!p.WaitForExit(V2Stop.TermWait))
+            {
+                KillQuietly(p);
+            }
+        }
+
+        await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
         return timedOut;
     }
 

@@ -275,7 +275,7 @@ internal sealed class StatusReader(ProcFs proc, TimeProvider clock, string? boot
         DateTimeOffset now = Clock.GetUtcNow();
         DateTimeOffset? last = Time(Json.Str(live, "last_event_at")) ?? Time(Json.Str(doc, "updated_at"));
         TimeSpan? quiet = phase is RunPhase.Worker && now - last > QuietAfter ? now - last : null;
-        string detail = StatusText.LiveDetail(phase, live, now, quiet);
+        string detail = StatusText.LiveDetail(phase, live, now, quiet) + StatusText.SessionNotes(doc);
         return new StatusRow(runDir, name, state, Liveness.Alive, doc, detail, started, EndedAt: null, Attention: quiet is not null, quiet);
     }
 

@@ -132,7 +132,7 @@ internal static class PluginPins
     /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>formatter</c>, <c>lsp</c>,
     /// <c>experimental.hook</c>). <c>opencode2 install</c> writes no other key.
     /// </summary>
-    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins"];
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider"];
 
     /// <summary>
     /// The two plugin list keys of the global config (2.4.2 reads both).
@@ -221,6 +221,12 @@ internal static class PluginPins
         foreach (string key in ListKeys.Where(k => doc.ContainsKey(k)))
         {
             CheckList(doc[key], key, home, entry, file);
+        }
+
+        if (doc.ContainsKey("provider"))
+        {
+            // Bundled providers only, each checked strictly (ProviderPins); install writes no provider block.
+            ProviderPins.Check(doc["provider"], file);
         }
     }
 

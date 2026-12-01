@@ -132,10 +132,10 @@ internal static class Launcher
     /// </summary>
     internal static async Task<(int ExitCode, bool TimedOut, bool CapKilled)> RunWorkerAsync(Prepared prep, string stdin,
         string streamPath, string stderrPath, int timeoutMinutes, Func<string, bool> record, Func<string, bool> onLine,
-        RunStatus? live = null)
+        RunStatus? live = null, V2Drive? v2 = null)
     {
         (int exitCode, bool timedOut, bool capKilled) =
-            await WorkerProcess.RunAsync(prep, stdin, streamPath, stderrPath, timeoutMinutes, record, onLine, live).ConfigureAwait(false);
+            await WorkerProcess.RunAsync(prep, stdin, streamPath, stderrPath, timeoutMinutes, record, onLine, live, v2).ConfigureAwait(false);
         return (timedOut ? -1 : exitCode, timedOut, capKilled);
     }
 
