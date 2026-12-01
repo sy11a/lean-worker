@@ -436,6 +436,10 @@ internal static class FloorV2
     /// The git binds (spec 8a; M4). The worktree's <c>.git</c> (a folder, or a linked worktree's <c>gitdir:</c> file) is
     /// bound read-only over itself, so it can be neither written nor replaced; an absent one is masked with an empty
     /// read-only folder, so no tool shell can create one (git skips an empty <c>.git</c> folder and looks further up).
+    /// An empty <c>.git</c> folder (no entry at all, a folder and not a link) counts as absent and is masked the same
+    /// way: bwrap leaves the mask's mount point in the read-write worktree as such a folder after the first shell call,
+    /// and the guard rebuilds the prefix with the same rule (gitShape), so the prefix stays the same between calls. A
+    /// <c>.git</c> folder that cannot be listed keeps the read-only bind (fail closed).
     /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). Only when
     /// <paramref name="writable"/>, the allow-list is bound writable over them, each entry only when it exists as a
     /// folder or a regular file: in the git dir <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>, <c>logs</c>; in the common dir
@@ -455,7 +459,7 @@ internal static class FloorV2
     {
         string dotGit = Path.Combine(worktree, ".git");
         EntryType? type = PluginPins.Entry(dotGit)?.Type;
-        if (type is null)
+        if (type is null || (type is EntryType.Directory && IsEmptyFolder(dotGit)))
         {
             a.AddRange(["--tmpfs", dotGit, "--remount-ro", dotGit]);
             return;
@@ -595,6 +599,29 @@ internal static class FloorV2
     /// search, such as a root-only <c>/run/podman</c>) reads as absent: the user cannot <c>connect()</c> to it either,
     /// so it needs no mask. Every other failure refuses.
     /// </summary>
+    /// <summary>
+    /// True when the folder <paramref name="path"/> holds no entry at all (hidden ones included); false when it holds
+    /// one or cannot be listed (the caller then keeps its rules for a folder: fail closed).
+    /// </summary>
+    private static bool IsEmptyFolder(string path)
+    {
+        try
+        {
+            using IEnumerator<string> entries = Directory.EnumerateFileSystemEntries(path, "*", new EnumerationOptions
+            {
+                AttributesToSkip = FileAttributes.None,
+                IgnoreInaccessible = false,
+                RecurseSubdirectories = false,
+                MatchType = MatchType.Simple,
+            }).GetEnumerator();
+            return !entries.MoveNext();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private static (EntryType Type, uint Links)? SocketEntry(string path)
     {
         try { return NativeMethods.EntryOf(path); }

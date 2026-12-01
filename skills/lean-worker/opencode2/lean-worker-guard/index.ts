@@ -63,7 +63,7 @@
 // in its wrapped form. Shell keywords and groups (`if`, `{`) are pieces of their own and so need an allow of their own.
 
 import { spawnSync } from "node:child_process"
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -560,6 +560,7 @@ const realOrSelf = (p: string): string => { try { return realpathSync(p) } catch
 const trimSlash = (p: string): string => p.length > 1 ? p.replace(/\/+$/, "") : p
 const isDirectory = (p: string): boolean => { try { return statSync(p).isDirectory() } catch { return false } }
 const isFile = (p: string): boolean => { try { return lstatSync(p).isFile() } catch { return false } }
+const isEmptyFolder = (p: string): boolean => { try { return readdirSync(p).length === 0 } catch { return false } }
 const unique = (items: string[]): string[] => [...new Set(items)]
 
 // The git binds FloorV2.AddGitBinds writes for the worktree `wt` (the same rules, read from the same files; HEAD, the
@@ -572,7 +573,10 @@ const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; w
   try { entry = lstatSync(dotGit) } catch (e) {
     if ((e as { code?: unknown })?.code !== "ENOENT") bad(dotGit + " cannot be examined")
   }
-  if (entry === null) return { fixed: ["--tmpfs", dotGit, "--remount-ro", dotGit], writable: [] }
+  // An empty .git folder (no entry at all; lstat a folder, not a link) counts as absent, as in FloorV2.AddGitBinds:
+  // bwrap leaves the mask's mount point in the read-write worktree as such a folder after the first shell call. One
+  // that cannot be listed keeps the folder's rules (fail closed).
+  if (entry === null || (entry.isDirectory() && isEmptyFolder(dotGit))) return { fixed: ["--tmpfs", dotGit, "--remount-ro", dotGit], writable: [] }
   if (!entry.isDirectory() && !entry.isFile()) bad(dotGit + " is neither a folder nor a gitdir file")
   const fixed = ["--ro-bind", dotGit, dotGit]
   let gitDir = dotGit

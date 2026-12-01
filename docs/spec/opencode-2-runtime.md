@@ -472,7 +472,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   second belt mirrors what a glob can express (`rg *--hostname-bin*`, `rg *--search-zip*`, `RIPGREP_CONFIG_PATH=*`
   besides the runners; no short cluster, no quoted spelling). The sandbox prefix is **rebuilt by the
   guard and compared token by token** (m9): the fixed head; `--bind W W` for the session's directory; the git binds
-  read from the same files `FloorV2` reads (`.git` masked, or read-only with the git dir and common dir read-only,
+  read from the same files `FloorV2` reads (`.git` masked when absent or an empty folder, which is what bwrap leaves
+  in the worktree after the first shell call masked it; else read-only with the git dir and common dir read-only,
   then the allow-list binds in `FloorV2`'s order, each present only if it existed at launch); `W/.opencode` masked;
   `--bind <runDir>/sandbox/tmp /tmp --bind <runDir>/sandbox/home …`; `/run/user/<uid>` masked (required when it
   exists); the v2 home (taken from the guard's own folder, as written and real) masked with only its `.gitconfig`
@@ -484,7 +485,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   lie in the worktree both as written and as its real path (so a symlink the worker made does not lead a server-side
   read or write out), and a write must not lie in a `.git` or `.opencode` folder; a write whose paths cannot be read
   is refused. A refused shell command is rewritten into the no-op `: 'lean-worker-guard refused' '<why>'`, which the
-  floor denies and `evaluate` denies with the reason, so it reads as `permission.rejected`; every other refusal is a
+  floor denies and `evaluate` denies; 2.4.2 records it as `permission.rejected` with the message
+  `Permission denied: shell` (measured): the reason `evaluate` gives does not reach the event, but the call still
+  fails closed, and the reason stays only in the rewritten command's text; every other refusal is a
   throw, read as `session.tool.failed {type: "unknown", message: "lean-worker-guard: …"}`; when `evaluate` could not
   be registered, every shell call is refused. `evaluate` raises a shell ask to `allow` only for the text recorded
   for the call it names (the request's `source` fields and `callID`; which one 2.4.2 sets is not measured, and a
@@ -552,7 +555,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--die-with-parent --new-session` | a process left running after its tool call; `TIOCSTI` into the server's terminal | — |
 | `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
 | `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
-| `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent), the git dir and common dir `--ro-bind`, the git allow-list `--bind` (below); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
+| `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind`, the git allow-list `--bind` (below); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
 | `--bind <runDir>/sandbox/tmp /tmp`, `--bind <runDir>/sandbox/home …`, `--setenv HOME`, `TMPDIR`, `XDG_*` | `HOME` and the XDG folders outside the v2 home (a per-run folder, mode 700, made before the session) | P3-02 HOME |
 | `--tmpfs /run/user/<uid> --remount-ro …`, `--unsetenv XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` | the user bus (`bus`) and `systemd/private` (`AttachProcessesToUnit`) | f2 user bus |
 | `--tmpfs <v2 home>` (and its real path) `--ro-bind <home>/.gitconfig` `--remount-ro <v2 home>` | every read and write of the v2 home: both `service.json` files, the database, the plugin folders, `.cache/opencode` | P3-02 v2 home write; G2 password files; D16 |
@@ -574,7 +577,13 @@ After the run the launcher looks for a symlink under the allow-list folders (`lo
 `objects/` of the common dir; git outside the sandbox would follow one when it writes a reflog line or a loose object):
 each one found is an `error:` note and a `git-tamper: git-symlink: …` finding, so the git-status pass is skipped.
 An absent `<worktree>/.git` is masked with an empty read-only folder, so no tool shell can create one (git skips an
-empty `.git` folder and looks further up; bwrap leaves the empty folder in the worktree, as it does `.opencode`).
+empty `.git` folder and looks further up). bwrap makes each mount point a mask needs inside the read-write worktree
+on the host and leaves it there as an empty folder after the call (`<worktree>/.git`, `<worktree>/.opencode`, an
+absent protected folder under a writable bind). An empty `<worktree>/.git` folder (no entry at all; `lstat` a folder,
+not a link) therefore counts as absent, in `FloorV2.AddGitBinds` and in the guard's rebuild alike, and is masked the
+same way; masking an empty folder with an empty read-only tmpfs hides nothing. Without this rule the guard saw a
+folder from the second shell call on, expected `--ro-bind` and refused every tool of the session. A `.git` with any
+entry, a link, or a folder that cannot be listed keeps the rules above (fail closed).
 **Limit:** git writes the files of the allow-list through a lock file and a rename in their (read-only) folder, so
 `git add`, `git commit` and a ref update fail inside the sandbox while `objects` and `logs` take writes: a profile
 that writes git loses those commands rather than the git dir (closed; `HX-P4-git-write` measures it). This masking
