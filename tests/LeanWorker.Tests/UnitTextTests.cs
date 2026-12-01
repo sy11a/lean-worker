@@ -66,7 +66,7 @@ public sealed class UnitTextTests : IDisposable
             + "Environment=XDG_CONFIG_HOME=" + home + "/.config\n"
             + "Environment=XDG_CACHE_HOME=" + home + "/.cache\n"
             + "Environment=BUN_RUNTIME_TRANSPILER_CACHE_PATH=0\n"
-            + "Environment=GIT_CONFIG_COUNT=0\n"
+            + "Environment=GIT_CONFIG_COUNT=7\n"
             + "Environment=GIT_CONFIG_GLOBAL=" + home + "/.gitconfig\n"
             + "Environment=GIT_CONFIG_NOSYSTEM=1\n"
             + "Environment=OPENCODE_DISABLE_AUTOUPDATE=true\n"
@@ -77,6 +77,21 @@ public sealed class UnitTextTests : IDisposable
             + "Environment=LEAN_WORKER_CONFIG_DIR=" + _rig.ConfigDirectory + "\n"
             + "Environment=LEAN_WORKER_BIN=" + Launcher + "\n"
             + "Environment=NUGET_PACKAGES=" + Nuget + "\n"
+            + "Environment=SHELL=/bin/bash\n"
+            + "Environment=GIT_CONFIG_KEY_0=submodule.recurse\n"
+            + "Environment=GIT_CONFIG_VALUE_0=false\n"
+            + "Environment=GIT_CONFIG_KEY_1=diff.ignoreSubmodules\n"
+            + "Environment=GIT_CONFIG_VALUE_1=all\n"
+            + "Environment=GIT_CONFIG_KEY_2=status.submoduleSummary\n"
+            + "Environment=GIT_CONFIG_VALUE_2=false\n"
+            + "Environment=GIT_CONFIG_KEY_3=core.fsmonitor\n"
+            + "Environment=GIT_CONFIG_VALUE_3=\n"
+            + "Environment=GIT_CONFIG_KEY_4=core.hooksPath\n"
+            + "Environment=GIT_CONFIG_VALUE_4=/dev/null\n"
+            + "Environment=GIT_CONFIG_KEY_5=protocol.file.allow\n"
+            + "Environment=GIT_CONFIG_VALUE_5=never\n"
+            + "Environment=GIT_CONFIG_KEY_6=core.untrackedCache\n"
+            + "Environment=GIT_CONFIG_VALUE_6=false\n"
             + ClearedLine + "\n"
             + "Restart=on-failure\n"
             + "MemoryMax=8G\n"
@@ -125,9 +140,13 @@ public sealed class UnitTextTests : IDisposable
         Assert.Equal(V2Home.ClearedVariables, cleared, StringComparer.Ordinal);
         foreach ((string name, string value) in V2Home.ProjectConfigSwitches.Concat(V2Home.CodeLoadSwitches))
         {
-            Assert.Contains("Environment=" + name + "=" + value, lines, StringComparer.Ordinal);
+            // GIT_CONFIG_COUNT is the home's 0 everywhere but the unit, which holds the server's git pins (auto-review 5).
+            string expected = name is UnitText.GitConfigCountVariable ? "7" : value;
+            Assert.Contains("Environment=" + name + "=" + expected, lines, StringComparer.Ordinal);
             Assert.DoesNotContain(name, cleared, StringComparer.Ordinal);
         }
+
+        Assert.Equal("0", V2Home.CodeLoadSwitches[UnitText.GitConfigCountVariable]);
 
         foreach (string name in (string[])["OPENCODE_DISABLE_DEFAULT_PLUGINS", "BUN_RUNTIME_TRANSPILER_CACHE_PATH", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL"])
         {

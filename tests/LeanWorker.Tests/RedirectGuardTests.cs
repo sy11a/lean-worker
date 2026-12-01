@@ -713,6 +713,62 @@ public sealed class RedirectGuardTests : IDisposable
         Assert.Equal("bash", parts[1]);
     }
 
+    /// <summary>
+    /// P3-05: the redirect scanner is shared by v1's plugin and v2's guard, text-identical between the BEGIN and END
+    /// marker lines of both files.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void The_shared_redirect_scanner_is_text_identical_in_the_v1_plugin_and_the_v2_guard()
+    {
+        string root = GuardRig.RepoRoot();
+        string v1 = SharedScanner(Path.Combine(root, "skills", "lean-worker", "launcher", "opencode-plugin.ts"));
+        string v2 = SharedScanner(Path.Combine(root, "skills", "lean-worker", "opencode2", "lean-worker-guard", "index.ts"));
+
+        Assert.Equal(v1, v2);
+        Assert.Contains("const scanCommand", v2, StringComparison.Ordinal);
+        Assert.True(v2.Split('\n').Length > 300, "the shared part is too short to hold the scanner");
+    }
+
+    private static string SharedScanner(string file)
+    {
+        string[] lines = File.ReadAllLines(file);
+        int begin = Array.FindIndex(lines, l => l.StartsWith("// BEGIN shared redirect scanner", StringComparison.Ordinal));
+        int end = Array.FindIndex(lines, l => l.StartsWith("// END shared redirect scanner", StringComparison.Ordinal));
+        Assert.True(begin >= 0 && end > begin, file + " has no shared scanner markers");
+        Assert.Equal(1, lines.Count(l => l.StartsWith("// BEGIN shared redirect scanner", StringComparison.Ordinal)));
+        return string.Join('\n', lines[begin..(end + 1)]);
+    }
+
+    /// <summary>
+    /// P3-05: the guard's TypeScript cases (tests/LeanWorker.Tests/guard/guard-runner.ts: load, the ask-to-allow raise,
+    /// the per-piece profile check and the parser differential, the redirect guard, C0/C1, unknown tools and fields,
+    /// the search allow-list, SHELL, the shape check, fail closed, the file tools' real paths, blocked mode, the lock)
+    /// and every redirect corpus case of this class run against the v2 guard (an allowed case must not be refused by
+    /// the redirect check, a denied one must be refused), under node with the real floors of FloorV2.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task The_guard_runner_passes_every_case_and_the_redirect_corpus_on_the_v2_guardAsync()
+    {
+        RequireNode();
+        using GuardRig rig = new();
+        await rig.InitWorktreeAsync();
+        IEnumerable<(string Label, string Command, bool Ok)> corpus = _specCases.Where(c => c.Tool is "bash").Select(c => (c.Label, c.Command, c.Ok))
+            .Concat(_conformanceCases).Concat(_v3Cases)
+            .Concat(new[] { _gapCases, _gapCases4, _gapCases5, _qaSpecCases, _btSpecCases }.SelectMany(a => a).Select(c => (c.Label, c.Command, c.Ok)));
+        System.Text.Json.Nodes.JsonArray cases = [];
+        foreach ((string label, string command, bool ok) in corpus)
+        {
+            cases.Add(new System.Text.Json.Nodes.JsonObject { ["label"] = label, ["command"] = command, ["ok"] = ok });
+        }
+
+        Dictionary<string, (bool Ok, string? Message)> results = await rig.RunAsync(rig.Fixture(new() { ["corpus"] = cases }));
+
+        GuardRig.AssertAllPassed(results, atLeast: 35);
+        Assert.Contains(results.Keys, k => k.StartsWith("corpus:", StringComparison.Ordinal));
+    }
+
     private string BuildCasesScript(IReadOnlyList<(string Label, string Tool, string Command)> cases)
     {
         StringBuilder sb = new();

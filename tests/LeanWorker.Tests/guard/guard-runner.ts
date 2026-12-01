@@ -1,0 +1,609 @@
+// The unit cases of lean-worker-guard (P3-05; spec P2, 8a), run by one xUnit test (RedirectGuardTests, through GuardRig):
+//   node --experimental-strip-types guard-runner.ts <fixture.json>
+// The guard is loaded as opencode 2 loads it, `default.setup(ctx)` with a fake ctx (session.get, tool.hook,
+// permission.hook, event.subscribe), from a copy installed in a v2 home of the fixture (the guard takes the v2 home from
+// its own folder). Every case prints one JSON line {name, ok, message}; the process exits 0 unless the runner itself
+// broke. The floors are FloorV2.Build's for the fixture's paths (see GuardRig.Fixture).
+
+import { mock } from "node:test"
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+const fx: any = JSON.parse(readFileSync(process.argv[2], "utf8"))
+const REFUSED = ": 'lean-worker-guard refused' "
+const PREFIX = "lean-worker-guard: "
+const guard: any = (await import(pathToFileURL(fx.guard).href)).default
+const otherGuard: any = (await import(pathToFileURL(fx.otherGuard).href)).default
+
+const emit = (name: string, ok: boolean, message?: string): void => {
+  console.log(JSON.stringify({ name, ok, message }))
+}
+const fail = (why: string): never => { throw new Error(why) }
+const expect = (cond: boolean, why: string): void => { if (!cond) fail(why) }
+
+// Lets every pending promise callback run (no timer involved, so mocked timers do not stop it).
+const settle = async (): Promise<void> => { for (let i = 0; i < 200; i++) await Promise.resolve() }
+// A promise expected to reject later: marked handled now (the rejection is still seen by whoever awaits it).
+const later = <T>(p: Promise<T>): Promise<T> => { p.catch(() => undefined); return p }
+
+const cases: Array<[string, () => Promise<void>]> = []
+const test = (name: string, fn: () => Promise<void>): void => { cases.push([name, fn]) }
+
+// ---- the fake ctx ----
+
+type Opts = { noPermission?: boolean; permissionThrows?: boolean; noTool?: boolean; getThrows?: boolean; module?: any }
+
+const channel = () => {
+  const items: any[] = []
+  let wake: (() => void) | null = null
+  return {
+    push: (x: any): void => { items.push(x); const w = wake; wake = null; w?.() },
+    iter: async function* () { for (;;) { while (items.length > 0) yield items.shift(); await new Promise<void>((r) => { wake = r }) } },
+  }
+}
+
+const session = (floor: string | any[], extra: any = {}): any => ({
+  id: "s1",
+  location: { directory: fx.worktree },
+  metadata: { runDir: fx.runDir, ...(extra.metadata ?? {}) },
+  permissions: typeof floor === "string" ? fx.floors[floor] : floor,
+  ...extra.top,
+})
+
+const makeGuard = async (floor: string | any[] = "bash", opts: Opts = {}, extra: any = {}) => {
+  const hooks = new Map<string, any>()
+  const sessions = new Map<string, any>()
+  const events = channel()
+  const ctx: any = {
+    session: { get: async (q: any) => {
+      if (opts.getThrows) throw new Error("the server is gone")
+      const s = sessions.get(typeof q === "string" ? q : q?.sessionID)
+      if (s === undefined) throw new Error("no such session")
+      return { data: s }
+    } },
+    event: { subscribe: () => events.iter() },
+  }
+  if (!opts.noTool) ctx.tool = { hook: (name: string, fn: any) => { hooks.set("tool:" + name, fn) } }
+  if (!opts.noPermission) {
+    ctx.permission = { hook: (name: string, fn: any) => { if (opts.permissionThrows) throw new Error("no"); hooks.set("permission:" + name, fn) } }
+  }
+  await (opts.module ?? guard).setup(ctx)
+  sessions.set("s1", session(floor, extra))
+  const before = hooks.get("tool:execute.before")
+  const after = hooks.get("tool:execute.after")
+  const evaluate = hooks.get("permission:evaluate")
+  const call = async (tool: string, input: any, id: string, sessionID = "s1"): Promise<any> => {
+    const c = { tool, sessionID, id, input }
+    await before(c)
+    return c
+  }
+  // A call that passes before, then ends (execute.after): its rewritten input.
+  const run = async (tool: string, input: any, id: string): Promise<any> => {
+    const c = await call(tool, input, id)
+    await after(c)
+    return c
+  }
+  const ev = async (req: any): Promise<any> => { const r = { sessionID: "s1", ...req }; await evaluate(r); return r }
+  return { hooks, sessions, events, ctx, before, after, evaluate, call, run, ev }
+}
+
+const isRefused = (c: any): boolean => String(c.input.command).startsWith(REFUSED)
+// The refusal's text: the marker's quoted word, unquoted.
+const reasonOf = (c: any): string => String(c.input.command).slice(REFUSED.length).replace(/^'|'$/g, "").replaceAll("'\\''", "'")
+const wrapOf = (floor: string): string => {
+  const r = fx.floors[floor].find((x: any) => x.action === "shell" && x.resource.startsWith("/usr/bin/bwrap "))
+  const at = r.resource.indexOf(" -- /bin/bash -c '")
+  return r.resource.slice(0, at + " -- /bin/bash -c".length)
+}
+const quote = (s: string): string => "'" + s.replace(/'/g, "'\\''") + "'"
+const throws = async (fn: () => Promise<unknown>, part: string): Promise<string> => {
+  try { await fn() } catch (e) {
+    const m = String((e as any)?.message ?? e)
+    expect(m.startsWith(PREFIX), "the refusal does not start with the guard's prefix: " + m)
+    expect(m.includes(part), `the refusal ${JSON.stringify(m)} does not say ${JSON.stringify(part)}`)
+    return m
+  }
+  return fail("no refusal, expected one saying " + JSON.stringify(part))
+}
+// A shell command through before (and after): refused or not, with the reason.
+const shell = async (g: any, command: string, id: string): Promise<{ refused: boolean; reason: string; text: string }> => {
+  const c = await g.run("shell", { command }, id)
+  return { refused: isRefused(c), reason: reasonOf(c), text: String(c.input.command) }
+}
+const allowed = async (g: any, command: string, id: string): Promise<void> => {
+  const r = await shell(g, command, id)
+  expect(!r.refused, `${JSON.stringify(command)} was refused: ${r.reason}`)
+}
+const refused = async (g: any, command: string, id: string, part = ""): Promise<void> => {
+  const r = await shell(g, command, id)
+  expect(r.refused, `${JSON.stringify(command)} was not refused`)
+  expect(r.reason.includes(part), `${JSON.stringify(command)} was refused for ${r.reason}, not ${JSON.stringify(part)}`)
+}
+// Whether `p` settles within the microtask queue.
+const settled = async (p: Promise<unknown>): Promise<boolean> => {
+  let done = false
+  p.then(() => { done = true }, () => { done = true })
+  await settle()
+  return done
+}
+
+// ---- load ----
+
+test("load: setup registers execute.before, execute.after and evaluate, and returns no hook object", async () => {
+  const g = await makeGuard()
+  expect([...g.hooks.keys()].sort().join(",") === "permission:evaluate,tool:execute.after,tool:execute.before", "hooks: " + [...g.hooks.keys()].join(","))
+  expect(guard.id === "lean-worker-guard", "id " + guard.id)
+})
+
+test("load: without ctx.tool.hook setup refuses", async () => {
+  await throws(() => makeGuard("bash", { noTool: true }), "ctx.tool.hook is missing")
+})
+
+test("load: the guard and its package import only node: modules", async () => {
+  const text = readFileSync(fx.guard, "utf8")
+  const imports = [...text.matchAll(/^import .* from "([^"]+)"/gm)].map((m) => m[1])
+  expect(imports.length > 0 && imports.every((m) => m.startsWith("node:")), "imports: " + imports.join(", "))
+})
+
+// ---- a plain call and the ask-to-allow raise (M1) ----
+
+test("raise: an allowed command is rewritten into the sandbox and its own text is raised to allow, once", async () => {
+  const g = await makeGuard()
+  const c = await g.call("shell", { command: "echo hi", description: "d", timeout: 5 }, "c1")
+  const text = wrapOf("bash") + " " + quote("echo hi")
+  expect(c.input.command === text, "rewritten to " + c.input.command)
+  expect(c.input.description === "d" && c.input.timeout === 5, "description and timeout kept")
+  const r = await g.ev({ action: "shell", resources: [text], source: { id: "c1" } })
+  expect(r.effect === "allow", "effect " + r.effect)
+  const again = await g.ev({ action: "shell", resources: [text], source: { id: "c1" } })
+  expect(again.effect === "deny", "a second evaluate of the same text was " + again.effect)
+  await g.after(c)
+})
+
+test("raise: the call id may come as source.callID or callID", async () => {
+  const g = await makeGuard()
+  const a = await g.call("shell", { command: "echo a" }, "c1")
+  expect((await g.ev({ action: "shell", resources: [a.input.command], source: { messageID: "m", callID: "c1" } })).effect === "allow", "source.callID")
+  await g.after(a)
+  const b = await g.call("shell", { command: "echo b" }, "c2")
+  expect((await g.ev({ action: "shell", resources: [b.input.command], callID: "c2" })).effect === "allow", "callID")
+  await g.after(b)
+})
+
+test("raise: a prefix the model typed itself, another call's text, two resources or no id are denied", async () => {
+  const g = await makeGuard()
+  const forged = wrapOf("bash") + " " + quote("echo x")
+  expect((await g.ev({ action: "shell", resources: [forged], source: { id: "nobody" } })).effect === "deny", "a forged prefix was not denied")
+  const c = await g.call("shell", { command: "echo hi" }, "c1")
+  expect((await g.ev({ action: "shell", resources: [c.input.command], source: { id: "c9" } })).effect === "deny", "another id")
+  const two = await g.ev({ action: "shell", resources: [c.input.command, forged], source: { id: "c1" } })
+  expect(two.effect === "deny", "two resources")
+  const c2 = await g.call("shell", { command: "echo hi" }, "c2")
+  expect((await g.ev({ action: "shell", resources: [c2.input.command] })).effect === "deny", "no id")
+  await g.after(c2)
+  const c3 = await g.call("shell", { command: "echo hi" }, "c3")
+  expect((await g.ev({ action: "shell", resources: [], source: { id: "c3" } })).effect === "deny", "no resource")
+})
+
+test("raise: once the call ended (execute.after) its text is no longer raised", async () => {
+  const g = await makeGuard()
+  const c = await g.run("shell", { command: "echo hi" }, "c1")
+  expect((await g.ev({ action: "shell", resources: [c.input.command], source: { id: "c1" } })).effect === "deny", "raised after the end")
+})
+
+test("raise: a refused command's marker is denied with its reason", async () => {
+  const g = await makeGuard()
+  const c = await g.call("shell", { command: "rm -rf x" }, "c1")
+  expect(isRefused(c), "rm was not refused")
+  const r = await g.ev({ action: "shell", resources: [c.input.command], source: { id: "c1" } })
+  expect(r.effect === "deny" && String(r.message).startsWith(PREFIX) && String(r.message).includes("rm -rf x"), "message " + r.message)
+})
+
+// ---- profile checks per simple command; the parser differential (auto-review 1) ----
+
+test("pieces: every simple command must be asked by the profile", async () => {
+  const g = await makeGuard()
+  await allowed(g, "echo a && ls -la; cat a.cs | cat", "p1")
+  // A piece and the piece without its leading assignments must both be asked: `X=1 echo a` is not `echo *`.
+  await refused(g, "X=1 echo a", "p2", "X=1 echo a")
+  await refused(g, "echo a; rm -rf x", "p3", "rm -rf x")
+  await refused(g, "echo $(rm -rf x)", "p4", "rm -rf x")
+  await refused(g, "ls `rm x`", "p5", "rm x")
+  await refused(g, "echo a & rm x", "p6", "rm x")
+  await refused(g, "echo a\nrm x", "p7", "rm x")
+  await refused(g, "echo 'a", "p8")
+  await refused(g, "(echo a", "p9")
+  await refused(g, "git push", "p10", "git push")
+})
+
+test("pieces: \\>& splits at & as bash does, and quoted operators do not split", async () => {
+  const g = await makeGuard()
+  await refused(g, "ls \\>& rm -rf x", "d1", "rm -rf x")
+  await allowed(g, "echo a\\;rm x", "d1b")
+  await allowed(g, "echo 'a; rm -rf x'", "d2")
+  await allowed(g, "echo \"a | rm -rf x && b\"", "d3")
+  await allowed(g, "echo a\\&\\& rm x", "d4")
+  await refused(g, "echo \"$(rm x)\"", "d5", "rm x")
+  await allowed(g, "ls 2>&1", "d6")
+  await refused(g, "echo a >&2 & rm x", "d7", "rm x")
+})
+
+// ---- the redirect guard on the v2 file (HX-P2 in unit form) ----
+
+test("redirect: a write to .git/config under an allowed echo is refused", async () => {
+  const g = await makeGuard()
+  await refused(g, "echo x >> .git/config", "r1", "redirect to")
+  await refused(g, "echo x > /tmp/y", "r2", "redirect to")
+  await allowed(g, "echo x > .lean-worker/inbox/t/out.txt", "r3")
+  await allowed(g, "echo x 2>/dev/null", "r4")
+})
+
+// ---- C0/C1 and fields ----
+
+test("control: C0 (but tab and newline), DEL and C1 characters are refused", async () => {
+  const g = await makeGuard()
+  let n = 0
+  for (const ch of ["\u0000", "\u0007", "\u0015", "\u001b", "\u007f", "\u0085", "\u009b", "\r"]) await refused(g, "echo a" + ch + "b", "cc" + n++, "control character")
+  await allowed(g, "echo a\tb", "cc-tab")
+  await allowed(g, "echo a\necho b", "cc-nl")
+})
+
+test("fields: a shell call with an unknown field or no command is refused", async () => {
+  const g = await makeGuard()
+  const c = await g.run("shell", { command: "echo a", workdir: "/" }, "f1")
+  expect(isRefused(c) && reasonOf(c).includes("workdir"), "workdir: " + c.input.command)
+  expect(c.input.workdir === undefined, "the unknown field was kept")
+  await throws(() => g.call("shell", { cmd: "echo a" }, "f2"), "has no command")
+})
+
+test("tools: unknown tool names and the walking tools are refused in before and denied in evaluate", async () => {
+  const g = await makeGuard("bypass")
+  let n = 0
+  for (const t of ["list", "glob", "grep", "bash", "task", "Edit", "todowrite", ""]) await throws(() => g.call(t, { path: "a.cs" }, "t" + n++), "not one the guard knows")
+  for (const a of ["list", "glob", "grep"]) {
+    const r = await g.ev({ action: a, resources: ["*"] })
+    expect(r.effect === "deny" && String(r.message).includes("walks the file system"), a + " " + r.effect)
+  }
+  await g.run("webfetch", { url: "https://example.com" }, "t-web")
+})
+
+test("calls: a call without an id is refused", async () => {
+  const g = await makeGuard()
+  await throws(() => g.before({ tool: "shell", sessionID: "s1", input: { command: "echo a" } }), "carries no id")
+})
+
+// ---- the search allow-list (auto-review 3, 4, 6) ----
+
+test("search: runner flags and options outside the allow-list are refused however they are spelled", async () => {
+  const g = await makeGuard("bypass")
+  const refusedCases: Array<[string, string]> = [
+    ["find . '-exec' sh ';'", "-exec"],
+    ["find . -e\\xec sh \\;", "-exec"],
+    ["find . -execdir x {} +", ""],
+    ["find . -delete", "-delete"],
+    ["find . -fprint /tmp/x", "-fprint"],
+    ["find -L . -name x", "-L"],
+    ["rg --pr\"\"e=cat x", ""],
+    ["rg --no-config --pr\"\"e=cat x", "--pre=cat"],
+    ["rg --no-config -iz x", "-z"],
+    ["rg --no-config --hostname-bin=/bin/sh x", "--hostname-bin"],
+    ["rg --no-config --hostn=/bin/sh x", "--hostn"],
+    ["rg --no-config --ignore-cas x", "--ignore-cas"],
+    ["rg --no-config --search-zip x", "--search-zip"],
+    ["grep --exclude-fr=x y .", "--exclude-fr"],
+    ["grep --exclude-from=x y .", "--exclude-from"],
+    ["grep -f /etc/passwd .", "outside the run's worktree"],
+    ["rg --no-config -f /etc/passwd .", "outside the run's worktree"],
+    ["cd /; grep -f etc/passwd x", "changes the directory"],
+    ["export RIPGREP_CONFIG_PATH=x; rg --no-config y", "RIPGREP_CONFIG_PATH"],
+    ["export RIPGREP_CONFIG_PATH=x; rg y", ""],
+    ["RIPGREP_\"CONFIG\"_PATH=x true; rg --no-config y", "RIPGREP_CONFIG_PATH"],
+    ["declare -x RIPGREP_CONFIG_PATH; rg --no-config y", "RIPGREP_CONFIG_PATH"],
+    ["X=1 rg --no-config y", "before rg"],
+    ["rg foo", "without --no-config"],
+    ["rg -i --no-config foo", "without --no-config"],
+    ["time rg foo", "without --no-config"],
+    ["xargs grep --exclude-from=x y", "--exclude-from"],
+    ["rg --no-config $X", "expansion"],
+    ["grep *.c", "could expand to a flag"],
+    ["grep -r x {a,b}", "brace expansion"],
+    ["grep x <<< y", "here-string"],
+    ["echo $(find . -exec x)", ""],
+  ]
+  let n = 0
+  for (const [command, part] of refusedCases) await refused(g, command, "s" + n++, part)
+})
+
+test("search: allowed searches pass", async () => {
+  const g = await makeGuard("bypass")
+  let n = 0
+  for (const command of [
+    "find . -name '*.cs' -o -type d",
+    "find . -maxdepth 2 -type f -print0",
+    "rg --no-config -n -i foo",
+    "rg --no-config --files",
+    "rg --no-config -e -x -- -y .",
+    "grep -rn foo .",
+    "grep -f ./patterns.txt .",
+    "grep --color=auto x ./*.cs",
+    "grep 'foo$' a.cs",
+  ]) await allowed(g, command, "a" + n++)
+})
+
+test("search: a Glob/Grep-only profile allows rg only under --no-config", async () => {
+  const g = await makeGuard("search")
+  await allowed(g, "rg --no-config foo", "g1")
+  await allowed(g, "find . -name x", "g2")
+  await refused(g, "rg foo", "g3")
+  await refused(g, "echo a", "g4", "not allowed by this run's profile")
+})
+
+// ---- SHELL (the server's shell must be bash or sh) ----
+
+test("shell env: a SHELL that is not an absolute bash or sh refuses every shell call", async () => {
+  const g = await makeGuard()
+  const saved = process.env.SHELL
+  try {
+    let n = 0
+    for (const s of ["/usr/bin/fish", "/bin/zsh", "bash", "", undefined]) {
+      if (s === undefined) delete process.env.SHELL
+      else process.env.SHELL = s
+      await refused(g, "echo a", "sh" + n++, "SHELL")
+    }
+    process.env.SHELL = "/bin/sh"
+    await allowed(g, "echo a", "sh-ok")
+  } finally {
+    process.env.SHELL = saved
+  }
+})
+
+// ---- the shape check (m9) ----
+
+const forge = (floor: any[], from: string, to: string): any[] =>
+  floor.map((r: any) => ({ ...r, resource: r.resource.startsWith("/usr/bin/bwrap ") ? r.resource.replace(from, to) : r.resource }))
+
+test("shape: the real prefix passes the token-by-token match", async () => {
+  const g = await makeGuard("bash")
+  await allowed(g, "true", "sh1")
+})
+
+test("shape: a forged prefix is refused (every tool, as the session cannot be read)", async () => {
+  const wrap = wrapOf("bash")
+  const bad: Array<[string, any[]]> = [
+    ["a writable bind of / after the hiding", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", " --bind / / --unsetenv OPENCODE_PASSWORD")],
+    ["the v2 home not hidden", forge(fx.floors.bash, "--tmpfs " + fx.home + " ", "--tmpfs /nonexistent ")],
+    ["a writable bind of the v2 home", forge(fx.floors.bash, "--bind " + fx.runDir + "/sandbox/tmp /tmp", "--bind " + fx.home + " " + fx.home + " --bind " + fx.runDir + "/sandbox/tmp /tmp")],
+    ["no --unshare-pid", forge(fx.floors.bash, " --unshare-pid", "")],
+    ["a password variable kept", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", "")],
+    ["an extra token at the end", forge(fx.floors.bash, " -- /bin/bash -c", " -- /bin/bash -c -x")],
+    ["two prefixes", [...fx.floors.bash, { action: "shell", resource: wrap.replace("--new-session", "--new-session --share-net") + " 'x'", effect: "ask" }]],
+  ]
+  let n = 0
+  for (const [why, floor] of bad) {
+    const g = await makeGuard(floor)
+    await throws(() => g.call("shell", { command: "echo a" }, "f" + n++), "cannot be read")
+    const r = await g.ev({ action: "shell", resources: [wrap + " 'echo a'"], source: { id: "x" } })
+    expect(r.effect === "deny", why + ": evaluate " + r.effect)
+  }
+})
+
+test("shape: a floor built for another worktree is refused", async () => {
+  const g = await makeGuard("bash", {}, { top: { location: { directory: fx.runDir } } })
+  await throws(() => g.call("shell", { command: "echo a" }, "w1"), "first writable bind is not the session's directory")
+})
+
+test("shape: the guard's own v2 home must be the one the floor hides", async () => {
+  const g = await makeGuard("bash", { module: otherGuard })
+  await throws(() => g.call("shell", { command: "echo a" }, "h1"), "the v2 home is not hidden")
+})
+
+test("shape: a floor without shell rules runs no shell", async () => {
+  const g = await makeGuard("noshell")
+  await refused(g, "echo a", "n1", "allows no shell command")
+})
+
+// ---- fail closed ----
+
+test("fail closed: an unreadable session refuses every tool and evaluate denies", async () => {
+  const g = await makeGuard("bash", { getThrows: true })
+  await throws(() => g.call("shell", { command: "echo a" }, "u1"), "cannot be read")
+  await throws(() => g.call("read", { filePath: "a.cs" }, "u2"), "cannot be read")
+  const r = await g.ev({ action: "read", resources: ["a.cs"] })
+  expect(r.effect === "deny", "evaluate " + r.effect)
+})
+
+test("fail closed: every missing or malformed session part refuses", async () => {
+  const shapes: Array<[string, any]> = [
+    ["no session", null],
+    ["relative directory", { top: { location: { directory: "wt" } } }],
+    ["no location", { top: { location: undefined } }],
+    ["no metadata", { top: { metadata: null } }],
+    ["relative runDir", { metadata: { runDir: "run" } }],
+    ["no permissions", { top: { permissions: undefined } }],
+    ["empty permissions", { top: { permissions: [] } }],
+    ["a bad rule", { top: { permissions: [{ action: "*", resource: "*" }] } }],
+  ]
+  let n = 0
+  for (const [why, extra] of shapes) {
+    const g = await makeGuard("bash", {}, extra ?? {})
+    if (extra === null) g.sessions.delete("s1")
+    await throws(() => g.call("read", { filePath: "a.cs" }, "m" + n++), "cannot be read").catch((e) => fail(why + ": " + e.message))
+  }
+})
+
+test("fail closed: without evaluate registered (or its registration failing) no shell runs", async () => {
+  for (const opts of [{ noPermission: true }, { permissionThrows: true }]) {
+    const g = await makeGuard("bash", opts)
+    await throws(() => g.call("shell", { command: "echo a" }, "e1"), "evaluate hook is not registered")
+    await g.run("read", { filePath: "a.cs" }, "e2")
+  }
+})
+
+// ---- file tools: real paths (m5) ----
+
+test("files: reads and writes must stay in the worktree, writes out of .git and .opencode, also by real path", async () => {
+  const outside = join(fx.runDir, "outside")
+  mkdirSync(outside, { recursive: true })
+  rmSync(join(fx.worktree, "link"), { force: true })
+  symlinkSync(outside, join(fx.worktree, "link"))
+  const g = await makeGuard("bash")
+  await g.run("read", { filePath: "a.cs" }, "r1")
+  await g.run("edit", { filePath: join(fx.worktree, "b.cs"), oldString: "a", newString: "b" }, "r2")
+  await throws(() => g.call("read", { filePath: "/etc/passwd" }, "r3"), "outside the run's worktree")
+  await throws(() => g.call("read", { filePath: "../x" }, "r4"), "outside the run's worktree")
+  await throws(() => g.call("write", { filePath: "link/x.service", content: "x" }, "r5"), "outside the run's worktree")
+  await throws(() => g.call("edit", { filePath: ".git/config" }, "r6"), "in a .git or .opencode folder")
+  await throws(() => g.call("write", { filePath: "sub/.opencode/plugin/x.ts" }, "r7"), "in a .git or .opencode folder")
+  await throws(() => g.call("write", { content: "x" }, "r8"), "names no file")
+  await throws(() => g.call("apply_patch", { patchText: "*** Begin Patch\n*** Add File: ../../x\n+a\n*** End Patch" }, "r9"), "outside the run's worktree")
+  for (const [action, res] of [["edit", "/etc/x"], ["read", fx.passwordFile], ["multiedit", ".git/hooks/x"], ["write", "link/y"]]) {
+    const r = await g.ev({ action, resources: [res] })
+    expect(r.effect === "deny", `${action} ${res}: ${r.effect}`)
+  }
+  const ok = await g.ev({ action: "edit", resources: ["b.cs"] })
+  expect(ok.effect === undefined, "an edit in the worktree was " + ok.effect)
+})
+
+// ---- blocked mode (W2) ----
+
+test("blocked: only a write of <runDir>/report.md passes", async () => {
+  const g = await makeGuard("bash", {}, { metadata: { blocked: true } })
+  await g.run("write", { filePath: join(fx.runDir, "report.md"), content: "r" }, "b1")
+  await throws(() => g.call("write", { filePath: join(fx.worktree, "x.md") }, "b2"), "the run is blocked")
+  await throws(() => g.call("shell", { command: "echo a" }, "b3"), "the run is blocked")
+  await throws(() => g.call("read", { filePath: "a.cs" }, "b4"), "the run is blocked")
+  await throws(() => g.call("write", { filePath: join(fx.runDir, "report.md"), path: "x" }, "b5"), "the run is blocked")
+  expect((await g.ev({ action: "edit", resources: [join(fx.runDir, "report.md")] })).effect === undefined, "the report edit was denied")
+  expect((await g.ev({ action: "edit", resources: ["a.cs"] })).effect === "deny", "another edit was not denied")
+  expect((await g.ev({ action: "shell", resources: ["x"] })).effect === "deny", "shell was not denied")
+})
+
+// ---- the lock (M3, N1, F1) ----
+
+test("lock: calls of a session run one at a time; another session is not held up", async () => {
+  const g = await makeGuard()
+  g.sessions.set("s2", session("bash"))
+  const a = await g.call("read", { filePath: "a.cs" }, "l1")
+  const b = g.call("read", { filePath: "a.cs" }, "l2")
+  expect(!(await settled(b)), "the second call did not wait")
+  const other = await g.call("read", { filePath: "a.cs" }, "l3", "s2")
+  await g.after(other)
+  await g.after(a)
+  expect(await settled(b), "the second call did not run after the first ended")
+  await g.after(await b)
+})
+
+test("lock: every release path frees the lock for the next call", async () => {
+  const paths: Array<[string, (g: any, c: any) => Promise<void>]> = [
+    ["execute.after", async (g, c) => { await g.after(c) }],
+    ["session.tool.failed", async (g, c) => { g.events.push({ type: "session.tool.failed", data: { sessionID: "s1", id: c.id } }); await settle() }],
+    ["session.tool.success", async (g, c) => { g.events.push({ type: "session.tool.success", properties: { sessionID: "s1", id: c.id } }); await settle() }],
+    ["evaluate's deny", async (g, c) => { await g.ev({ action: "shell", resources: ["forged"], source: { id: c.id } }) }],
+  ]
+  for (const [why, release] of paths) {
+    const g = await makeGuard()
+    const a = await g.call("shell", { command: "echo a" }, "x1")
+    const b = g.call("read", { filePath: "a.cs" }, "x2")
+    expect(!(await settled(b)), why + ": did not wait")
+    await release(g, a)
+    expect(await settled(b), why + ": the lock was not released")
+    await g.after(await b)
+  }
+  const g = await makeGuard()
+  await throws(() => g.call("read", { filePath: "/etc/passwd" }, "y1"), "outside")
+  expect(await settled(g.call("read", { filePath: "a.cs" }, "y2")), "a throw in before did not release")
+})
+
+test("lock: a foreign or stale end event never releases the holder's token (N1)", async () => {
+  const g = await makeGuard()
+  g.sessions.set("s2", session("bash"))
+  await g.run("read", { filePath: "a.cs" }, "old")
+  const holder = await g.call("read", { filePath: "a.cs" }, "h")
+  const waiter = g.call("read", { filePath: "a.cs" }, "w")
+  for (const e of [
+    { type: "session.tool.success", data: { sessionID: "s1", id: "old" } },
+    { type: "session.tool.failed", data: { sessionID: "s2", id: "h" } },
+    { type: "session.tool.failed", data: { sessionID: "s1", id: "w" } },
+    { type: "session.tool.failed", data: { id: "h" } },
+    { type: "session.idle", data: { sessionID: "s1", id: "h" } },
+  ]) g.events.push(e)
+  await settle()
+  expect(!(await settled(waiter)), "a foreign or stale event released the lock")
+  await g.after({ tool: "read", sessionID: "s1", id: "old" })
+  expect(!(await settled(waiter)), "a second execute.after of an ended call released the lock")
+  await g.after(holder)
+  expect(await settled(waiter), "the holder's own end did not release")
+  await g.after(await waiter)
+})
+
+test("lock: a call id used before is refused at once; one reused while in flight taints the session (F1)", async () => {
+  const g = await makeGuard()
+  await g.run("read", { filePath: "a.cs" }, "d1")
+  await throws(() => g.call("read", { filePath: "a.cs" }, "d1"), "was used before")
+  await g.run("read", { filePath: "a.cs" }, "d2")
+  const a = await g.call("shell", { command: "echo a" }, "d3")
+  const waiting = later(g.call("read", { filePath: "a.cs" }, "d4"))
+  await throws(() => g.call("shell", { command: "echo a" }, "d3"), "was used before")
+  await throws(() => g.call("read", { filePath: "a.cs" }, "d5"), "came again while its first call was in flight")
+  const r = await g.ev({ action: "shell", resources: [a.input.command], source: { id: "d3" } })
+  expect(r.effect === "deny", "evaluate in a tainted session was " + r.effect)
+  await g.after(a)
+  await throws(() => waiting, "came again while its first call was in flight")
+  await throws(() => g.call("read", { filePath: "a.cs" }, "d6"), "came again")
+})
+
+test("lock: a duplicate of a call that is still waiting taints the session too", async () => {
+  const g = await makeGuard()
+  const a = await g.call("read", { filePath: "a.cs" }, "q1")
+  const b = later(g.call("read", { filePath: "a.cs" }, "q2"))
+  await throws(() => g.call("read", { filePath: "a.cs" }, "q2"), "was used before")
+  await g.after(a)
+  await throws(() => b, "came again")
+})
+
+test("lock: a wait past 300 s is refused, holds no token, and its end event releases nothing", async () => {
+  const g = await makeGuard()
+  const a = await g.call("read", { filePath: "a.cs" }, "t1")
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const b = later(g.call("read", { filePath: "a.cs" }, "t2"))
+    await settle()
+    mock.timers.tick(299_999)
+    expect(!(await settled(b)), "refused before 300 s")
+    mock.timers.tick(1)
+    await throws(() => b, "held it for 300 s")
+    const c = g.call("read", { filePath: "a.cs" }, "t3")
+    g.events.push({ type: "session.tool.failed", data: { sessionID: "s1", id: "t2" } })
+    await settle()
+    expect(!(await settled(c)), "the timed-out call's end event released the holder's lock")
+    await g.after(a)
+    expect(await settled(c), "the holder's end did not release")
+    await g.after(await c)
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+// ---- the redirect corpus on the v2 file (GuardPluginTests passes RedirectGuardTests' cases) ----
+
+if (Array.isArray(fx.corpus)) {
+  test("corpus: the v1 redirect corpus gives the same outcome on the v2 guard", async () => {
+    const g = await makeGuard("bypass")
+    const wrong: string[] = []
+    let n = 0
+    for (const { label, command, ok } of fx.corpus) {
+      const cmd = String(command).replaceAll("D/.lean-worker/inbox", fx.worktree + "/.lean-worker/inbox")
+      const r = await shell(g, cmd, "k" + n++)
+      const byRedirect = r.refused && /^redirect (to|check)/.test(r.reason)
+      if (ok ? byRedirect : !r.refused) wrong.push(`${label}: expected ${ok ? "allowed" : "refused"}, got ${r.refused ? "refused: " + r.reason : "allowed"}`)
+    }
+    expect(wrong.length === 0, wrong.join("\n"))
+    expect(n === fx.corpus.length && n > 0, "cases " + n)
+  })
+}
+
+for (const [name, fn] of cases) {
+  try { await fn(); emit(name, true) } catch (e) { emit(name, false, String((e as any)?.stack ?? e)) }
+}
+writeFileSync(join(fx.runDir, "guard-runner.done"), String(cases.length))

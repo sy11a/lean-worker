@@ -160,12 +160,13 @@ public class DenyFloorTests
             foreach (JsonObject permission in new[] { config["permission"]!.AsObject(), config["agent"]!["lean-worker"]!["permission"]!.AsObject() })
             {
                 JsonObject edit = permission["edit"]!.AsObject();
-                Assert.Equal(["*", ".git/**", "**/.git/**", ".git", "**/.git"], edit.Select(kv => kv.Key), StringComparer.Ordinal);
+                // P3-05 m8: the .opencode denies follow the .git ones (a project plugin folder an opencode 2 server hot-loads).
+                Assert.Equal([
+                    "*", ".git/**", "**/.git/**", ".git", "**/.git",
+                    ".opencode/**", "**/.opencode/**", ".opencode", "**/.opencode",
+                ], edit.Select(kv => kv.Key), StringComparer.Ordinal);
                 Assert.Equal("allow", edit["*"]!.GetValue<string>());
-                Assert.Equal("deny", edit[".git/**"]!.GetValue<string>());
-                Assert.Equal("deny", edit["**/.git/**"]!.GetValue<string>());
-                Assert.Equal("deny", edit[".git"]!.GetValue<string>());
-                Assert.Equal("deny", edit["**/.git"]!.GetValue<string>());
+                Assert.All(edit.Skip(1), kv => Assert.Equal("deny", kv.Value!.GetValue<string>()));
             }
         }
         finally
@@ -188,7 +189,7 @@ public class DenyFloorTests
             Assert.Equal("*", keys[0]);
             Assert.Equal("allow", bash["*"]!.GetValue<string>());
             Assert.DoesNotContain("ls*", keys, StringComparer.Ordinal);
-            Assert.Equal(["*", "git *--output*", "git *--ext-diff*", "git *--textconv*"], keys, StringComparer.Ordinal);
+            Assert.Equal(["*", "git *--output*", "git *--ext-diff*", "git *--textconv*", OpencodeRuntime.ProjectPluginDeny], keys, StringComparer.Ordinal);
             foreach (string k in keys.Skip(1))
             {
                 Assert.Equal("deny", bash[k]!.GetValue<string>());
@@ -548,7 +549,7 @@ public class DenyFloorTests
             JsonObject bash = JsonNode.Parse(p.Env["OPENCODE_CONFIG_CONTENT"]!)!["permission"]!["bash"]!.AsObject();
             List<string> keys = [.. bash.Select(kv => kv.Key)];
 
-            Assert.Equal(["*", "git *--output*", "git *--ext-diff*", "git *--textconv*"], keys);
+            Assert.Equal(["*", "git *--output*", "git *--ext-diff*", "git *--textconv*", "*.opencode/plugin*"], keys);
             foreach (string k in keys.Skip(1))
             {
                 Assert.Equal("deny", bash[k]!.GetValue<string>());

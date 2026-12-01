@@ -33,4 +33,46 @@ public class SafetyTests
         Assert.Equal(9m, meter.Spent);
         _ = Assert.Single(meter.Notes);
     }
+
+    /// <summary>
+    /// Spec P3 (P3-05): no v2 run client argument skips the floor (<c>--auto</c>, <c>--yolo</c>,
+    /// <c>--dangerously-skip-permissions</c>), and no launcher source but the list that names them holds one.
+    /// </summary>
+    [Fact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public async Task No_v2_run_client_argument_and_no_launcher_source_holds_a_flag_that_skips_the_floorAsync()
+    {
+        string[] flags = ["--auto", "--yolo", "--dangerously-skip-permissions"];
+        Assert.Equal(flags, Opencode2Runtime.ForbiddenFlags);
+        using Opencode2Rig rig = new();
+        using FakeV2Server server = new();
+        V2Home home = await rig.InstalledAsync();
+        V2Connection connection = V2Connection.ForTest(new Uri(FakeV2Server.Url), "pw", "lean-worker-opencode2.service", "2.4.2", server);
+
+        Prepared client = Opencode2Runtime.ClientCommand(home, connection, "ses_x", rig.Base);
+
+        Assert.Equal(["run", "--server", FakeV2Server.Url, "-s", "ses_x", "--format", "json"], client.Args);
+        Assert.All(flags, f =>
+        {
+            Assert.DoesNotContain(client.Args, a => a.StartsWith(f, StringComparison.Ordinal));
+            Assert.DoesNotContain(f, client.CommandText, StringComparison.Ordinal);
+        });
+
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "skills")))
+        {
+            dir = dir.Parent;
+        }
+
+        string launcher = Path.Combine(dir!.FullName, "skills", "lean-worker", "launcher");
+        foreach (string file in Directory.EnumerateFiles(launcher, "*.cs", SearchOption.TopDirectoryOnly))
+        {
+            string text = await File.ReadAllTextAsync(file, TestContext.Current.CancellationToken);
+            foreach (string flag in (string[])["--yolo", "--dangerously-skip-permissions", "\"--auto\""])
+            {
+                int count = text.Split(flag).Length - 1;
+                Assert.True(count is 0 || (Path.GetFileName(file) is "Opencode2Runtime.cs" && count is 1), Path.GetFileName(file) + " names " + flag);
+            }
+        }
+    }
 }

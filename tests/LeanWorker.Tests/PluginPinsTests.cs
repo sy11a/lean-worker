@@ -58,7 +58,15 @@ public sealed class PluginPinsTests : IDisposable
         return home.Root;
     }
 
-    private void WriteConfig(string text) => File.WriteAllText(_rig.ConfigFile, text);
+    /// <summary>
+    /// Writes <paramref name="text"/> as the global config with the V3 off keys first (<see cref="V2Fixture.WithOffKeys(string)"/>).
+    /// </summary>
+    private void WriteConfig(string text) => File.WriteAllText(_rig.ConfigFile, V2Fixture.WithOffKeys(text));
+
+    /// <summary>
+    /// Writes <paramref name="text"/> as the global config exactly (no off key added).
+    /// </summary>
+    private void WriteConfigAsIs(string text) => File.WriteAllText(_rig.ConfigFile, text);
 
     private static string Config(string key, params JsonNode?[] entries) =>
         new JsonObject { ["update"] = "disable", [key] = new JsonArray(entries) }.ToJsonString();
@@ -196,20 +204,66 @@ public sealed class PluginPinsTests : IDisposable
 
     [Theory]
     [InlineData("mcp")]
-    [InlineData("formatter")]
-    [InlineData("lsp")]
     [InlineData("experimental")]
     [InlineData("agent")]
     [InlineData("permission")]
     [InlineData("instructions")]
     [InlineData("Plugins")]
     [InlineData("autoupdate")]
+    [InlineData("snapshot")]
+    [InlineData("Formatter")]
     public async Task A_key_outside_the_list_is_refusedAsync(string key)
     {
         LaunchException ex = await RefusedAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"" + key + "\":{}}"));
 
         Assert.Contains("the key \"" + key + "\" is not allowed", ex.Message, StringComparison.Ordinal);
     }
+
+    // ---- the off keys (P3-05: M5, F2) ----
+
+    [Fact]
+    public void The_off_keys_are_formatter_lsp_and_snapshots_and_each_is_an_allowed_key()
+    {
+        Assert.Equal(["formatter", "lsp", "snapshots"], PluginPins.OffKeys, StringComparer.Ordinal);
+        Assert.All(PluginPins.OffKeys, k => Assert.Contains(k, PluginPins.ConfigKeys, StringComparer.Ordinal));
+    }
+
+    public static TheoryData<string, string?> OffKeyValues()
+    {
+        TheoryData<string, string?> data = [];
+        foreach (string key in PluginPins.OffKeys)
+        {
+            foreach (string? value in (string?[])[null, "true", "0", "null", "\"false\"", "\"\"", "{}", "[]", "[false]", "{\"enabled\":false}"])
+            {
+                data.Add(key, value);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// V3 (M5, F2): each off key must be present and exactly <c>false</c>; absent (null here) or any other value
+    /// refuses, the other two being false.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(OffKeyValues))]
+    public async Task An_off_key_absent_or_not_exactly_false_is_refusedAsync(string key, string? value)
+    {
+        IEnumerable<string> members = PluginPins.OffKeys
+            .Where(k => k != key || value is not null)
+            .Select(k => "\"" + k + "\":" + (k == key ? value : "false"));
+        string text = "{\"update\":\"disable\"," + string.Join(',', members) + "}";
+
+        LaunchException ex = await RefusedAfterAsync(() => WriteConfigAsIs(text));
+
+        Assert.Contains(key + " must be exactly false", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(value is null ? "got nothing" : "got ", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task All_three_off_keys_false_in_any_order_passAsync() =>
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => WriteConfigAsIs("{\"snapshots\":false,\"update\":\"disable\",\"lsp\":false,\"formatter\":false}")));
 
     /// <summary>
     /// P3-04 (V3): <c>provider</c> is allowed now, under <see cref="ProviderPins"/>' rules (ProviderPinsTests).

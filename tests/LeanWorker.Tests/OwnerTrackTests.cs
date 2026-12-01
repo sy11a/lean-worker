@@ -17,6 +17,11 @@ public sealed class OwnerTrackTests : IDisposable
 
     private readonly TempDirs _dirs = new();
 
+    /// <summary>
+    /// The v2 home of the last V2Folders (the fake server lists its pinned guard, P3-05).
+    /// </summary>
+    private string _v2Home = string.Empty;
+
     public void Dispose() => _dirs.Dispose();
 
     // Not a literal, so a call that passes "nothing" reads as such.
@@ -357,7 +362,7 @@ public sealed class OwnerTrackTests : IDisposable
     /// would touch <paramref name="marker"/>; what the launcher writes to stderr goes to <paramref name="stderr"/>.
     /// </summary>
     [UnsupportedOSPlatform("windows")]
-    private static async Task<LaunchException> RefusedV2Async(string root, string marker, (string Config, string State) folders, FakeV2Server server,
+    private async Task<LaunchException> RefusedV2Async(string root, string marker, (string Config, string State) folders, FakeV2Server server,
         StringWriter stderr, Action<Options>? configure = null, params (string Name, string? Value)[] environment)
     {
         TextWriter oldError = Console.Error;
@@ -370,8 +375,7 @@ public sealed class OwnerTrackTests : IDisposable
                 o.Worktree = "oc2-wt";
                 o.WorktreeBase = "HEAD";
                 o.Opencode = "v2";
-                o.ServerHandler = server;
-                o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
+                V2Fixture.Launch(o, server, _v2Home);
                 configure?.Invoke(o);
             }, environment: environment));
         }
@@ -386,6 +390,7 @@ public sealed class OwnerTrackTests : IDisposable
     {
         (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
         Opencode2WorkerSessionTests.WriteValidGlobalConfig(home);
+        _v2Home = home;
         return (config, state);
     }
 
