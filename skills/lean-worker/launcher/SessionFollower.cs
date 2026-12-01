@@ -120,6 +120,7 @@ internal sealed class SessionFollower
     private readonly Dictionary<string, string> _toolNames = new(StringComparer.Ordinal);
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private SessionEnd? _end;
     private ServerIdentity _server;
     private string? _openStep;
@@ -158,6 +159,22 @@ internal sealed class SessionFollower
     /// before the session ran); null until then.
     /// </summary>
     public SessionEnd? End => Volatile.Read(ref _end);
+
+    /// <summary>
+    /// Completes once <see cref="RunAsync"/> has returned or thrown: the follower reads no more events. Without an
+    /// <see cref="End"/> by then (a follower that died on an exception, a metering failure) no end will come from it.
+    /// </summary>
+    public bool HasStopped => _stopped.Task.IsCompleted;
+
+    /// <summary>
+    /// Completes once the follower has stopped (<see cref="HasStopped"/>), true when it stopped without an
+    /// <see cref="End"/>; or is cancelled by <paramref name="cancellationToken"/>.
+    /// </summary>
+    public async Task<bool> WaitStoppedAsync(CancellationToken cancellationToken)
+    {
+        await _stopped.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return End is null;
+    }
 
     /// <summary>
     /// A metering failure happened (L2: an unknown event type, an event of another shape, the follower stopped by an
@@ -201,6 +218,18 @@ internal sealed class SessionFollower
     /// exception that ends the follower is a metering failure (the stop is asked for), not thrown.
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await FollowToEndAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ = _stopped.TrySetResult();
+        }
+    }
+
+    private async Task FollowToEndAsync(CancellationToken cancellationToken)
     {
         try
         {

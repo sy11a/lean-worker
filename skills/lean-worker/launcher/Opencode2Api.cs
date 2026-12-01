@@ -39,8 +39,6 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     private readonly TimeSpan _timeout;
     private readonly SocketsHttpHandler? _own;
     private readonly HttpClient _client;
-    private readonly SocketsHttpHandler? _freshOwn;
-    private readonly HttpClient? _fresh;
 
     /// <summary>
     /// A client of <paramref name="server"/> with <paramref name="timeout"/> per call (null: <see cref="DefaultTimeout"/>).
@@ -54,12 +52,6 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         {
             _own = ServerProbe.DirectHandler(server.Url, server.Listener, server.Proc, _timeout);
             _client = new HttpClient(_own, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
-
-            // The identity read (S6) opens a connection of its own every time (none is reused), so the listener check
-            // of that very connection names the process that answers it.
-            _freshOwn = ServerProbe.DirectHandler(server.Url, server.Listener, server.Proc, _timeout);
-            _freshOwn.PooledConnectionLifetime = TimeSpan.Zero;
-            _fresh = new HttpClient(_freshOwn, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         }
         else
         {
@@ -71,8 +63,6 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     {
         _client.Dispose();
         _own?.Dispose();
-        _fresh?.Dispose();
-        _freshOwn?.Dispose();
     }
 
     /// <summary>
@@ -278,11 +268,27 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
                 + string.Join(", ", holders.Select(p => p.ToString(CultureInfo.InvariantCulture))));
     }
 
+    /// <summary>
+    /// The identity read (S6) on a handler and client of its own (verified: <see cref="ServerProbe.DirectHandler"/>; one
+    /// connection at most), disposed after the call: the only connection that handler ever opens is the one that
+    /// answered, so the holders recorded are always those of that connection (minor F), never of a connection opened
+    /// for another request and pooled.
+    /// </summary>
+    private async Task<long> FreshHolderPidAsync(ListenerIdentity listener, CancellationToken cancellationToken)
+    {
+        using SocketsHttpHandler handler = ServerProbe.DirectHandler(_server.Url, listener, _server.Proc, _timeout);
+        handler.MaxConnectionsPerServer = 1;
+        handler.PooledConnectionLifetime = TimeSpan.Zero;
+        using HttpClient fresh = new(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        return await HolderPidAsync(fresh, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <inheritdoc/>
     public async Task<ServerIdentity> ServerIdentityAsync(CancellationToken cancellationToken)
     {
-        long pid = _fresh is { } fresh
-            ? await HolderPidAsync(fresh, cancellationToken).ConfigureAwait(false)
+        V2Connection server = _server;
+        long pid = server.IsVerified
+            ? await FreshHolderPidAsync(server.Listener, cancellationToken).ConfigureAwait(false)
             : await ServerPidAsync(cancellationToken).ConfigureAwait(false);
         ProcProbe probe = pid <= int.MaxValue ? ProcFs.Host.Stat((int)pid) : ProcProbe.Failed("pid out of range");
         return new ServerIdentity(pid, probe.Kind is ProbeKind.Present && !probe.Stat.Exited ? probe.Stat.StartTicks : null);

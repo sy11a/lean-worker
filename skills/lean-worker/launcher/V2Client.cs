@@ -154,13 +154,23 @@ internal sealed class V2Client
     /// cut the session, the client gone while the session was not running) is not the session's: from then on the
     /// session's state on the server decides (its outcome, or the session gone), read every second; a state that cannot
     /// be read is not an end. So a stop after a crashed end goes on to its confirm and records a session still running.
+    /// A follower that stopped without an end (it died on an exception: a metering failure) will bring no end either, so
+    /// the server is read the same way then (minor C), not only after a crashed end.
     /// </summary>
     private async Task WaitOwnEndAsync(SessionFollower follower, ISessionApi api, CancellationToken cancellationToken)
     {
-        SessionEnd end = await follower.WaitEndedAsync(cancellationToken).ConfigureAwait(false);
-        if (end.Outcome is not SessionEnd.Crashed)
+        Task<SessionEnd> ended = follower.WaitEndedAsync(cancellationToken);
+        _ = await Task.WhenAny(ended, follower.WaitStoppedAsync(cancellationToken)).ConfigureAwait(false);
+
+        // The end is written before the follower stops, so a stopped follower without one has none to bring.
+        bool deadFollower = !ended.IsCompleted && follower.HasStopped && follower.End is null;
+        if (!deadFollower)
         {
-            return;
+            SessionEnd end = await ended.ConfigureAwait(false);
+            if (end.Outcome is not SessionEnd.Crashed)
+            {
+                return;
+            }
         }
 
         while (true)

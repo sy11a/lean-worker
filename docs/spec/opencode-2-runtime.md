@@ -280,10 +280,14 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   is never `success`. **Every end of a v2 run other than the session's own outcome stops the session** with this
   stop (the interrupt, then the confirm): the follower's own `crashed` (the server lost for the reconnect window, a
   restart that cut the session, the session gone, the client exiting while the session is not running), a metering
-  failure, the timeout, a cap, and a launcher failure on the way (the stdin write, the wait, the stop itself; then
-  before the client's group is signalled). A `crashed` end does not end the stop's waits: they wait for the session's
-  own end, read from the server, so a session that runs on is recorded `still-running`. One place enforces this
-  (`WorkerProcess.FeedAndFollowAsync`). A stop reason the follower asked for is the run's stop even when the
+  failure, the timeout, a cap, and a launcher failure on the way (any step after the client's start: the group
+  resolve, the output files, the stdin write, the wait, the stop itself; then before the client's group is
+  signalled). A stop that itself fails is not run a second time: the bare interrupt follows. A `crashed` end, or a
+  follower that stopped without an end, does not end the stop's waits: they wait for the session's own end, read from
+  the server, so a session that runs on is recorded `still-running`. One place enforces this
+  (`WorkerProcess.FeedAndFollowAsync`; a failure before the stdin write, in `WorkerProcess.RunAsync`). Not covered: a
+  launcher killed by a signal (SIGTERM, SIGINT, SIGHUP) does not stop the session, which runs on with no cap; the
+  same gap as v1, tracked by #121. A stop reason the follower asked for is the run's stop even when the
   session's end reached the wait first (a cap reached on the last step reads `budget-exceeded`, as v1 marks it on the
   line); it is read again after the stop, the client's exit and the end wait, so a cap reached during the stop is never
   `success`. A run with a `still-running` or a resumed note ends `error`, never `wrapped-up`. When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then
@@ -477,7 +481,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     `baseURL` of a made-up provider. The name is never one of the server's password variables
     (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the rule would let it
     through (a provider id `opencode`), so a config cannot send the server's password to a provider as its bearer
-    key. `headers` is an object of plain strings;
+    key. `headers` is an object of plain strings. Stated limit: a provider's `baseURL` is not pinned, so the binding
+    above does not keep a provider's own key from its own `baseURL`, whatever host that names (an `apiKey` of
+    `{env:ANTHROPIC_API_KEY}` under `provider.anthropic` with any `https://` `baseURL`; a built-in provider that reads
+    its env key by default with only `baseURL` overridden; ids that differ only in case or `-`/`_` map to one variable);
+    a pinned `baseURL` list is the operator's decision;
   - `models.<m>` holds only `name`, `limit`, `headers` (plain strings: the zai affinity headers v1 sets) and
     `options`. `limit` holds only `context`, `input` and `output`, each a non-negative integer. A model's `options` is
     an object that may not hold `baseURL`, `apiKey`, `headers` or `npm` (they would bypass the checks above), and
