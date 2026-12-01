@@ -100,6 +100,7 @@ public sealed class ClientDriveCases : IAsyncDisposable
                         + "), not success; its client had OPENCODE_PASSWORD from the verified connection and the launcher's own password variables held wrong values; " + Describe(runDir));
         }
 
+        AssertRecordLayout(runDir);
         string id = SessionIdOf(runDir);
         (int got, string body) = await server.GetAsync("/api/session/" + id, Cancel);
         Assert.True(got is 200, "GET /api/session/" + id + ": " + body);
@@ -125,6 +126,21 @@ public sealed class ClientDriveCases : IAsyncDisposable
         Assert.True(Sum(finished, "input") + Sum(finished, "output") > 0, "the session counted no tokens; " + messagesText);
         Assert.False(File.Exists(_rig.Marker), "the v1 opencode on PATH ran");
         await _rig.FinishAsync();
+    }
+
+    /// <summary>
+    /// Spec T6 (P3-06): the run's record is <c>&lt;state&gt;/runs/&lt;track@&gt;/&lt;run&gt;/</c>, and the runs root (the
+    /// worktree's <c>.lean-worker</c>) gains only <c>inbox/</c> and the <c>runs.jsonl</c> ledger line (the writer's
+    /// deviation 3: cost and stats read it), never <c>runs/</c> nor <c>system/</c>.
+    /// </summary>
+    private void AssertRecordLayout(string runDir)
+    {
+        Assert.Equal(Path.Combine(_rig.Records, V2LaunchRig.Track.Replace('/', '@')), Path.GetDirectoryName(runDir));
+        string[] added = [.. Directory.GetFileSystemEntries(_rig.RunsRoot).Select(e => Path.GetFileName(e)).Where(n => n is not "project.md" and not "task.md").Order(StringComparer.Ordinal)];
+        Assert.Contains("runs.jsonl", added, StringComparer.Ordinal);
+        Assert.All(added, n => Assert.True(n is "inbox" or "runs.jsonl", "the runs root holds " + n + " after a v2 run: " + string.Join(", ", added)));
+        string inbox = Path.Combine(_rig.RunsRoot, "inbox");
+        Assert.True(!File.Exists(inbox) && (!Directory.Exists(inbox) || new DirectoryInfo(inbox).LinkTarget is null), "inbox is not a folder");
     }
 
     /// <summary>
@@ -251,7 +267,9 @@ public sealed class ClientDriveCases : IAsyncDisposable
     {
         for (int i = 0; i < 600; i++)
         {
-            string? id = Directory.GetFiles(_rig.RunsRoot, "status.json", SearchOption.AllDirectories)
+            // The records folder is made by the launch (T6), so it may not exist yet.
+            string[] found = Directory.Exists(_rig.Records) ? Directory.GetFiles(_rig.Records, "status.json", SearchOption.AllDirectories) : [];
+            string? id = found
                 .Select(f => JsonNode.Parse(File.ReadAllText(f))?["session_id"]?.GetValue<string>()).FirstOrDefault(s => s is not null);
             if (id is not null && ClientProcesses(id).Count > 0)
             {

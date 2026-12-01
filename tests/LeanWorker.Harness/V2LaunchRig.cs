@@ -192,6 +192,12 @@ internal sealed class V2LaunchRig : IAsyncDisposable
 
     public string State { get; }
 
+    /// <summary>
+    /// Where a v2 run keeps its record (spec T6): <c>&lt;state&gt;/runs/&lt;track@&gt;/&lt;run&gt;/</c> under this folder,
+    /// beside the index pointers.
+    /// </summary>
+    public string Records => Path.Combine(State, "runs");
+
     public string RunsRoot { get; }
 
     /// <summary>
@@ -434,7 +440,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         _ = await LaunchAsync(Accepted, ownerTrack);
 
         Assert.False(File.Exists(Marker), "the launcher started the v1 opencode on PATH");
-        string status = Assert.Single(Directory.GetFiles(RunsRoot, "status.json", SearchOption.AllDirectories));
+        string status = Assert.Single(Directory.GetFiles(Records, "status.json", SearchOption.AllDirectories));
         string? id = JsonNode.Parse(await File.ReadAllTextAsync(status, Cancel))?["session_id"]?.GetValue<string>();
         Assert.NotNull(id);
         Assert.StartsWith(SessionMeta.SessionIdPrefix, id, StringComparison.Ordinal);
@@ -463,7 +469,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             code = await Launcher.RunAsync(o);
         }
 
-        string status = Directory.GetFiles(RunsRoot, "status.json", SearchOption.AllDirectories).OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
+        string status = Directory.GetFiles(Records, "status.json", SearchOption.AllDirectories).OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
         return (code, Path.GetDirectoryName(status)!);
     }
 
