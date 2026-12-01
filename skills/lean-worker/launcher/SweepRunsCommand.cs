@@ -3,8 +3,9 @@
 // `opencode2 unit --sweep-timer` prints. Without --apply it only prints what it would do.
 //
 // Per record: the age is summary.json's ended_at, else the record folder's own last write time. A record still live
-// (status.json's phase is not done or failed, or its launcher pid is alive with the start ticks status.json recorded,
-// or that cannot be told) is never swept. Before a record is removed, one line
+// (status.json's phase is not done or failed and its launcher pid is alive with the start ticks status.json recorded,
+// or that cannot be told) is never swept; a non-ended phase whose launcher is gone is a crashed run, swept by age with
+// status "crashed" in its verdict line. Before a record is removed, one line
 // {run, track, owner, status, exit, endedAt, model, cost} is appended to <state>/verdicts.jsonl and flushed to disk;
 // a run (track and run id) already in that file is not appended again, so a crash between the append and the removal
 // leaves both, and the next sweep removes the folder without a second line. verdicts.jsonl is held open (exclusively)
@@ -332,11 +333,12 @@ internal static class SweepRunsCommand
     }
 
     /// <summary>
-    /// Why the record may belong to a live run, or null when it provably does not: its status.json cannot be used, or
-    /// neither status.json nor summary.json is there (no end is known); the phase is not <c>done</c> or
-    /// <c>failed</c>; or the launcher pid it records is alive with the same start ticks (and boot id, when both are
-    /// known), or /proc cannot tell. A record with summary.json and no status.json (the status writer was off) has
-    /// ended.
+    /// Why the record may belong to a live run, or null when it does not: its status.json cannot be used, or neither
+    /// status.json nor summary.json is there (no end is known); or the phase is not <c>done</c> or <c>failed</c>
+    /// <em>and</em> the launcher may still run: the pid it records is alive with the same start ticks (and boot id,
+    /// when both are known), /proc cannot tell, or no launcher identity is recorded. A non-ended phase whose launcher
+    /// is gone (dead pid, other start ticks or boot id) is a crashed run, swept by age. A record with summary.json and
+    /// no status.json (the status writer was off) has ended.
     /// </summary>
     internal static string? LiveReason(JsonObject? status, JsonObject? summary, string? statusProblem, ProcFs proc, string? boot)
     {
@@ -351,13 +353,17 @@ internal static class SweepRunsCommand
             return summary is null ? "neither status.json nor summary.json is there; the run may still be live" : null;
         }
 
-        if (Json.Str(status, "phase") is not (RunPhase.Done or RunPhase.Failed))
+        if (Ended(status))
         {
-            return $"status.json's phase is {ContextLine.Escape(Clip(Json.Str(status, "phase")) ?? "missing")}, not ended";
+            return null;
         }
 
-        return LauncherAlive(status["launcher"] as JsonObject, proc, boot);
+        return LauncherAlive(status["launcher"] as JsonObject, proc, boot) is { } alive
+            ? $"status.json's phase is {ContextLine.Escape(Clip(Json.Str(status, "phase")) ?? "missing")}, not ended, and {alive}"
+            : null;
     }
+
+    private static bool Ended(JsonObject status) => Json.Str(status, "phase") is RunPhase.Done or RunPhase.Failed;
 
     private static string? LiveReason(RecordFiles files, ProcFs proc, string? boot) => LiveReason(files.Status, files.Summary, files.StatusProblem, proc, boot);
 
@@ -366,8 +372,8 @@ internal static class SweepRunsCommand
         long pid = Json.Num(launcher?["pid"]);
         if (pid is <= 0 or > int.MaxValue || launcher?["start_ticks"] is not JsonValue ticksValue || !ticksValue.TryGetValue(out long ticks))
         {
-            // No launcher identity to check: the phase alone says the run ended.
-            return null;
+            // No launcher identity to check: whether it still runs cannot be told.
+            return "no launcher identity is recorded";
         }
 
         string? recordedBoot = Json.Str(launcher, "boot_id");
@@ -390,7 +396,8 @@ internal static class SweepRunsCommand
     /// <summary>
     /// The verdict line of a record: <c>{run, track, owner, status, exit, endedAt, model, cost}</c>. <c>track</c> is the
     /// record folder's track (null for <c>_</c>), <c>owner</c> the first owner key of status.json, <c>status</c>
-    /// summary.json's (else status.json's end), <c>exit</c> the launcher's exit code from status.json's end,
+    /// summary.json's (else status.json's end, else <c>crashed</c> when status.json's phase is not ended: only a
+    /// crashed run's record reaches the sweep with that phase), <c>exit</c> the launcher's exit code from status.json's end,
     /// <c>endedAt</c> summary.json's ended_at (else status.json's end time), <c>model</c> summary.json's (else
     /// status.json's spec), <c>cost</c> summary.json's total_cost_usd; null for what the record does not hold.
     /// </summary>
@@ -406,13 +413,16 @@ internal static class SweepRunsCommand
             ["run"] = run,
             ["track"] = track,
             ["owner"] = owner,
-            ["status"] = Clip(Json.Str(summary, "status") ?? Json.Str(end, "status")),
+            ["status"] = VerdictStatus(status, summary, end),
             ["exit"] = end?["exit_code"] is JsonValue exit && exit.TryGetValue(out int code) ? code : null,
             ["endedAt"] = endedAt is { } t ? RunStatus.Stamp(t) : null,
             ["model"] = Clip(Json.Str(summary, "model") ?? Json.Str(status?["spec"] as JsonObject, "model")),
             ["cost"] = Json.Dec(summary, "total_cost_usd"),
         };
     }
+
+    private static string? VerdictStatus(JsonObject? status, JsonObject? summary, JsonObject? end) =>
+        Clip(Json.Str(summary, "status") ?? Json.Str(end, "status")) ?? (status is not null && !Ended(status) ? "crashed" : null);
 
     private static JsonObject Verdict(string run, string? track, RecordFiles files) => Verdict(run, track, files.Status, files.Summary);
 

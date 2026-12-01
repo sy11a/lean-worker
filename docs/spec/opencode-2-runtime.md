@@ -207,12 +207,15 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `status --here` still reads the runs roots only, so it does not show v2 runs (P3-10 adds them to `lw status`).
   `LeanWorker sweep-runs [--older-than-days N] [--apply]` (default 30, 0 to 36500; a dry run without `--apply`)
   removes the record directories under `<state>/runs/<track@>/` (never the v1 layout, never a pointer) whose age is
-  over N days: the age is `summary.json`'s `ended_at`, else the record folder's last write time. A run still live is
-  never swept: `status.json` cannot be read, or neither it nor `summary.json` is there, or its `phase` is not `done`
-  or `failed`, or its launcher pid is alive with the recorded start ticks (same boot), or `/proc` cannot tell. Before a
+  over N days: the age is `summary.json`'s `ended_at`, else the record folder's last write time. A run that may be
+  live is never swept (kept): `status.json` cannot be read, or neither it nor `summary.json` is there, or its `phase`
+  is not `done` or `failed` **and** its launcher may still run (the pid is alive with the recorded start ticks and
+  boot id when both are known, `/proc` cannot tell, or no launcher pid and start ticks are recorded). A `phase` not
+  ended whose launcher is gone (dead pid, other start ticks or boot id) is a crashed run, swept by age like any
+  other; its verdict line has `status: "crashed"` and `exit: null` unless the files say otherwise. Before a
   folder is removed one line `{run, track, owner, status, exit, endedAt, model, cost}` is appended to
   `<state>/verdicts.jsonl` (mode 0600, flushed to disk, kept): `track` is the folder's track (`null` for `_`),
-  `owner` the first owner key of `status.json`, `status` `summary.json`'s (else `status.json`'s end), `exit` the
+  `owner` the first owner key of `status.json`, `status` `summary.json`'s (else `status.json`'s end, else `crashed` for a `phase` not ended), `exit` the
   launcher's exit code from `status.json`'s end, `endedAt` `summary.json`'s `ended_at` (else `status.json`'s end
   time), `model` and `cost` (`total_cost_usd`) `summary.json`'s; `null` for what the record does not hold. A run
   (track and run id) already in the file is not appended again, so a crash between the append and the removal leaves
