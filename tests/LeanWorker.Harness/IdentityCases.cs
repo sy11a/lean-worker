@@ -61,7 +61,7 @@ public sealed class IdentityCases : IAsyncDisposable
         await CreateOthersAsync(raw, 2);
         IReadOnlyList<string> before = await AllSessionIdsAsync(raw);
 
-        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await _rig.LaunchAsync(OpencodeVersions.ForTest([OpencodeBinary.Version]), ownerTrack: null));
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await _rig.LaunchAsync(_rig.Accepted, ownerTrack: null));
 
         Assert.Equal(OwnerKeys.NoTrackRefusal, ex.Message);
         IReadOnlyList<string> after = await AllSessionIdsAsync(raw);
@@ -197,7 +197,7 @@ public sealed class IdentityCases : IAsyncDisposable
         await using StringWriter error = new();
         int pid = _rig.Server!.ProcessId;
         OrchestratorCommand.Host host = new(cwd,
-            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), OpencodeVersions.ForTest([OpencodeBinary.Version]),
+            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), _rig.Accepted,
                 handler: null, ListenerIdentity.Process(pid), token),
             TimeProvider.System);
         int code;

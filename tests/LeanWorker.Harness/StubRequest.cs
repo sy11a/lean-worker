@@ -12,7 +12,7 @@ namespace LeanWorker.Harness;
 /// same kind (an agent turn with tools, or a side call such as a title request). <see cref="ToolCallNumber"/> numbers
 /// the tool call of this turn (its id is <c>call_stub_&lt;n&gt;</c>).
 /// </summary>
-internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey, int ToolCallNumber = 1)
+internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey, int ToolCallNumber = 1, JsonArray? Sequenced = null)
 {
     /// <summary>
     /// Reads a request body; null when it is not a JSON object.
@@ -43,6 +43,14 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
         bool stream = request["stream"] is JsonValue s && s.TryGetValue(out bool streamed) && streamed;
         bool tools = request["tools"] is JsonArray { Count: > 0 };
         bool again = markers.ToolSteps is int steps ? toolResults < steps : !afterTool;
+        if (markers.ToolSequence is not null)
+        {
+            int turns = ToolTurnsAfterLastUser(messages);
+            JsonArray? step = SequenceStep(markers.ToolSequence, turns);
+            return new StubRequest(markers, CallTool: step is not null, stream, StringOf(request["model"]) ?? HarnessHome.StubModelId,
+                "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture), FailureKey: (tools ? "agent\n" : "side\n") + userText, ToolCallNumber: turns + 1, Sequenced: step);
+        }
+
         return new StubRequest(
             markers,
             CallTool: markers.ToolName is not null && again,
@@ -51,6 +59,49 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
             "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture),
             FailureKey: (tools ? "agent\n" : "side\n") + userText,
             ToolCallNumber: toolResults + 1);
+    }
+
+    /// <summary>
+    /// The assistant messages with tool calls after the last user message: the tool steps of this turn so far.
+    /// </summary>
+    private static int ToolTurnsAfterLastUser(JsonArray messages)
+    {
+        int count = 0;
+        for (int i = messages.Count - 1; i >= 0 && StringOf(messages[i]?["role"]) is not "user"; i--)
+        {
+            count += StringOf(messages[i]?["role"]) is "assistant" && messages[i]?["tool_calls"] is JsonArray { Count: > 0 } ? 1 : 0;
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// The calls of step <paramref name="turn"/> of a <c>TOOL_SEQ</c> array (one call object or an array of them), or
+    /// null when the array is used up or is not an array.
+    /// </summary>
+    private static JsonArray? SequenceStep(string sequence, int turn)
+    {
+        JsonNode? parsed;
+        try
+        {
+            parsed = JsonNode.Parse(sequence);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        if (parsed is not JsonArray steps || turn >= steps.Count)
+        {
+            return null;
+        }
+
+        return steps[turn] switch
+        {
+            JsonArray parallel => (JsonArray)parallel.DeepClone(),
+            JsonObject one => new JsonArray(one.DeepClone()),
+            _ => null,
+        };
     }
 
     /// <summary>
@@ -76,7 +127,7 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
     public JsonObject Completion()
     {
         JsonObject message = CallTool
-            ? new JsonObject { ["role"] = "assistant", ["content"] = null, ["tool_calls"] = new JsonArray(ToolCall()) }
+            ? new JsonObject { ["role"] = "assistant", ["content"] = null, ["tool_calls"] = ToolCalls() }
             : new JsonObject { ["role"] = "assistant", ["content"] = StubModel.AnswerText };
         JsonObject completion = Envelope("chat.completion");
         completion["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = Finish });
@@ -95,7 +146,7 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
     {
         yield return Chunk(new JsonObject { ["role"] = "assistant", ["content"] = string.Empty }, finish: null);
         yield return CallTool
-            ? Chunk(new JsonObject { ["tool_calls"] = new JsonArray(ToolCall()) }, finish: null)
+            ? Chunk(new JsonObject { ["tool_calls"] = ToolCalls() }, finish: null)
             : Chunk(new JsonObject { ["content"] = StubModel.AnswerText }, finish: null);
         yield return Chunk([], Finish);
         if (Markers.NoUsage)
@@ -150,6 +201,33 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
             ["total_tokens"] = Markers.PromptTokens + StubModel.CompletionTokens,
             ["prompt_tokens_details"] = new JsonObject { ["cached_tokens"] = Markers.CachedTokens },
         };
+    }
+
+    /// <summary>
+    /// The tool calls of this answer: the <c>TOOL_SEQ</c> step's calls (ids <c>call_seq_&lt;step&gt;_&lt;k&gt;</c> unless
+    /// a call names its own <c>id</c>, arguments as JSON text), else the one <c>USE_TOOL</c> call.
+    /// </summary>
+    private JsonArray ToolCalls()
+    {
+        if (Sequenced is null)
+        {
+            return new JsonArray(ToolCall());
+        }
+
+        JsonArray calls = [];
+        for (int k = 0; k < Sequenced.Count; k++)
+        {
+            JsonNode? arguments = Sequenced[k]?["arguments"];
+            calls.Add(new JsonObject
+            {
+                ["index"] = k,
+                ["id"] = Sequenced[k]?["id"]?.DeepClone() ?? ("call_seq_" + ToolCallNumber.ToString(CultureInfo.InvariantCulture) + "_" + (k + 1).ToString(CultureInfo.InvariantCulture)),
+                ["type"] = "function",
+                ["function"] = new JsonObject { ["name"] = Sequenced[k]?["name"]?.DeepClone(), ["arguments"] = arguments?.ToJsonString() ?? "{}" },
+            });
+        }
+
+        return calls;
     }
 
     private JsonObject ToolCall()

@@ -158,7 +158,9 @@ public sealed class FloorV2Tests : IDisposable
             Assert.StartsWith(prefix + " '", r.Resource, StringComparison.Ordinal);
         });
         Assert.Equal("ask", FloorV2.ShellEffect);
-        Assert.Equal(mode is "bypassPermissions", rules.Contains((FloorV2.ShellAction, FloorV2.Wrapped(prefix, "*"), "ask")));
+        // v1's split: an explicit Bash(*) grant is the wrapped '*' ask in every mode; bypass reaches '*' without one.
+        bool everything = mode is "bypassPermissions" || allowed.Split('|').Contains("Bash(*)", StringComparer.Ordinal);
+        Assert.Equal(everything, rules.Contains((FloorV2.ShellAction, FloorV2.Wrapped(prefix, "*"), "ask")));
     }
 
     [Fact]
@@ -469,7 +471,7 @@ public sealed class FloorV2Tests : IDisposable
         foreach (string socket in known)
         {
             int at = IndexOf(t, "--ro-bind", "/dev/null", socket);
-            if (PluginPins.Entry(socket)?.Type is EntryType.Other)
+            if (SocketHere(socket))
             {
                 Assert.True(at > lastBind, socket + " is not masked after the binds");
             }
@@ -477,6 +479,19 @@ public sealed class FloorV2Tests : IDisposable
             {
                 Assert.True(at < 0, socket + " is masked but is not a socket here");
             }
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is a socket the user can reach: the production rule, where EACCES on the path
+    /// (a folder the user cannot search) reads as absent and gets no mask.
+    /// </summary>
+    private static bool SocketHere(string path)
+    {
+        try { return NativeMethods.EntryOf(path)?.Type is EntryType.Other; }
+        catch (NativeCallException ex) when (ex.Errno is NativeCallException.Eacces)
+        {
+            return false;
         }
     }
 

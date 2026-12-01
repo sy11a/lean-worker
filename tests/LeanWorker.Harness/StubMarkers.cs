@@ -12,7 +12,10 @@ namespace LeanWorker.Harness;
 /// then answer; absent: fail every one) and <c>RETRY_AFTER=&lt;s&gt;</c> (the <c>Retry-After</c> header).
 /// <c>TOOL_STEPS=&lt;n&gt;</c> (n &gt; 0, with <c>USE_TOOL</c>) makes one turn n tool steps: the stub calls the tool until
 /// n tool results follow the last user message, then answers with text (issue #185, so <c>NO_USAGE</c> can cover
-/// three steps); without it the tool is called once.
+/// three steps); without it the tool is called once. <c>TOOL_SEQ=&lt;json array&gt;</c> (P3-05) scripts the turn's tool
+/// steps: step i (counted by the assistant messages with tool calls after the last user message) calls element i, one
+/// call <c>{"name": …, "arguments": {…}}</c> or an array of them (parallel calls in one step), then text once the
+/// array is used up; it outranks <c>USE_TOOL</c>.
 /// </summary>
 internal sealed record StubMarkers(
     int PromptTokens,
@@ -26,7 +29,8 @@ internal sealed record StubMarkers(
     string? FailBody = null,
     int? FailTimes = null,
     int? RetryAfterSeconds = null,
-    int? ToolSteps = null)
+    int? ToolSteps = null,
+    string? ToolSequence = null)
 {
     /// <summary>
     /// The prompt tokens reported when the message has no PROMPT_TOKENS marker.
@@ -61,7 +65,8 @@ internal sealed record StubMarkers(
             FailBody: JsonAfter(text, "FAIL_BODY="),
             FailTimes: IntAfter(text, "FAIL_TIMES="),
             RetryAfterSeconds: IntAfter(text, "RETRY_AFTER="),
-            ToolSteps: IntAfter(text, "TOOL_STEPS=") is int steps and > 0 ? steps : null);
+            ToolSteps: IntAfter(text, "TOOL_STEPS=") is int steps and > 0 ? steps : null,
+            ToolSequence: JsonAfter(text, "TOOL_SEQ="));
     }
 
     /// <summary>

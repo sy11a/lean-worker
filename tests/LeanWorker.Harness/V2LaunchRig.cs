@@ -65,7 +65,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         _sentinel = new V1Sentinel();
         Home = HarnessHome.Create();
         Stub = StubModel.Start();
-        WriteV3Config();
+        PinPlugin(V2WorkerChecks.GuardName, V2GuardSetup.GuardFiles());
         _config = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-config")).FullName;
         State = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-state")).FullName;
         RunsRoot = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-runs")).FullName;
@@ -97,6 +97,49 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     public HarnessHome Home { get; }
+
+    /// <summary>
+    /// The shipped <c>lean-worker-guard</c> folder in the v2 home (<c>&lt;home&gt;/plugins/lean-worker-guard</c>), the one
+    /// entry of the V3 config's <c>plugins</c> list.
+    /// </summary>
+    public string GuardFolder => V2GuardSetup.Folder(Home.Home);
+
+    /// <summary>
+    /// The pinned plugin folders of the v2 home, in the order of the config's <c>plugins</c> list: the guard first, then
+    /// any <see cref="PinPlugin"/> added.
+    /// </summary>
+    private readonly List<(string Name, string Hash)> _pins = [];
+
+    /// <summary>
+    /// The accepted list of every passing launch (P3-05, <see cref="V2GuardSetup.Accepted"/>): every pinned folder.
+    /// </summary>
+    public OpencodeVersions Accepted => V2GuardSetup.Accepted(_pins);
+
+    /// <summary>
+    /// Adds the plugin folder <paramref name="name"/> holding <paramref name="files"/> to the v2 home, pins it in
+    /// <see cref="Accepted"/> and lists it after the guard in the config (call before the server starts).
+    /// </summary>
+    public void PinPlugin(string name, IReadOnlyList<PluginFile> files)
+    {
+        _pins.Add((name, V2GuardSetup.Install(Home.Home, name, files)));
+        WriteV3Config();
+    }
+
+    /// <summary>
+    /// Whether the server starts as the unit starts it: <c>serve --service</c> in the v2 home, no password variable
+    /// (the P3-05 cases); otherwise <c>serve --port</c> with the harness home's <c>OPENCODE_PASSWORD</c>.
+    /// </summary>
+    public bool ServeAsUnit { get; set; }
+
+    /// <summary>
+    /// Measurements of 2.4.2 itself only (no launch passes after it): the config lists no plugin, so the server runs
+    /// without the guard (call before the server starts).
+    /// </summary>
+    public void ListNoPlugin()
+    {
+        _pins.Clear();
+        WriteV3Config();
+    }
 
     /// <summary>
     /// The provider of <see cref="Model"/>: one 2.4.2 bundles (OpenAI-compatible: LimitCases' a-with-key run reaches the
@@ -253,8 +296,18 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// </summary>
     private OpencodeServer StartOn(int port)
     {
-        return OpencodeServer.StartWith(Home, Binary, port, ["serve", "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)],
-            new Dictionary<string, string?>(StringComparer.Ordinal) { [KeyVariable] = "harness-stub" });
+        Dictionary<string, string?> env = V2GuardSetup.UnitVariables(Home.Home);
+        env[KeyVariable] = "harness-stub";
+        if (ServeAsUnit)
+        {
+            // As the unit runs it (plan G5, G2): serve --service in the v2 home, port and password from service.json,
+            // no password variable in the server's environment.
+            WriteClientHome(port);
+            env["OPENCODE_PASSWORD"] = null;
+            return OpencodeServer.StartIn(Home, Binary, port, ["serve", "--service"], env, Home.Home, Home.Password);
+        }
+
+        return OpencodeServer.StartWith(Home, Binary, port, ["serve", "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)], env);
     }
 
     public void WriteRuntime(string url)
@@ -293,6 +346,10 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         JsonObject config = new()
         {
             ["update"] = "disable",
+            ["formatter"] = false,
+            ["lsp"] = false,
+            ["snapshots"] = false,
+            ["plugins"] = new JsonArray([.. _pins.Select(p => (JsonNode?)JsonValue.Create(V2GuardSetup.Folder(Home.Home, p.Name)))]),
             ["provider"] = new JsonObject
             {
                 [Provider] = new JsonObject
@@ -360,6 +417,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         ]);
         o.AcceptedVersions = accepted;
         o.OwnerTrack = ownerTrack;
+        o.SandboxProbe = () => V2GuardSetup.SandboxProbe();
         // The harness's server is no systemd unit: the listener check expects its process instead (review M2).
         o.ServerListener = Server is null ? null : ListenerIdentity.Process(Server.ProcessId);
         using IDisposable scope = LaunchEnvironment(Home.Work);
@@ -373,7 +431,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// </summary>
     public async Task<string> PassingLaunchAsync(string ownerTrack)
     {
-        _ = await LaunchAsync(OpencodeVersions.ForTest([OpencodeBinary.Version]), ownerTrack);
+        _ = await LaunchAsync(Accepted, ownerTrack);
 
         Assert.False(File.Exists(Marker), "the launcher started the v1 opencode on PATH");
         string status = Assert.Single(Directory.GetFiles(RunsRoot, "status.json", SearchOption.AllDirectories));
@@ -394,8 +452,9 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         Options o = Options.Parse(["--task", Path.Combine(RunsRoot, "task.md"), "--runs-root", RunsRoot, "--runtime", "opencode",
             "--model", Model, "--prices", Prices, "--name", "hx-run", "--opencode", "v2",
         ]);
-        o.AcceptedVersions = OpencodeVersions.ForTest([OpencodeBinary.Version]);
+        o.AcceptedVersions = Accepted;
         o.OwnerTrack = Track;
+        o.SandboxProbe = () => V2GuardSetup.SandboxProbe();
         o.ServerListener = Server is null ? null : ListenerIdentity.Process(Server.ProcessId);
         configure?.Invoke(o);
         int code;

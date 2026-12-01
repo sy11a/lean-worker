@@ -93,110 +93,11 @@ internal sealed class GuardRig : IDisposable
     }
 
     /// <summary>
-    /// Whether a floor had to be built by <see cref="HandBuilt"/> (FloorV2.Build refused on this host).
+    /// The floor of a profile in this rig's paths: exactly <see cref="FloorV2.Build"/>'s (its real sandbox prefix, socket
+    /// masks and git allow-list binds included).
     /// </summary>
-    public string? FallbackReason { get; private set; }
-
-    /// <summary>
-    /// The floor of a profile in this rig's paths: <see cref="FloorV2.Build"/>'s; when it refuses because a known socket
-    /// path cannot be examined on this host (the P3-05 test run's production finding), <see cref="HandBuilt"/>'s.
-    /// </summary>
-    public JsonArray Floor(List<string> tools, List<string> allowed, string mode = "acceptEdits")
-    {
-        SandboxPaths paths = new(Worktree, Home, PasswordFile, RunDir, NativeMethods.EffectiveUid());
-        try
-        {
-            return FloorV2.Build(Spec(tools, allowed, mode), paths);
-        }
-        catch (LaunchException ex) when (ex.Message.StartsWith("cannot examine /run/", StringComparison.Ordinal))
-        {
-            FallbackReason = ex.Message;
-            return HandBuilt(tools, allowed, mode, paths);
-        }
-    }
-
-    /// <summary>
-    /// FloorV2's floor in FloorV2's order, its shell part written here: the floor of the profile without its shell tools
-    /// (no sandbox prefix needed), the shell asks inserted before the external_directory deny, the wrapped denies and the
-    /// search denies appended; the prefix FloorV2.SandboxPrefix would give for this rig without socket masks and without
-    /// git allow-list binds (both optional in the guard's shape check).
-    /// </summary>
-    private JsonArray HandBuilt(List<string> tools, List<string> allowed, string mode, SandboxPaths paths)
-    {
-        string[] shellTools = ["Bash", "Glob", "Grep"];
-        RunSpec spec = Spec(tools, allowed, mode);
-        JsonArray floor = FloorV2.Build(spec with { Tools = [.. tools.Where(t => !shellTools.Contains(t, StringComparer.Ordinal))] }, paths);
-        if (!tools.Exists(t => shellTools.Contains(t, StringComparer.Ordinal)))
-        {
-            return floor;
-        }
-
-        string prefix = HandPrefix(paths);
-        List<string> patterns = [];
-        foreach (string inner in mode is "bypassPermissions" ? ["*"] : allowed.Select(p => p[5..^1]))
-        {
-            patterns.AddRange(inner.EndsWith(":*", StringComparison.Ordinal) ? [inner[..^2], inner[..^2] + " *"] : [inner.Replace(":*", "*", StringComparison.Ordinal)]);
-        }
-
-        bool glob = tools.Contains("Glob", StringComparer.Ordinal);
-        bool grep = tools.Contains("Grep", StringComparer.Ordinal);
-        patterns.AddRange(glob ? ["find", "find *", "rg --no-config --files", "rg --no-config --files *"] : []);
-        patterns.AddRange(grep ? ["rg --no-config", "rg --no-config *", "grep", "grep *"] : []);
-        int at = floor.ToList().FindIndex(r => (string?)r!["action"] == FloorV2.ExternalDirectory);
-        foreach (string pattern in patterns.Distinct(StringComparer.Ordinal).Reverse())
-        {
-            floor.Insert(at, Rule(FloorV2.ShellAction, FloorV2.Wrapped(prefix, pattern), FloorV2.ShellEffect));
-        }
-
-        foreach (string key in Launcher.DeniedFloor.Select(p => p[5..^1].Replace(":*", "*", StringComparison.Ordinal)))
-        {
-            floor.Add(Rule(FloorV2.ShellAction, FloorV2.Wrapped(prefix, key), "deny"));
-        }
-
-        string[] searchDenies =
-        [
-            "find *-exec*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*", "rg *--pre*", "rg *--hostname-bin*", "rg *--search-zip*",
-            "RIPGREP_CONFIG_PATH=*", "* RIPGREP_CONFIG_PATH=*",
-        ];
-        foreach (string deny in glob || grep ? searchDenies : [])
-        {
-            floor.Add(Rule(FloorV2.ShellAction, deny, "deny"));
-            floor.Add(Rule(FloorV2.ShellAction, FloorV2.Wrapped(prefix, deny), "deny"));
-        }
-
-        return floor;
-    }
-
-    /// <summary>
-    /// The sandbox prefix of <see cref="HandBuilt"/>.
-    /// </summary>
-    private string HandPrefix(SandboxPaths paths)
-    {
-        string uid = paths.Uid.ToString(CultureInfo.InvariantCulture);
-        string dotGit = Path.Combine(Worktree, ".git");
-        string passwordDir = Path.GetDirectoryName(PasswordFile)!;
-        List<string> a =
-        [
-            FloorV2.BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev",
-            "--proc", "/proc", "--ro-bind", "/sys", "/sys", "--bind", Worktree, Worktree,
-        ];
-        a.AddRange(Directory.Exists(dotGit) ? ["--ro-bind", dotGit, dotGit] : ["--tmpfs", dotGit, "--remount-ro", dotGit]);
-        a.AddRange(["--tmpfs", Worktree + "/.opencode", "--remount-ro", Worktree + "/.opencode", "--bind", paths.Tmp, "/tmp", "--bind", paths.Home, paths.Home]);
-        if (Directory.Exists("/run/user/" + uid))
-        {
-            a.AddRange(["--tmpfs", "/run/user/" + uid, "--remount-ro", "/run/user/" + uid]);
-        }
-
-        a.AddRange(["--tmpfs", Home, "--ro-bind", Home + "/.gitconfig", Home + "/.gitconfig", "--remount-ro", Home, "--tmpfs", passwordDir, "--remount-ro", passwordDir]);
-        a.AddRange(["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS"]);
-        a.AddRange(["--setenv", "HOME", paths.Home, "--setenv", "TMPDIR", "/tmp", "--setenv", "XDG_CONFIG_HOME", paths.Home + "/.config"]);
-        a.AddRange(["--setenv", "XDG_DATA_HOME", paths.Home + "/.local/share", "--setenv", "XDG_STATE_HOME", paths.Home + "/.local/state"]);
-        a.AddRange(["--setenv", "XDG_CACHE_HOME", paths.Home + "/.cache", "--", FloorV2.InnerShell, "-c"]);
-        return string.Join(' ', a);
-    }
-
-    private static JsonObject Rule(string action, string resource, string effect) =>
-        new() { ["action"] = action, ["resource"] = resource, ["effect"] = effect };
+    public JsonArray Floor(List<string> tools, List<string> allowed, string mode = "acceptEdits") =>
+        FloorV2.Build(Spec(tools, allowed, mode), new SandboxPaths(Worktree, Home, PasswordFile, RunDir, NativeMethods.EffectiveUid()));
 
     /// <summary>
     /// The fixture the runner reads: the paths, the guard files and the named floors (bash: a few allowed commands;
