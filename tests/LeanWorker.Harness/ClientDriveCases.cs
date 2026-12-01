@@ -42,35 +42,62 @@ public sealed class ClientDriveCases : IAsyncDisposable
         JsonNode.Parse(File.ReadAllText(Path.Combine(runDir, "status.json")))!["session_id"]!.GetValue<string>();
 
     /// <summary>
+    /// The run client's environment (<see cref="Opencode2Runtime.ClientEnvironment"/>, operator decision #232) of
+    /// <paramref name="launcher"/>: exactly <c>OPENCODE_PASSWORD</c> = <paramref name="password"/> (the connection's),
+    /// never <c>OPENCODE_SERVER_PASSWORD</c> nor a password value of the launcher, no launcher variable but PATH and LANG
+    /// (the home's own values aside) and none of the other <see cref="V2Home.ClearedVariables"/>.
+    /// </summary>
+    private static void AssertClientEnvironment(V2Home home, string password, Hashtable launcher)
+    {
+        using SocketsHttpHandler handler = new();
+        V2Connection connection = V2Connection.ForTest(new Uri("http://127.0.0.1:1"), password, "hx-l1", OpencodeBinary.Version, handler);
+        IReadOnlyDictionary<string, string> own = home.Environment();
+
+        Dictionary<string, string?> client = Opencode2Runtime.ClientEnvironment(home, connection, launcher);
+
+        Assert.Equal(password, client[Opencode2Runtime.ClientPasswordVariable]);
+        Assert.Equal("OPENCODE_PASSWORD", Opencode2Runtime.ClientPasswordVariable);
+        Assert.True(!client.TryGetValue("OPENCODE_SERVER_PASSWORD", out string? server) || server is null, "OPENCODE_SERVER_PASSWORD reaches the run client");
+        string?[] launcherPasswords = [.. Opencode2Runtime.PasswordVariables.Select(v => launcher[v] as string)];
+        Assert.DoesNotContain(client.Values, v => v is not null && launcherPasswords.Contains(v, StringComparer.Ordinal));
+        Assert.All(V2Home.ClearedVariables.Where(v => v != Opencode2Runtime.ClientPasswordVariable),
+            v => Assert.True(!client.TryGetValue(v, out string? set) || set is null, v + " reaches the run client"));
+        Assert.All(launcher.Keys.OfType<string>().Where(k => k is not "PATH" and not "LANG" && k != Opencode2Runtime.ClientPasswordVariable && !own.ContainsKey(k)),
+            k => Assert.True(client.TryGetValue(k, out string? set) && set is null, k + " of the launcher reaches the run client"));
+        string[] set = [.. client.Where(e => e.Value is not null).Select(e => e.Key).Order(StringComparer.Ordinal)];
+        string[] expected = [.. own.Keys.Concat(["PATH", "LANG", Opencode2Runtime.ClientPasswordVariable]).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+        Assert.Equal(expected, set);
+    }
+
+    /// <summary>
     /// Spec L1: one worker session, confirmed before the client runs (the launcher's log: the event stream open, then
-    /// the client), driven by <c>&lt;v2 home&gt;/bin/opencode run --server</c> to <c>success</c>; the turns the run
-    /// counted from the events equal the session's finished assistant messages. It also measures the stated limit of
-    /// L1: the launcher's own environment holds both password variables, the client's (<see
-    /// cref="Opencode2Runtime.ClientEnvironment"/>) holds neither, so the client has to find the password through the
-    /// v2 home's <c>service.json</c>. If 2.4.2's <c>run --server</c> does not, the case fails saying so.
+    /// the client), driven by <c>&lt;v2 home&gt;/bin/opencode run --server</c> to <c>success</c>; the steps and tokens
+    /// the run counted from the events equal the session's finished assistant messages and their tokens. The launcher's
+    /// own environment holds both password variables with wrong values; the client gets only <c>OPENCODE_PASSWORD</c>
+    /// from the verified connection (operator decision #232), so the run succeeds only with the connection's password.
     /// </summary>
     [Fact]
     public async Task HX_L1_clientAsync()
     {
         OpencodeServer server = await _rig.StartPassingServerAsync();
-        (string, string?)[] passwords = [.. Opencode2Runtime.PasswordVariables.Select(v => (v, (string?)_rig.Home.Password))];
-        Hashtable launcher = new() { ["PATH"] = Environment.GetEnvironmentVariable("PATH"), ["LANG"] = "C.UTF-8" };
-        foreach ((string name, string? value) in passwords)
+        (string, string?)[] wrong = [.. Opencode2Runtime.PasswordVariables.Select(v => (v, (string?)("launcher-" + v)))];
+        Hashtable launcher = new() { ["PATH"] = Environment.GetEnvironmentVariable("PATH"), ["LANG"] = "C.UTF-8", ["HOME"] = "/home/hx", ["ANTHROPIC_API_KEY"] = "k" };
+        foreach (string name in V2Home.ClearedVariables)
         {
-            launcher[name] = value;
+            launcher[name] = "launcher-" + name;
         }
 
-        Dictionary<string, string?> client = Opencode2Runtime.ClientEnvironment(V2Home.Create(_rig.Home.Home, []), launcher);
-        Assert.All(Opencode2Runtime.PasswordVariables, v => Assert.True(!client.TryGetValue(v, out string? set) || set is null, v + " reaches the run client"));
+        AssertClientEnvironment(V2Home.Create(_rig.Home.Home, []), _rig.Home.Password, launcher);
 
-        (int code, string runDir) = await _rig.RunAsync("say hi", configure: null, passwords);
+        (int code, string runDir) = await _rig.RunAsync("say hi", configure: null, wrong);
 
         JsonObject summary = V2LaunchRig.Summary(runDir);
         string status = summary["status"]!.GetValue<string>();
-        TestContext.Current.TestOutputHelper?.WriteLine("HX-L1-client: with no password variable the run ended " + status + " (exit " + code.ToString(CultureInfo.InvariantCulture) + ")");
-        if (status is not "success")
+        TestContext.Current.TestOutputHelper?.WriteLine("HX-L1-client: the run ended " + status + " (exit " + code.ToString(CultureInfo.InvariantCulture) + ")");
+        if (status is not "success" || code is not 0)
         {
-            Assert.Fail("HX-L1-client: 2.4.2's run --server did not find the server password through the v2 home (service.json) with no password variable in its environment (Opencode2Runtime.ClientEnvironment removes them); " + Describe(runDir));
+            Assert.Fail("HX-L1-client: the run ended " + status + " (exit " + code.ToString(CultureInfo.InvariantCulture)
+                        + "), not success; its client had OPENCODE_PASSWORD from the verified connection and the launcher's own password variables held wrong values; " + Describe(runDir));
         }
 
         string id = SessionIdOf(runDir);
@@ -80,11 +107,41 @@ public sealed class ClientDriveCases : IAsyncDisposable
         Assert.Contains("GET /api/event open", log, StringComparison.Ordinal);
         (int listed, string messages) = await server.GetAsync("/api/session/" + id + "/message?order=asc&limit=200", Cancel);
         Assert.True(listed is 200, messages);
-        int finished = JsonNode.Parse(messages)!["data"]!.AsArray().OfType<JsonObject>()
-            .Count(m => m["type"]?.GetValue<string>() is "assistant" && m["finish"] is not null);
-        Assert.Equal(finished, summary["num_turns"]!.GetValue<int>());
+        IEnumerable<JsonObject> assistant = JsonNode.Parse(messages)!["data"]!.AsArray().OfType<JsonObject>()
+            .Where(m => m["type"]?.GetValue<string>() is "assistant" && m["finish"] is not null);
+        JsonObject[] finished = [.. assistant];
+        Assert.NotEmpty(finished);
+        Assert.Equal(finished.Length, summary["num_turns"]!.GetValue<int>());
+        Assert.Equal(finished.Length, summary["api_calls"]!.GetValue<int>());
+        JsonObject tokens = summary["tokens"]!.AsObject();
+        string messagesText = "session messages: " + messages + "\nsummary tokens: " + tokens.ToJsonString();
+        Assert.True(Sum(finished, "input") == tokens["input"]!.GetValue<long>(), "input; " + messagesText);
+        Assert.True(Sum(finished, "output") + Sum(finished, "reasoning") == tokens["output"]!.GetValue<long>(), "output; " + messagesText);
+        Assert.True(Sum(finished, "cache", "read") == tokens["cache_read"]!.GetValue<long>(), "cache_read; " + messagesText);
+        Assert.True(Sum(finished, "cache", "write") == tokens["cache_write"]!.GetValue<long>(), "cache_write; " + messagesText);
+        Assert.True(Sum(finished, "input") + Sum(finished, "output") > 0, "the session counted no tokens; " + messagesText);
         Assert.False(File.Exists(_rig.Marker), "the v1 opencode on PATH ran");
         await _rig.FinishAsync();
+    }
+
+    /// <summary>
+    /// The sum over <paramref name="messages"/> of <c>tokens.&lt;path&gt;</c> (a missing field is 0).
+    /// </summary>
+    private static long Sum(IEnumerable<JsonObject> messages, params string[] path)
+    {
+        long sum = 0;
+        foreach (JsonObject message in messages)
+        {
+            JsonNode? node = message["tokens"];
+            foreach (string key in path)
+            {
+                node = node?[key];
+            }
+
+            sum += node is JsonValue v && v.TryGetValue(out long count) ? count : 0;
+        }
+
+        return sum;
     }
 
     /// <summary>

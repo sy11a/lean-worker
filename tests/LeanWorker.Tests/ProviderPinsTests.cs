@@ -1,4 +1,3 @@
-using System.Collections;
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -9,8 +8,8 @@ namespace LeanWorker.Tests;
 /// P3-04 (spec V3 provider rules; reviews M8, round 3 minor 9): the global config of the v2 home may hold
 /// <c>provider</c>; <c>{env:</c> and <c>{file:</c> refuse anywhere in the file (keys, header names, model ids, model
 /// options; either case; escaped too), but as the whole <c>options.apiKey</c> value <c>{env:&lt;ID&gt;_API_KEY}</c> of
-/// that provider's own id, never a password variable nor an <c>OPENCODE_*</c> name. Also the run client's environment
-/// (<see cref="Opencode2Runtime.ClientEnvironment"/>): no password variable reaches it.
+/// that provider's own id, never a password variable nor an <c>OPENCODE_*</c> name. (The run client's environment:
+/// <see cref="ClientEnvironmentTests"/>.)
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ProviderPinsTests : IDisposable
@@ -185,37 +184,5 @@ public sealed class ProviderPinsTests : IDisposable
         await System.IO.File.WriteAllTextAsync(_rig.ConfigFile, Provider("x", "{\"options\":{\"headers\":{\"h\":\"\\u007benv:X_API_KEY}\"}}}"), TestContext.Current.CancellationToken);
 
         _ = Assert.Throws<LaunchException>(() => PluginPins.Check(home, _rig.Entry()));
-    }
-
-    // ---- the run client's environment ----
-
-    [Fact]
-    public async Task No_password_variable_of_the_launcher_reaches_the_run_clientAsync()
-    {
-        V2Home home = await _rig.InstalledAsync();
-        Hashtable launcher = new()
-        {
-            ["OPENCODE_SERVER_PASSWORD"] = "secret",
-            ["OPENCODE_PASSWORD"] = "secret",
-            ["OPENCODE_CONFIG_CONTENT"] = "{}",
-            ["ANTHROPIC_API_KEY"] = "k",
-            ["HOME"] = "/home/me",
-            ["PATH"] = "/usr/bin:/bin",
-            ["LANG"] = "C.UTF-8",
-        };
-
-        Dictionary<string, string?> env = Opencode2Runtime.ClientEnvironment(home, launcher);
-
-        Assert.All(Opencode2Runtime.PasswordVariables, p => Assert.True(!env.TryGetValue(p, out string? v) || v is null, p));
-        Assert.Null(env["OPENCODE_CONFIG_CONTENT"]);
-        Assert.Null(env["ANTHROPIC_API_KEY"]);
-        Assert.Equal("/usr/bin:/bin", env["PATH"]);
-        Assert.Equal("C.UTF-8", env["LANG"]);
-        Assert.NotEqual("/home/me", env["HOME"], StringComparer.Ordinal);
-        Assert.All(home.Environment(), e =>
-        {
-            (string name, string value) = e;
-            Assert.Equal(value, env[name]);
-        });
     }
 }

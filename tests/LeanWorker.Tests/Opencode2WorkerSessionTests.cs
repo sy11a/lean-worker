@@ -43,12 +43,13 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
 
     /// <summary>
     /// The run client of the v2 home: <c>&lt;home&gt;/bin/opencode</c>, a link (as install writes it) to a script that
-    /// reads its prompt, touches <paramref name="marker"/>, prints a v1 step with a huge usage and exits.
+    /// reads its prompt, writes its <c>OPENCODE_PASSWORD</c> into <paramref name="marker"/> (outside the run dir), prints
+    /// a v1 step with a huge usage and exits.
     /// </summary>
     private void WriteClient(string home, string marker)
     {
         string script = Path.Combine(_dirs.Create("lw-oc2-client"), "opencode");
-        File.WriteAllText(script, "#!/bin/sh\ncat >/dev/null\ntouch '" + marker + "'\nprintf '%s\\n' '" + HugeV1Step + "'\n");
+        File.WriteAllText(script, "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"${OPENCODE_PASSWORD-}\" > '" + marker + "'\nprintf '%s\\n' '" + HugeV1Step + "'\n");
         File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         _ = Directory.CreateDirectory(Path.Combine(home, "bin"));
         _ = File.CreateSymbolicLink(Path.Combine(home, "bin", "opencode"), script);
@@ -203,5 +204,33 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         JsonObject status = StatusFileAssert.Read(runDir);
         Assert.Equal(id, status["session_id"]!.GetValue<string>());
         Assert.Equal(Track, status["owner_track"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// Spec L1 (operator decision #232): after a full v2 launch the run client got the server's password (the password
+    /// file's) as <c>OPENCODE_PASSWORD</c>, and none of the launch's written files holds it: not <c>command.txt</c>,
+    /// <c>stderr.txt.launcher</c>, <c>status.json</c>, <c>summary.json</c>, <c>run.log</c>, nor any other file of the
+    /// runs root (the run dir, the ledger, the index).
+    /// </summary>
+    [Fact]
+    public async Task The_server_password_reaches_the_run_client_and_none_of_the_launch_written_filesAsync()
+    {
+        string marks = _dirs.Create("lw-oc2-mark");
+        string clientRan = Path.Combine(marks, "client-ran");
+        string stubRan = Path.Combine(marks, "v1-stub-ran");
+        using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
+
+        Launched launched = await LaunchAsync(server, clientRan, stubRan, new AtSubscribe());
+
+        Assert.True(launched.Code is 0, "status " + RunAsyncGolden.Summary(launched.RunDir)["status"]?.ToJsonString());
+        Assert.Equal(RunHardeningOpencode2Tests.PasswordText, await File.ReadAllTextAsync(clientRan, TestContext.Current.CancellationToken));
+        Assert.All((string[])["command.txt", "stderr.txt.launcher", "status.json", "summary.json", "run.log"],
+            name => Assert.True(File.Exists(Path.Combine(launched.RunDir, name)), name + " was not written"));
+        string root = Path.Combine(launched.Repo, ".lean-worker");
+        IEnumerable<string> written = Directory.GetFiles(launched.RunDir, "*", SearchOption.AllDirectories)
+            .Concat(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+        string[] files = [.. written.Select(f => Path.GetFullPath(f)).Distinct(StringComparer.Ordinal)];
+        Assert.All(files, file =>
+            Assert.False(File.ReadAllText(file).Contains(RunHardeningOpencode2Tests.PasswordText, StringComparison.Ordinal), file + " holds the server's password"));
     }
 }
