@@ -1,0 +1,338 @@
+// The worker step of a v2 run (spec I4, L1-L4, W5, S6), so LaunchRun only picks it: For builds the run client's command
+// (the worker session's id is known from the run before it exists); RunAsync creates and confirms the worker session
+// (agent and model by id in the create body, A1/A8; the system notes as its instruction entry, A1/G1), subscribes the
+// follower (GET /api/event on a task of its own) before the client starts, runs the client through WorkerProcess with the drive (the run ends with the session, the stop is
+// V2Stop's), waits for the session's end (bounded), then stops the follower; Finish settles the outcome from the
+// session's end. The steps the follower and the stop take are appended to <run>/stderr.txt.launcher.
+
+using System.Globalization;
+
+namespace LeanWorker;
+
+internal sealed class V2Client
+{
+    /// <summary>
+    /// How long the run waits for the session's end after the client step returned (the stop already waited).
+    /// </summary>
+    public static readonly TimeSpan EndWait = TimeSpan.FromSeconds(30);
+
+    // How often WaitOwnEndAsync reads the session after a crashed end.
+    private static readonly TimeSpan _ownEndPoll = TimeSpan.FromSeconds(1);
+
+    private readonly V2Connection _server;
+    private readonly string _ownerTrack;
+    private readonly string _sessionId;
+    private readonly RunSpec _spec;
+    private readonly string _workingDirectory;
+    private readonly string _logPath;
+    private readonly object _logGate = new();
+
+    private V2Client(V2Connection server, string ownerTrack, string sessionId, RunSpec spec, string workingDirectory, Prepared client, string logPath)
+    {
+        _server = server;
+        _ownerTrack = ownerTrack;
+        _sessionId = sessionId;
+        _spec = spec;
+        _workingDirectory = workingDirectory;
+        Prepared = client;
+        _logPath = logPath;
+    }
+
+    /// <summary>
+    /// The run client's command (<see cref="Opencode2Runtime.ClientCommand(V2Home, V2Connection, string, string)"/>).
+    /// </summary>
+    public Prepared Prepared { get; }
+
+    /// <summary>
+    /// The session's end once <see cref="RunAsync"/> returned; null when it did not end in time.
+    /// </summary>
+    public SessionEnd? End { get; private set; }
+
+    /// <summary>
+    /// The follower met a metering failure (L2).
+    /// </summary>
+    public bool MeteringFailed { get; private set; }
+
+    /// <summary>
+    /// The follower's resumed-after-restart note (S6), or null.
+    /// </summary>
+    public string? ResumedAfterRestart { get; private set; }
+
+    /// <summary>
+    /// The stop's note of a session still running after it (M5), or null; the run is then never a success.
+    /// </summary>
+    public string? StillRunning { get; private set; }
+
+    /// <summary>
+    /// The follower's notes for the summary.
+    /// </summary>
+    public IReadOnlyList<string> Notes { get; private set; } = [];
+
+    /// <summary>
+    /// For a v2 run (<see cref="Options.Opencode2Server"/> set): the client of the run in <paramref name="spec"/>'s run
+    /// dir, its worker session's id known (<see cref="Opencode2Runtime.WorkerMeta"/>) and the client's command built;
+    /// the session is created in <see cref="RunAsync"/>. Null for any other run.
+    /// </summary>
+    public static V2Client? For(Options o, RunSpec spec, string workingDirectory, string stderrPath)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        ArgumentNullException.ThrowIfNull(spec);
+        if (o.Opencode2Server is not { } server)
+        {
+            return null;
+        }
+
+        // I5 refused a v2 launch without an owner track before anything was written.
+        string ownerTrack = o.OwnerTrack ?? throw new LaunchException(OwnerKeys.NoTrackRefusal);
+        V2Home home = o.Opencode2Home ?? throw new InvalidOperationException("a v2 run without its checked home");
+        string id = Opencode2Runtime.WorkerMeta(ownerTrack, spec.RunDir).SessionId();
+        Prepared client = Opencode2Runtime.ClientCommand(home, server, id, workingDirectory);
+        return new V2Client(server, ownerTrack, id, spec, workingDirectory, client, stderrPath + ".launcher");
+    }
+
+    /// <summary>
+    /// The worker step: the worker session created with its agent, model and floor and confirmed (its id noted in
+    /// <paramref name="notes"/> and recorded in status.json; the system notes, <c>system.md</c> of the run dir, as its
+    /// instruction entry), the follower subscribed (its first connection's failure is thrown: exit 8 for a server that
+    /// does not answer), the client run with <paramref name="taskText"/> on stdin and its stdout kept as
+    /// <paramref name="streamPath"/> (never metered, L2), the session's end awaited, the follower stopped. The cap
+    /// flag is set only for a stop the meter asked for (cap or no-usage).
+    /// </summary>
+    public async Task<(int ExitCode, bool TimedOut, bool CapKilled)> RunAsync(string taskText, string streamPath, string stderrPath, int timeoutMinutes,
+                                                                               Meter meter, Outcome outcome, RunStatus? live, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        await CreateSessionAsync().ConfigureAwait(false);
+        notes.Add($"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation 1)");
+        live?.SessionCreated(_sessionId);
+        using Opencode2Api api = new(_server);
+        V2Drive? drive = null;
+        SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, reason => drive?.Request(reason), line => Log(line));
+        V2Stop stop = new(api, _sessionId, line => Log(line));
+        drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
+            async (target, why) =>
+            {
+                await stop.StopAsync(target, async token => await WaitOwnEndAsync(follower, api, token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false);
+                if (stop.StillRunning is not { } running)
+                {
+                    return;
+                }
+
+                // The session runs on past its stop: status shows it (a later real end overwrites the state).
+                live?.SessionNote(running);
+                live?.SessionEnded(V2Stop.StillRunningState);
+            },
+            async (code, token) => await follower.ClientExitedAsync(code, token).ConfigureAwait(false),
+            async () => await InterruptQuietlyAsync(api).ConfigureAwait(false),
+            () => follower.End is { Outcome: not SessionEnd.Crashed });
+        using V2Drive driven = drive;
+        try
+        {
+            return await WhileFollowingAsync(follower, async () =>
+            {
+                (int exitCode, bool timedOut, bool capKilled) = await Launcher.RunWorkerAsync(Prepared, taskText, streamPath, stderrPath, timeoutMinutes,
+                    _ => true, _ => false, live, drive).ConfigureAwait(false);
+                await WaitEndAsync(follower).ConfigureAwait(false);
+
+                // The stop reason read again after the end wait: a cap reached on a step metered during the stop, the
+                // client's grace or this wait is the run's stop too, never a success (minor 1).
+                return (exitCode, timedOut, (capKilled && Prepared.StoppedByMeter) || drive.Reason is WorkerStop.Meter);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            End = follower.End;
+            MeteringFailed = follower.MeteringFailed;
+            ResumedAfterRestart = follower.ResumedAfterRestart;
+            StillRunning = stop.StillRunning;
+            Notes = stop.StillRunning is { } running ? [.. follower.Notes, running] : [.. follower.Notes];
+        }
+    }
+
+    /// <summary>
+    /// What V2Stop waits for: the session's own end. The follower's own end (crashed: the server lost, a restart that
+    /// cut the session, the client gone while the session was not running) is not the session's: from then on the
+    /// session's state on the server decides (its outcome, or the session gone), read every second; a state that cannot
+    /// be read is not an end. So a stop after a crashed end goes on to its confirm and records a session still running.
+    /// A follower that stopped without an end (it died on an exception: a metering failure) will bring no end either, so
+    /// the server is read the same way then (minor C), not only after a crashed end.
+    /// </summary>
+    private async Task WaitOwnEndAsync(SessionFollower follower, ISessionApi api, CancellationToken cancellationToken)
+    {
+        Task<SessionEnd> ended = follower.WaitEndedAsync(cancellationToken);
+        _ = await Task.WhenAny(ended, follower.WaitStoppedAsync(cancellationToken)).ConfigureAwait(false);
+
+        // The end is written before the follower stops, so a stopped follower without one has none to bring.
+        bool deadFollower = !ended.IsCompleted && follower.HasStopped && follower.End is null;
+        if (!deadFollower)
+        {
+            SessionEnd end = await ended.ConfigureAwait(false);
+            if (end.Outcome is not SessionEnd.Crashed)
+            {
+                return;
+            }
+        }
+
+        while (true)
+        {
+            try
+            {
+                SessionState? state = await api.SessionStateAsync(_sessionId, cancellationToken).ConfigureAwait(false);
+                if (state?.Ended is not false)
+                {
+                    return;
+                }
+            }
+            catch (LaunchException)
+            {
+                // Unreadable: not an end; the stop's confirm records it.
+            }
+
+            await Task.Delay(_ownEndPoll, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The interrupt of a run that failed on the way (W5 before the client's group is signalled); never throws.
+    /// </summary>
+    private async Task InterruptQuietlyAsync(Opencode2Api api)
+    {
+        try
+        {
+            bool interrupted = await api.InterruptAsync(_sessionId, CancellationToken.None).ConfigureAwait(false);
+            Log($"interrupt after a launcher failure: {(interrupted ? "interrupted" : "nothing was running")}");
+        }
+        catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or OperationCanceledException)
+        {
+            Log("interrupt after a launcher failure failed: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The worker session (spec I4, L1, A1/A8): created with the build agent and the model by id and confirmed under
+    /// the id the client's command names, then the system notes as its instruction entry (A1/G1).
+    /// </summary>
+    private async Task CreateSessionAsync()
+    {
+        string systemFile = Path.Combine(_spec.RunDir, "system.md");
+        string? instructions = File.Exists(systemFile)
+            ? await File.ReadAllTextAsync(systemFile, Json.Utf8, CancellationToken.None).ConfigureAwait(false)
+            : null;
+        string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
+            Opencode2Runtime.WorkerBody(_spec), instructions, CancellationToken.None).ConfigureAwait(false);
+        _ = string.Equals(id, _sessionId, StringComparison.Ordinal)
+            ? id
+            : throw new LaunchException($"the opencode 2 session {ContextLine.Escape(id)} is not {_sessionId}, the one the run client names");
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> while <paramref name="follower"/> follows on a task of its own: the body starts
+    /// only once the first event stream is open (so no event of the client is missed); the follower is stopped after.
+    /// </summary>
+    private async Task<T> WhileFollowingAsync<T>(SessionFollower follower, Func<Task<T>> body)
+    {
+        using CancellationTokenSource cancel = new();
+        Task following = Task.Run(async () => await follower.RunAsync(cancel.Token).ConfigureAwait(false), cancel.Token);
+        try
+        {
+            Task<long> connected = follower.WaitConnectedAsync(cancel.Token);
+            if (await Task.WhenAny(connected, following).ConfigureAwait(false) != connected)
+            {
+                await following.ConfigureAwait(false);
+                throw new LaunchException("the event stream of the opencode 2 server ended before it opened");
+            }
+
+            long pid = await connected.ConfigureAwait(false);
+            Log($"GET /api/event open (server pid {pid.ToString(CultureInfo.InvariantCulture)}); starting the run client");
+            return await body().ConfigureAwait(false);
+        }
+        finally
+        {
+            await cancel.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await following.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or OperationCanceledException)
+            {
+                Log("follower stopped: " + ex.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// After the client step: the session's end, up to <see cref="EndWait"/>.
+    /// </summary>
+    private async Task WaitEndAsync(SessionFollower follower)
+    {
+        using CancellationTokenSource wait = new(EndWait, TimeProvider.System);
+        try
+        {
+            _ = await follower.WaitEndedAsync(wait.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            Log($"the session did not end within {EndWait.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s after the client step");
+        }
+    }
+
+    /// <summary>
+    /// Settles <paramref name="o"/> from the session's end (<see cref="Finish(Outcome, SessionEnd, bool, bool)"/>),
+    /// adds the follower's notes to <paramref name="notes"/>, and returns the run's status when the session decides it
+    /// (<c>crashed</c>: a session a plain serve restart cut, or a server lost for good, S6; <c>error</c>: a metering
+    /// failure, L2, a session resumed after a restart, S6, or one still running after its stop, W5, so a wrap-up never
+    /// turns it into <c>wrapped-up</c>), else null.
+    /// </summary>
+    public string? Finish(Outcome o, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        notes.AddRange(Notes);
+        Finish(o, End, MeteringFailed, ResumedAfterRestart is not null || StillRunning is not null);
+        if (End?.Outcome is SessionEnd.Crashed)
+        {
+            return "crashed";
+        }
+
+        return MeteringFailed || ResumedAfterRestart is not null || StillRunning is not null ? "error" : null;
+    }
+
+    /// <summary>
+    /// The outcome of a v2 run from its session's end (not the client's exit, L1): a result needs text, a last step
+    /// that did not ask for tools and <c>succeeded</c>; a session that did not succeed, a metering failure, or a
+    /// session resumed after a server restart (its cut call redone) is an error, never a clean success.
+    /// </summary>
+    public static void Finish(Outcome o, SessionEnd? end, bool meteringFailed, bool resumed)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        bool succeeded = end?.Outcome is "succeeded";
+        o.HasResult = succeeded && o.Texts.Count > 0 && o.LastStepReason is not "tool-calls";
+        if (o.LastStepReason is "length")
+        {
+            o.TerminalReason = "length";
+        }
+
+        o.TerminalReason ??= end?.Outcome;
+        o.IsError = !succeeded || meteringFailed || resumed;
+        o.Report = string.Join('\n', o.Texts).Trim();
+        o.Subtype = o.IsError ? "error" : "success";
+    }
+
+    /// <summary>
+    /// The log, best effort (minor 5): a log that cannot be written must not abort the stop, the interrupt or the
+    /// follower halfway; the run's status and notes still say what happened.
+    /// </summary>
+    private void Log(string line)
+    {
+        try
+        {
+            lock (_logGate)
+            {
+                File.AppendAllText(_logPath, $"{DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture)} opencode 2: {line}{Environment.NewLine}", Json.Utf8);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Dropped: the log is the only thing lost.
+        }
+    }
+}

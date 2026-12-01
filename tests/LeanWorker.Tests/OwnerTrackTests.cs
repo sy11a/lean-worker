@@ -450,7 +450,10 @@ public sealed class OwnerTrackTests : IDisposable
 
         LaunchException ex = await RefusedV2Async(root, marker, folders, server, stderr, environment: [.. NoTrack, (OwnerKeys.TrackVariable, "env/x")]);
 
-        Assert.StartsWith("the opencode 2 runtime is not built yet (phase 3)", ex.Message, StringComparison.Ordinal);
+        // P3-04: the launch goes on past the confirmed session; this fake server stops it at the first new call, the
+        // instruction entry's PUT (404). The full drive is Opencode2WorkerSessionTests'.
+        Assert.Contains("PUT /api/experimental/session/", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("HTTP 404", ex.Message, StringComparison.Ordinal);
         JsonObject session = Assert.Single(server.Sessions);
         Assert.Equal("env/x", session["metadata"]!["track"]!.GetValue<string>());
         Assert.Equal("env/x", session["metadata"]!["owner"]!.GetValue<string>());

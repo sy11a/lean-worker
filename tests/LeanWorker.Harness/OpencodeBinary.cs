@@ -18,14 +18,26 @@ internal static class OpencodeBinary
     /// <summary>
     /// Where the fetch script unpacks <paramref name="version"/> for the real home's user.
     /// </summary>
-    public static string PathOf(string version) => Path.Combine(HarnessHome.RealHomeOf(), ".cache/lean-worker/harness/opencode", version, "pkg/package/bin/opencode");
+    public static string PathOf(string version) => PathOf(version, HarnessHome.RealHomeOf());
+
+    /// <summary>
+    /// Where the fetch script unpacks <paramref name="version"/> under <paramref name="realHome"/> (a real home read
+    /// before any case changed HOME, e.g. <see cref="HarnessHome.RealHome"/>).
+    /// </summary>
+    public static string PathOf(string version, string realHome) => Path.Combine(realHome, ".cache/lean-worker/harness/opencode", version, "pkg/package/bin/opencode");
 
     /// <summary>
     /// The binary of <paramref name="version"/>; fails the case when it was not fetched.
     /// </summary>
-    public static string Require(string version)
+    public static string Require(string version) => Require(version, HarnessHome.RealHomeOf());
+
+    /// <summary>
+    /// The binary of <paramref name="version"/> under <paramref name="realHome"/>; fails the case when it was not fetched.
+    /// Reads no variable, so it is safe while a launch environment has HOME pointing elsewhere.
+    /// </summary>
+    public static string Require(string version, string realHome)
     {
-        string path = PathOf(version);
+        string path = PathOf(version, realHome);
         if (!File.Exists(path))
         {
             Assert.Fail("opencode " + version + " is not fetched (" + path + " is missing); run: sh tests/harness/fetch-opencode.sh " + version);

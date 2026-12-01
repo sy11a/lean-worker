@@ -2,6 +2,11 @@ using System.Diagnostics;
 
 namespace LeanWorker;
 
+/// <summary>
+/// A prepared worker start. <c>Env</c> may hold a secret (the v2 run client's <c>OPENCODE_PASSWORD</c>, decision
+/// #232): it is only read by <c>WorkerProcess.StartInfo</c> and must never be formatted, so <see cref="ToString"/>
+/// leaves it out.
+/// </summary>
 internal sealed record Prepared(
     string Executable,
     List<string> Args,
@@ -98,4 +103,11 @@ internal sealed record Prepared(
 
         Group.Finished(await ProcessGroup.FinishAsync(Group.GroupId).ConfigureAwait(false));
     }
+
+    /// <summary>
+    /// The record's text, in place of the generated one: only the executable, the command text and the directories,
+    /// never <c>Env</c>, which may hold a secret.
+    /// </summary>
+    public override string ToString() =>
+        $"Prepared {{ Executable = {Executable}, CommandText = {CommandText}, ScratchDirectory = {ScratchDirectory}, WorkingDirectory = {WorkingDirectory} }}";
 }

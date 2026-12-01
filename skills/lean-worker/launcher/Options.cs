@@ -254,11 +254,17 @@ internal sealed class Options
         }
 
         config ??= LoadRuntimeConfig();
-        (V2Connection server, _) = await Opencode2Runtime.ConnectAsync(config, V2Home.ThisUsersV1Folders(),
+        (V2Connection server, V2Home home) = await Opencode2Runtime.ConnectAsync(config, V2Home.ThisUsersV1Folders(),
             AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
         await ResolveOwnerTrackAsync(root, required: true).ConfigureAwait(false);
         Opencode2Server = server;
+        Opencode2Home = home;
     }
+
+    /// <summary>
+    /// The checked v2 home of a v2 run (its client's binary and environment, spec L1); null for every other run.
+    /// </summary>
+    internal V2Home? Opencode2Home;
 
     /// <summary>
     /// <see cref="RuntimeConfig.FromEnvironment"/>; a broken file's refusal (exit 2) also says how to run meanwhile
@@ -303,35 +309,6 @@ internal sealed class Options
         _ownerTrackResolved = true;
         OwnerTrack = track ?? (required ? throw new LaunchException(OwnerKeys.NoTrackRefusal) : null);
     }
-
-    /// <summary>
-    /// The worker session of a v2 run (spec I4, L1), after the run dir and status.json exist and before the worker
-    /// step: created by the launcher (<see cref="Opencode2Runtime.CreateWorkerSessionAsync"/>: track and owner = the
-    /// owner track, role worker, the run, <paramref name="runDir"/>, generation 1) in <paramref name="worktree"/> (the
-    /// run's worktree, else its workspace) and confirmed with a get; its id is noted in <paramref name="notes"/> and
-    /// returned (the caller records it in status.json). Null, with nothing done, for any other run.
-    /// </summary>
-    internal async Task<string?> CreateOpencode2SessionAsync(string runDir, string worktree, List<string> notes)
-    {
-        ArgumentNullException.ThrowIfNull(notes);
-        if (Opencode2Server is not { } server)
-        {
-            return null;
-        }
-
-        // I5 refused a v2 launch without an owner track before anything was written.
-        string ownerTrack = OwnerTrack ?? throw new LaunchException(OwnerKeys.NoTrackRefusal);
-        string id = await Opencode2Runtime.CreateWorkerSessionAsync(server, ownerTrack, runDir, worktree, CancellationToken.None).ConfigureAwait(false);
-        notes.Add($"opencode 2 session {id} (track {ownerTrack}, worker, generation 1)");
-        return id;
-    }
-
-    /// <summary>
-    /// The stop of a v2 run after its session exists: the worker step is the client of P3-04, so until then the run
-    /// ends here (<see cref="Opencode2Runtime.NotBuiltYet"/>, exit 2).
-    /// </summary>
-    internal LaunchException Opencode2NotBuiltYet() =>
-        Opencode2Runtime.NotBuiltYet(Opencode2Server?.Version ?? throw new InvalidOperationException("not a v2 run"));
 
     private bool TrySetOwner(string arg, Func<string> next)
     {

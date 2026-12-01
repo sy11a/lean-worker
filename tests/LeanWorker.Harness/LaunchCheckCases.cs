@@ -54,8 +54,8 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     /// <summary>
     /// Spec V1: the running 2.4.2 server with the right password: the shipped (empty) list refuses it with exit 9 and
     /// V1's exact text; a list given in-process that holds 2.4.2 lets the check pass, and the run (with an owner track,
-    /// I5) creates its worker session (P3-03), records its id in status.json and stops at the "not built yet" stub
-    /// (exit 2) without starting opencode.
+    /// I5) creates its worker session (P3-03), records its id in status.json and (P3-04) drives it with the v2 home's run
+    /// client, never the v1 opencode on PATH.
     /// </summary>
     [Fact]
     public async Task HX_V1_version_refusedAsync()
@@ -72,7 +72,8 @@ public sealed class LaunchCheckCases : IAsyncDisposable
         _rig.AssertNoRun();
 
         _rig.WriteV3Config();
-        string id = await _rig.PassingLaunchAsync("hx-track");
+        _rig.WriteClientHome(server.Url.Port);
+        string id = await _rig.PassingLaunchAsync(V2LaunchRig.Track);
 
         (int status, string body) = await server.GetAsync("/api/session/" + id, V2LaunchRig.Cancel);
         Assert.True(status is 200, "GET /api/session/" + id + ": " + status.ToString(CultureInfo.InvariantCulture) + " " + body);

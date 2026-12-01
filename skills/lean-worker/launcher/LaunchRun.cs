@@ -131,6 +131,8 @@ internal sealed class LaunchRun
     // The processes of the worker's own group that were still alive when the worker exited: they
     // are signalled right after (issue #116). -1 when the worker had no group of its own.
     private int _leftovers = -1;
+    // A v2 run's status when its session decides it (crashed, error), else null (V2Client.Finish).
+    private string? _v2Status;
 
     // The snapshots taken before the worker, compared with the ones taken after it.
     private WriteScope.Snapshot? _treeBefore;
@@ -1011,7 +1013,9 @@ internal sealed class LaunchRun
         {
             string taskPath = Path.GetFullPath(_o.TaskFile!);
             taskText = await File.ReadAllTextAsync(taskPath, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
-            name = _o.Name ?? new DirectoryInfo(Path.GetDirectoryName(taskPath)!).Name;
+            // The task's folder name (the folder itself when that is the root, as DirectoryInfo.Name gives it).
+            string folder = Path.GetDirectoryName(taskPath)!;
+            name = _o.Name ?? (Path.GetFileName(folder) is { Length: > 0 } folderName ? folderName : folder);
         }
         _taskText = taskText;
         _name = name;
@@ -1035,21 +1039,13 @@ internal sealed class LaunchRun
 
     /// <summary>
     /// The live status file (status.json), right after the run dir exists: what it records about
-    /// this run from its start. A v2 run then creates its worker session (spec I4, L1), whose id status.json records,
-    /// and stops at the P3-04 stub (<see cref="Options.CreateOpencode2SessionAsync"/>, <see cref="Options.Opencode2NotBuiltYet"/>).
+    /// this run from its start. A v2 run creates its worker session in the worker step (<see cref="V2Client.RunAsync"/>).
     /// </summary>
-    private async Task OpenStatusAsync()
+    private Task OpenStatusAsync()
     {
         _live = RunStatus.Open(RunDir, _name, ChainId, Round, _profileName, _runtimeName, _provider, _model,
             _budget, _wrapUp ? _budget * _wrapUpAt : null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack);
-        string? session = await _o.CreateOpencode2SessionAsync(RunDir, _workspaceRoot, _notes).ConfigureAwait(false);
-        if (session is null)
-        {
-            return;
-        }
-
-        _live?.SessionCreated(session);
-        throw _o.Opencode2NotBuiltYet();
+        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -1148,17 +1144,19 @@ internal sealed class LaunchRun
         RunSpec spec = new(RunDir, _provider, _model, _effort, _variant, _tools, _allowed, _denied, _budget, _wrapUp, _permissionMode,
             _mcpConfig, _runSystem, _o.ReplaceSystemPrompt, _mode, _cacheTtl, _o.KeepClaudeMd, _o.KeepMemory, _keepHooks,
             !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot);
-        Prepared prepared = runtime.Prepare(spec);
         // Locals declared before the try: needed by code after the try and the lambda inside.
         _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp ? _wrapUpAt : null, Meter.HandoffInstruction, NonNull(_fill));
         Meter meter = _meter;
-        string streamPath = Path.Combine(RunDir, "stream.jsonl");
         _stderrPath = Path.Combine(RunDir, "stderr.txt");
         Outcome outcome = _outcome;
         string model = _model;
         string? reportedModel = null;
         RunStatus? live = _live;
         live?.Track(meter, outcome, runtime);
+        // A v2 run (spec L1-L4): the session is created and followed through the API, the client's stdout is run.log only.
+        V2Client? v2 = V2Client.For(_o, spec, _workspaceRoot, _stderrPath);
+        Prepared prepared = v2?.Prepared ?? runtime.Prepare(spec);
+        string streamPath = Path.Combine(RunDir, v2 is null ? "stream.jsonl" : "run.log");
         int exitCode;
         bool timedOut;
         bool capKilled;
@@ -1166,9 +1164,11 @@ internal sealed class LaunchRun
         {
             await File.WriteAllTextAsync(Path.Combine(RunDir, "command.txt"), prepared.CommandText, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
             await TakeBeforeSnapshotsAsync().ConfigureAwait(false);
-            (exitCode, timedOut, capKilled) = await Launcher.RunWorkerAsync(prepared, _taskText, streamPath, _stderrPath, _o.TimeoutMinutes,
-                line => runtime.Record(line), line => HandleUsageLine(line, runtime, outcome, meter, model, ref reportedModel, live),
-                live).ConfigureAwait(false);
+            (exitCode, timedOut, capKilled) = v2 is null
+                ? await Launcher.RunWorkerAsync(prepared, _taskText, streamPath, _stderrPath, _o.TimeoutMinutes,
+                    line => runtime.Record(line), line => HandleUsageLine(line, runtime, outcome, meter, model, ref reportedModel, live),
+                    live).ConfigureAwait(false)
+                : await v2.RunAsync(_taskText, streamPath, _stderrPath, _o.TimeoutMinutes, meter, outcome, live, _notes).ConfigureAwait(false);
         }
         finally
         {
@@ -1178,28 +1178,47 @@ internal sealed class LaunchRun
         _exitCode = exitCode;
         _timedOut = timedOut;
         RecordKill(capKilled, prepared.StoppedByMeter, meter);
-        // The processes the worker left behind: its own group was signalled right after it exited.
+        RecordWorkerEnd(prepared, runtime, v2);
+        await AfterWorkerAsync(providerInfo).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// What the worker's end leaves: for v1, the processes the worker left behind (its own group was signalled right
+    /// after it exited) and the outcome from its stream; for v2, the outcome and status from the session's end, and
+    /// leftovers unknown (tool processes are children of the server, out of the client group's reach, plan G3).
+    /// </summary>
+    private void RecordWorkerEnd(Prepared prepared, IRuntime runtime, V2Client? v2)
+    {
+        if (v2 is not null)
+        {
+            _leftovers = EvidenceBlock.LeftoversUnknown;
+            _v2Status = v2.Finish(_outcome, _notes);
+            return;
+        }
+
         _leftovers = prepared.Leftovers;
         if (prepared.GroupNote() is { } groupNote)
         {
             _notes.Add(groupNote);
         }
-        runtime.Finish(outcome, _exitCode);
+
+        runtime.Finish(_outcome, _exitCode);
+    }
+
+    /// <summary>
+    /// After the worker step: the elapsed time, the after snapshots and the quota re-read.
+    /// </summary>
+    private async Task AfterWorkerAsync(Provider providerInfo)
+    {
         _elapsed = DateTimeOffset.Now - _started;
         // The git metadata first, straight after the worker exited: a worker that changed the
         // repository's own git metadata planted a clean filter, and `git status` (the changed-files
         // pass) would run it. The metadata pass runs no git, so it sees the tampering as it is.
         await SnapshotGitMetadataAsync().ConfigureAwait(false);
         await SnapshotChangedAsync().ConfigureAwait(false);
-        _notes.AddRange(_meter.Notes);
+        _notes.AddRange(NonNull(_meter).Notes);
 
-        QuotaReading? quotaAfter = null;
-        if (_quotaBefore is not null)
-        {
-            try { quotaAfter = Quota.Read(providerInfo); }
-            catch (Exception ex) when (Quota.IsReadFailure(ex)) { _notes.Add($"quota re-read failed: {ex.Message}"); }
-        }
-        _quotaAfter = quotaAfter;
+        _quotaAfter = _quotaBefore is null ? null : QuotaReading.ReadAfter(providerInfo, _notes);
     }
 
     /// <summary>
@@ -2053,49 +2072,10 @@ internal sealed class LaunchRun
     private string Status()
     {
         Meter meter = NonNull(_meter);
-        string status;
-        if (_capKilled)
-        {
-            status = "budget-exceeded";
-        }
-        else if (_noUsageKilled)
-        {
-            // C6: the launcher stopped the worker after NoUsageRule.Steps steps in a row without token numbers.
-            // A worker that ended on its own at that step reads no-usage too: the stop is asked on the line
-            // that completes the streak, as the cap's is on the line that reaches it.
-            status = "no-usage";
-        }
-        else if (_outcome.Truncated)
-        {
-            // The provider's output limit cut the last step off and that step produced nothing:
-            // the run was truncated, not finished (issue #115). It is never a success, even when
-            // the worker itself exited cleanly.
-            status = "truncated";
-        }
-        else if (!_outcome.HasResult)
-        {
-            if (_timedOut)
-            {
-                status = "timed-out";
-            }
-            else if (_exitCode is not 0)
-            {
-                status = "crashed";
-            }
-            else
-            {
-                status = "no-result";
-            }
-        }
-        else if (_outcome.IsError)
-        {
-            status = "error";
-        }
-        else
-        {
-            status = "success";
-        }
-        if (meter.WrappedUp && status is "success" or "error")
+        string status = WorkerStatus();
+        // A v2 status the session decided (a metering failure's error, a crash) is never turned into a wrap-up: exit 3
+        // invites a continuation, and an unmetered run must not be one of those.
+        if (meter.WrappedUp && _v2Status is null && status is "success" or "error")
         {
             status = "wrapped-up";
         }
@@ -2110,6 +2090,52 @@ internal sealed class LaunchRun
         }
 
         return status;
+    }
+
+    /// <summary>
+    /// The status the worker step alone gives, before a wrap-up or git tampering changes it.
+    /// </summary>
+    private string WorkerStatus()
+    {
+        if (_capKilled)
+        {
+            return "budget-exceeded";
+        }
+
+        if (_noUsageKilled)
+        {
+            // C6: the launcher stopped the worker after NoUsageRule.Steps steps in a row without token numbers.
+            // A worker that ended on its own at that step reads no-usage too: the stop is asked on the line
+            // that completes the streak, as the cap's is on the line that reaches it.
+            return "no-usage";
+        }
+
+        if (_v2Status is { } v2Status)
+        {
+            // A v2 session a plain serve restart cut, or a server lost for good (S6): crashed, the note says which.
+            // L2: an event the follower depends on could not be read; the run was stopped: error.
+            return v2Status;
+        }
+
+        if (_outcome.Truncated)
+        {
+            // The provider's output limit cut the last step off and that step produced nothing:
+            // the run was truncated, not finished (issue #115). It is never a success, even when
+            // the worker itself exited cleanly.
+            return "truncated";
+        }
+
+        if (!_outcome.HasResult)
+        {
+            if (_timedOut)
+            {
+                return "timed-out";
+            }
+
+            return _exitCode is not 0 ? "crashed" : "no-result";
+        }
+
+        return _outcome.IsError ? "error" : "success";
     }
 
     private async Task RunGateAsync()

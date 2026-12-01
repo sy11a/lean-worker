@@ -222,7 +222,19 @@ internal static class StatusText
         }
 
         string turns = StatusProbe.NumOrNull((doc["live"] as JsonObject)?["turns"]) is { } t ? ", " + t.ToString(_ic) + " turns" : string.Empty;
-        return runDir + turns;
+        return runDir + turns + SessionNotes(doc);
+    }
+
+    /// <summary>
+    /// A v2 run's session notes (spec S6: resumed after a server restart, or server restarted), as "; note" each;
+    /// empty without any.
+    /// </summary>
+    public static string SessionNotes(JsonObject doc)
+    {
+        ArgumentNullException.ThrowIfNull(doc);
+        return doc["session_notes"] is JsonArray notes
+            ? string.Concat(notes.Select(n => n is JsonValue v && v.TryGetValue(out string? s) ? "; " + s : string.Empty))
+            : string.Empty;
     }
 
     /// <summary>

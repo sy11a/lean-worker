@@ -443,6 +443,40 @@ internal sealed class RunStatus
     }
 
     /// <summary>
+    /// The follower's end of the v2 session (<see cref="SessionEnd"/>'s outcome, or crashed): <c>session_state</c>.
+    /// </summary>
+    public void SessionEnded(string state)
+    {
+        BestEffort(() =>
+        {
+            lock (_lock)
+            {
+                _sessionState = state;
+                WriteUnlessHeld();
+            }
+        });
+    }
+
+    /// <summary>
+    /// A note of the v2 session (a resume after a server restart, a restart that cut it, S6): <c>session_notes</c>,
+    /// which <c>status</c> shows in the run's detail.
+    /// </summary>
+    public void SessionNote(string note)
+    {
+        BestEffort(() =>
+        {
+            lock (_lock)
+            {
+                _sessionNotes.Add(note);
+                WriteUnlessHeld();
+            }
+        });
+    }
+
+    private string? _sessionState;
+    private readonly List<string> _sessionNotes = [];
+
+    /// <summary>
     /// The worker runs: its pid, and its group as the launcher read it.
     /// </summary>
     public void WorkerStarted(int pid, WorkerGroup group) =>
@@ -875,6 +909,16 @@ internal sealed class RunStatus
         if (_sessionId is not null)
         {
             status["session_id"] = _sessionId;
+        }
+
+        if (_sessionState is not null)
+        {
+            status["session_state"] = _sessionState;
+        }
+
+        if (_sessionNotes.Count > 0)
+        {
+            status["session_notes"] = new JsonArray([.. _sessionNotes.Select(n => (JsonNode?)JsonValue.Create(n))]);
         }
 
         return status;

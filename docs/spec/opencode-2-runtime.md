@@ -46,8 +46,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   from `<v2 home>/.config/opencode/service.json` = `{"port": <port>, "password": "<password>"}` (mode 600), which
   `opencode2 install` writes: the port from `runtime.json`'s url, the password made once (32 random bytes, base64url)
   and kept on a later install. The unit sets no password variable (`OPENCODE_PASSWORD` and
-  `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server sees no
-  password (operator ruling G2, `HX-M7-plugin-load`). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
+  `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server inherits no
+  password (operator ruling G2, `HX-M7-plugin-load`). The one process outside the server that holds the password in
+  its environment is a v2 run's client (`OPENCODE_PASSWORD`, operator decision #232, L1); that a tool shell cannot
+  read it there is P3-05's floor (L1). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
   home>` runs the home and V3 checks before every start, a restart after a crash included (V3); `check` refuses
   unless `--home` resolves to the same real path as `runtime.json`'s v2 home, and `ExecStart=` and
   `WorkingDirectory=` use that same root, so a `runtime.json` edited after the unit was generated stops the server
@@ -85,7 +87,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **S2** The server's URL, the password file and the v2 home are read from `runtime.json` (section 13); nothing
   guesses a port or falls back to the default port 4096. The launcher and every v2 client read the password from
   `runtime.json`'s `passwordFile` (default `<state>/opencode2/server.password`, outside the v2 home, mode 600, the
-  copy `opencode2 install` writes next to `service.json`), never from `service.json`. (D3) `unit`
+  copy `opencode2 install` writes next to `service.json`), never from `service.json`; a v2 run's client gets it from
+  the launcher as `OPENCODE_PASSWORD` (L1). (D3) `unit`
 - **S3** The reachability and version call is `GET /api/info` (HTTP Basic, user `opencode`), which returns
   `{version, pid, urls, ...}`; it has no health field, so an answer with a `version` is the health check. It is
   what S4 and V1 call. `run --server` only warns on a version mismatch, so V1 is the launcher's own check. (D4, D16)
@@ -104,7 +107,29 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `service.json`, and resumes the session at once with an appended "server restarted" message, redoing the cut model
   call (its tokens are spent twice); but it files sessions it creates under `$HOME`, whatever the directory header
   says. The choice of S1's mode, and what the launcher and `status` show after a restart, are made in the phase-3
-  pull request of S1 from these notes.
+  pull request of S1 from these notes. What the launcher does (P3-04): a restart means the server process changed,
+  and only that. The launcher records the server's identity when it begins to follow: the pid of the process that
+  holds the server side of a verified connection opened for `GET /api/info` alone (the listener check's holder, not
+  the pid the server reports about itself; when the `pid` of `/api/info` is not that holder, in another pid namespace
+  for example, the launch is refused, exit 8) and that process's start time (field 22 of `/proc/<pid>/stat`). A start
+  time that cannot be read when following begins refuses the launch (exit 8) before the client starts. It compares
+  the identity on every reconnect after a drop, again after the re-read that catches up (a restart in between is not
+  left to a later drop), and in the liveness check (every 30 s of a silent stream): another pid, or the same pid with
+  another start time, is a restart; a start time that cannot be read later is a restart too (fail closed). A root
+  call counts as open at a drop also while no root `session.execution.*` event has been seen yet (its start can fall
+  into the drop). A drop of the stream while the same
+  server process keeps running cuts no call and redoes none: it is a drop (L3: re-read and catch up), with no
+  resume note, whatever was open at the drop. A restart stays pending until it is
+  handled: a reconnect attempt that fails before the re-read does not forget it. Under `serve --service` the session
+  is active again within 15 s (`GET /api/session/active`): the run goes on and records the note `resumed after a
+  server restart; the cut call was redone: <the call open at the drop and its model, and the open tool call if
+  any>`; it is not reported clean: **a resumed run reports `error`** (the cut call, possibly a tool call, ran twice),
+  whatever the session's outcome. Any end of a session that had a call open at a restart carries that note and is
+  never `success`, also when the session ended before the launcher saw it active again (the redone call can finish
+  inside the reconnect window). Under plain `serve` the session stays busy without idle and is not active: after
+  15 s the run ends `crashed` with the note `server restarted`. Both notes are in the run's summary and in
+  `status.json` (`session_notes`, with `session_state`: the session's outcome, `crashed`, or `still-running` when the
+  session ran on past its stop, W5), and `status` shows them in the run's row detail, live and after the end.
 
 ## 2. Identity (I)
 
@@ -246,7 +271,32 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
 - **W5** A launcher timeout interrupts the session through the API (L4), waits up to 30 s for `interrupted`, then
   SIGTERMs the `run` client. SIGKILL is used only after both. The run ends as `timed-out`. (D18; lab L10, L11)
-  `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60)
+  `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60). As built (P3-04), the same stop serves
+  the budget cap (`budget-exceeded`), the no-usage rule (`no-usage`) and a metering failure (`error`, L2), never v1's
+  tree kill: interrupt; up to 30 s for the session's end; SIGTERM to the client's pid only (never a group; 2.4.2 cancels
+  the session's work on it); up to 10 s for the session's end or the client's exit; SIGKILL to the client only then.
+  A SIGKILL leaves the session running (L3), so whenever the stop got past the first wait without seeing the end (no
+  client left to signal, the client gone after the SIGTERM, or the SIGKILL), it interrupts again, waits up to 10 s
+  for the end, and reads the session (`GET /api/session/<id>`, `GET /api/session/active`): a session still busy
+  without idle or active, or one that cannot be read, is noted (`the opencode 2 session <id> was still running after
+  the stop (<why>; <step>): ...`, in the summary and `session_notes`) with `session_state: still-running`, and the run
+  is never `success`. **Every end of a v2 run other than the session's own outcome stops the session** with this
+  stop (the interrupt, then the confirm): the follower's own `crashed` (the server lost for the reconnect window, a
+  restart that cut the session, the session gone, the client exiting while the session is not running), a metering
+  failure, the timeout, a cap, and a launcher failure on the way (any step after the client's start: the group
+  resolve, the output files, the stdin write, the wait, the stop itself; then before the client's group is
+  signalled). A stop that itself fails is not run a second time: the bare interrupt follows. A `crashed` end, or a
+  follower that stopped without an end, does not end the stop's waits: they wait for the session's own end, read from
+  the server, so a session that runs on is recorded `still-running`. One place enforces this
+  (`WorkerProcess.FeedAndFollowAsync`; a failure before the stdin write, in `WorkerProcess.RunAsync`). Not covered: a
+  launcher killed by a signal (SIGTERM, SIGINT, SIGHUP) does not stop the session, which runs on with no cap; the
+  same gap as v1, tracked by #121. A stop reason the follower asked for is the run's stop even when the
+  session's end reached the wait first (a cap reached on the last step reads `budget-exceeded`, as v1 marks it on the
+  line); it is read again after the stop, the client's exit and the end wait, so a cap reached during the stop is never
+  `success`. A run with a `still-running` or a resumed note ends `error`, never `wrapped-up`. When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then
+  SIGTERM, then after 10 s SIGKILL. After the client step the run waits up to 30 s more for the session's end. A v2 run's tool
+  processes are children of the server, not of the client, so no group of the run holds them: its evidence reads
+  `leftovers: unknown` (plan G3).
 - **W6** Exit codes and status strings (`LaunchRun.cs` `Status()`, SKILL.md section 5). The new strings are
   checked in this order, before the existing ones: `budget-exceeded` (W2), `no-usage` (C6); after the existing
   ones, `out-of-scope` before `permission-denied` (W3), which replaces `success` and `wrapped-up`.
@@ -314,18 +364,94 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **L1** The launcher creates the session (I4) and confirms it with `GET /api/session/<id>` before it starts
   `opencode run --server <url> -s <id> --format json` to deliver the task (`-s` creates a session when the id does
   not exist, so an unconfirmed id is never passed), and reads tokens, steps, rejections and the end state from `GET /api/event` and
-  `GET /api/session/<id>`. (D18) `HX-L1-client`
-- **L2** Stdout of `run` is kept as `run.log`; no verdict, usage or status is taken from it alone. An unknown event
-  type the launcher depends on is an error, not a skipped line. (D18) `HX-H3-contract`, `HX-L2-unknown-event`
+  `GET /api/session/<id>`. (D18) `HX-L1-client`. As built (P3-04): the create body carries, besides `{id, metadata,
+  location}`, the worker's `agent` (`build`) and `model` (`{id, providerID, variant?}`), by id only (A1/A8), so the
+  client gets no `--agent` or `-m`; it carries no `permissions` until P3-05 sets the floor
+  (`Opencode2Runtime.PermissionFloor` is that hook). The session id is known before the create (it derives from the
+  run, I4), and the create must return exactly it. Once confirmed, the run's system notes (project notes and the
+  task's system file, what v1 puts into its config's `instructions`) go in as the session's instruction entry
+  `lean-worker` (`PUT /api/experimental/session/<id>/instructions/entries/lean-worker`, A1/G1); nothing goes through
+  the client's `OPENCODE_CONFIG_CONTENT`, which `--server` ignores. The id is noted in the summary and recorded as
+  `session_id` in `status.json`. The client is `<v2 home>/bin/opencode run --server <url> -s <id> --format json` with
+  the task on stdin as v1 delivers it, in the run's worktree (else its workspace). Its environment is
+  `V2Home.Environment()` plus `PATH` and `LANG` from the launcher's, plus `OPENCODE_PASSWORD` set to the server's
+  password, plus `PWD`, the client's working directory (`WorkerProcess.StartInfo`, which also removes `OLDPWD`),
+  and nothing else: every other variable of the launcher is removed, so none of `V2Home.ClearedVariables`,
+  no config content, and neither password variable (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) as the
+  launcher's own environment holds it (one that would reach the client from there is a launcher error). Measured
+  (`HX-L1-client`): 2.4.2's `run --server` does not read `service.json`; with no password variable it exits 1
+  ("requires a password; set OPENCODE_PASSWORD"). So, by operator decision #232, the client gets exactly
+  `OPENCODE_PASSWORD`, its value taken from the verified connection (`V2Connection`, read from `runtime.json`'s
+  `passwordFile`, S2), never from the launcher's environment; it never gets `OPENCODE_SERVER_PASSWORD`. The seam is
+  `Opencode2Runtime.ClientEnvironment(home, server, environment)`, which takes the launcher's environment as a
+  parameter so the harness observes what the client gets. Only the v2 run client gets the password: no gate, hook or
+  v1 worker does, and it is never in the argv, `command.txt`, `run.log`, `stderr.txt.launcher`, `status.json`,
+  `summary.json`, a note or an error message (`Prepared.Env` is never logged or shown). **P3-05 floor requirement:**
+  tool shells are denied reads of `/proc/*/environ`, including `/proc/*/task/*/environ` (so not the client's
+  password), by the floor's own means (a permission rule or sandbox, `hidepid`, or another uid), not by Yama:
+  `ptrace_scope` does not restrict a same-uid READ-mode access such as this one. The follower
+  subscribes to `GET /api/event` before the client starts, so no event of the run is missed; the end of the run is
+  the session's end (`session.execution.succeeded`, `failed` or `interrupted` of the root session, or its `outcome` on
+  a re-read), never the client's exit: a client that exits while its session runs (busy without idle, or active) does
+  not end the run, and the run follows the session on. A client that exits while the session is not running (it never
+  started: no password, a bad argument, a crash on start) is raced against the session's end: the session is
+  interrupted once (a prompt in flight) and read again, and if it is still neither busy nor active the run ends
+  `crashed` with the note `the run client exited with code <n> and the session is not running`. A session that has
+  ended is left to the follower, which reports its end.
+- **L2** Stdout of `run` is kept as `run.log`; no verdict, usage or status is taken from it alone (it is never
+  metered). An unknown event type the launcher depends on is an error, not a skipped line. (D18) `HX-H3-contract`,
+  `HX-L2-unknown-event`. As built: one `GET /api/event` reader per run, filtered to the run's session and its child
+  sessions (a `session.created` or `session.forked` whose `parentID` is followed adds the child; at most 500
+  sessions, more is a metering failure). It feeds the meter from every
+  `session.step.ended` (priced per step, counted once by its `assistantMessageID`), the fill gauge from the root
+  session's steps only (a child has a context of its own), the outcome from the root's `session.text.ended`, the last
+  step's `finish` and output and `session.tool.failed` with `permission.rejected`, and the live status from
+  `session.tool.*`, `session.step.failed` and `session.retry.scheduled`. Every event is read through the verified
+  connection (the same exit-8 mapping as every call: a refused password, a listener check that fails, no answer in
+  time, a transport error), each line and each event's data at most 4 MiB (a line is read through a fixed buffer and
+  fails as soon as 4 MiB of it arrived without its end), and parsed strictly (no duplicate key; an object with a
+  string `type`). The type is checked before the shape. A metering failure is: a `session.*` or `permission.*` type
+  outside 2.4.2's known set on a followed session or without a readable `data.sessionID`; a known type of these
+  families without `data.sessionID`; on a followed session, a known type missing a field 2.4.2 requires and the
+  follower depends on (`session.step.started` without `assistantMessageID` or `model.id`, `session.step.ended`
+  without `assistantMessageID` or `tokens` with `input`, `output`, `reasoning`, `cache.read` and `cache.write` as
+  non-negative numbers, `session.text.ended` without `assistantMessageID` or `text`, `session.tool.input.started`
+  without `id` or `name`, `session.tool.success`/`failed` without `id`, `session.forked` without `parentID`); a
+  re-read finished step without such tokens (never priced at $0); an event that is not such JSON, or a re-read that
+  does not parse; and any exception that ends the follower other than the run's own end (as v1's pump stops the
+  worker in its `finally`). A metering failure stops the run (W5's stop) and it ends `error`, with the reason in its
+  notes; a wrap-up never turns that `error` into `wrapped-up`. Tool names, call ids and model ids from the server are
+  escaped before they reach notes, `status.json` or the summary.
 - **L3** If the `run` client or the event stream drops while the session lives, the launcher follows the session
   to its end: it re-reads `GET /api/session/<id>` and `GET /api/session/<id>/message` for what it missed, then
   `GET /api/event` (live events only). Measured on 2.4.2 (#181): a `kill -9` of the client leaves the session
   running to `succeeded`; `GET /api/experimental/session/<id>/log?after=0` returns only a `log.synced` line and
   `follow=true` sends nothing live, so the log route is not a replay source on this version. (D18; lab L10)
-  `HX-L3-client-dies`
+  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's identity (S6: the listener check's
+  holder of the `/api/info` connection and its start time from `/proc/<pid>/stat`; another process is a restart),
+  opens `GET /api/event` again first and only then re-reads, so nothing falls between the re-read and the live
+  events. A 5xx or a 429 during this (on `/api/info`, `/api/event`, the session or its messages; a 5xx while the
+  service restarts) is a drop too, retried every second; any other non-200 answer (a 4xx) is a metering failure,
+  as is an answer of the wrong shape (L2). A session that cannot be followed again within 2 min of the drop ends the
+  run `crashed`, and the session is then stopped (W5: interrupt and confirm). While the
+  stream is silent, every 30 s the launcher reads the server's identity again: a server that does not answer, or is
+  another process (S6: another pid or start time, or a start time that cannot be read), ends the subscription as a
+  drop. A drop with the same server process is only a drop: the re-read catches up and the run is not marked
+  resumed. On a 2.4.2 server only the instruction entry's `PUT` may answer
+  204; a 204 to any other call (a get of the session) is an error, never "not found". The re-read covers the root session
+  and every child session at any depth (`GET /api/session?parentID=<id>`, every page, so a child created during the
+  drop is found and followed from then on; at most 500 sessions, more is a metering failure), every message page of
+  each (`order=asc`, 200 per page, at most 100 pages). A finished assistant message is a step, counted once by its
+  id: a step seen live and again on the re-read, or a step a child finished during the drop, counts once. The text of
+  the root's newest finished message on the re-read replaces what the stream gave for the report (a final text whose
+  `session.text.ended` fell into the drop is not lost). A session that ended meanwhile ends the run; a session that
+  no longer exists ends it `crashed`.
 - **L4** Interrupt is `POST /api/session/<id>/interrupt`; `{interrupted: false}` means nothing was running. The
   launcher then waits for `session.execution.interrupted` (or `outcome: interrupted` on the session). (D18)
-  `HX-W5-timeout-interrupt`
+  `HX-W5-timeout-interrupt`. As built: one stop for the budget cap, the no-usage rule, a metering failure and the
+  timeout alike (W5); `{interrupted: false}`, or an interrupt that fails, goes straight to the wait. Every step of the
+  stop (interrupt, SIGTERM, SIGKILL) is appended to `stderr.txt.launcher` in the run dir, with the follower's own steps
+  (stream drops, reconnects, restarts).
 
 ## 10. Versions (V)
 
@@ -349,9 +475,44 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   as opencode would install it with `bun install` into a `node_modules` nothing hashes (and the plugin updater runs
   every 24 h). An object-form entry refuses. A plugin folder is self-contained: it imports nothing but its own files
   and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
-  top-level keys `$schema`, `update`, `plugin` and `plugins` (`opencode2 install` writes no other); any other key
-  refuses, as several run programs or install unpinned packages (`provider.<id>.npm`, `mcp`, `formatter`, `lsp`,
-  `experimental.hook`). opencode also reads other files of its config folders, among them any `.ts`/`.js` under
+  top-level keys `$schema`, `update`, `plugin`, `plugins` and `provider` (`opencode2 install` writes none but the
+  first four); any other key refuses, as several run programs or install unpinned packages (`mcp`, `formatter`,
+  `lsp`, `experimental.hook`). **`provider`** (P3-04; plan G1: provider blocks live in the v2 home's global config,
+  since a v2 client's config content is ignored) is for providers bundled in the binary only, and is checked
+  strictly; anything not allowed here refuses (exit 2) with its path:
+  - `provider` is an object; each entry's id matches `[A-Za-z0-9._-]{1,64}` and the entry is an object holding only
+    `name`, `options` and `models`; `npm` refuses (no SDK is installed at run time);
+  - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
+    loopback host, with no user info (`https://user:pass@host` refuses). `apiKey`, when present, is exactly
+    `{env:<ID>_API_KEY}`, where `<ID>` is that entry's own provider id upper-cased with `-` turned into `_`
+    (`provider.zai`: `{env:ZAI_API_KEY}`; `provider.zai-coding-plan`: `{env:ZAI_CODING_PLAN_API_KEY}`; an id whose
+    name would not match `^[A-Z][A-Z0-9_]*_API_KEY$`, one with a `.` for example, can hold no `apiKey`). No literal
+    key is on disk; the whole string must match, a trailing newline included. Binding the name to the provider keeps
+    one provider's key (say `ANTHROPIC_API_KEY`, in the server's environment for another use) from being sent to the
+    `baseURL` of a made-up provider. The name is never one of the server's password variables
+    (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the rule would let it
+    through (a provider id `opencode`), so a config cannot send the server's password to a provider as its bearer
+    key. `headers` is an object of plain strings. Stated limit: a provider's `baseURL` is not pinned, so the binding
+    above does not keep a provider's own key from its own `baseURL`, whatever host that names (an `apiKey` of
+    `{env:ANTHROPIC_API_KEY}` under `provider.anthropic` with any `https://` `baseURL`; a built-in provider that reads
+    its env key by default with only `baseURL` overridden; ids that differ only in case or `-`/`_` map to one variable);
+    a pinned `baseURL` list is the operator's decision;
+  - `models.<m>` holds only `name`, `limit`, `headers` (plain strings: the zai affinity headers v1 sets) and
+    `options`. `limit` holds only `context`, `input` and `output`, each a non-negative integer. A model's `options` is
+    an object that may not hold `baseURL`, `apiKey`, `headers` or `npm` (they would bypass the checks above), and
+    every string in it, at any depth, is plain;
+  - a **plain string** is a JSON string without `{env:` and `{file:`. opencode substitutes both in the config's raw
+    text, keys included, so a header name, a model id, a key inside a model's `options`, a name or a value could carry
+    a variable or a file's content to any `https://` host. The rule is therefore on the whole file, not only the
+    provider values: `{env:` and `{file:` (either case) refuse anywhere in `opencode.json`, in its raw text and in
+    every key and string of the parsed document (so an escaped form such as `{env:` is caught too), except as
+    the whole value of a provider's `options.apiKey` in the exact form above, which in the raw text must stand as the
+    plain JSON string `"{env:<ID>_API_KEY}"`. `{file:` is allowed nowhere.
+  
+  `opencode2 install` writes no provider block; the operator adds one to `<v2 home>/.config/opencode/opencode.json`
+  by hand (the file stays 0600), for example `"provider": {"zai": {"options": {"apiKey": "{env:ZAI_API_KEY}"}}}`; the key
+  itself has to be in the server's environment (the unit's), never in the file. `opencode2 check` and every v2
+  launch then read it with the rules above. opencode also reads other files of its config folders, among them any `.ts`/`.js` under
   `plugin/` or `plugins/` with no config entry (`HX-M7-plugin-load`, A2), other config files (`opencode.jsonc`,
   `config.json`) and `agent/`, `command/`, `mode/` and `tool/` folders, so the folder is closed to an allow-list
   rather than checked for known dangers: `<v2 home>/.config/opencode/` may hold only `opencode.json` and
@@ -460,8 +621,8 @@ until the pilot ends.
 | `runtime.json` | `$XDG_CONFIG_HOME/lean-worker/` (else `~/.config/lean-worker/`; `LEAN_WORKER_CONFIG_DIR` for tests) | the operator, `install.sh` writes the default | below |
 | `context-line.json` | same directory | the operator (entries above 0.40), PRs of this repository for the defaults it ships | below |
 | `opencode-versions.json` | `skills/lean-worker/launcher/`, embedded in the build | pull requests (V2) | below |
-| v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}`), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
-| password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2) |
+| v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
+| password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2); the launcher passes it to a v2 run's client as `OPENCODE_PASSWORD` only (operator decision #232, L1) |
 | run records | `<state>/runs/<track@>/<run>/` | the launcher | T6 |
 | orchestrator records | `<state>/orchestrators/<track@>.json` | the session-start hook | T5 |
 | undelivered wakes | `<state>/wakes/undelivered.jsonl` | the launcher | K4 |
@@ -498,6 +659,23 @@ until the pilot ends.
 The shipped list is `{"schema": 1, "accepted": []}`; a test or the harness gives its own list in-process only.
 
 Unknown keys in any of these files are an error, not ignored; a `schema` other than 1 is refused.
+
+A v2 run's record (T6) has, besides v1's files: `run.log` (the client's stdout, never metered, L2) instead of
+`stream.jsonl`, `stderr.txt.launcher` (the follower's and the stop's steps, L3, L4, W5), and in `status.json`
+`session_id` (L1), `session_state` and `session_notes` (S6).
+
+**Stated limits** (P3-04):
+- a resumed run reports `error`: after a `serve --service` restart the run records `resumed after a server restart`
+  with the redone call, and is never a clean success, whatever the session's outcome (S6);
+- a v2 run's client holds the server's password in its environment (`OPENCODE_PASSWORD`, operator decision #232:
+  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); denying tool shells reads of `/proc/*/environ`,
+  including `/proc/*/task/*/environ`, by the floor's own means (a permission rule or sandbox, `hidepid`, or another
+  uid; not Yama, which does not restrict same-uid READ-mode access) is P3-05's floor, not enforced before then (L1);
+- a v2 run's leftovers are `unknown`: tool processes are children of the server (W5, plan G3);
+- the provider block is the operator's: install writes none, and only providers bundled in the binary are
+  supported (V3);
+- the permission floor is not sent yet: the create body has no `permissions` until P3-05 (L1); no v2 launch is
+  possible before then, as V1's accepted list is empty.
 
 ## 14. How a track moves later
 

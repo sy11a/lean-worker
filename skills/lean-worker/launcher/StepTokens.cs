@@ -44,6 +44,12 @@ internal sealed record StepTokens(long Input, long Output, long Reasoning, long 
         evt["data"] is JsonObject data ? FromOpencodeTokens(data) : null;
 
     /// <summary>
+    /// opencode 2.x assistant message of <c>GET /api/session/&lt;id&gt;/message</c> (the L3 re-read): its own
+    /// <c>tokens</c>, the same shape as a <c>session.step.ended</c> event's data. Null when <c>tokens</c> is missing.
+    /// </summary>
+    public static StepTokens? FromV2Message(JsonObject message) => FromOpencodeTokens(message);
+
+    /// <summary>
     /// A Claude API <c>usage</c> object: input_tokens, output_tokens, cache_read_input_tokens and
     /// cache_creation_input_tokens; reasoning is 0 (Claude counts thinking in output_tokens). A field that is
     /// missing or not a number reads as 0, so a usage object always gives a step (never null).

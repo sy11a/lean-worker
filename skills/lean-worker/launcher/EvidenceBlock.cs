@@ -85,8 +85,21 @@ internal static class EvidenceBlock
     /// worker exited. The launcher signalled the group right after, so they are gone. The line is
     /// left out when the count is not known (-1).
     /// </summary>
-    private static List<string> LeftoverLines(int leftovers) =>
-        leftovers < 0 ? [] : [$"- leftovers: {leftovers.ToString(CultureInfo.InvariantCulture)}"];
+    private static List<string> LeftoverLines(int leftovers)
+    {
+        return leftovers switch
+        {
+            LeftoversUnknown => ["- leftovers: unknown"],
+            < 0 => [],
+            _ => [$"- leftovers: {leftovers.ToString(CultureInfo.InvariantCulture)}"],
+        };
+    }
+
+    /// <summary>
+    /// The leftovers of an opencode 2 run (plan G3): its tool processes are children of the server, not of the run
+    /// client, so no group of the run holds them and their number cannot be known; the line reads <c>unknown</c>.
+    /// </summary>
+    public const int LeftoversUnknown = -2;
 
     /// <summary>
     /// The unverified lines: one per path the launcher could not read in either snapshot, so it

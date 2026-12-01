@@ -17,7 +17,7 @@ namespace LeanWorker.Harness;
 [UnsupportedOSPlatform("windows")]
 public sealed class IdentityCases : IAsyncDisposable
 {
-    private const string OwnerTrack = "hx-track";
+    private const string OwnerTrack = V2LaunchRig.Track;
 
     private readonly V2LaunchRig _rig = new();
 
