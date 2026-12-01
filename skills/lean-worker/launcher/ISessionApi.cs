@@ -26,6 +26,12 @@ internal interface ISessionApi
     Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken);
 
     /// <summary>
+    /// <c>GET /api/session?parentID=&lt;id&gt;</c>, every page: the ids of the direct child sessions of
+    /// <paramref name="id"/> (L3's re-read walks them, so a step a child finished during a drop is counted).
+    /// </summary>
+    Task<IReadOnlyList<string>> ChildSessionsAsync(string id, CancellationToken cancellationToken);
+
+    /// <summary>
     /// The server's pid from <c>GET /api/info</c> (a changed pid after a stream drop is a restart, S6).
     /// </summary>
     Task<long> ServerPidAsync(CancellationToken cancellationToken);

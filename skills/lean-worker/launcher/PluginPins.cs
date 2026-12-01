@@ -223,11 +223,13 @@ internal static class PluginPins
             CheckList(doc[key], key, home, entry, file);
         }
 
-        if (doc.ContainsKey("provider"))
+        if (!doc.ContainsKey("provider"))
         {
-            // Bundled providers only, each checked strictly (ProviderPins); install writes no provider block.
-            ProviderPins.Check(doc["provider"], file);
+            return;
         }
+
+        // Bundled providers only, each checked strictly (ProviderPins); install writes no provider block.
+        ProviderPins.Check(doc["provider"], file);
     }
 
     /// <summary>

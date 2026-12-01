@@ -18,7 +18,7 @@ internal interface IStopTarget
     void Kill();
 
     /// <summary>
-    /// Completes when the client has exited.
+    /// Completes with the client's exit code when it has exited.
     /// </summary>
-    Task ExitedAsync(CancellationToken cancellationToken);
+    Task<int> ExitedAsync(CancellationToken cancellationToken);
 }

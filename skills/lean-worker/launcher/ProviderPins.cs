@@ -21,10 +21,11 @@ internal static partial class ProviderPins
     private static readonly string[] _limitKeys = ["context", "input", "output"];
     private static readonly string[] _modelOptionRefused = ["baseURL", "apiKey", "headers", "npm"];
 
-    [GeneratedRegex("^[A-Za-z0-9._-]{1,64}$")]
+    // \z, not $: $ also matches before a final newline.
+    [GeneratedRegex(@"^[A-Za-z0-9._-]{1,64}\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex ProviderId();
 
-    [GeneratedRegex("^\\{env:[A-Z0-9_]+\\}$")]
+    [GeneratedRegex(@"^\{env:[A-Z0-9_]+\}\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex EnvKey();
 
     /// <summary>
@@ -88,10 +89,12 @@ internal static partial class ProviderPins
             throw Refuse(file, at + ".apiKey", "must be exactly {env:NAME} with NAME of [A-Z0-9_] (no literal key on disk)");
         }
 
-        if (options.ContainsKey("headers"))
+        if (!options.ContainsKey("headers"))
         {
-            Headers(options["headers"], at + ".headers", file);
+            return;
         }
+
+        Headers(options["headers"], at + ".headers", file);
     }
 
     private static void Model(JsonNode? node, string at, string file)
@@ -146,22 +149,30 @@ internal static partial class ProviderPins
         switch (node)
         {
             case JsonObject o:
-                foreach ((string k, JsonNode? v) in o)
                 {
-                    NoSubstitution(v, $"{at}.{k}", file);
+                    foreach ((string k, JsonNode? v) in o)
+                    {
+                        NoSubstitution(v, $"{at}.{k}", file);
+                    }
+
+                    break;
                 }
 
-                break;
             case JsonArray a:
-                foreach (JsonNode? v in a)
                 {
-                    NoSubstitution(v, at + "[]", file);
+                    foreach (JsonNode? v in a)
+                    {
+                        NoSubstitution(v, at + "[]", file);
+                    }
+
+                    break;
                 }
 
-                break;
             case JsonValue v when v.GetValueKind() is JsonValueKind.String:
-                _ = Plain(v, at, file);
-                break;
+                {
+                    _ = Plain(v, at, file);
+                    break;
+                }
         }
     }
 
@@ -182,10 +193,12 @@ internal static partial class ProviderPins
 
     private static void Keys(JsonObject o, string[] allowed, string at, string file)
     {
-        if (o.Select(p => p.Key).FirstOrDefault(k => !allowed.Contains(k, StringComparer.Ordinal)) is { } other)
+        if (o.Select(p => p.Key).FirstOrDefault(k => !allowed.Contains(k, StringComparer.Ordinal)) is not { } other)
         {
-            throw Refuse(file, $"{at}.{other}", $"is not allowed (only {string.Join(", ", allowed)})");
+            return;
         }
+
+        throw Refuse(file, $"{at}.{other}", $"is not allowed (only {string.Join(", ", allowed)})");
     }
 
     private static LaunchException Refuse(string file, string at, string why) =>

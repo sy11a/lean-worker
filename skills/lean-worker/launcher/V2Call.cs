@@ -50,38 +50,81 @@ internal static class V2Call
                                                CancellationToken timed, CancellationToken caller)
     {
         ArgumentNullException.ThrowIfNull(client);
+        using HttpResponseMessage response = await OpenAsync(client, request, down, prefix, timeout, timed, caller).ConfigureAwait(false);
+        if (response.StatusCode is not HttpStatusCode.OK)
+        {
+            return new Answer(response.StatusCode, Body: null);
+        }
+
         try
         {
-            using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timed).ConfigureAwait(false);
-            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            {
-                throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}the server refused the password (HTTP {Code(response.StatusCode)}); check the password file");
-            }
+            return new Answer(response.StatusCode, await ServerProbe.ReadCappedAsync(response, maxBody, timed).ConfigureAwait(false));
+        }
+        catch (Exception ex) when (MeansDown(ex, caller))
+        {
+            throw Refusal(ex, request, down, prefix, timeout);
+        }
+    }
 
-            return response.StatusCode is HttpStatusCode.OK
-                ? new Answer(response.StatusCode, await ServerProbe.ReadCappedAsync(response, maxBody, timed).ConfigureAwait(false))
-                : new Answer(response.StatusCode, Body: null);
-        }
-        catch (HttpRequestException ex) when (ex.InnerException is LaunchRefusedException refused)
+    /// <summary>
+    /// Sends <paramref name="request"/> and returns the answer once its headers are read (the caller reads and disposes
+    /// the body: <see cref="SendAsync"/> under the same time limit, the event stream of <see cref="V2EventStream"/>
+    /// for as long as the run lasts). A refused password (401, 403) and every failure that means the server does not
+    /// answer are mapped as in <see cref="SendAsync"/>.
+    /// </summary>
+    public static async Task<HttpResponseMessage> OpenAsync(HttpClient client, HttpRequestMessage request, string down, string prefix, TimeSpan timeout,
+                                                            CancellationToken timed, CancellationToken caller)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        HttpResponseMessage response;
+        try
         {
-            // The listener check in ConnectCallback refused; the handler wraps what the callback throws.
-            throw new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail);
+            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timed).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!caller.IsCancellationRequested)
+        catch (Exception ex) when (MeansDown(ex, caller))
         {
-            // A listener check still pending when the time ran out (for example the server side still in SYN_RECV) is
-            // named after the timeout.
-            string pending = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) && last.Text is { } finding
-                ? "; the listener check had not passed: " + finding
-                : string.Empty;
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}no answer within {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s{pending}");
+            throw Refusal(ex, request, down, prefix, timeout);
         }
-        catch (Exception ex) when (ex is HttpRequestException or IOException)
+
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
-            // Transport failures only: an InvalidOperationException (a programming error, such as a reused request) is
-            // not "server down" and reaches the caller's handlers.
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, prefix + ContextLine.Escape(ex.Message));
+            string code = Code(response.StatusCode);
+            response.Dispose();
+            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}the server refused the password (HTTP {code}); check the password file");
         }
+
+        return response;
+    }
+
+    /// <summary>
+    /// Whether a failure of a call means the server does not answer (exit 8): a transport failure (the listener check
+    /// in ConnectCallback refusing is one, wrapped by the handler) or no answer in time. An InvalidOperationException (a
+    /// programming error, such as a reused request) and a cancellation of <paramref name="caller"/> itself are not
+    /// "server down" and reach the caller's handlers.
+    /// </summary>
+    private static bool MeansDown(Exception ex, CancellationToken caller) =>
+        ex is HttpRequestException or IOException || (ex is OperationCanceledException && !caller.IsCancellationRequested);
+
+    /// <summary>
+    /// The exit-8 refusal of a failure <see cref="MeansDown"/> accepted: the listener check's own refusal; no answer in
+    /// time (naming a listener check still pending, for example the server side still in SYN_RECV); a transport failure.
+    /// </summary>
+    private static LaunchRefusedException Refusal(Exception ex, HttpRequestMessage request, string down, string prefix, TimeSpan timeout)
+    {
+        if (ex is HttpRequestException { InnerException: LaunchRefusedException refused })
+        {
+            return new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail);
+        }
+
+        if (ex is not OperationCanceledException)
+        {
+            return new LaunchRefusedException(LaunchRefused.ServerDown, down, prefix + ContextLine.Escape(ex.Message));
+        }
+
+        string pending = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) && last.Text is { } finding
+            ? "; the listener check had not passed: " + finding
+            : string.Empty;
+        return new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}no answer within {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s{pending}");
     }
 
     /// <summary>

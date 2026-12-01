@@ -9,6 +9,24 @@ namespace LeanWorker;
 
 internal sealed record QuotaReading(string Provider, string? Level, List<QuotaWindow> Windows, DateTimeOffset ReadAt)
 {
+    /// <summary>
+    /// The quota of <paramref name="provider"/> read again after the run (<see cref="Quota.Read"/>); a read failure is
+    /// noted in <paramref name="notes"/> and gives null.
+    /// </summary>
+    public static QuotaReading? ReadAfter(Provider provider, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        try
+        {
+            return Quota.Read(provider);
+        }
+        catch (Exception ex) when (Quota.IsReadFailure(ex))
+        {
+            notes.Add($"quota re-read failed: {ex.Message}");
+            return null;
+        }
+    }
+
     public JsonObject ToJson()
     {
         return new()

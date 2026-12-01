@@ -20,5 +20,9 @@ internal sealed class ClientProcess(Process process) : IStopTarget
 
     public void Kill() => _ = NativeMethods.Signal(process.Id, NativeMethods.SigKill);
 
-    public Task ExitedAsync(CancellationToken cancellationToken) => process.WaitForExitAsync(cancellationToken);
+    public async Task<int> ExitedAsync(CancellationToken cancellationToken)
+    {
+        await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        return process.ExitCode;
+    }
 }

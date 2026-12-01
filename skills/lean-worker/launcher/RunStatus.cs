@@ -445,27 +445,33 @@ internal sealed class RunStatus
     /// <summary>
     /// The follower's end of the v2 session (<see cref="SessionEnd"/>'s outcome, or crashed): <c>session_state</c>.
     /// </summary>
-    public void SessionEnded(string state) => BestEffort(() =>
+    public void SessionEnded(string state)
     {
-        lock (_lock)
+        BestEffort(() =>
         {
-            _sessionState = state;
-            WriteUnlessHeld();
-        }
-    });
+            lock (_lock)
+            {
+                _sessionState = state;
+                WriteUnlessHeld();
+            }
+        });
+    }
 
     /// <summary>
     /// A note of the v2 session (a resume after a server restart, a restart that cut it, S6): <c>session_notes</c>,
     /// which <c>status</c> shows in the run's detail.
     /// </summary>
-    public void SessionNote(string note) => BestEffort(() =>
+    public void SessionNote(string note)
     {
-        lock (_lock)
+        BestEffort(() =>
         {
-            _sessionNotes.Add(note);
-            WriteUnlessHeld();
-        }
-    });
+            lock (_lock)
+            {
+                _sessionNotes.Add(note);
+                WriteUnlessHeld();
+            }
+        });
+    }
 
     private string? _sessionState;
     private readonly List<string> _sessionNotes = [];

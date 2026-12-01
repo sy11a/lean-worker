@@ -51,14 +51,8 @@ internal static class Opencode2Runtime
     /// and metadata <c>{track: owner, role: worker, run, owner, generation, runDir}</c> in <paramref name="worktree"/>
     /// (<c>location.directory</c>; the run's worktree, or its workspace without one), then confirmed with a get. Returns
     /// the session id. The continuation's generation (W4: previous + 1) comes with P3-07; until then every worker
-    /// session is generation 1.
-    /// </summary>
-    public static Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree, CancellationToken cancellationToken = default) =>
-        CreateWorkerSessionAsync(server, ownerTrack, runDir, worktree, worker: null, instructions: null, cancellationToken);
-
-    /// <summary>
-    /// <see cref="CreateWorkerSessionAsync(V2Connection, string, string, string, CancellationToken)"/> with the worker's
-    /// agent, model and permission floor in the create body (<paramref name="worker"/>, plan A1/A8), then, once the
+    /// session is generation 1. The create body holds the worker's
+    /// agent, model and permission floor (<paramref name="worker"/>, plan A1/A8); then, once the
     /// session is confirmed, <paramref name="instructions"/> (the text the v1 path puts into its config's
     /// <c>instructions</c>) as the session's instruction entry <see cref="InstructionKey"/> (A1/G1). Nothing goes
     /// through the client's <c>OPENCODE_CONFIG_CONTENT</c> (ignored under <c>--server</c>).
@@ -67,11 +61,7 @@ internal static class Opencode2Runtime
                                                               WorkerSessionBody? worker, string? instructions, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(server);
-        ArgumentNullException.ThrowIfNull(runDir);
-        string full = Path.GetFullPath(runDir);
-        string run = OwnerKeys.RunId(Path.GetFileName(Path.TrimEndingDirectorySeparator(full)))
-            ?? throw new LaunchException($"the run dir name of {ContextLine.Escape(full)} is not a run id, so it cannot name an opencode 2 session");
-        SessionMeta meta = SessionMeta.ForWorker(ownerTrack, run, generation: 1, full);
+        SessionMeta meta = WorkerMeta(ownerTrack, runDir);
         using Opencode2Api api = new(server);
         SessionInfo session = await api.CreateConfirmedAsync(meta, Path.GetFullPath(worktree), worker, cancellationToken).ConfigureAwait(false);
         if (instructions is { Length: > 0 })
@@ -80,6 +70,19 @@ internal static class Opencode2Runtime
         }
 
         return session.Id;
+    }
+
+    /// <summary>
+    /// The metadata of the worker session of the run in <paramref name="runDir"/> (generation 1), and so its id
+    /// (<see cref="SessionMeta.SessionId()"/>), known before the session is created.
+    /// </summary>
+    public static SessionMeta WorkerMeta(string ownerTrack, string runDir)
+    {
+        ArgumentNullException.ThrowIfNull(runDir);
+        string full = Path.GetFullPath(runDir);
+        string run = OwnerKeys.RunId(Path.GetFileName(Path.TrimEndingDirectorySeparator(full)))
+            ?? throw new LaunchException($"the run dir name of {ContextLine.Escape(full)} is not a run id, so it cannot name an opencode 2 session");
+        return SessionMeta.ForWorker(ownerTrack, run, generation: 1, full);
     }
 
     /// <summary>
@@ -109,21 +112,43 @@ internal static class Opencode2Runtime
     }
 
     /// <summary>
-    /// The run client of a v2 run (spec L1, L2): <c>&lt;home&gt;/bin/opencode run --server &lt;url&gt; -s &lt;id&gt;
-    /// --format json</c>, the task on stdin as v1 delivers it, no <c>--agent</c> or <c>-m</c> (set on create, A8). Its
-    /// environment is <see cref="V2Home.Environment"/> plus PATH and LANG from the launcher's own, and nothing else:
-    /// every other variable of the launcher's environment is removed (none of <see cref="V2Home.ClearedVariables"/>, no
-    /// config content, no password variable). The client finds the server's password the way the v2 home gives it to
-    /// every client of that home (its <c>HOME</c> and XDG folders are the home's). Its stdout is kept as
-    /// <c>run.log</c>, never metered (L2).
+    /// The run client of a v2 run (spec L1, L2): <c>&lt;home&gt;/bin/opencode run --server &lt;url&gt; -s &lt;id&gt; --format json</c>,
+    /// the task on stdin as v1 delivers it, no <c>--agent</c> or <c>-m</c> (set on create, A8). Its environment is
+    /// <see cref="ClientEnvironment"/> of the launcher's own. Its stdout is kept as <c>run.log</c>, never metered (L2).
     /// </summary>
     public static Prepared ClientCommand(V2Home home, V2Connection server, string sessionId, string workingDirectory)
     {
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(sessionId);
+        Dictionary<string, string?> env = ClientEnvironment(home, System.Environment.GetEnvironmentVariables());
+        string url = server.Url.ToString().TrimEnd('/');
+        List<string> args = ["run", "--server", url, "-s", sessionId, "--format", "json"];
+        return new Prepared(home.Binary, args, env, home.Binary + " " + string.Join(' ', args.Select(a => Runtimes.Quote(a))),
+            ScratchDirectory: null, WorkingDirectory: workingDirectory);
+    }
+
+    /// <summary>
+    /// The password variables a client could take the server's password from; the run client gets none of them.
+    /// </summary>
+    public static readonly string[] PasswordVariables = ["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"];
+
+    /// <summary>
+    /// The run client's environment as changes to <paramref name="launcher"/> (the launcher's own environment; a
+    /// harness passes one of its own, for example with a password variable set, to observe what the client gets): every
+    /// variable of <paramref name="launcher"/> removed (null), then <see cref="V2Home.Environment"/>, then PATH and LANG
+    /// from <paramref name="launcher"/>. So none of <see cref="V2Home.ClearedVariables"/>, no config content and no
+    /// <see cref="PasswordVariables"/>: the client has to find the password the way the v2 home gives it to every
+    /// client of that home (its <c>HOME</c> and XDG folders are the home's, so <c>service.json</c>, plan section 9;
+    /// whether 2.4.2's <c>run --server</c> does is measured by the harness case HX-L1-client). A password variable
+    /// that would reach the client anyway is an <see cref="InvalidOperationException"/>.
+    /// </summary>
+    internal static Dictionary<string, string?> ClientEnvironment(V2Home home, System.Collections.IDictionary launcher)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(launcher);
         Dictionary<string, string?> env = new(StringComparer.Ordinal);
-        foreach (string name in System.Environment.GetEnvironmentVariables().Keys.OfType<string>())
+        foreach (string name in launcher.Keys.OfType<string>())
         {
             env[name] = null;
         }
@@ -135,16 +160,15 @@ internal static class Opencode2Runtime
 
         foreach (string name in (string[])["PATH", "LANG"])
         {
-            if (System.Environment.GetEnvironmentVariable(name) is { Length: > 0 } value)
+            if (launcher[name] is string { Length: > 0 } value)
             {
                 env[name] = value;
             }
         }
 
-        string url = server.Url.ToString().TrimEnd('/');
-        List<string> args = ["run", "--server", url, "-s", sessionId, "--format", "json"];
-        return new Prepared(home.Binary, args, env, home.Binary + " " + string.Join(' ', args.Select(a => Runtimes.Quote(a))),
-            ScratchDirectory: null, WorkingDirectory: workingDirectory);
+        return PasswordVariables.Any(p => env.TryGetValue(p, out string? v) && v is not null)
+            ? throw new InvalidOperationException("the run client's environment would carry a password variable")
+            : env;
     }
 
     /// <summary>

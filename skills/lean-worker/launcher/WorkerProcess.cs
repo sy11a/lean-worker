@@ -227,26 +227,33 @@ internal static class WorkerProcess
     private static async Task<bool> WaitForSessionAsync(Process p, int timeoutMinutes, V2Drive v2, MeterState state)
     {
         ClientProcess client = new(p);
-        using CancellationTokenSource timer = new();
-        Task timeout = Task.Delay(TimeSpan.FromMinutes(timeoutMinutes), TimeProvider.System, timer.Token);
-        Task first = await Task.WhenAny(v2.SessionEnded, v2.Requested, timeout).ConfigureAwait(false);
-        await timer.CancelAsync().ConfigureAwait(false);
         bool timedOut = false;
-        if (first != v2.SessionEnded)
+        string? why = null;
+        using (CancellationTokenSource waits = CancellationTokenSource.CreateLinkedTokenSource(v2.Requested))
         {
-            string why;
-            if (first == v2.Requested)
+            try
             {
-                WorkerStop reason = await v2.Requested.ConfigureAwait(false);
-                lock (state.Gate) { (state.CapKilled, state.FirstStop) = (true, reason); }
-                why = reason is WorkerStop.MeteringFailure ? "metering failure" : "budget or no-usage";
+                await v2.WaitSessionEnded(waits.Token).WaitAsync(TimeSpan.FromMinutes(timeoutMinutes), TimeProvider.System, waits.Token).ConfigureAwait(false);
             }
-            else
+            catch (TimeoutException)
             {
                 timedOut = true;
                 why = "timeout";
             }
+            catch (OperationCanceledException) when (v2.Reason is { } reason)
+            {
+                lock (state.Gate) { (state.CapKilled, state.FirstStop) = (true, reason); }
+                why = reason is WorkerStop.MeteringFailure ? "metering failure" : "budget or no-usage";
+            }
+            finally
+            {
+                // The wait on the session's end, when the timeout or a stop ended it first.
+                await waits.CancelAsync().ConfigureAwait(false);
+            }
+        }
 
+        if (why is not null)
+        {
             await v2.Stop(client, why).ConfigureAwait(false);
         }
 

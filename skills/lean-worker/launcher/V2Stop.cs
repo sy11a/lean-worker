@@ -1,7 +1,7 @@
 // The one stop of a v2 run (spec W5, L4; plan G3): for the budget cap, the no-usage rule, a metering failure and the
 // timeout alike. A SIGKILL of the client leaves the session running (L3), so the stop goes through the API first:
 // POST /api/session/<id>/interrupt ({interrupted: false}, or a failed call, goes straight to waiting), then up to
-// InterruptWait for the session's end (session.execution.interrupted or outcome: interrupted, the follower's Ended);
+// InterruptWait for the session's end (session.execution.interrupted or outcome: interrupted, the follower's end);
 // then SIGTERM to the run client (2.4.2 cancels the work on it) and up to TermWait for the end or the client's exit;
 // SIGKILL only after both. Every step is written to the log, so a harness case can read that no SIGKILL was sent.
 
@@ -29,12 +29,12 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     public string Reached { get; private set; } = "none";
 
     /// <summary>
-    /// Stops the run whose session ends with <paramref name="sessionEnded"/> and whose client is
+    /// Stops the run whose session's end <paramref name="waitEnded"/> waits for and whose client is
     /// <paramref name="client"/> (null: no client is running any more).
     /// </summary>
-    public async Task StopAsync(IStopTarget? client, Task sessionEnded, string why, CancellationToken cancellationToken = default)
+    public async Task StopAsync(IStopTarget? client, Func<CancellationToken, Task> waitEnded, string why, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(sessionEnded);
+        ArgumentNullException.ThrowIfNull(waitEnded);
         log($"stop ({why}): POST /api/session/{sessionId}/interrupt");
         try
         {
@@ -47,13 +47,13 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         }
 
         Reached = "interrupt";
-        if (await WithinAsync(sessionEnded, InterruptWait, cancellationToken).ConfigureAwait(false))
+        if (await WithinAsync(waitEnded, InterruptWait, cancellationToken).ConfigureAwait(false))
         {
             log("session ended after the interrupt");
             return;
         }
 
-        if (client is null || client.HasExited)
+        if (client?.HasExited is not false)
         {
             log($"no end within {Seconds(InterruptWait)} s of the interrupt, and no client to signal");
             return;
@@ -62,8 +62,7 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         Reached = "term";
         log($"no end within {Seconds(InterruptWait)} s of the interrupt: SIGTERM to the run client");
         client.Terminate();
-        Task exited = client.ExitedAsync(cancellationToken);
-        if (await WithinAsync(Task.WhenAny(sessionEnded, exited), TermWait, cancellationToken).ConfigureAwait(false) && (sessionEnded.IsCompleted || client.HasExited))
+        if (await WithinAsync(async token => await EndOrExitAsync(waitEnded, client, token).ConfigureAwait(false), TermWait, cancellationToken).ConfigureAwait(false))
         {
             log("stopped after the SIGTERM");
             return;
@@ -74,15 +73,35 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         client.Kill();
     }
 
-    private async Task<bool> WithinAsync(Task task, TimeSpan wait, CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether <paramref name="wait"/> completes within <paramref name="timeout"/>; what it waits on is cancelled after.
+    /// </summary>
+    private async Task<bool> WithinAsync(Func<CancellationToken, Task> wait, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        if (task.IsCompleted)
+        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
         {
+            await wait(waiting.Token).WaitAsync(timeout, _clock, cancellationToken).ConfigureAwait(false);
             return true;
         }
+        catch (TimeoutException)
+        {
+            return false;
+        }
+        finally
+        {
+            await waiting.CancelAsync().ConfigureAwait(false);
+        }
+    }
 
-        Task delay = Task.Delay(wait, _clock, cancellationToken);
-        return await Task.WhenAny(task, delay).ConfigureAwait(false) == task;
+    /// <summary>
+    /// Completes when the session ended or the client exited, whichever is first; true when the session ended.
+    /// </summary>
+    private static async Task<bool> EndOrExitAsync(Func<CancellationToken, Task> waitEnded, IStopTarget client, CancellationToken cancellationToken)
+    {
+        Task ended = waitEnded(cancellationToken);
+        Task first = await Task.WhenAny(ended, client.ExitedAsync(cancellationToken)).ConfigureAwait(false);
+        return first == ended;
     }
 
     private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString(CultureInfo.InvariantCulture);

@@ -25,9 +25,11 @@ internal sealed record WorkerSessionBody(string Agent, string ProviderId, string
         }
 
         body["model"] = model;
-        if (Permissions is not null)
+        if (Permissions is null)
         {
-            body["permissions"] = Permissions.DeepClone();
+            return;
         }
+
+        body["permissions"] = Permissions.DeepClone();
     }
 }
