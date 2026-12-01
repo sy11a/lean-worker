@@ -104,6 +104,45 @@ public sealed class ProviderPinsTests : IDisposable
     public void The_api_key_name_is_bound_to_its_provider(string id, string name, string? allowed) =>
         Assert.Equal(allowed, ProviderPins.ApiKeyName("{env:" + name + "}", id));
 
+    // ---- a model's options: nested values, each string plain (ProviderPins.Check) ----
+
+    [Fact]
+    public void A_model_options_tree_of_plain_strings_numbers_flags_and_nulls_passes()
+    {
+        string text = Provider("x", "{\"models\":{\"m\":{\"options\":{\"thinking\":{\"type\":\"enabled\",\"budgetTokens\":1024},"
+            + "\"tags\":[\"a\",1,true,null,[\"b\",{\"c\":\"d\"}]],\"flag\":false,\"none\":null,\"plain\":\"text {env without colon\"}}}}");
+
+        ProviderPins.Check(JsonNode.Parse(text)!["provider"], File);
+    }
+
+    [Theory]
+    [InlineData("{\"thinking\":\"{env:X}\"}", "provider.x.models.m.options.thinking")]
+    [InlineData("{\"a\":{\"b\":\"{file:/etc/passwd}\"}}", "provider.x.models.m.options.a.b")]
+    [InlineData("{\"a\":[\"ok\",\"{env:X}\"]}", "provider.x.models.m.options.a[]")]
+    [InlineData("{\"a\":[[{\"b\":\"{env:X}\"}]]}", "provider.x.models.m.options.a[][].b")]
+    public void A_placeholder_at_any_depth_of_a_model_options_is_refused_naming_its_path(string options, string at)
+    {
+        string text = Provider("x", "{\"models\":{\"m\":{\"options\":" + options + "}}}");
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => ProviderPins.Check(JsonNode.Parse(text)!["provider"], File));
+
+        Assert.StartsWith(File + ": " + at + " must be a plain string ({env:...} and {file:...} are substituted by opencode)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("baseURL")]
+    [InlineData("apiKey")]
+    [InlineData("headers")]
+    [InlineData("npm")]
+    public void A_connection_key_in_a_model_options_is_refused_before_its_values_are_read(string key)
+    {
+        string text = Provider("x", "{\"models\":{\"m\":{\"options\":{\"ok\":\"{env:X}\",\"" + key + "\":\"v\"}}}}");
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => ProviderPins.Check(JsonNode.Parse(text)!["provider"], File));
+
+        Assert.StartsWith(File + ": provider.x.models.m.options." + key + " is not allowed in a model's options", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void The_password_variables_are_never_a_provider_key()
     {

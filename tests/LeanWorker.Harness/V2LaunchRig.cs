@@ -1,6 +1,7 @@
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
+using Xunit.v3;
 
 namespace LeanWorker.Harness;
 
@@ -10,11 +11,28 @@ namespace LeanWorker.Harness;
 /// the state directory), the runs root and a stub <c>opencode</c> on PATH (which records that it was started) all live in
 /// the case's temp root, reached through LEAN_WORKER_CONFIG_DIR and LEAN_WORKER_STATE_DIR. The process environment is
 /// changed for the call only, so the cases run alone (<see cref="LauncherInProcessDefinition"/>).
+/// Isolation (P3-04 round 2): a rig refuses a case outside a collection that never runs in parallel, and refuses to be
+/// made while another rig's launch environment is still in place (a launch of an earlier case still running); one
+/// launch environment at a time; a launch still running when the case ends (one the case ran in the background and
+/// failed before awaiting) is waited for when the rig is disposed, and a disposed rig makes no launch environment; and
+/// the rig reads the real home once, before any launch, so nothing of the case resolves a harness path (the fetched
+/// binary) from a HOME a launch environment changed.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 internal sealed class V2LaunchRig : IAsyncDisposable
 {
     public const string Unit = "lean-worker-opencode2.service";
+
+    /// <summary>
+    /// How long the dispose waits for a background launch to end once the server is stopped (the follower's reconnect
+    /// window, the stop's waits and the client's grace fit in it).
+    /// </summary>
+    private static readonly TimeSpan _launchDrain = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// The rig whose launch environment is in place (its root), or null.
+    /// </summary>
+    private static string? _environmentOwner;
 
     /// <summary>
     /// The owner track of the rig's passing launches.
@@ -31,18 +49,21 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         OwnerKeys.OpencodeSessionVariable, OwnerKeys.OpencodePidVariable,
     ];
 
-    private readonly V1Sentinel _sentinel = new();
+    private readonly V1Sentinel _sentinel;
     private readonly StubModel _stub;
     private readonly string _config;
     private readonly string _stubBin;
     private readonly string _userHome;
     private readonly string _cache;
+    private bool _disposed;
 
     /// <summary>
     /// A fresh temp home whose config points at a fresh stub model, and the launcher's folders in its root.
     /// </summary>
     public V2LaunchRig()
     {
+        RequireAlone();
+        _sentinel = new V1Sentinel();
         Home = HarnessHome.Create();
         _stub = StubModel.Start();
         Home.WriteConfig(_stub.BaseUrl);
@@ -76,11 +97,37 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     public static CancellationToken Cancel => TestContext.Current.CancellationToken;
 
     /// <summary>
+    /// The fetched 2.4.2 binary under the real home the rig read when it was made (never the HOME of a launch
+    /// environment, which may be in place while a background launch runs).
+    /// </summary>
+    private string Binary => OpencodeBinary.Require(OpencodeBinary.Version, Home.RealHome);
+
+    /// <summary>
+    /// The rig's case runs alone: its collection never runs in parallel with another (the launch environment changes
+    /// the process's HOME, XDG folders, PATH and working directory), and no earlier rig's launch environment is still in
+    /// place (a harness home made now would see that HOME).
+    /// </summary>
+    private static void RequireAlone()
+    {
+        if (TestContext.Current.TestCollection is not IXunitTestCollection { DisableParallelization: true })
+        {
+            throw new InvalidOperationException("harness guard: a V2LaunchRig case changes the process environment; put its class in the "
+                + LauncherInProcessDefinition.Name + " collection (DisableParallelization); nothing is started");
+        }
+
+        string? owner = Volatile.Read(ref _environmentOwner);
+        _ = owner is null
+            ? owner
+            : throw new InvalidOperationException("harness guard: the launch environment of the rig in " + owner
+                + " is still in place (a launch of an earlier case still runs); nothing is started");
+    }
+
+    /// <summary>
     /// Starts the 2.4.2 server in the temp home and waits until it answers.
     /// </summary>
     public async Task<OpencodeServer> StartServerAsync()
     {
-        string binary = OpencodeBinary.Require(OpencodeBinary.Version);
+        string binary = Binary;
         Server = OpencodeServer.Start(Home, binary);
         await Server.WaitUntilAnsweringAsync(Cancel);
         return Server;
@@ -111,7 +158,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         if (!File.Exists(link))
         {
             _ = Directory.CreateDirectory(Path.GetDirectoryName(link)!);
-            _ = File.CreateSymbolicLink(link, OpencodeBinary.Require(OpencodeBinary.Version));
+            _ = File.CreateSymbolicLink(link, Binary);
         }
 
         string settings = Path.Combine(Path.GetDirectoryName(Home.ConfigFile)!, "service.json");
@@ -128,7 +175,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         OpencodeServer old = Server ?? throw new InvalidOperationException("no server to restart");
         await old.StopAsync(Cancel);
         await old.DisposeAsync();
-        Server = OpencodeServer.StartOnPort(Home, OpencodeBinary.Require(OpencodeBinary.Version), old.Url.Port);
+        Server = OpencodeServer.StartOnPort(Home, Binary, old.Url.Port);
         await Server.WaitUntilAnsweringAsync(Cancel);
         return Server;
     }
@@ -236,10 +283,18 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// The launch environment in <paramref name="cwd"/> until the scope is disposed: the config and state directories,
     /// HOME and the cache in the case's root (review m7: beside the v2 home, never containing it; the other XDG folders
     /// falling back into that HOME, so nothing reads the real runtime.json or the real home's v1 folders), PATH with the
-    /// stub first, and no variable that gives an owner track. Dispose puts everything back.
+    /// stub first, and no variable that gives an owner track. Dispose puts everything back. One launch environment at a
+    /// time in the process: a second one, of this rig or another, is refused while the first is in place.
     /// </summary>
     public IDisposable LaunchEnvironment(string cwd, params (string Name, string? Value)[] extra)
     {
+        // A launch a case started in the background must not change the environment after its case ended.
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (Interlocked.CompareExchange(ref _environmentOwner, Home.Root, comparand: null) is { } owner)
+        {
+            throw new InvalidOperationException("harness guard: the launch environment of the rig in " + owner + " is already in place; one launch at a time");
+        }
+
         Dictionary<string, string?> old = new(StringComparer.Ordinal);
         (string Name, string? Value)[] vars =
         [
@@ -275,7 +330,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// Puts the working directory and the variables a launch environment changed back.
+    /// Puts the working directory and the variables a launch environment changed back, then lets the next launch
+    /// environment in.
     /// </summary>
     private sealed class Restore(string cwd, Dictionary<string, string?> variables) : IDisposable
     {
@@ -286,6 +342,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             {
                 Environment.SetEnvironmentVariable(name, value);
             }
+
+            Volatile.Write(ref _environmentOwner, null);
         }
     }
 
@@ -315,16 +373,32 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// Stops what the case started: the server is killed with its tree when the case failed, else stopped.
+    /// Stops what the case started: the server is killed with its tree when the case failed, else stopped; then a
+    /// launch still running (a case that ran it on a task of its own, L3 and S6, and failed before awaiting it) is waited
+    /// for until its launch environment is gone, before the next case; a launch that had not entered it yet is refused
+    /// from now on. One that does not end within the drain fails the dispose (and the next rig refuses to start).
     /// </summary>
     public async ValueTask DisposeAsync()
     {
+        Volatile.Write(ref _disposed, value: true);
         if (Server is not null)
         {
             await Server.DisposeAsync();
         }
 
+        long start = TimeProvider.System.GetTimestamp();
+        while (Volatile.Read(ref _environmentOwner) == Home.Root && TimeProvider.System.GetElapsedTime(start) < _launchDrain)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TimeProvider.System, CancellationToken.None);
+        }
+
+        bool ended = Volatile.Read(ref _environmentOwner) != Home.Root;
         await _stub.DisposeAsync();
         Home.Dispose();
+        if (!ended)
+        {
+            throw new InvalidOperationException("harness guard: a background launch of the rig in " + Home.Root + " did not end within "
+                + _launchDrain.TotalMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture) + " min of its server's stop; its launch environment is still in place");
+        }
     }
 }

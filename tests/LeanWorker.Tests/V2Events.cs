@@ -112,6 +112,15 @@ internal static class V2Events
     public static JsonObject ToolStarted(string session, string callId, string name) =>
         Of("session.tool.input.started", session, new JsonObject { ["id"] = callId, ["name"] = name, ["assistantMessageID"] = "a" });
 
+    public static JsonObject ToolSucceeded(string session, string callId) =>
+        Of("session.tool.success", session, new JsonObject { ["id"] = callId, ["assistantMessageID"] = "a" });
+
+    /// <summary>
+    /// A failed tool call whose error has <paramref name="errorType"/> (<c>permission.rejected</c>: a denial).
+    /// </summary>
+    public static JsonObject ToolFailed(string session, string callId, string errorType) =>
+        Of("session.tool.failed", session, new JsonObject { ["id"] = callId, ["assistantMessageID"] = "a", ["error"] = new JsonObject { ["type"] = errorType, ["message"] = "m" } });
+
     /// <summary>
     /// A finished assistant message of the re-read (<c>GET /api/session/&lt;id&gt;/message</c>), with
     /// <paramref name="input"/> tokens (null: no tokens) and its text.
