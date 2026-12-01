@@ -345,8 +345,9 @@ internal sealed class LaunchRun
         if (_o.ContinueFrom is not null)
         {
             _o.ContinueFrom = await Workspace.ResolveRelativeAsync(_o.ContinueFrom, cwd).ConfigureAwait(false);
-            // W4: a run dir, or a run id the run index resolves (either record layout, T6).
-            _o.ResolveContinueFromRun();
+            // W4: a run dir, or a run id the run index resolves (either record layout, T6), accepted only under a
+            // runs root the launcher knows from here or a track folder of the state directory.
+            await _o.ResolveContinueFromRunAsync(cwd).ConfigureAwait(false);
         }
 
         string anchor = _o.TaskFile is not null
@@ -1075,7 +1076,7 @@ internal sealed class LaunchRun
         {
             // Fresh worker, not a resumed session: the original task plus the previous worker's report.
             string prevTask = CutSections(await File.ReadAllTextAsync(Path.Combine(_o.ContinueFrom, "task.md"), Json.Utf8, CancellationToken.None).ConfigureAwait(false));
-            string prevReport = await ReadPreviousReportAsync().ConfigureAwait(false);
+            string prevReport = ReadPreviousReport();
             string nl = Environment.NewLine;
             taskText = prevTask.TrimEnd() + nl + nl + Launcher.ContinuationHeading + nl + nl +
                        $"A previous worker on this task stopped before finishing (status: {Json.Str(_prevSummary, "status")}). Its report is below. " +
@@ -1154,16 +1155,10 @@ internal sealed class LaunchRun
     /// The previous run's report for the handoff: the worker's own text, without the launcher's
     /// evidence block about that run (the block stays in the run dir).
     /// </summary>
-    private async Task<string> ReadPreviousReportAsync()
+    private string ReadPreviousReport()
     {
-        string path = Path.Combine(_o.ContinueFrom!, "report.md");
-        if (!File.Exists(path))
-        {
-            return string.Empty;
-        }
-
-        string file = await File.ReadAllTextAsync(path, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
-        return EvidenceBlock.WorkerText(file).Trim();
+        // W4: read under the same rules as the copy (a regular file, not a link, in the run dir, capped; else exit 2).
+        return EvidenceBlock.WorkerText(_o.PreviousReportText()).Trim();
     }
 
     private static string BuildGateTaskText(GateContext context)

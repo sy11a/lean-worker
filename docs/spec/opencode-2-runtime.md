@@ -299,7 +299,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   before the server is asked); a v1 or Claude run ignores it with `WARNING: wrapUpAt is removed (W1)` on stderr and
   wraps up on the line. The refusal everywhere comes with phase 5. `--mode auto` is now always lean. A v2 run has no
   tool block at the line yet (the guard does not read `wrapup.json`): it is `wrapped-up` when the session ends on
-  its own after the line.
+  its own after the line. The meter counts the run as wrapped up only once `wrapup.json` is written; a write that
+  fails is a metering failure (the run is stopped and ends as error), never a wrap-up without its marker.
 - **W2** At the dollar budget the launcher sets `blocked: "budget"` in the session's `metadata`; the guard plugin
   (P2) then refuses every tool but writing `report.md`, and the launcher sends one steering message asking for the
   report. After that turn the run ends as `budget-exceeded` (exit 1). (`PATCH /api/session/<id>` with a deny-all
@@ -321,6 +322,17 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   later gate round) and `generation` (the previous summary's `generation` + 1, a summary without one counting as
   1; 1 for a run that continues nothing) go into `summary.json` and `status.json` (`run.continuesFrom`,
   `run.generation`), and the generation into a v2 worker session's metadata.
+  Pointers are not authenticated (a v1 worker runs as the same user and can plant one), so the lookup fails closed: a
+  run dir a pointer names is used only when it is a real folder (no link on its last part) named for the run id,
+  whose real path lies directly in the real `runs/` folder of a known runs root (the given `--runs-root`, else
+  `.lean-worker`, from the launcher's cwd and its git root; without `--runs-root` also every worktree's
+  `.lean-worker`, as `status --here` reads them) or in a track folder of the real `<state>/runs/`, and whose own
+  `status.json` (read as the status reader reads run files) names that run id as `run.id`. Any other pointer is
+  skipped as if absent; when none is left the value is used as given (its not-found error then names it). The
+  report, whether the run dir came from the index or was given, is handed on (the inbox copy and the task text) only
+  when `report.md` is a regular file, not a link, directly in the run dir, of at most 1 MiB (1048576 bytes, the
+  status reader's cap; an empty file counts as an empty report); otherwise the launch is refused (exit 2) with the
+  reason. The copy writes the bytes so read, never the file a link leads to.
 - **W5** A launcher timeout interrupts the session through the API (L4), waits up to 30 s for `interrupted`, then
   SIGTERMs the `run` client. SIGKILL is used only after both. The run ends as `timed-out`. (D18; lab L10, L11)
   `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60). As built (P3-04), the same stop serves

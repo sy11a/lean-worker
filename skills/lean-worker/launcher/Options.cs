@@ -181,17 +181,27 @@ internal sealed class Options
 
     /// <summary>
     /// W4: a <see cref="ContinueFrom"/> that names no directory but a run id is the run dir the run index names for it
-    /// (either record layout, T6; <see cref="Continuation.Resolve"/>).
+    /// (either record layout, T6; <see cref="Continuation.Resolve(string, Func{string, string?}, IReadOnlyCollection{string})"/>),
+    /// accepted only in a runs root known from <paramref name="cwd"/> (<see cref="Continuation.KnownRunsRootsAsync"/>)
+    /// or a track folder of the state directory.
     /// </summary>
-    internal void ResolveContinueFromRun()
+    internal async Task ResolveContinueFromRunAsync(string cwd)
     {
         if (ContinueFrom is null)
         {
             return;
         }
 
-        ContinueFrom = Continuation.Resolve(ContinueFrom, name => Environment.GetEnvironmentVariable(name));
+        IReadOnlyCollection<string> runsRoots = await Continuation.KnownRunsRootsAsync(RunsRoot, cwd).ConfigureAwait(false);
+        ContinueFrom = Continuation.Resolve(ContinueFrom, name => Environment.GetEnvironmentVariable(name), runsRoots);
     }
+
+    /// <summary>
+    /// W4: the text of the continued run's report.md, read under <see cref="Continuation.MissingReport"/>'s rules (a
+    /// report they refuse is a <see cref="LaunchException"/>, exit 2), a leading byte order mark dropped.
+    /// </summary>
+    internal string PreviousReportText() =>
+        Continuation.ReportText(ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from"));
 
     /// <summary>
     /// W4: the continuation of the run in <see cref="ContinueFrom"/>, whose summary is <paramref name="previous"/>: a

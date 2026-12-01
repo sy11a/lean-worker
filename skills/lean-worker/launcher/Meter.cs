@@ -117,7 +117,9 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
                 return false;
             }
 
-            WrappedUp = true;
+            // The state follows the marker: a write that fails throws (an IOException or UnauthorizedAccessException,
+            // which both callers take as a metering failure: v1's pump and the v2 follower stop the run, which ends as
+            // error), so a run never claims a wrap-up it has no wrapup.json for.
             CultureInfo ic = CultureInfo.InvariantCulture;
             string reason = string.Create(ic, $"Context nearly full ({fill.Share:P0} of the window; the line is {gauge.Line:P0}). Tool calls are now blocked. ") + handoffText;
             File.WriteAllText(WrapUpFile, new JsonObject
@@ -128,6 +130,7 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
                 ["budget_usd"] = budget,
                 ["reason"] = reason,
             }.ToJsonString(Json.Indented), Json.Utf8);
+            WrappedUp = true;
             return true;
         }
     }

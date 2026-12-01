@@ -4,6 +4,10 @@
 // previous-report.md (a previous run without one is refused, exit 2), and the run records which run it continues
 // (continuesFrom, its run id) and its generation (the previous one's + 1; a run that continues nothing is generation
 // 1), in summary.json, status.json and, for a v2 run, its worker session's metadata.
+// A pointer is untrusted input (a worker of the same user can plant one), so the run dir it names is used only when it
+// is a real folder named for the run id, directly in a known runs root's runs/ or a track folder of <state>/runs/ (real
+// paths), whose own status.json names that run id; any other pointer is skipped. The report is handed on only when it
+// is a regular file, not a link, directly in the run dir, of at most ReportLimit (1 MiB) bytes; else exit 2.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -28,16 +32,32 @@ internal static class ContinueFrom
     public const int FirstGeneration = 1;
 
     /// <summary>
+    /// The most bytes of a previous run's report.md the continuation hands on (the status reader's cap,
+    /// <see cref="StatusFile.ReadLimit"/>, 1 MiB).
+    /// </summary>
+    public const int ReportLimit = StatusFile.ReadLimit;
+
+    /// <summary>
+    /// <see cref="Resolve(string, Func{string, string?}, IReadOnlyCollection{string})"/> with no runs root known: only a
+    /// pointer of the v2 layout (<c>&lt;state&gt;/runs/&lt;track@&gt;/&lt;run&gt;/</c>) can be accepted.
+    /// </summary>
+    public static string Resolve(string value, Func<string, string?> env) => Resolve(value, env, []);
+
+    /// <summary>
     /// The run dir <paramref name="value"/> names: itself when it is a directory or no run id (the caller's own
     /// not-found error then names what was given); else the run dir the index's pointers name for that run id
     /// (<paramref name="env"/> gives the state directory, <see cref="StatusIndex.Folder"/>), or <paramref name="value"/>
-    /// unchanged when none does. Two different run dirs under one run id are a <see cref="LaunchException"/> (exit 2):
-    /// the caller names the run dir instead.
+    /// unchanged when none does. A pointer is not authenticated (a worker of the same user can write one), so the run
+    /// dir it names is used only when <see cref="Accepted"/> (a real folder named for the run id, under one of
+    /// <paramref name="runsRoots"/>' <c>runs</c> folders or a track folder of the index folder, whose own status.json
+    /// names the run id); any other pointer is skipped, as if absent. Two different accepted run dirs under one run id
+    /// are a <see cref="LaunchException"/> (exit 2): the caller names the run dir instead.
     /// </summary>
-    public static string Resolve(string value, Func<string, string?> env)
+    public static string Resolve(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots)
     {
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(env);
+        ArgumentNullException.ThrowIfNull(runsRoots);
         if (Directory.Exists(value) || OwnerKeys.RunId(value) is not { } run || StatusIndex.Folder(env) is not { } folder)
         {
             return value;
@@ -50,7 +70,9 @@ internal static class ContinueFrom
             .OfType<StatusIndexScan.Pointer>()
             .Where(p => string.Equals(p.RunId, run, StringComparison.Ordinal))
             .Select(p => p.RunDir)
-            .Distinct(StringComparer.Ordinal);
+            .Distinct(StringComparer.Ordinal)
+            .Where(dir => budget.Run(() => Accepted(dir, run, folder, runsRoots), out bool ok) && ok)
+            .ToList();
         List<string> dirs = [.. named];
         return dirs.Count switch
         {
@@ -78,29 +100,140 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// Why the run in <paramref name="runDir"/> cannot be continued for want of its report, or null when it has one:
-    /// the continuation hands the report on (W4), so a run without one is refused (exit 2).
+    /// Why the run in <paramref name="runDir"/> cannot be continued for want of a usable report, or null when it has
+    /// one: the continuation hands the report on (W4), so a run without one, or whose report.md is not a regular file
+    /// directly in the run dir (a link, a folder, a device) or is larger than <see cref="ReportLimit"/>, is refused
+    /// (exit 2).
     /// </summary>
     public static string? MissingReport(string runDir)
     {
-        string path = Path.Combine(runDir, ReportFile);
-        return File.Exists(path)
-            ? null
-            : $"--continue-from needs the previous run's {ReportFile}, and {ContextLine.Escape(Path.GetFullPath(path))} does not exist (W4): " +
-              "that run left no report to continue from; start a fresh run with --task instead";
+        _ = ReadReport(runDir, out string? problem);
+        return problem;
+    }
+
+    /// <summary>
+    /// The bytes of the report of the run in <paramref name="runDir"/> (<see cref="MissingReport"/>'s rules; an empty
+    /// regular file gives none); a report the rules refuse is a <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    public static byte[] Report(string runDir) => ReadReport(runDir, out string? problem) ?? throw new LaunchException(problem!);
+
+    /// <summary>
+    /// <see cref="Report"/> as UTF-8 text, a leading byte order mark dropped.
+    /// </summary>
+    public static string ReportText(string runDir) => Json.Utf8.GetString(Report(runDir)).TrimStart((char)0xFEFF);
+
+    /// <summary>
+    /// The runs roots a <c>--continue-from</c> run id's pointer may lead into, known before the workspace is: the given
+    /// runs root (<paramref name="runsRoot"/>, else <c>.lean-worker</c>) as an absolute path from <paramref name="cwd"/>
+    /// and, when relative, from <paramref name="cwd"/>'s git root; without a given one, also the <c>.lean-worker</c> of
+    /// every worktree of that repository (as <c>status --here</c> reads them).
+    /// </summary>
+    public static async Task<IReadOnlyCollection<string>> KnownRunsRootsAsync(string? runsRoot, string cwd)
+    {
+        string given = runsRoot ?? ".lean-worker";
+        List<string> roots = [Path.GetFullPath(given, cwd)];
+        if (!Path.IsPathFullyQualified(given) && await RepoToken.RootAsync(cwd).ConfigureAwait(false) is { } gitRoot)
+        {
+            roots.Add(Path.GetFullPath(given, gitRoot));
+        }
+
+        if (runsRoot is null)
+        {
+            roots.AddRange(await StatusScope.WorktreeRunsRootsAsync(cwd, roots[0], ReadBudget.Default()).ConfigureAwait(false));
+        }
+
+        return [.. roots.Distinct(StringComparer.Ordinal)];
     }
 
     /// <summary>
     /// Copies the report of the run in <paramref name="previousRunDir"/> to <c>previous-report.md</c> in
-    /// <paramref name="inbox"/> (made when missing; an earlier copy is replaced) and returns the copy's path.
+    /// <paramref name="inbox"/> (made when missing; an earlier copy is replaced) and returns the copy's path. The report
+    /// is read under <see cref="MissingReport"/>'s rules again (a report the rules refuse is a
+    /// <see cref="LaunchException"/>, exit 2), and the bytes read are what is written: a link never reaches the copy.
     /// </summary>
     public static string CopyReport(string previousRunDir, string inbox)
     {
+        byte[] report = Report(previousRunDir);
         _ = Directory.CreateDirectory(inbox);
         string target = Path.Combine(inbox, PreviousReportFile);
-        File.Copy(Path.Combine(previousRunDir, ReportFile), target, overwrite: true);
+        File.WriteAllBytes(target, report);
         return target;
     }
+
+    private static byte[]? ReadReport(string runDir, out string? problem)
+    {
+        string path = Path.Combine(runDir, ReportFile);
+        string shown = ContextLine.Escape(Path.GetFullPath(path));
+        if (StatusFile.Exists(path) is false)
+        {
+            problem = $"--continue-from needs the previous run's {ReportFile}, and {shown} does not exist (W4): " +
+                      "that run left no report to continue from; start a fresh run with --task instead";
+            return null;
+        }
+
+        // An empty regular file (not a link) is a report with nothing in it; the status reader refuses empty files.
+        FileInfo info = new(path);
+        if (!StatusFile.IsLink(path) && info.Exists && info.Length is 0 && !info.Attributes.HasFlag(FileAttributes.Device))
+        {
+            problem = null;
+            return [];
+        }
+
+        StatusFile.Content content = StatusFile.Read(path);
+        if (content.Bytes is { } bytes)
+        {
+            problem = null;
+            return bytes;
+        }
+
+        problem = $"--continue-from: the previous run's {shown} {content.Problem ?? "does not exist"} (W4: the report is handed on only when it " +
+                  $"is a regular file, not a link, directly in the run dir, of at most {ReportLimit.ToString(CultureInfo.InvariantCulture)} bytes); " +
+                  "look at that run dir, or start a fresh run with --task instead";
+        return null;
+    }
+
+    /// <summary>
+    /// Whether the run dir <paramref name="runDir"/> an index pointer names for <paramref name="run"/> may be continued:
+    /// it is a real folder (no link on its last part) named <paramref name="run"/>, whose real path lies directly in
+    /// the real <c>runs</c> folder of one of <paramref name="runsRoots"/> or in a track folder
+    /// (<see cref="RunRecords.TryTrackOf"/>) of the real <paramref name="indexFolder"/>, and whose own status.json (read
+    /// as <see cref="StatusFile"/> reads it) names <paramref name="run"/> as its run id. Any failure is a no.
+    /// </summary>
+    internal static bool Accepted(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
+    {
+        try
+        {
+            if (!string.Equals(Path.GetFileName(runDir), run, StringComparison.Ordinal) || StatusFile.IsLink(runDir) || !Directory.Exists(runDir))
+            {
+                return false;
+            }
+
+            string real = ResolvedPath.Of(runDir);
+            if (!string.Equals(Path.GetFileName(real), run, StringComparison.Ordinal) || Path.GetDirectoryName(real) is not { } parent)
+            {
+                return false;
+            }
+
+            bool v1 = runsRoots.Any(root => Path.IsPathFullyQualified(root) && SamePath(parent, ResolvedPath.Of(Path.Combine(root, "runs"))));
+            bool v2 = Path.GetDirectoryName(parent) is { } trackParent && SamePath(trackParent, ResolvedPath.Of(indexFolder))
+                      && RunRecords.TryTrackOf(Path.GetFileName(parent), out _);
+            if (!v1 && !v2)
+            {
+                return false;
+            }
+
+            StatusFile.Content status = StatusFile.ReadHere(Path.Combine(real, RunStatus.FileName));
+            return status.Bytes is { } bytes && StatusFile.ParseObject(bytes, out _) is { } doc
+                   && string.Equals(Json.Str(doc["run"] as JsonObject, "id"), run, StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), StringComparison.Ordinal);
 
     private static StatusIndexScan.Pointer? PointerOf(string folder, string name, ReadBudget budget)
     {
