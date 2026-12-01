@@ -632,8 +632,9 @@ internal sealed class V2Home
     /// returns the five <see cref="IsolatedVariables"/> inside the home, <c>OPENCODE_DISABLE_AUTOUPDATE=true</c> and the
     /// <see cref="ProjectConfigSwitches"/>, the <see cref="CodeLoadSwitches"/> and <c>GIT_CONFIG_GLOBAL</c> = the
     /// home's <c>.gitconfig</c> (V3). None of the <see cref="ClearedVariables"/> (no password variable,
-    /// operator ruling G2: the server reads its password from <see cref="ServiceFile"/>, a client from the password
-    /// file; no config override). The caller adds PATH and the rest, never passes a <see cref="ClearedVariables"/> one
+    /// operator ruling G2: the server reads its password from <see cref="ServiceFile"/>; the launcher reads it from the
+    /// password file and passes it only to the v2 run client, as <c>OPENCODE_PASSWORD</c>
+    /// (<c>Opencode2Runtime.ClientEnvironment</c>, decision #232); no config override). The caller adds PATH and the rest, never passes a <see cref="ClearedVariables"/> one
     /// through from its own environment, and calls this immediately before <c>Process.Start</c> (P3-02's install and
     /// server start, P3-04's client): what changes between this call and the process's own first access is not seen.
     /// </summary>

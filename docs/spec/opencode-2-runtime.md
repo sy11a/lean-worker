@@ -375,7 +375,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `session_id` in `status.json`. The client is `<v2 home>/bin/opencode run --server <url> -s <id> --format json` with
   the task on stdin as v1 delivers it, in the run's worktree (else its workspace). Its environment is
   `V2Home.Environment()` plus `PATH` and `LANG` from the launcher's, plus `OPENCODE_PASSWORD` set to the server's
-  password, and nothing else: every other variable of the launcher is removed, so none of `V2Home.ClearedVariables`,
+  password, plus `PWD`, the client's working directory (`WorkerProcess.StartInfo`, which also removes `OLDPWD`),
+  and nothing else: every other variable of the launcher is removed, so none of `V2Home.ClearedVariables`,
   no config content, and neither password variable (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) as the
   launcher's own environment holds it (one that would reach the client from there is a launcher error). Measured
   (`HX-L1-client`): 2.4.2's `run --server` does not read `service.json`; with no password variable it exits 1
@@ -386,8 +387,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   parameter so the harness observes what the client gets. Only the v2 run client gets the password: no gate, hook or
   v1 worker does, and it is never in the argv, `command.txt`, `run.log`, `stderr.txt.launcher`, `status.json`,
   `summary.json`, a note or an error message (`Prepared.Env` is never logged or shown). **P3-05 floor requirement:**
-  a tool shell cannot read another process's `/proc/<pid>/environ` (so not the client's password), the same class
-  of rule as no ptrace of the server. The follower
+  tool shells are denied reads of `/proc/*/environ`, including `/proc/*/task/*/environ` (so not the client's
+  password), by the floor's own means (a permission rule or sandbox, `hidepid`, or another uid), not by Yama:
+  `ptrace_scope` does not restrict a same-uid READ-mode access such as this one. The follower
   subscribes to `GET /api/event` before the client starts, so no event of the run is missed; the end of the run is
   the session's end (`session.execution.succeeded`, `failed` or `interrupted` of the root session, or its `outcome` on
   a re-read), never the client's exit: a client that exits while its session runs (busy without idle, or active) does
@@ -666,8 +668,9 @@ A v2 run's record (T6) has, besides v1's files: `run.log` (the client's stdout, 
 - a resumed run reports `error`: after a `serve --service` restart the run records `resumed after a server restart`
   with the redone call, and is never a clean success, whatever the session's outcome (S6);
 - a v2 run's client holds the server's password in its environment (`OPENCODE_PASSWORD`, operator decision #232:
-  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); that no tool shell reads another process's
-  `/proc/<pid>/environ` (as it does not ptrace the server) is P3-05's floor, not enforced before then (L1);
+  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); denying tool shells reads of `/proc/*/environ`,
+  including `/proc/*/task/*/environ`, by the floor's own means (a permission rule or sandbox, `hidepid`, or another
+  uid; not Yama, which does not restrict same-uid READ-mode access) is P3-05's floor, not enforced before then (L1);
 - a v2 run's leftovers are `unknown`: tool processes are children of the server (W5, plan G3);
 - the provider block is the operator's: install writes none, and only providers bundled in the binary are
   supported (V3);
