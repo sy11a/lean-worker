@@ -219,8 +219,11 @@ internal static partial class NativeMethods
 
     public const int SigKill = 9;
 
-    private static IOException Failed(string call) =>
-        new($"{call} failed (errno {Marshal.GetLastPInvokeError().ToString(CultureInfo.InvariantCulture)})");
+    private static NativeCallException Failed(string call)
+    {
+        int errno = Marshal.GetLastPInvokeError();
+        return new($"{call} failed (errno {errno.ToString(CultureInfo.InvariantCulture)})", errno);
+    }
 
     [LibraryImport(LibC)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

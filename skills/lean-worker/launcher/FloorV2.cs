@@ -581,13 +581,31 @@ internal static class FloorV2
                 path = userHome is { } h && Path.IsPathFullyQualified(h) ? Path.Combine(h, known[2..]) : null;
             }
 
-            if (path is not null && PluginPins.Entry(path)?.Type is EntryType.Other && !found.Contains(path, StringComparer.Ordinal))
+            if (path is not null && SocketEntry(path)?.Type is EntryType.Other && !found.Contains(path, StringComparer.Ordinal))
             {
                 found.Add(path);
             }
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// <see cref="PluginPins.Entry"/> for a known socket path, except that EACCES (a folder on the path the user cannot
+    /// search, such as a root-only <c>/run/podman</c>) reads as absent: the user cannot <c>connect()</c> to it either,
+    /// so it needs no mask. Every other failure refuses.
+    /// </summary>
+    private static (EntryType Type, uint Links)? SocketEntry(string path)
+    {
+        try { return NativeMethods.EntryOf(path); }
+        catch (NativeCallException ex) when (ex.Errno is NativeCallException.Eacces)
+        {
+            return null;
+        }
+        catch (IOException ex)
+        {
+            throw new LaunchException($"cannot examine {ContextLine.Escape(path)}: {ContextLine.Escape(ex.Message)}");
+        }
     }
 
     /// <summary>
