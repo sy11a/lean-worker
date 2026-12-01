@@ -20,7 +20,8 @@ namespace LeanWorker;
 internal sealed class Opencode2Api : ISessionPages, IDisposable
 {
     /// <summary>
-    /// The longest one call may take.
+    /// The longest one call may take, a new connection's listener check included (up to
+    /// <see cref="ListenerCheck.RetryWindow"/>, 5 s, when the server defers accept), which it exceeds.
     /// </summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 

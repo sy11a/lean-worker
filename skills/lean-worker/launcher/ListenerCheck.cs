@@ -27,11 +27,20 @@ namespace LeanWorker;
 internal static class ListenerCheck
 {
     /// <summary>
-    /// How long the check reads /proc again while the server's side of the connection is not listed yet or not yet
-    /// accepted (inode 0); then it refuses. Within the probe's 5 s. (An inode not among the holder's descriptors is
-    /// read again twice at most.)
+    /// How long the check reads /proc again while the server's side of the connection is not listed yet, still in
+    /// SYN_RECV, or not yet accepted (inode 0); then it refuses. The opencode 2.4.2 server (Bun) listens with
+    /// TCP_DEFER_ACCEPT (measured: TcpExtTCPDeferAcceptDrop rises, the server side stays SYN_RECV): as no byte is sent
+    /// before this check, the kernel drops our bare ACK and the server side completes the handshake only when the
+    /// server's SYN-ACK is retransmitted, about 1 s after the SYN and again about 3 s after it. 5 s covers both with
+    /// margin; the client's per-call timeout (10 s) exceeds it, and the probe's 5 s (spec S4) cuts it short, which is
+    /// S4's "no answer within 5 s" (exit 8). (An inode not among the holder's descriptors is read again twice at most.)
     /// </summary>
-    public static readonly TimeSpan RetryWindow = TimeSpan.FromSeconds(1);
+    public static readonly TimeSpan RetryWindow = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The longest pause between two reads of /proc (the backoff doubles from 10 ms up to this).
+    /// </summary>
+    private const int MaxDelayMs = 160;
 
     /// <summary>
     /// Returns when the connection from <paramref name="client"/> (our socket's local endpoint) to
@@ -92,7 +101,7 @@ internal static class ListenerCheck
             }
 
             await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            delay = Math.Min(delay * 2, 160);
+            delay = Math.Min(delay * 2, MaxDelayMs);
         }
     }
 
@@ -103,8 +112,10 @@ internal static class ListenerCheck
     /// IPv6-only counts too, as /proc does not show the flag), owned by <paramref name="euid"/>; then exactly one
     /// ESTABLISHED entry whose local endpoint is <paramref name="server"/> and whose remote endpoint is
     /// <paramref name="client"/> (an IPv4 address also as its IPv4-mapped form), owned by <paramref name="euid"/> and
-    /// with a non-zero inode: that inode. A missing ESTABLISHED entry or inode 0 (not accepted yet) is retryable;
-    /// garbled input and everything else is not.
+    /// with a non-zero inode: that inode. A missing ESTABLISHED entry (with a reason of its own when exactly one
+    /// SYN_RECV entry for the same 4-tuple is there: deferred accept, the handshake not complete on the server) or
+    /// inode 0 (not accepted yet) is retryable; garbled input and everything else is not. A SYN_RECV entry is never
+    /// accepted in place of the ESTABLISHED one.
     /// </summary>
     public static ServerSocketFinding Examine(string tcp, string tcp6, IPEndPoint server, IPEndPoint client, uint euid)
     {
@@ -144,11 +155,12 @@ internal static class ListenerCheck
 
         HashSet<IPAddress> serverAddresses = Forms(server.Address);
         HashSet<IPAddress> clientAddresses = Forms(client.Address);
-        List<ProcTcpEntry> accepted = [.. entries.Where(e => e.State is ProcNetTcp.Established && e.LocalPort == server.Port && serverAddresses.Contains(e.LocalAddress) && e.RemotePort == client.Port && clientAddresses.Contains(e.RemoteAddress))];
+        List<ProcTcpEntry> serverSide = [.. entries.Where(e => e.LocalPort == server.Port && serverAddresses.Contains(e.LocalAddress) && e.RemotePort == client.Port && clientAddresses.Contains(e.RemoteAddress))];
+        List<ProcTcpEntry> accepted = [.. serverSide.Where(e => e.State is ProcNetTcp.Established)];
         string connection = "this connection (" + client + " to " + server + ")";
         if (accepted.Count is 0)
         {
-            return ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
+            return NotEstablished(serverSide, connection);
         }
 
         if (accepted.Count > 1)
@@ -227,6 +239,19 @@ internal static class ListenerCheck
         }
 
         return systemd;
+    }
+
+    /// <summary>
+    /// The retryable refusal when no ESTABLISHED entry is the server side of <paramref name="connection"/>:
+    /// <paramref name="serverSide"/> holds the entries of its exact reversed 4-tuple in any state. Exactly one in
+    /// SYN_RECV is deferred accept (the handshake not complete on the server yet); anything else is "no established
+    /// socket".
+    /// </summary>
+    private static ServerSocketFinding NotEstablished(List<ProcTcpEntry> serverSide, string connection)
+    {
+        return serverSide.Count(e => e.State is ProcNetTcp.SynRecv) is 1
+            ? ServerSocketFinding.Refuse("the server side of " + connection + " is still in SYN_RECV (deferred accept): the handshake is not complete on the server", retryable: true)
+            : ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
     }
 
     private static LaunchRefusedException Refused(Uri url, string why) =>

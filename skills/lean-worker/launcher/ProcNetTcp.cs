@@ -11,6 +11,7 @@ internal static class ProcNetTcp
 {
     public const string Listen = "0A";
     public const string Established = "01";
+    public const string SynRecv = "03";
 
     /// <summary>
     /// The socket lines of <paramref name="text"/>, the whole text of /proc/net/tcp (<paramref name="ipv6"/> false:
