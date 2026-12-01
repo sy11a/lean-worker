@@ -1,7 +1,7 @@
 // The worker's part of the session create body (plan A1/A8, P3-04): the agent id and the model reference, set on create
 // so the run client needs no --agent or -m flag (a display name there fails the run, HX-M7-session-config d), and the
-// permission floor, which P3-05 fills (Opencode2Runtime.PermissionFloor is its hook point; null until then, so no
-// permissions key is sent).
+// permission floor (spec P1: FloorV2, through Opencode2Runtime.PermissionFloor; every worker session carries it, a null
+// floor sends no permissions key and is used only by callers that are not a worker launch).
 
 using System.Text.Json.Nodes;
 

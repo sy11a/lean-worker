@@ -85,10 +85,15 @@ internal sealed class V2Client
         // I5 refused a v2 launch without an owner track before anything was written.
         string ownerTrack = o.OwnerTrack ?? throw new LaunchException(OwnerKeys.NoTrackRefusal);
         V2Home home = o.Opencode2Home ?? throw new InvalidOperationException("a v2 run without its checked home");
+        string passwordFile = o.Opencode2PasswordFile ?? throw new InvalidOperationException("a v2 run without its password file");
         string id = Opencode2Runtime.WorkerMeta(ownerTrack, spec.RunDir).SessionId();
         Prepared client = Opencode2Runtime.ClientCommand(home, server, id, workingDirectory);
-        return new V2Client(server, ownerTrack, id, spec, workingDirectory, client, stderrPath + ".launcher");
+        SandboxPaths sandbox = new(Path.GetFullPath(workingDirectory), home.Root, passwordFile, spec.RunDir, NativeMethods.EffectiveUid());
+        return new V2Client(server, ownerTrack, id, spec, workingDirectory, client, stderrPath + ".launcher") { _sandbox = sandbox };
     }
+
+    // The paths the session's floor and its tool-shell sandbox are built from (spec P1, section 8a).
+    private SandboxPaths? _sandbox;
 
     /// <summary>
     /// The worker step: the worker session created with its agent, model and floor and confirmed (its id noted in
@@ -102,6 +107,8 @@ internal sealed class V2Client
                                                                                Meter meter, Outcome outcome, RunStatus? live, List<string> notes)
     {
         ArgumentNullException.ThrowIfNull(notes);
+        ArgumentNullException.ThrowIfNull(outcome);
+        outcome.Refused ??= new Refusals();
         await CreateSessionAsync().ConfigureAwait(false);
         notes.Add($"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation 1)");
         live?.SessionCreated(_sessionId);
@@ -218,8 +225,14 @@ internal sealed class V2Client
         string? instructions = File.Exists(systemFile)
             ? await File.ReadAllTextAsync(systemFile, Json.Utf8, CancellationToken.None).ConfigureAwait(false)
             : null;
+        // The session's directory is checked again (a worktree is made after the launch checks, D16 item 1); the floor
+        // and the sandbox folders exist before the session does.
+        SandboxPaths sandbox = _sandbox ?? throw new InvalidOperationException("a v2 client without its sandbox paths");
+        V2WorkerChecks.RefuseProjectPlugins(_workingDirectory);
+        WorkerSessionBody body = Opencode2Runtime.WorkerBody(_spec, sandbox);
+        FloorV2.CreateSandboxFolders(sandbox);
         string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
-            Opencode2Runtime.WorkerBody(_spec), instructions, CancellationToken.None).ConfigureAwait(false);
+            body, instructions, CancellationToken.None).ConfigureAwait(false);
         _ = string.Equals(id, _sessionId, StringComparison.Ordinal)
             ? id
             : throw new LaunchException($"the opencode 2 session {ContextLine.Escape(id)} is not {_sessionId}, the one the run client names");

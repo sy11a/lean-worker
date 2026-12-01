@@ -14,6 +14,21 @@ internal sealed class Outcome
     public decimal? ReportedCost;
     public long Turns;
     public long Denials;
+
+    /// <summary>
+    /// The itemised refusals of a v2 run (spec P5, fed by SessionFollower); null for every other run.
+    /// </summary>
+    public Refusals? Refused;
+
+    /// <summary>
+    /// <see cref="Refused"/>'s items for summary.json's <c>refused</c>; null for a run that has none (not v2).
+    /// </summary>
+    public System.Text.Json.Nodes.JsonArray? RefusedItems() => Refused?.ToJson();
+
+    /// <summary>
+    /// <see cref="Refused"/>'s lines for the result block; empty for a run that has none.
+    /// </summary>
+    public IReadOnlyList<string> RefusedLines() => Refused?.Lines() ?? [];
     public long Thinking;
     public string? LastMessageId;
 

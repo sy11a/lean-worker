@@ -78,7 +78,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
 
     /// <summary>
     /// <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/> with a worker's
-    /// <c>agent</c>, <c>model</c> and, once P3-05 sets it, <c>permissions</c> in the body (plan A1/A8: ids only).
+    /// <c>agent</c>, <c>model</c> and <c>permissions</c> (the floor, spec P1) in the body (plan A1/A8: ids only).
     /// </summary>
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
     {
@@ -164,14 +164,16 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         ArgumentNullException.ThrowIfNull(meta);
         string id = meta.SessionId();
         SessionInfo created = await CreateSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
-        return await ConfirmAsync(created, id, meta, directory, cancellationToken).ConfigureAwait(false);
+        return await ConfirmAsync(created, id, meta, directory, cancellationToken, worker?.Permissions).ConfigureAwait(false);
     }
 
     /// <summary>
     /// The confirmation of a create (L1): the session created under <paramref name="id"/>, found by a get, and the
-    /// one asked for.
+    /// one asked for. With <paramref name="floor"/> (a worker's permission floor, spec P1), the session's
+    /// <c>permissions</c> must equal it exactly: an existing session with this id and another floor is refused.
     /// </summary>
-    private async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken)
+    private async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken,
+                                                 JsonArray? floor = null)
     {
         ArgumentNullException.ThrowIfNull(directory);
         if (!string.Equals(created.Id, id, StringComparison.Ordinal))
@@ -179,11 +181,56 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
             throw new LaunchException($"the opencode 2 server created session {ContextLine.Escape(created.Id)} instead of {id}");
         }
 
-        SessionInfo confirmed = await GetSessionAsync(id, cancellationToken).ConfigureAwait(false)
-            ?? throw new LaunchException($"the opencode 2 session {id} was created but GET /api/session/{id} does not find it");
-        return Mismatch(confirmed, id, meta, directory) is { } problem
+        (bool found, JsonNode? data, string what) = await SessionDataAsync(id, cancellationToken).ConfigureAwait(false);
+        SessionInfo confirmed = found
+            ? SessionInfo.Read(data, what)
+            : throw new LaunchException($"the opencode 2 session {id} was created but GET /api/session/{id} does not find it");
+        string? problem = Mismatch(confirmed, id, meta, directory)
+            ?? (floor is not null && !SameRules(data?["permissions"], floor) ? "its permissions are not the floor sent (spec P1)" : null);
+        return problem is not null
             ? throw new LaunchException($"the opencode 2 session {id} is not the one the launcher asked for ({problem}); an existing session with this id is answered unchanged")
             : confirmed;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="got"/> is the ruleset <paramref name="sent"/>: as many rules, in the same order, each
+    /// with the same action, resource and effect strings.
+    /// </summary>
+    internal static bool SameRules(JsonNode? got, JsonArray sent)
+    {
+        ArgumentNullException.ThrowIfNull(sent);
+        if (got is not JsonArray rules || rules.Count != sent.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < sent.Count; i++)
+        {
+            if (rules[i] is not JsonObject g || sent[i] is not JsonObject s)
+            {
+                return false;
+            }
+
+            foreach (string key in (string[])["action", "resource", "effect"])
+            {
+                if (Json.Str(g, key) is not { } value || !string.Equals(value, Json.Str(s, key), StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// <c>GET /api/plugin</c>: the server's plugin list (the answer's <c>data</c> array; HX-M7-plugin-load).
+    /// </summary>
+    public async Task<JsonArray> PluginsAsync(CancellationToken cancellationToken)
+    {
+        const string what = "GET /api/plugin";
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/plugin", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return Data(answer, what) as JsonArray ?? throw SessionInfo.Bad(what, "data is not an array");
     }
 
     /// <inheritdoc/>

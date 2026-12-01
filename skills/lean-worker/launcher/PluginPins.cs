@@ -65,7 +65,8 @@ internal static class PluginPins
     /// <item><c>.local</c>, <c>.cache</c>: folders of opencode's own data, covered by the 0.3 link walk;
     /// <c>.cache</c> holds only <see cref="CacheHomeEntries"/> and <c>.cache/opencode</c> none of
     /// <see cref="CacheRefusedNames"/>, and <c>.local/share/opencode/bin</c> is absent. The rest of the server's data
-    /// folders is protected by P3-05's floor (tool shells do not write the v2 home), not by this check.</item>
+    /// folders is protected by the floor and the tool-shell sandbox (spec P1, section 8a: tool shells see the v2 home
+    /// as an empty read-only folder, and the file tools are denied edits under it), not by this check.</item>
     /// <item><c>.opencode</c>: absent or an empty folder (a second global config folder).</item>
     /// <item><c>.gitconfig</c>: a regular file holding exactly the <c>[user]</c> name and email install writes
     /// (<see cref="GitIdentity.IsWrittenText"/>).</item>

@@ -254,17 +254,48 @@ internal sealed class Options
         }
 
         config ??= LoadRuntimeConfig();
+        OpencodeVersions accepted = AcceptedVersions ?? OpencodeVersions.Shipped();
         (V2Connection server, V2Home home) = await Opencode2Runtime.ConnectAsync(config, V2Home.ThisUsersV1Folders(),
-            AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
+            accepted, ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
         await ResolveOwnerTrackAsync(root, required: true).ConfigureAwait(false);
+
+        // P3-05 (spec P2, section 8a; plan section 9, D16): the guard pinned, no project plugin folder, the sandbox
+        // runnable, the server's plugin list only the pinned folders with the guard active; each refusal is exit 2.
+        OpencodeVersion entry = accepted.Entry(server.Version)
+            ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(server.Version)}");
+        V2WorkerChecks.RequireGuardPin(entry);
+        foreach (string directory in new[] { root, Environment.CurrentDirectory }.Where(d => d.Length > 0).Distinct(StringComparer.Ordinal))
+        {
+            V2WorkerChecks.RefuseProjectPlugins(directory);
+        }
+
+        if ((SandboxProbe ?? V2WorkerChecks.SandboxProblem)() is { } problem)
+        {
+            throw new LaunchException($"the tool-shell sandbox cannot run, so no v2 worker starts (spec P2): {problem}");
+        }
+
+        await V2WorkerChecks.CheckPluginsAsync(server, home, entry, CancellationToken.None).ConfigureAwait(false);
         Opencode2Server = server;
         Opencode2Home = home;
+        Opencode2PasswordFile = config.Opencode2!.PasswordFile;
     }
 
     /// <summary>
     /// The checked v2 home of a v2 run (its client's binary and environment, spec L1); null for every other run.
     /// </summary>
     internal V2Home? Opencode2Home;
+
+    /// <summary>
+    /// The server's password file of a v2 run (<c>runtime.json</c>'s <c>passwordFile</c>): the floor denies reading it
+    /// and the sandbox hides it (spec P1, section 8a); null for every other run.
+    /// </summary>
+    internal string? Opencode2PasswordFile;
+
+    /// <summary>
+    /// In-process seam for tests only: replaces <see cref="V2WorkerChecks.SandboxProblem"/> (null: the sandbox runs; a
+    /// text: why not). No flag, environment variable or file sets it.
+    /// </summary>
+    internal Func<string?>? SandboxProbe;
 
     /// <summary>
     /// <see cref="RuntimeConfig.FromEnvironment"/>; a broken file's refusal (exit 2) also says how to run meanwhile

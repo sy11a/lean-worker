@@ -22,6 +22,7 @@ type PluginOutput = { args?: Record<string, unknown> }
 type PluginContext = { directory: string; worktree?: string }
 type Hook = (input: PluginInput, output: PluginOutput) => Promise<void> | void
 
+// BEGIN shared redirect scanner (kept text-identical in launcher/opencode-plugin.ts and opencode2/lean-worker-guard/index.ts)
 const FORBIDDEN_PATH_CHARS = ["$", "`", "*", "?", "[", "{", "~", "\\"]
 
 const isTerminator = (c: string): boolean => {
@@ -428,6 +429,7 @@ const scanCommand = (cmd: string, directory: string): string | null => {
   if (heredocs.length > 0) return "<<"
   return null
 }
+// END shared redirect scanner
 
 export const LeanWorkerWrapUp = async (context: PluginContext) => {
   const runDir = process.env.LEAN_WORKER_RUN_DIR

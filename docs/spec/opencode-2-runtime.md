@@ -48,8 +48,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   and kept on a later install. The unit sets no password variable (`OPENCODE_PASSWORD` and
   `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server inherits no
   password (operator ruling G2, `HX-M7-plugin-load`). The one process outside the server that holds the password in
-  its environment is a v2 run's client (`OPENCODE_PASSWORD`, operator decision #232, L1); that a tool shell cannot
-  read it there is P3-05's floor (L1). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
+  its environment is a v2 run's client (`OPENCODE_PASSWORD`, operator decision #232, L1); a tool shell cannot
+  read it there: it runs in a pid namespace of its own (section 8a). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
   home>` runs the home and V3 checks before every start, a restart after a crash included (V3); `check` refuses
   unless `--home` resolves to the same real path as `runtime.json`'s v2 home, and `ExecStart=` and
   `WorkingDirectory=` use that same root, so a `runtime.json` edited after the unit was generated stops the server
@@ -343,21 +343,115 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 
 ## 8. Permissions (P)
 
-- **P1** The launcher writes the floor as the ordered v2 `permissions` array (later rules win, lab L8), with
-  `external_directory` set explicitly and `shell` rules; it never relies on a default (lab L7: the defaults allow
-  shell and reads outside the project). (D17) `HX-P1-floor-explicit`
-- **P2** The guard plugin, `lean-worker-guard`, pinned to an exact version, holds the redirect guard as a
-  `ctx.tool.hook("execute.before")` on the `shell` tool, and refuses every tool but writing `report.md` while the
-  session's `metadata.blocked` is set (W2). (D17; lab L14)
-  `HX-P2-redirect-guard`
-- **P3** `--auto`, `--yolo` and `--dangerously-skip-permissions` are never passed. No automation with a shell action is created. (D17) `unit`
+- **P1** The launcher writes the floor as the ordered v2 `permissions` array of `{action, resource, effect}` (later
+  rules win, lab L8) in the worker session's create body (`FloorV2.Build`, through `Opencode2Runtime.PermissionFloor`),
+  and the create's confirm refuses a session whose `permissions` are not exactly that array (an existing session with
+  the id and another floor). It never relies on a default (lab L7: the defaults allow shell and reads outside the
+  project). Built from the same profile inputs as v1's floor, in this order: (1) `{*, *, deny}`; (2) the allows: each
+  profile tool's actions with `*` (`Read`: `read`, `list`; `Edit`: `edit`, `apply_patch`; `Write`: `edit`, `write`;
+  `Glob`, `Grep`, `WebFetch`, `WebSearch`: their own; `Bash`: `shell`, below); (3) the denies: `{external_directory,
+  *, deny}`; every v1 shell deny (`Denied`, which holds `DeniedFloor`) both raw and in the wrapped form; for every
+  edit-like action (`edit`, `write`, `patch`, `apply_patch`, `multiedit`; a deny on a name 2.4.2 does not use is
+  inert) `.git`, `.git/**`, `**/.git`, `**/.git/**`, `.opencode`, `.opencode/**`, `**/.opencode`, `**/.opencode/**`,
+  `**/.opencode/plugin*/**`, the worktree's `.git` and `.opencode` as absolute paths, and the whole v2 home
+  (`<home>`, `<home>/**`); for every read-like and edit-like action both `service.json` files (`<home>/.config/opencode/`
+  and `<home>/.local/state/opencode/`) and the password file. Every path is given as written and as its real path.
+  **Shell rules are in the wrapped form**: the guard rewrites every shell command into `<sandbox prefix> '<command>'`
+  (section 8a) and 2.4.2 evaluates the floor on the rewritten text (`HX-M7-plugin-api` b2), so each allowed pattern
+  `p` of the profile is the rule `{shell, "<prefix> '<p>'", allow}` (v1's `:*` split kept: `Bash(ls:*)` gives
+  `'ls'` and `'ls *'`; a bypass profile gets `'*'`), and each deny likewise. A raw command matches no allow, so a
+  command the floor allows always runs in the sandbox. The floor sees the command as one quoted word and so cannot
+  split a compound command; **the guard evaluates the model's own command**: it splits it into simple commands and
+  checks each against these same rules (P2). Every v1 deny has a v2 twin: v1's `*` deny, its edit denies of `.git`
+  and its bash denies. Stated limits: 2.4.2's action names other than `shell` and `external_directory`, and whether a
+  file tool's resource is relative or absolute, are not measured (both forms are denied; an unknown name fails
+  closed, as only the names above are allowed); `HX-P1-floor-explicit` must show them. (D17) `HX-P1-floor-explicit`
+- **P2** The guard plugin, `lean-worker-guard` (`skills/lean-worker/opencode2/lean-worker-guard/`: `package.json`
+  with `main`, `index.ts`), is a package folder pinned by its folder hash (V3) and installed by `opencode2 install`
+  like every pinned plugin. A v2 worker launch refuses (exit 2), before any side effect, unless the server's version
+  entry pins it, the sandbox runs (section 8a) and `GET /api/plugin` lists it active from its pinned folder
+  (`V2WorkerChecks`). It registers only `tool.hook("execute.before")` and `permission.hook("evaluate")`, each checked
+  against its own list first. It reads the session (`ctx.session.get`: `location.directory`, `metadata.runDir`,
+  `metadata.blocked`, `permissions`) on every call, never the environment; a session it cannot read refuses every
+  tool (fail closed). `execute.before`: while `metadata.blocked` is set, every tool but a write (`edit`/`write`) of
+  `<runDir>/report.md` is refused (W2); a shell command runs the v1 redirect scanner (its text kept identical to
+  `opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines) and then every simple command of it
+  (split at `;`, `&`, `&&`, `|`, `||`, newlines, and into `$( )`, backticks, `<( )`, `>( )`, `( )`, inside double
+  quotes too; a quote or bracket that does not close refuses), with and without its leading `NAME=value`
+  assignments, must be allowed by the session's last matching shell rule in the wrapped form; then the command is
+  rewritten into the sandbox. Every file tool's path (`read`, `list`, `glob`, `grep`, `edit`, `write`, `apply_patch`,
+  `patch`, `multiedit`; a patch's file lines) must lie in the worktree both as written and as its real path (so a
+  symlink the worker made does not lead a server-side read or write out), and a write must not lie in a `.git` or
+  `.opencode` folder; a write whose paths cannot be read is refused. A refused shell command is rewritten into the
+  no-op `: 'lean-worker-guard refused' '<why>'`, which the floor denies and `evaluate` denies with the reason, so it
+  reads as `permission.rejected`; every other refusal (and a shell refusal when `evaluate` could not be registered) is
+  a throw, read as `session.tool.failed {type: "unknown", message: "lean-worker-guard: …"}`. `evaluate` (the belt)
+  denies when the session cannot be read, when it is blocked (but for the report write), for a shell resource not in
+  the session's sandbox form, and whenever the session's floor, evaluated again in the guard (`*` any text, `?` one
+  character, last match wins), says deny. D16 (plan section 9): a v2 worker launch also refuses (exit 2) when its
+  working directory, the run's worktree, or a folder above either up to its git root holds `.opencode/plugin` or
+  `.opencode/plugins`, and when `GET /api/plugin` lists a local plugin outside the version's pinned folders. Stated
+  limits: the guard's matcher reimplements opencode's wildcard (a difference refuses or allows a simple command the
+  floor would treat otherwise, while the floor still holds the whole command); shell keywords and groups (`if`, `{`)
+  are simple commands of their own, so a profile without a broad allow refuses them; in a bypass profile the deny
+  patterns are a list, not a boundary (`env rm …`, `sh -c …`), the sandbox is. (D17; lab L14) `HX-P2-redirect-guard`
+- **P3** `--auto`, `--yolo` and `--dangerously-skip-permissions` are never passed: `Opencode2Runtime.ClientCommand`
+  refuses an argument list holding one (`ForbiddenFlags`). No automation with a shell action is created. (D17) `unit`
 - **P4** Battery: compound commands, paths outside the worktree, writes to `.git`, each with the expected rejection
-  and the resulting run status (W3). (D17) `HX-P4-*`
-- **P5** A refused action is read from the event stream on both of its paths: a rule of the floor that says
-  `deny` makes no request, only `session.tool.failed` with `Permission denied: <action>`; an `ask` makes
-  `permission.asked`, then `permission.replied` with `reply: "reject"` from the `run` client. Both count; the run's
-  exit code says nothing (lab L8: exit 0). Deduplicated with counts, they are and listed in the result block and `summary.json` (`refused`). (D17;
-  replaces #26) `HX-P4-*`
+  and the resulting run status (W3; until P3-08 sets `permission-denied`, the `refused` list). (D17) `HX-P4-*`
+- **P5** A refused action is read from the event stream (`Refusals`, fed by `SessionFollower` for the run's session
+  and its children) on every path: a rule that says `deny` (the floor's, or the guard's `evaluate`) makes no
+  request, only `session.tool.failed` with `error.type: "permission.rejected"`; an `ask` makes `permission.asked`
+  (its `source.id` is the tool call), then `permission.replied` with `reply: "reject"` from the `run` client, and its
+  `session.tool.failed` is joined to it by call id, so one refusal counts once in either order; the guard's throw is
+  `session.tool.failed {type: "unknown"}` whose message starts `lean-worker-guard: `. All count; the run's exit code
+  says nothing (lab L8: exit 0). They are itemised as `{action, resources, count}` (the action: the tool's name, or
+  the ask's action; the resources: the call's input from `session.tool.called`, the model's own command for a shell
+  call, or the ask's resources; escaped, each cut at 300 characters, at most 100 items, the rest counted) into
+  `summary.json`'s `refused` (every v2 run; absent for v1) and the result block (`refused:` lines);
+  `permission_denials` is their total. Stated limit: a refusal that falls into an event-stream drop (L3) is not
+  counted. The run's status becomes `permission-denied` in P3-08. (D17; replaces #26) `HX-P4-*`
+
+### 8a. The tool-shell sandbox
+
+A tool shell runs under the server (`bash` → `opencode-pty` → server, `HX-M7-tool-env`) with the server's uid,
+environment and `HOME` = the v2 home, and the host's `ptrace_scope` is 0; `/proc/<pid>/environ` needs only
+`PTRACE_MODE_READ`. Floor rules cannot reach what a shell does, so the guard runs every shell command through
+`bwrap` at the fixed path `/usr/bin/bwrap` (never taken from `PATH`): `<prefix> '<command>'`, where `<prefix>` is
+`FloorV2.SandboxPrefix`, carried by the floor's shell rules (the guard takes it from there and checks that it holds the
+required flags). A v2 worker launch refuses (exit 2) unless `/usr/bin/bwrap` is a regular file owned by root and
+writable by no one else and runs a test sandbox (a new pid namespace, its own `/proc`, a read-only root); the guard
+checks at its setup that bwrap runs and otherwise refuses every shell call. Every path in the prefix must be absolute
+and plain (`A-Z a-z 0-9 . _ / + : @ % = , -`), and the working directory must not hold or lie in the v2 home, hold the
+password file or hold the user's home; else the launch refuses (exit 2). The prefix, in order:
+
+| Flags | Denies | Plan section 9 / spec |
+|---|---|---|
+| `--unshare-pid --proc /proc` | every other process: no `/proc/<pid>/environ` (`/proc/*/task/*/environ` too), `cmdline` or `mem` of the run client (its `OPENCODE_PASSWORD`) or the server, nothing outside to `ptrace` or `pidfd_getfd` | P3-04 (#232) environ; f2 ptrace/pidfd; L1 |
+| `--die-with-parent --new-session` | a process left running after its tool call; `TIOCSTI` into the server's terminal | — |
+| `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
+| `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
+| `--tmpfs /run/user/<uid> --remount-ro …`, `--unsetenv XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` | the user bus (`bus`) and `systemd/private` (`AttachProcessesToUnit`) | f2 user bus |
+| `--tmpfs <v2 home>` (and its real path) `--ro-bind <home>/.gitconfig` `--remount-ro <v2 home>` | every read and write of the v2 home: both `service.json` files, the database, the plugin folders, `.cache/opencode` | P3-02 v2 home write; G2 password files; D16 |
+| `--ro-bind /dev/null <password file>` (and its real path) | reading the server's password copy | G2 password files |
+| `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (unless the profile writes git); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written or replaced (a linked worktree's `gitdir:` file stays read-only); no project plugin can be written | P4 git write; D16 |
+| `--bind <runDir>/sandbox/tmp /tmp`, `--bind <runDir>/sandbox/home …`, `--setenv HOME`, `TMPDIR`, `XDG_*` | `HOME` and the XDG folders outside the v2 home (a per-run folder, mode 700, made before the session) | P3-02 HOME |
+| `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
+
+The git dir is writable only for a bypass profile or one that allows a git command other than `diff`, `status`,
+`log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`): then `.git` (or a linked
+worktree's git dir and common dir) is bound writable, its `config`, `config.worktree` and `hooks` still read-only.
+The server-side file tools are not in the sandbox: the floor (P1) and the guard's real-path check (P2) hold them.
+
+**Stated limits** of the sandbox: the network is not unshared (workers fetch packages), so abstract unix sockets and
+the server's loopback port stay reachable (the port asks for the password, which no tool shell can read); the host's
+read-only files stay readable (the root is bound read-only, not hidden), so a secret outside the v2 home and the
+password file that the user's files hold is readable by a tool shell, as it is to v1 workers; a fresh per-run `HOME`
+means tools start without the user's caches and logins; the sandbox stands only while the guard is loaded, which
+every launch checks (`GET /api/plugin`) but cannot hold during the run: a guard that fails mid-run leaves raw
+commands, which the floor denies (no raw allow), so the run loses its shell rather than its sandbox. Each requirement
+of plan section 9 has a harness case: the run client's environ, ptrace and `pidfd_getfd` of the server, the user bus,
+a cgroup write, a v2 home write and the password file read.
 
 ## 9. Launcher client (L)
 
@@ -366,8 +460,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   not exist, so an unconfirmed id is never passed), and reads tokens, steps, rejections and the end state from `GET /api/event` and
   `GET /api/session/<id>`. (D18) `HX-L1-client`. As built (P3-04): the create body carries, besides `{id, metadata,
   location}`, the worker's `agent` (`build`) and `model` (`{id, providerID, variant?}`), by id only (A1/A8), so the
-  client gets no `--agent` or `-m`; it carries no `permissions` until P3-05 sets the floor
-  (`Opencode2Runtime.PermissionFloor` is that hook). The session id is known before the create (it derives from the
+  client gets no `--agent` or `-m`; it carries the floor as `permissions` (P1, `Opencode2Runtime.PermissionFloor`),
+  which the confirm checks. The session id is known before the create (it derives from the
   run, I4), and the create must return exactly it. Once confirmed, the run's system notes (project notes and the
   task's system file, what v1 puts into its config's `instructions`) go in as the session's instruction entry
   `lean-worker` (`PUT /api/experimental/session/<id>/instructions/entries/lean-worker`, A1/G1); nothing goes through
@@ -386,10 +480,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `Opencode2Runtime.ClientEnvironment(home, server, environment)`, which takes the launcher's environment as a
   parameter so the harness observes what the client gets. Only the v2 run client gets the password: no gate, hook or
   v1 worker does, and it is never in the argv, `command.txt`, `run.log`, `stderr.txt.launcher`, `status.json`,
-  `summary.json`, a note or an error message (`Prepared.Env` is never logged or shown). **P3-05 floor requirement:**
-  tool shells are denied reads of `/proc/*/environ`, including `/proc/*/task/*/environ` (so not the client's
-  password), by the floor's own means (a permission rule or sandbox, `hidepid`, or another uid), not by Yama:
-  `ptrace_scope` does not restrict a same-uid READ-mode access such as this one. The follower
+  `summary.json`, a note or an error message (`Prepared.Env` is never logged or shown). Tool shells cannot read
+  `/proc/*/environ`, including `/proc/*/task/*/environ` (so not the client's password): the tool-shell sandbox gives
+  them a pid namespace and a `/proc` of their own (section 8a), not Yama, as `ptrace_scope` does not restrict a
+  same-uid READ-mode access such as this one. The follower
   subscribes to `GET /api/event` before the client starts, so no event of the run is missed; the end of the run is
   the session's end (`session.execution.succeeded`, `failed` or `interrupted` of the root session, or its `outcome` on
   a re-read), never the client's exit: a client that exits while its session runs (busy without idle, or active) does
@@ -542,8 +636,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   leftover to delete by hand; install never deletes it itself. The other contents of `.local` and `.cache` are
   opencode's own data, covered by the 0.3 link walk. **Stated limit:** these file checks cover what install writes and
   the known code-load points; the server's data folders as a whole (`.local/share/opencode`, such as the snapshot git
-  folders the server runs git on, and the rest of `.cache/opencode`) are protected by P3-05's floor (tool shells do
-  not write the v2 home, plan section 9), not by `Check`. The unit (and any later client built from `Environment()`)
+  folders the server runs git on, and the rest of `.cache/opencode`) are protected by the floor and the tool-shell
+  sandbox (P1, section 8a: tool shells see the v2 home as an empty read-only folder, the file tools are denied edits
+  under it), not by `Check`. The unit (and any later client built from `Environment()`)
   also sets the code-load switches: `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` (no default npm plugins),
   `BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` (no transpiler cache), and `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`,
   `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_COUNT=0` (git reads the checked `.gitconfig` and no system or environment
@@ -558,7 +653,7 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `.opencode/`, `AGENTS.md` and `CLAUDE.md` (with the default home, the operator's real `~` among them) are kept out
   by these switches alone, so `HX-V3-pins` measuring that 2.4.2 honours `OPENCODE_DISABLE_PROJECT_CONFIG` is a hard
   gate before the server runs. (A worker
-  directory's `.opencode/` stays P3-05's, plan section 9.) `opencode2 install` makes the same allow-list and ancestor
+  directory's `.opencode/plugin(s)` refuses a v2 worker launch, P2.) `opencode2 install` makes the same allow-list and ancestor
   checks, against the entry of the version it installs, before it writes. `LeanWorker opencode2 check --home <v2
   home>` runs the 0.3 home check and this check without a server, refusing unless `--home` is `runtime.json`'s v2
   home (S1): the version is the one `<v2 home>/bin/opencode` links to (exactly
@@ -668,14 +763,13 @@ A v2 run's record (T6) has, besides v1's files: `run.log` (the client's stdout, 
 - a resumed run reports `error`: after a `serve --service` restart the run records `resumed after a server restart`
   with the redone call, and is never a clean success, whatever the session's outcome (S6);
 - a v2 run's client holds the server's password in its environment (`OPENCODE_PASSWORD`, operator decision #232:
-  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); denying tool shells reads of `/proc/*/environ`,
-  including `/proc/*/task/*/environ`, by the floor's own means (a permission rule or sandbox, `hidepid`, or another
-  uid; not Yama, which does not restrict same-uid READ-mode access) is P3-05's floor, not enforced before then (L1);
+  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); tool shells cannot read it (section 8a: a pid
+  namespace of their own), but any other same-uid process outside the sandbox can (L1);
 - a v2 run's leftovers are `unknown`: tool processes are children of the server (W5, plan G3);
 - the provider block is the operator's: install writes none, and only providers bundled in the binary are
   supported (V3);
-- the permission floor is not sent yet: the create body has no `permissions` until P3-05 (L1); no v2 launch is
-  possible before then, as V1's accepted list is empty.
+- no v2 launch is possible yet, as V1's accepted list is empty; the entry that adds 2.4.2 must pin
+  `lean-worker-guard` (P2), whose hash it records then.
 
 ## 14. How a track moves later
 

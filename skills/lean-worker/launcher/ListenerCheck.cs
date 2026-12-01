@@ -12,10 +12,12 @@
 // process cannot get into the unit or at the server: it must not reach the user bus ($XDG_RUNTIME_DIR/bus or
 // $XDG_RUNTIME_DIR/systemd/private: AttachProcessesToUnit), must not write under /sys/fs/cgroup (its own pid into the
 // delegated user@UID.service subtree's cgroup.procs) or under ~/.config/systemd (a unit of its own), and must not
-// ptrace the server (pidfd_getfd, its memory). P3-05's floor must deny all four to workers; until then an unsandboxed
-// same-user process, and the server's own tool shells, pass. Such a process can also read the mode-600 password file
-// itself (and so needs no squatting); P3-05's floor denies workers that read too. Linux only: anywhere else, or with /proc missing, unreadable or garbled, the
-// launch is refused.
+// ptrace the server (pidfd_getfd, its memory). For a v2 worker's tool shells the sandbox of spec section 8a denies all
+// four (FloorV2.SandboxPrefix: /run/user/<uid> hidden, a read-only root and /sys, a pid namespace of its own), and it
+// hides the password file and the v2 home's service.json; the floor (spec P1) denies the server-side file tools those
+// reads. Any other unsandboxed same-user process still passes: this check does not hold against one, which can also
+// read the mode-600 password file itself (and so needs no squatting). Linux only: anywhere else, or with /proc missing,
+// unreadable or garbled, the launch is refused.
 
 using System.Diagnostics;
 using System.Globalization;

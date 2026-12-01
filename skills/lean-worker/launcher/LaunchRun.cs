@@ -2537,6 +2537,12 @@ internal sealed class LaunchRun
     /// </summary>
     private void AddRecordTail()
     {
+        if (_outcome.RefusedItems() is { } refused)
+        {
+            // Spec P5: a v2 run's refused actions, itemised {action, resources, count}; absent for every other run.
+            _summary["refused"] = refused;
+        }
+
         AddRequested();
         AddGitMetadataVerified();
         NonNull(_meter).AddFillTo(_summary);
@@ -2789,6 +2795,11 @@ internal sealed class LaunchRun
         else if (_next is not null)
         {
             await Console.Out.WriteLineAsync($"escalate: --continue-from \"{Path.GetFullPath(RunDir)}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
+        }
+
+        foreach (string refusal in _outcome.RefusedLines())
+        {
+            await Console.Out.WriteLineAsync($"refused:  {refusal}").ConfigureAwait(false);
         }
 
         if (!meter.WrappedUp && _outcome.Denials > 0)
