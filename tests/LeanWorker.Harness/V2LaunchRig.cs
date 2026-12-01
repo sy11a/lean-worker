@@ -50,7 +50,6 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     ];
 
     private readonly V1Sentinel _sentinel;
-    private readonly StubModel _stub;
     private readonly string _config;
     private readonly string _stubBin;
     private readonly string _userHome;
@@ -65,8 +64,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         RequireAlone();
         _sentinel = new V1Sentinel();
         Home = HarnessHome.Create();
-        _stub = StubModel.Start();
-        Home.WriteConfig(_stub.BaseUrl);
+        Stub = StubModel.Start();
+        WriteV3Config();
         _config = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-config")).FullName;
         State = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-state")).FullName;
         RunsRoot = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-runs")).FullName;
@@ -76,12 +75,77 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         Marker = Path.Combine(Home.Root, "opencode-started");
         File.WriteAllText(Path.Combine(RunsRoot, "project.md"), "notes");
         File.WriteAllText(Path.Combine(RunsRoot, "task.md"), "do nothing");
+        Prices = Path.Combine(Home.Root, "lw-prices.json");
+        // The shipped book prices zai-coding-plan as "zai" and bills it as a subscription (a quota read at api.z.ai before
+        // the run): here it is metered and priced as itself, so Model's own entry below is the price the run meters.
+        File.WriteAllText(Prices, new JsonObject
+        {
+            ["unknownModel"] = "error",
+            ["providers"] = new JsonObject { [Provider] = new JsonObject { ["billing"] = "metered", ["priceAs"] = Provider } },
+            ["models"] = new JsonObject { [Model] = new JsonObject { ["input"] = StubInputPrice, ["output"] = StubOutputPrice } },
+        }.ToJsonString());
+        // The user's context-line.json (the config directory): the stub's window, the limit.context the V3 config gives
+        // Model, so the launch's fill gauge has that limit for Model (the shipped window, 1000000, is the real model's).
+        File.WriteAllText(Path.Combine(_config, ContextLine.FileName), new JsonObject
+        {
+            ["schema"] = 1,
+            ["models"] = new JsonObject { [Model] = new JsonObject { ["window"] = StubWindow } },
+        }.ToJsonString());
         string stub = Path.Combine(_stubBin, "opencode");
         File.WriteAllText(stub, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + Marker + "'\nexit 1\n");
         File.SetUnixFileMode(stub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     public HarnessHome Home { get; }
+
+    /// <summary>
+    /// The provider of <see cref="Model"/>: one 2.4.2 bundles (OpenAI-compatible: LimitCases' a-with-key run reaches the
+    /// stub with it and succeeds), pointed at the stub by the V3 config's <c>options.baseURL</c> (P3-04 round 5,
+    /// orchestrator decision (b)).
+    /// </summary>
+    public const string Provider = "zai-coding-plan";
+
+    /// <summary>
+    /// The model id of <see cref="Model"/>, one of the provider's bundled models.
+    /// </summary>
+    public const string ModelId = "glm-5.3";
+
+    /// <summary>
+    /// The model every launch of the rig names (round 4: a model the server has no provider for ends the client in
+    /// <c>provider.no-route</c>).
+    /// </summary>
+    public const string Model = Provider + "/" + ModelId;
+
+    /// <summary>
+    /// The variable the V3 config's <c>options.apiKey</c> names (<c>{env:ZAI_CODING_PLAN_API_KEY}</c>, the one name V3
+    /// allows for this provider). Only the harness server's environment has it; the stub takes any key.
+    /// </summary>
+    public const string KeyVariable = "ZAI_CODING_PLAN_API_KEY";
+
+    /// <summary>
+    /// The stub's list prices (USD per million tokens): small and non-zero, so a run meters a cost and the cap logic
+    /// sees it.
+    /// </summary>
+    public const decimal StubInputPrice = 0.5m;
+
+    public const decimal StubOutputPrice = 1.5m;
+
+    /// <summary>
+    /// The stub's context window: the <c>limit.context</c> the V3 config gives <see cref="Model"/> and the window of the
+    /// rig's context-line.json.
+    /// </summary>
+    public const int StubWindow = 200000;
+
+    /// <summary>
+    /// The case's prices file (<c>--prices</c>, the project's slot of <see cref="PriceBook.Load"/>): the stub's price and
+    /// <c>unknownModel: "error"</c>, so a model without a price fails the launch instead of being priced as another.
+    /// </summary>
+    public string Prices { get; }
+
+    /// <summary>
+    /// The stub model the server's provider calls (its requests show when a step's model call is under way).
+    /// </summary>
+    public StubModel Stub { get; }
 
     public string State { get; }
 
@@ -123,13 +187,14 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// Starts the 2.4.2 server in the temp home and waits until it answers.
+    /// Starts the 2.4.2 server in the temp home (the V3 config in place, <see cref="KeyVariable"/> in its environment) and
+    /// waits until it answers and lists <see cref="Model"/> (<see cref="WaitUntilStubListedAsync"/>).
     /// </summary>
     public async Task<OpencodeServer> StartServerAsync()
     {
-        string binary = Binary;
-        Server = OpencodeServer.Start(Home, binary);
+        Server = StartOn(LoopbackPort.Free());
         await Server.WaitUntilAnsweringAsync(Cancel);
+        await WaitUntilStubListedAsync(Server);
         return Server;
     }
 
@@ -168,16 +233,28 @@ internal sealed class V2LaunchRig : IAsyncDisposable
 
     /// <summary>
     /// S6: the server stopped and a new <c>serve</c> started on the same port in the same home (another process);
-    /// returns it once it answers. The rig disposes the new one.
+    /// returns it once it answers and lists <see cref="Model"/> again (<see cref="WaitUntilStubListedAsync"/>), with the
+    /// same V3 config and key variable. The rig disposes the new one.
     /// </summary>
     public async Task<OpencodeServer> RestartServerAsync()
     {
         OpencodeServer old = Server ?? throw new InvalidOperationException("no server to restart");
         await old.StopAsync(Cancel);
         await old.DisposeAsync();
-        Server = OpencodeServer.StartOnPort(Home, Binary, old.Url.Port);
+        Server = StartOn(old.Url.Port);
         await Server.WaitUntilAnsweringAsync(Cancel);
+        await WaitUntilStubListedAsync(Server);
         return Server;
+    }
+
+    /// <summary>
+    /// <c>opencode serve --port &lt;port&gt;</c> in the temp home with <see cref="KeyVariable"/> set: the only process
+    /// that gets it (the launcher and its run client never do).
+    /// </summary>
+    private OpencodeServer StartOn(int port)
+    {
+        return OpencodeServer.StartWith(Home, Binary, port, ["serve", "--port", port.ToString(System.Globalization.CultureInfo.InvariantCulture)],
+            new Dictionary<string, string?>(StringComparer.Ordinal) { [KeyVariable] = "harness-stub" });
     }
 
     public void WriteRuntime(string url)
@@ -198,12 +275,78 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// P3-02 (V3): a passing launch needs a global config of the allowed keys only; the stub provider block the server
-    /// started with is not one of them (the server has read it already). If the server's own writes into the home
-    /// (.cache, .local) are refused by an allow-list, the launch fails with that entry named: a production finding,
-    /// not a case to bend.
+    /// P3-02 (V3): the global config the server starts and restarts with and every launch checks, one that passes V3
+    /// (<c>PluginPins</c> + <c>ProviderPins</c>) and routes <see cref="Model"/> to the stub: the bundled
+    /// <see cref="Provider"/> with <c>options.baseURL</c> = the stub's loopback URL, <c>options.apiKey</c> =
+    /// <c>{env:ZAI_CODING_PLAN_API_KEY}</c> (set in the server's environment only, <see cref="StartOn"/>), and
+    /// <c>models.glm-5.3</c> with a <c>limit</c> (<see cref="StubWindow"/>); no <c>npm</c>. This is also the shape a real
+    /// operator config must have under V3.
+    /// The stub-provider route is unreachable under V3 (P3-04 round 4, measured): the harness's own <c>stub</c> provider
+    /// block needs <c>npm</c> (without it 2.4.2 answers <c>provider.no-route: Unsupported package for stub/stub-model</c>),
+    /// and V3 refuses <c>npm</c>; and 2.4.2 does not keep a block it loaded at start: a run after the config is rewritten
+    /// without it ends <c>provider.no-route: Model unavailable: stub/stub-model</c> (2.4.2 uses the current config file).
+    /// If the server's own writes into the home (.cache, .local) are refused by an allow-list, the launch fails with that
+    /// entry named: a production finding, not a case to bend.
     /// </summary>
-    public void WriteV3Config() => File.WriteAllText(Home.ConfigFile, "{\"update\":\"disable\"}\n");
+    public void WriteV3Config()
+    {
+        JsonObject config = new()
+        {
+            ["update"] = "disable",
+            ["provider"] = new JsonObject
+            {
+                [Provider] = new JsonObject
+                {
+                    ["options"] = new JsonObject
+                    {
+                        ["baseURL"] = Stub.BaseUrl.ToString().TrimEnd('/'),
+                        ["apiKey"] = "{env:" + KeyVariable + "}",
+                    },
+                    ["models"] = new JsonObject
+                    {
+                        [ModelId] = new JsonObject
+                        {
+                            ["name"] = "GLM-5.3 (harness stub)",
+                            ["limit"] = new JsonObject { ["context"] = StubWindow, ["output"] = 8192 },
+                        },
+                    },
+                },
+            },
+        };
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(Home.ConfigFile)!);
+        File.WriteAllText(Home.ConfigFile, config.ToJsonString() + "\n");
+    }
+
+    /// <summary>
+    /// Waits (up to 30 s) until <paramref name="server"/> lists <see cref="Model"/> in <c>GET /api/model</c> of the case's
+    /// work folder (the folder the launches run in): the server has loaded the V3 config's provider block (the catalog
+    /// fills in stages after a start, MEASURED.md HX-M6-model-limits).
+    /// </summary>
+    public async Task WaitUntilStubListedAsync(OpencodeServer server)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        string path = "/api/model?location%5Bdirectory%5D=" + Uri.EscapeDataString(Home.Work);
+        long start = TimeProvider.System.GetTimestamp();
+        (int status, string body) = (0, string.Empty);
+        while (TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(30))
+        {
+            (status, body) = await server.GetAsync(path, Cancel);
+            if (status is 200 && Listed(body))
+            {
+                return;
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, Cancel);
+        }
+
+        Assert.Fail("the server did not list " + Model + " within 30 s: GET /api/model " + status.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + body);
+
+        static bool Listed(string json)
+        {
+            return (JsonNode.Parse(json)?["data"] as JsonArray ?? []).OfType<JsonObject>()
+                .Any(m => m["providerID"]?.GetValue<string>() + "/" + m["modelID"]?.GetValue<string>() == Model);
+        }
+    }
 
     /// <summary>
     /// One in-process launch of the case's task as an opencode run with <c>--opencode v2</c>, the accepted list
@@ -213,7 +356,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     public async Task<int> LaunchAsync(OpencodeVersions? accepted, string? ownerTrack = null)
     {
         Options o = Options.Parse(["--task", Path.Combine(RunsRoot, "task.md"), "--runs-root", RunsRoot, "--runtime", "opencode",
-            "--model", "anthropic/claude-haiku-4-5", "--name", "hx-launch", "--opencode", "v2",
+            "--model", Model, "--prices", Prices, "--name", "hx-launch", "--opencode", "v2",
         ]);
         o.AcceptedVersions = accepted;
         o.OwnerTrack = ownerTrack;
@@ -249,7 +392,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     {
         await File.WriteAllTextAsync(Path.Combine(RunsRoot, "task.md"), task, Cancel);
         Options o = Options.Parse(["--task", Path.Combine(RunsRoot, "task.md"), "--runs-root", RunsRoot, "--runtime", "opencode",
-            "--model", "anthropic/claude-haiku-4-5", "--name", "hx-run", "--opencode", "v2",
+            "--model", Model, "--prices", Prices, "--name", "hx-run", "--opencode", "v2",
         ]);
         o.AcceptedVersions = OpencodeVersions.ForTest([OpencodeBinary.Version]);
         o.OwnerTrack = Track;
@@ -393,7 +536,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         }
 
         bool ended = Volatile.Read(ref _environmentOwner) != Home.Root;
-        await _stub.DisposeAsync();
+        await Stub.DisposeAsync();
         Home.Dispose();
         if (!ended)
         {

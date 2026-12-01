@@ -103,6 +103,9 @@ public sealed class ClientDriveCases : IAsyncDisposable
         string id = SessionIdOf(runDir);
         (int got, string body) = await server.GetAsync("/api/session/" + id, Cancel);
         Assert.True(got is 200, "GET /api/session/" + id + ": " + body);
+        AssertConfiguredModel(body);
+        Assert.DoesNotContain("no price for", Text(summary, "notes"), StringComparison.Ordinal);
+        Assert.True(summary["total_cost_usd"]!.GetValue<decimal>() > 0, "the stub's price metered no cost; " + Describe(runDir));
         string log = V2LaunchRig.LauncherLog(runDir);
         Assert.Contains("GET /api/event open", log, StringComparison.Ordinal);
         (int listed, string messages) = await server.GetAsync("/api/session/" + id + "/message?order=asc&limit=200", Cancel);
@@ -176,13 +179,17 @@ public sealed class ClientDriveCases : IAsyncDisposable
         Task<(int Code, string RunDir)> run = Task.Run(async () => await _rig.RunAsync("SLOW=8 say hi"), Cancel);
 
         string id = await SessionIdWhenRunningAsync();
-        await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, Cancel);
+        long called = await ModelCallAsync("SLOW=8 say hi");
         IReadOnlyList<int> clients = ClientProcesses(id);
         Assert.NotEmpty(clients);
         foreach (int pid in clients)
         {
             await Signals.SendAsync(pid, "KILL", Cancel);
         }
+
+        TimeSpan sinceCall = TimeProvider.System.GetElapsedTime(called);
+        Assert.True(sinceCall < TimeSpan.FromSeconds(6), "the client was killed " + sinceCall.TotalSeconds.ToString("F1", CultureInfo.InvariantCulture)
+            + " s after the model call began, not in the middle of the 8 s call");
 
         (_, string runDir) = await run;
 
@@ -224,7 +231,7 @@ public sealed class ClientDriveCases : IAsyncDisposable
         Task<(int Code, string RunDir)> run = Task.Run(async () => await _rig.RunAsync("SLOW=30 say hi", o => o.ServerHandler = handler), Cancel);
 
         _ = await SessionIdWhenRunningAsync();
-        await Task.Delay(TimeSpan.FromSeconds(3), TimeProvider.System, Cancel);
+        _ = await ModelCallAsync("SLOW=30 say hi");
         OpencodeServer restarted = await _rig.RestartServerAsync();
 
         (_, string runDir) = await run;
@@ -233,6 +240,7 @@ public sealed class ClientDriveCases : IAsyncDisposable
         Assert.True(summary["status"]!.GetValue<string>() is "crashed", Describe(runDir));
         Assert.Contains(SessionFollower.RestartedNote, Text(summary, "notes"), StringComparison.Ordinal);
         Assert.False(restarted.HasExited, "the restarted server stopped:\n" + restarted.Output);
+        await _rig.WaitUntilStubListedAsync(restarted);
         await _rig.FinishAsync();
     }
 
@@ -254,6 +262,38 @@ public sealed class ClientDriveCases : IAsyncDisposable
         }
 
         throw new TimeoutException("the run client of the v2 run never ran");
+    }
+
+    /// <summary>
+    /// The session (<paramref name="sessionBody"/>, its <c>GET /api/session/&lt;id&gt;</c>) ran on the configured model,
+    /// <see cref="V2LaunchRig.Model"/>, and its model calls reached the stub under that model's id (the V3 config's
+    /// <c>baseURL</c> routed them).
+    /// </summary>
+    private void AssertConfiguredModel(string sessionBody)
+    {
+        JsonNode? model = JsonNode.Parse(sessionBody)?["data"]?["model"];
+        Assert.Equal(V2LaunchRig.Model, model?["providerID"]?.GetValue<string>() + "/" + model?["id"]?.GetValue<string>());
+        Assert.NotEmpty(_rig.Stub.AgentBodies);
+        Assert.All(_rig.Stub.AgentBodies, b => Assert.Equal(V2LaunchRig.ModelId, JsonNode.Parse(b)?["model"]?.GetValue<string>()));
+    }
+
+    /// <summary>
+    /// Waits (up to 60 s) until the stub model has a step's model call (an agent request) whose body holds
+    /// <paramref name="task"/>: the step is under way at the model. Returns the timestamp the wait saw it at.
+    /// </summary>
+    private async Task<long> ModelCallAsync(string task)
+    {
+        for (int i = 0; i < 600; i++)
+        {
+            if (_rig.Stub.AgentBodies.Any(b => b.Contains(task, StringComparison.Ordinal)))
+            {
+                return TimeProvider.System.GetTimestamp();
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TimeProvider.System, Cancel);
+        }
+
+        throw new TimeoutException("the step's model call (" + task + ") never reached the stub; stub calls: " + _rig.Stub.Calls.ToString(CultureInfo.InvariantCulture));
     }
 
     /// <summary>
