@@ -2073,7 +2073,9 @@ internal sealed class LaunchRun
     {
         Meter meter = NonNull(_meter);
         string status = WorkerStatus();
-        if (meter.WrappedUp && status is "success" or "error")
+        // A v2 status the session decided (a metering failure's error, a crash) is never turned into a wrap-up: exit 3
+        // invites a continuation, and an unmetered run must not be one of those.
+        if (meter.WrappedUp && _v2Status is null && status is "success" or "error")
         {
             status = "wrapped-up";
         }

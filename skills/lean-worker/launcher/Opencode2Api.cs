@@ -346,7 +346,10 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         answer is JsonObject o && o.TryGetPropertyValue("data", out JsonNode? data) ? data : throw SessionInfo.Bad(what, "the answer has no data");
 
     /// <summary>
-    /// One call: the parsed JSON answer of a 200, null for a 404 when <paramref name="notFoundIsNull"/>.
+    /// One call: the parsed JSON answer of a 200, null for a 404 when <paramref name="notFoundIsNull"/>, and null for a
+    /// 204 only on a PUT (the one call whose 2.4.2 answer is 204: the instruction entry; to any other call a 204 is an
+    /// error, so a get never reads it as "not found"); any other status is a <see cref="LaunchException"/> with its
+    /// <see cref="LaunchException.HttpStatus"/>.
     /// </summary>
     private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, CancellationToken cancellationToken)
     {
@@ -355,14 +358,15 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         cts.CancelAfter(_timeout);
         using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body);
         V2Call.Answer answer = await V2Call.SendAsync(_client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
-        if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || answer.Status is HttpStatusCode.NoContent)
+        bool noContent = method == HttpMethod.Put;
+        if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || (noContent && answer.Status is HttpStatusCode.NoContent))
         {
             return null;
         }
 
         if (answer.Status is not HttpStatusCode.OK)
         {
-            throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(answer.Status)}");
+            throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(answer.Status)}") { HttpStatus = (int)answer.Status };
         }
 
         return Parse(answer.Body ?? throw new LaunchException($"the opencode 2 server's answer to {what} is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes"), what);

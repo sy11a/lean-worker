@@ -5,9 +5,24 @@ namespace LeanWorker;
 /// the session ends (<see cref="WaitSessionEnded"/>, the follower's), not when the client exits; a stop the follower
 /// asks for (<see cref="Request"/>: the cap, no-usage, a metering failure; it cancels <see cref="Requested"/>) or the
 /// timeout runs <see cref="Stop"/> (<see cref="V2Stop"/>: interrupt, wait, SIGTERM, SIGKILL) instead of v1's tree kill.
+/// A client that exits before the session's end asks <see cref="ClientExited"/> whether the run goes on (the session
+/// runs) or ended (crashed: it never ran). A launcher failure on the way sends <see cref="Interrupt"/> before the
+/// client's group is signalled.
 /// </summary>
-internal sealed class V2Drive(Func<CancellationToken, Task> waitSessionEnded, Func<IStopTarget, string, Task> stop) : IDisposable
+internal sealed class V2Drive(Func<CancellationToken, Task> waitSessionEnded, Func<IStopTarget, string, Task> stop,
+                              Func<int, CancellationToken, Task<bool>> clientExited, Func<Task> interrupt) : IDisposable
 {
+    /// <summary>
+    /// The client exited with the code before the session's end: true when the run goes on (the session runs), false
+    /// when the run ended (the session's end is then recorded as crashed).
+    /// </summary>
+    public Func<int, CancellationToken, Task<bool>> ClientExited { get; } = clientExited;
+
+    /// <summary>
+    /// The interrupt alone (best effort; it never throws), for a path that fails before or inside <see cref="Stop"/>.
+    /// </summary>
+    public Func<Task> Interrupt { get; } = interrupt;
+
     /// <summary>
     /// How long the client may take to exit on its own after the session ended, before it is stopped.
     /// </summary>

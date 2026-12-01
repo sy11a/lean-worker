@@ -207,11 +207,14 @@ internal static class PluginPins
         string file = home.ConfigFile;
         RequireLinux(file);
         RefuseUnlistedEntries(home, entry, "the launch is refused");
-        JsonObject doc = ReadConfig(file, entry.Version);
+        (JsonObject doc, string text) = ReadConfig(file, entry.Version);
         if (doc.Select(p => p.Key).FirstOrDefault(k => !ConfigKeys.Contains(k, StringComparer.Ordinal)) is { } other)
         {
             throw new LaunchException($"{file}: the key \"{ContextLine.Escape(other)}\" is not allowed (V3: the global config holds only {string.Join(", ", ConfigKeys)}; another key can run a program or install an unpinned package); remove it");
         }
+
+        // {env:...} and {file:...} nowhere in the file (raw text and parsed), but as a provider's allowed apiKey.
+        ProviderPins.CheckText(text, doc, file);
 
         if (doc["update"] is not JsonValue uv || uv.GetValueKind() is not JsonValueKind.String || !uv.TryGetValue(out string? update) || update is not "disable")
         {
@@ -234,9 +237,9 @@ internal static class PluginPins
 
     /// <summary>
     /// The global config <paramref name="file"/> as strict JSON: present, a regular file, no duplicate key, comment or
-    /// trailing comma.
+    /// trailing comma; with its raw text.
     /// </summary>
-    private static JsonObject ReadConfig(string file, string version)
+    private static (JsonObject Doc, string Text) ReadConfig(string file, string version)
     {
         if (Entry(file) is not { } config)
         {
@@ -250,7 +253,7 @@ internal static class PluginPins
 
         string text = ContextLine.Read(file, optional: true)
             ?? throw new LaunchException($"the v2 home's global config {ContextLine.Escape(file)} is missing (V3)");
-        return ContextLine.Strict(file, () => ContextLine.Document(text, file));
+        return (ContextLine.Strict(file, () => ContextLine.Document(text, file)), text);
     }
 
     private static void CheckList(JsonNode? node, string key, V2Home home, OpencodeVersion entry, string file)

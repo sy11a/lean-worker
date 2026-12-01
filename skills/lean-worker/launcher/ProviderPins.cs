@@ -1,11 +1,17 @@
 // Spec V3, the provider key (P3-04, plan G1: provider blocks live in the v2 home's global config): opencode.json may
 // hold "provider" for providers bundled in the binary, checked strictly. Each entry (an id of [A-Za-z0-9._-], at most
 // 64) may hold only name, options and models; "npm" refuses (no SDK installed at run time). options may hold only
-// baseURL (https://, or http:// to a loopback host; no user info), apiKey (exactly "{env:NAME}", NAME of [A-Z0-9_]:
-// no literal key on disk) and headers (plain strings). models.<m> may hold only name, limit ({context, input, output}
-// as non-negative integers), headers (plain strings; the zai affinity headers v1 sets) and options (an object without
-// baseURL, apiKey, headers or npm). A plain string is one without "{env:" and "{file:" (opencode substitutes both in
-// any config string, so a header could carry a file's content or a variable to the provider). Anything else refuses.
+// baseURL (https://, or http:// to a loopback host; no user info), apiKey (exactly "{env:NAME}": no literal key on
+// disk) and headers (plain strings). models.<m> may hold only name, limit ({context, input, output} as non-negative
+// integers), headers (plain strings; the zai affinity headers v1 sets) and options (an object without baseURL, apiKey,
+// headers or npm). Anything else refuses.
+//
+// Substitution (CheckText): opencode substitutes "{env:...}" and "{file:...}" in the config's raw text, keys included,
+// so a header name, a model id or an option could carry a variable or a file's content to any https:// host. Neither
+// may appear anywhere in the file (its raw text, and every key and string of the parsed document, so an escaped form
+// is caught too; either case), except as the whole value of a provider's options.apiKey, and that value may only be
+// {env:NAME} with NAME matching ^[A-Z][A-Z0-9_]*_API_KEY$, never a password variable of the server
+// (Opencode2Runtime.PasswordVariables, UnitText.PasswordVariables) nor any OPENCODE_* name.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -25,8 +31,123 @@ internal static partial class ProviderPins
     [GeneratedRegex(@"^[A-Za-z0-9._-]{1,64}\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex ProviderId();
 
-    [GeneratedRegex(@"^\{env:[A-Z0-9_]+\}\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
+    [GeneratedRegex(@"^\{env:(?<name>[A-Z][A-Z0-9_]*_API_KEY)\}\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex EnvKey();
+
+    // An apiKey value as it stands in the raw text: the whole JSON string "{env:NAME}".
+    [GeneratedRegex(@"\G""\{env:(?<name>[A-Z][A-Z0-9_]*_API_KEY)\}""", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex RawEnvKey();
+
+    private static readonly string[] _markers = ["{env:", "{file:"];
+
+    private const string ApiKeyRule = "{env:NAME} with NAME matching ^[A-Z][A-Z0-9_]*_API_KEY$, not a server password variable nor OPENCODE_*";
+
+    /// <summary>
+    /// The variable an apiKey value names: <c>{env:NAME}</c> with NAME an <c>*_API_KEY</c> name that is no password
+    /// variable of the server and no <c>OPENCODE_*</c> name; else null.
+    /// </summary>
+    internal static string? ApiKeyName(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        Match m = EnvKey().Match(value);
+        return m.Success && AllowedName(m.Groups["name"].Value) ? m.Groups["name"].Value : null;
+    }
+
+    private static bool AllowedName(string name)
+    {
+        return !name.StartsWith("OPENCODE_", StringComparison.Ordinal)
+               && !Opencode2Runtime.PasswordVariables.Contains(name, StringComparer.Ordinal)
+               && !UnitText.PasswordVariables.Contains(name, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// The V3 substitution check of the global config <paramref name="file"/>: <paramref name="text"/> is its raw text,
+    /// <paramref name="doc"/> its parsed document. <c>{env:</c> and <c>{file:</c> (either case) refuse anywhere, keys
+    /// included, but as the whole value of <c>provider.&lt;id&gt;.options.apiKey</c> that <see cref="ApiKeyName"/>
+    /// allows; in the raw text each such value must stand as the plain JSON string <c>"{env:NAME}"</c>.
+    /// </summary>
+    public static void CheckText(string text, JsonObject doc, string file)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        ArgumentNullException.ThrowIfNull(doc);
+        List<string> names = [];
+        Substitutions(doc, [], names, file);
+        int at = 0;
+        while (NextMarker(text, at) is { } found)
+        {
+            Match raw = RawEnvKey().Match(text, Math.Max(found - 1, 0));
+            if (found is 0 || !raw.Success || raw.Index != found - 1 || !names.Remove(raw.Groups["name"].Value))
+            {
+                string line = (text.AsSpan(0, found).Count('\n') + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                throw new LaunchException($"{file}: line {line} holds {{env:...}} or {{file:...}} outside a provider's options.apiKey (V3: opencode substitutes both in the whole file, keys included; apiKey may only be {ApiKeyRule}); remove it");
+            }
+
+            at = found + 1;
+        }
+    }
+
+    private static int? NextMarker(string text, int from)
+    {
+        int next = -1;
+        foreach (string marker in _markers)
+        {
+            int i = text.IndexOf(marker, from, StringComparison.OrdinalIgnoreCase);
+            next = i >= 0 && (next < 0 || i < next) ? i : next;
+        }
+
+        return next >= 0 ? next : null;
+    }
+
+    private static bool HasMarker(string s) => _markers.Any(m => s.Contains(m, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Every key and string of <paramref name="node"/> (at <paramref name="path"/>) without a marker, but an allowed
+    /// apiKey value, whose name is added to <paramref name="names"/>.
+    /// </summary>
+    private static void Substitutions(JsonNode? node, List<string> path, List<string> names, string file)
+    {
+        switch (node)
+        {
+            case JsonObject o:
+                {
+                    foreach ((string key, JsonNode? value) in o)
+                    {
+                        path.Add(key);
+                        if (HasMarker(key))
+                        {
+                            throw Substituted(file, path, "a key");
+                        }
+
+                        Substitutions(value, path, names, file);
+                        path.RemoveAt(path.Count - 1);
+                    }
+
+                    break;
+                }
+
+            case JsonArray a:
+                {
+                    path.Add("[]");
+                    foreach (JsonNode? item in a)
+                    {
+                        Substitutions(item, path, names, file);
+                    }
+
+                    path.RemoveAt(path.Count - 1);
+                    break;
+                }
+
+            case JsonValue v when v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? s) && HasMarker(s):
+                {
+                    bool apiKey = path.Count is 4 && path[0] is "provider" && path[2] is "options" && path[3] is "apiKey";
+                    names.Add(apiKey && ApiKeyName(s) is { } name ? name : throw Substituted(file, path, apiKey ? "apiKey" : "a value"));
+                    break;
+                }
+        }
+    }
+
+    private static LaunchException Substituted(string file, List<string> path, string what) =>
+        new($"{file}: {what} at {ContextLine.Escape(string.Join('.', path))} holds {{env:...}} or {{file:...}} (V3: opencode substitutes both in the whole file, keys included; only a provider's options.apiKey may, as {ApiKeyRule}); fix or remove it");
 
     /// <summary>
     /// The V3 check of <paramref name="node"/>, the global config's <c>provider</c> value in <paramref name="file"/>;
@@ -84,9 +205,9 @@ internal static partial class ProviderPins
         }
 
         if (options.ContainsKey("apiKey")
-            && !(options["apiKey"] is JsonValue v && v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? key) && EnvKey().IsMatch(key)))
+            && !(options["apiKey"] is JsonValue v && v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? key) && ApiKeyName(key) is not null))
         {
-            throw Refuse(file, at + ".apiKey", "must be exactly {env:NAME} with NAME of [A-Z0-9_] (no literal key on disk)");
+            throw Refuse(file, at + ".apiKey", $"must be exactly {ApiKeyRule} (no literal key on disk)");
         }
 
         if (!options.ContainsKey("headers"))

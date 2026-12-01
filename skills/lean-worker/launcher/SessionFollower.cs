@@ -1,25 +1,39 @@
 // The follower of a v2 run (spec L1-L3, S6; plan P3-04): one GET /api/event reader per run, filtered to the run's
-// session and its child sessions (a session.created whose parentID is one of them adds it). It feeds the Meter (every
-// session.step.ended, priced; deduplicated by its assistantMessageID, so a step seen again after a reconnect is not
-// counted twice), the fill gauge (the root session's steps only: a child has a context of its own), the Outcome (the
-// root's text, its last step's finish and output, refusals from session.tool.failed permission.rejected) and the live
-// status (tool calls, problems). An event type of the families it depends on (session.*, permission.*) for one of its
-// sessions that is not in the known set of 2.4.2 is a metering failure (L2): the run is stopped and ends as error.
+// session and its child sessions (a session.created or session.forked whose parentID is one of them adds it). It feeds
+// the Meter (every session.step.ended, priced; deduplicated by its assistantMessageID, so a step seen again after a
+// reconnect is not counted twice), the fill gauge (the root session's steps only: a child has a context of its own),
+// the Outcome (the root's text, its last step's finish and output, refusals from session.tool.failed
+// permission.rejected) and the live status (tool calls, problems).
+//
+// L2, fail closed: the type is checked before the shape. A session.* or permission.* type outside the known set of
+// 2.4.2 is a metering failure when it names one of the followed sessions or names none; a known type of these families
+// without data.sessionID is one too; on a followed session, a known type missing a field the follower depends on
+// (step.ended without assistantMessageID or valid tokens, a re-read step without valid tokens, ...) is one. Any
+// exception that ends the follower other than the run's own cancellation is one as well (as v1's pump stops the worker
+// in its finally). A metering failure asks for the stop (V2Stop) and the run ends as error.
 //
 // The end of the run is the root session's end (session.execution.succeeded/failed/interrupted, or outcome on a
-// re-read), never the client's exit. When the stream drops: the server's pid is read again from /api/info; the stream
-// is opened again first and only then are GET /api/session/<id> and the messages of the root and of every child session
-// (GET /api/session?parentID=..., so a child created during the drop is found too) re-read (so nothing falls between
-// the re-read and the live events; the dedup by message id absorbs the overlap), the missed steps are fed, and an ended
-// session ends the run. A changed pid is a server restart (S6): under serve --service the session is active again and
-// the cut model call is redone (the run records "resumed after a server restart" naming it, and is not reported clean);
-// under plain serve it stays busy without idle and not active, and the run ends crashed with the note "server restarted".
+// re-read), never the client's exit; a client that exits while the session is not running (never started) ends the run
+// crashed (ClientExitedAsync). When the stream drops (or is idle and GET /api/info fails or shows another pid): the
+// server's pid is read again from /api/info; the stream is opened again first and only then are GET /api/session/<id>
+// and the messages of the root and of every child session (GET /api/session?parentID=..., so a child created during
+// the drop is found too) re-read (so nothing falls between the re-read and the live events; the dedup by message id
+// absorbs the overlap), the missed steps are fed, and an ended session ends the run. A non-200 answer during this is a
+// drop too, retried within ReconnectWindow from the drop.
 //
-// Threads: RunAsync is the only reader and writer of the follower's own state; the Meter and the gauge lock on their
-// own; the Outcome is read by the launcher only after the end was awaited and RunAsync returned.
+// A server restart (S6) is a changed pid, or a root call open at the drop with the session active after it. It stays
+// pending until it is handled (an attempt that fails before the re-read does not forget it). Under serve --service the
+// session is active again and the cut model call is redone: the run records "resumed after a server restart" naming it
+// and is not reported clean; any end of a session that had a call open at a restart carries that note. Under plain
+// serve it stays busy without idle and not active, and the run ends crashed with the note "server restarted".
+//
+// Threads: RunAsync is the only reader and writer of the follower's stream state; the end, the notes and the metering
+// flag are under a lock (ClientExitedAsync can end the run from the launcher's thread); the Meter and the gauge lock on
+// their own; the Outcome is read by the launcher only after the end was awaited and RunAsync returned.
 
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
@@ -27,7 +41,8 @@ namespace LeanWorker;
 internal sealed class SessionFollower
 {
     /// <summary>
-    /// How long the server may stay unreachable after the stream dropped before the run ends crashed.
+    /// How long the server may stay unreachable (or its session unreadable) after the stream dropped before the run
+    /// ends crashed.
     /// </summary>
     public static readonly TimeSpan ReconnectWindow = TimeSpan.FromMinutes(2);
 
@@ -35,6 +50,11 @@ internal sealed class SessionFollower
     /// How long after a restart the session has to show up as active (serve --service resumes it at once).
     /// </summary>
     public static readonly TimeSpan ResumeWindow = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// How long the stream may stay silent before the server's liveness is checked (GET /api/info: the same pid).
+    /// </summary>
+    public static readonly TimeSpan LivenessStep = TimeSpan.FromSeconds(30);
 
     private static readonly TimeSpan _pollStep = TimeSpan.FromSeconds(1);
 
@@ -49,13 +69,14 @@ internal sealed class SessionFollower
     public const string ResumedNote = "resumed after a server restart";
 
     /// <summary>
-    /// The most sessions (the root and its children, at any depth) the L3 re-read walks; more is a metering failure.
+    /// The most sessions (the root and its children, at any depth) the follower follows; more is a metering failure.
     /// </summary>
     public const int MaxSessions = 500;
 
     /// <summary>
     /// The session.* and permission.* event types of opencode 2.4.2 (the V2Event union of
-    /// fixtures/2.4.2/openapi.json); any other type of these families on a followed session is a metering failure.
+    /// fixtures/2.4.2/openapi.json); any other type of these families on a followed session, or on none, is a metering
+    /// failure.
     /// </summary>
     public static readonly IReadOnlySet<string> KnownTypes = new HashSet<string>(StringComparer.Ordinal)
     {
@@ -84,6 +105,7 @@ internal sealed class SessionFollower
     private readonly Action<WorkerStop> _requestStop;
     private readonly Action<string> _log;
     private readonly TimeProvider _clock;
+    private readonly object _gate = new();
     private readonly HashSet<string> _sessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _counted = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _stepModels = new(StringComparer.Ordinal);
@@ -94,6 +116,19 @@ internal sealed class SessionFollower
     private long _pid;
     private string? _openStep;
     private string? _openTool;
+    private bool _executing;
+
+    // The current outage (a drop not yet caught up): since when, how many reconnects it took, what was open at the
+    // drop, and whether a restart seen in it still waits to be handled (S6). A restart with a root call open at the drop
+    // marks the run resumed for good (_resumedCall).
+    private bool _outage;
+    private long _outageStart;
+    private int _attempts;
+    private string? _lastDrop;
+    private bool _callOpenAtDrop;
+    private string? _cutCall;
+    private bool _restartPending;
+    private bool _resumedCall;
 
     public SessionFollower(ISessionApi api, string sessionId, Meter meter, Outcome outcome, RunStatus? live, string model,
                            Action<WorkerStop> requestStop, Action<string> log, TimeProvider? clock = null)
@@ -110,12 +145,14 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// The root session's end (or the follower's own: crashed after a restart, or the server lost); null until then.
+    /// The root session's end (or the follower's own: crashed after a restart, the server lost, the client gone
+    /// before the session ran); null until then.
     /// </summary>
     public SessionEnd? End => Volatile.Read(ref _end);
 
     /// <summary>
-    /// A metering failure happened (L2: an unknown event type, an event that is not JSON); the run ends as error.
+    /// A metering failure happened (L2: an unknown event type, an event of another shape, the follower stopped by an
+    /// error); the run ends as error.
     /// </summary>
     public bool MeteringFailed { get; private set; }
 
@@ -125,7 +162,8 @@ internal sealed class SessionFollower
     public string? ResumedAfterRestart { get; private set; }
 
     /// <summary>
-    /// The follower's notes for the summary (a metering failure's reason, the restart notes).
+    /// The follower's notes for the summary (a metering failure's reason, the restart notes). Read after
+    /// <see cref="RunAsync"/> returned.
     /// </summary>
     public List<string> Notes { get; } = [];
 
@@ -150,7 +188,8 @@ internal sealed class SessionFollower
 
     /// <summary>
     /// Follows the session to its end (<see cref="WaitEndedAsync"/>) or until <paramref name="cancellationToken"/> is
-    /// cancelled. A failure of the first connection faults <see cref="WaitConnectedAsync"/> and is thrown.
+    /// cancelled. A failure of the first connection faults <see cref="WaitConnectedAsync"/> and is thrown; any other
+    /// exception that ends the follower is a metering failure (the stop is asked for), not thrown.
     /// </summary>
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -164,20 +203,36 @@ internal sealed class SessionFollower
             throw;
         }
 
+        try
+        {
+            await FollowLoopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The run's own end.
+        }
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && _connected.Task.IsCompletedSuccessfully)
+        {
+            // Metering stops here: the run is stopped (V2Stop) and ends as error, as v1's pump does in its finally.
+            MeteringFailure($"the event follower stopped on {ex.GetType().Name}: {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    private async Task FollowLoopAsync(CancellationToken cancellationToken)
+    {
         bool first = true;
         while (!_ended.Task.IsCompleted && !cancellationToken.IsCancellationRequested)
         {
-            bool restarted = false;
             if (!first)
             {
-                (bool reached, restarted) = await ReconnectAsync(cancellationToken).ConfigureAwait(false);
-                if (!reached)
+                BeginOutage();
+                if (!await ReconnectAsync(cancellationToken).ConfigureAwait(false))
                 {
                     return;
                 }
             }
 
-            if (!await FollowGuardedAsync(first, restarted, cancellationToken).ConfigureAwait(false))
+            if (!await FollowGuardedAsync(first, cancellationToken).ConfigureAwait(false))
             {
                 return;
             }
@@ -187,14 +242,15 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// One subscription with its failures sorted: false when the run is cancelled; a drop is logged (the caller
-    /// reconnects); an answer of another shape is a metering failure; the first connection's failure is thrown.
+    /// One subscription with its failures sorted: false when the run is cancelled; a drop (a transport failure, a
+    /// refused or non-200 answer) is logged (the caller reconnects); an answer of another shape is a metering failure;
+    /// the first connection's failure is thrown.
     /// </summary>
-    private async Task<bool> FollowGuardedAsync(bool first, bool restarted, CancellationToken cancellationToken)
+    private async Task<bool> FollowGuardedAsync(bool first, CancellationToken cancellationToken)
     {
         try
         {
-            await FollowOnceAsync(first, restarted, cancellationToken).ConfigureAwait(false);
+            await FollowOnceAsync(first, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -207,7 +263,12 @@ internal sealed class SessionFollower
         }
         catch (LaunchRefusedException ex)
         {
-            _log($"event stream dropped: {ex.Message} ({ex.Detail})");
+            Dropped($"{ex.Message} ({ex.Detail})");
+        }
+        catch (LaunchException ex) when (ex.HttpStatus is not null)
+        {
+            // A non-200 (a 5xx while the service restarts): a drop, retried within the reconnect window.
+            Dropped(ex.Message);
         }
         catch (LaunchException ex)
         {
@@ -216,19 +277,26 @@ internal sealed class SessionFollower
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
-            _log("event stream dropped: " + ex.Message);
+            Dropped(ex.Message);
         }
 
         return true;
     }
 
+    private void Dropped(string why)
+    {
+        _lastDrop = why;
+        Log("event stream dropped: " + why);
+    }
+
     /// <summary>
     /// One subscription: open the stream (its first event, server.connected on 2.4.2), then after a drop re-read
-    /// what was missed, then read live events until the stream ends or the session ends.
+    /// what was missed, then read live events until the stream ends, drops or the session ends.
     /// </summary>
-    private async Task FollowOnceAsync(bool first, bool restarted, CancellationToken cancellationToken)
+    private async Task FollowOnceAsync(bool first, CancellationToken cancellationToken)
     {
-        IAsyncEnumerator<JsonObject> events = _api.EventsAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+        using CancellationTokenSource stream = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        IAsyncEnumerator<JsonObject> events = _api.EventsAsync(stream.Token).GetAsyncEnumerator(stream.Token);
         await using ConfiguredAsyncDisposable eventsDisposal = events.ConfigureAwait(false);
         if (!await events.MoveNextAsync().ConfigureAwait(false))
         {
@@ -239,10 +307,11 @@ internal sealed class SessionFollower
         Handle(events.Current);
         if (!first)
         {
-            await CatchUpAsync(restarted, cancellationToken).ConfigureAwait(false);
+            await CatchUpAsync(cancellationToken).ConfigureAwait(false);
+            EndOutage();
         }
 
-        while (!_ended.Task.IsCompleted && await events.MoveNextAsync().ConfigureAwait(false))
+        while (!_ended.Task.IsCompleted && await NextAsync(events, stream, cancellationToken).ConfigureAwait(false))
         {
             Handle(events.Current);
         }
@@ -252,49 +321,161 @@ internal sealed class SessionFollower
             return;
         }
 
-        _log("event stream ended");
+        Dropped("the event stream ended");
     }
 
     /// <summary>
-    /// The server again after a drop: its pid within <see cref="ReconnectWindow"/> (else the run ends crashed), and
-    /// whether it changed (a restart).
+    /// The next event; while the stream is silent, every <see cref="LivenessStep"/> the server's pid is read again: a
+    /// server that does not answer, or answers with another pid (a restart), ends this subscription as a drop.
     /// </summary>
-    private async Task<(bool Reached, bool Restarted)> ReconnectAsync(CancellationToken cancellationToken)
+    private async Task<bool> NextAsync(IAsyncEnumerator<JsonObject> events, CancellationTokenSource stream, CancellationToken cancellationToken)
     {
-        long start = _clock.GetTimestamp();
+        Task<bool> next = events.MoveNextAsync().AsTask();
         while (true)
         {
+            Task done;
+            using (CancellationTokenSource tick = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                done = await Task.WhenAny(next, Task.Delay(LivenessStep, _clock, tick.Token)).ConfigureAwait(false);
+                await tick.CancelAsync().ConfigureAwait(false);
+            }
+
+            if (done == next)
+            {
+                return await next.ConfigureAwait(false);
+            }
+
+            string? lost = cancellationToken.IsCancellationRequested ? null : await LivenessAsync(cancellationToken).ConfigureAwait(false);
+            if (lost is null && !cancellationToken.IsCancellationRequested)
+            {
+                continue;
+            }
+
+            // The pending read is cancelled and awaited before the enumerator is disposed.
+            await stream.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                _ = await next.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or LaunchException or HttpRequestException or IOException)
+            {
+                // The read this subscription gave up on.
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException(lost);
+        }
+    }
+
+    /// <summary>
+    /// The liveness check of a silent stream: null when the server answers with the same pid, else why the stream is
+    /// given up (a changed pid is a restart, kept pending until it is handled).
+    /// </summary>
+    private async Task<string?> LivenessAsync(CancellationToken cancellationToken)
+    {
+        long pid;
+        try
+        {
+            pid = await _api.ServerPidAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException)
+        {
+            return $"the event stream was silent for {Seconds(LivenessStep)} s and GET /api/info failed: {ex.Message}";
+        }
+
+        if (pid == _pid)
+        {
+            return null;
+        }
+
+        BeginOutage();
+        MarkRestart(pid);
+        return $"the event stream was silent for {Seconds(LivenessStep)} s and the server's pid changed";
+    }
+
+    /// <summary>
+    /// A drop begins an outage (once): what was open at the drop is kept for the restart handling.
+    /// </summary>
+    private void BeginOutage()
+    {
+        if (_outage)
+        {
+            return;
+        }
+
+        _outage = true;
+        _outageStart = _clock.GetTimestamp();
+        _attempts = 0;
+        _callOpenAtDrop = _executing || _openStep is not null || _openTool is not null;
+        _cutCall = CutCall();
+    }
+
+    /// <summary>
+    /// The outage was caught up (the re-read and any restart handling finished).
+    /// </summary>
+    private void EndOutage()
+    {
+        _outage = false;
+        _attempts = 0;
+        _restartPending = false;
+        _cutCall = null;
+    }
+
+    private void MarkRestart(long pid)
+    {
+        _pid = pid;
+        _restartPending = true;
+        _resumedCall |= _callOpenAtDrop;
+        Log($"server restarted (pid {pid.ToString(CultureInfo.InvariantCulture)})");
+    }
+
+    /// <summary>
+    /// The server again after a drop: its pid (a changed one marks a restart), within <see cref="ReconnectWindow"/>
+    /// from the drop, every attempt after the first a poll step later; false when the window ran out (the run ended
+    /// crashed).
+    /// </summary>
+    private async Task<bool> ReconnectAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            if (_attempts++ > 0)
+            {
+                if (_clock.GetElapsedTime(_outageStart) >= ReconnectWindow)
+                {
+                    Finish(SessionEnd.Crashed, $"the opencode 2 session could not be followed again for {ReconnectWindow.TotalMinutes.ToString(CultureInfo.InvariantCulture)} min after the event stream dropped: {_lastDrop}");
+                    return false;
+                }
+
+                await Task.Delay(_pollStep, _clock, cancellationToken).ConfigureAwait(false);
+            }
+            else if (MeteringFailed)
+            {
+                await Task.Delay(_pollStep, _clock, cancellationToken).ConfigureAwait(false);
+            }
+
             try
             {
                 long pid = await _api.ServerPidAsync(cancellationToken).ConfigureAwait(false);
-                bool restarted = pid != _pid;
-                _pid = pid;
-                if (restarted)
+                if (pid != _pid)
                 {
-                    _log($"server restarted (pid {pid.ToString(CultureInfo.InvariantCulture)})");
+                    MarkRestart(pid);
                 }
 
-                return (true, restarted);
+                return true;
             }
-            catch (LaunchException ex)
+            catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException)
             {
-                if (_clock.GetElapsedTime(start) >= ReconnectWindow)
-                {
-                    Finish(SessionEnd.Crashed, $"the opencode 2 server did not answer for {ReconnectWindow.TotalMinutes.ToString(CultureInfo.InvariantCulture)} min after the event stream dropped: {ex.Message}");
-                    return (false, false);
-                }
+                _lastDrop = "GET /api/info: " + ex.Message;
             }
-
-            await Task.Delay(_pollStep, _clock, cancellationToken).ConfigureAwait(false);
         }
     }
 
     /// <summary>
     /// L3: the session and the messages of it and its children again (the stream is already open), the missed steps
-    /// fed; an ended session ends the run; after a restart, a resumed session is noted and a cut one ends the run
-    /// crashed (S6).
+    /// fed; an ended session ends the run; a root call open at the drop with the session active now is a restart too
+    /// (S6); a pending restart is handled (a resumed session noted, a cut one ends the run crashed).
     /// </summary>
-    private async Task CatchUpAsync(bool restarted, CancellationToken cancellationToken)
+    private async Task CatchUpAsync(CancellationToken cancellationToken)
     {
         SessionState? state = await _api.SessionStateAsync(_root, cancellationToken).ConfigureAwait(false);
         if (state is null)
@@ -310,7 +491,14 @@ internal sealed class SessionFollower
             return;
         }
 
-        if (!restarted)
+        if (!_restartPending && _callOpenAtDrop && await _api.IsActiveAsync(_root, cancellationToken).ConfigureAwait(false))
+        {
+            Log("a root call was open at the drop and the session is active after it: handled as a server restart (S6)");
+            _restartPending = true;
+            _resumedCall = true;
+        }
+
+        if (!_restartPending)
         {
             return;
         }
@@ -321,7 +509,8 @@ internal sealed class SessionFollower
     /// <summary>
     /// The L3 re-read: the messages of the root session and of every child session at any depth (listed by
     /// <c>parentID</c>, so a child created while the stream was down is found and followed from now on). A step a
-    /// child finished during the drop is counted, still once, by its message id.
+    /// child finished during the drop is counted, still once, by its message id; the root's newest finished message
+    /// gives the report's text.
     /// </summary>
     private async Task ReReadAsync(CancellationToken cancellationToken)
     {
@@ -330,9 +519,11 @@ internal sealed class SessionFollower
         while (pending.TryDequeue(out string? id))
         {
             bool root = string.Equals(id, _root, StringComparison.Ordinal);
-            foreach (JsonObject message in await _api.MessagesAsync(id, cancellationToken).ConfigureAwait(false))
+            IReadOnlyList<JsonObject> messages = await _api.MessagesAsync(id, cancellationToken).ConfigureAwait(false);
+            string? newest = root && messages.LastOrDefault(m => Finished(m)) is { } last ? Json.Str(last, "id") : null;
+            foreach (JsonObject message in messages)
             {
-                FeedMessage(message, root);
+                FeedMessage(message, id, root, newest);
             }
 
             foreach (string child in await _api.ChildSessionsAsync(id, cancellationToken).ConfigureAwait(false))
@@ -353,22 +544,23 @@ internal sealed class SessionFollower
         }
     }
 
+    private static bool Finished(JsonObject message) =>
+        Json.Str(message, "type") is "assistant" && Json.Str(message, "id") is not null && Json.Str(message, "finish") is not null;
+
     /// <summary>
     /// S6 after a restart: the session active again within <see cref="ResumeWindow"/> (serve --service resumed it and
-    /// redoes the cut call: noted), ended meanwhile, or still busy without idle and not active (cut: crashed).
+    /// redoes the cut call: noted), ended meanwhile (noted when a call was open at the drop), or still busy without
+    /// idle and not active (cut: crashed).
     /// </summary>
     private async Task AfterRestartAsync(CancellationToken cancellationToken)
     {
-        string cut = CutCall();
         long start = _clock.GetTimestamp();
         SessionState? state;
         while (true)
         {
             if (await _api.IsActiveAsync(_root, cancellationToken).ConfigureAwait(false))
             {
-                ResumedAfterRestart = $"{ResumedNote}; the cut call was redone: {cut}";
-                Notes.Add(ResumedAfterRestart);
-                _live?.SessionNote(ResumedAfterRestart);
+                NoteResumed();
                 return;
             }
 
@@ -395,29 +587,126 @@ internal sealed class SessionFollower
         Finish(SessionEnd.Crashed, RestartedNote);
     }
 
+    /// <summary>
+    /// The resumed-after-restart note, once, naming the call open at the drop.
+    /// </summary>
+    private void NoteResumed()
+    {
+        lock (_gate)
+        {
+            NoteResumedLocked();
+        }
+    }
+
+    private void NoteResumedLocked()
+    {
+        if (ResumedAfterRestart is not null)
+        {
+            return;
+        }
+
+        ResumedAfterRestart = $"{ResumedNote}; the cut call was redone: {_cutCall ?? CutCall()}";
+        Notes.Add(ResumedAfterRestart);
+        _live?.SessionNote(ResumedAfterRestart);
+    }
+
     private string CutCall()
     {
         string step = _openStep is { } s
-            ? $"model call {s} ({(_stepModels.TryGetValue(s, out string? m) ? m : _model)})"
+            ? $"model call {ContextLine.Escape(s)} ({ContextLine.Escape(_stepModels.TryGetValue(s, out string? m) ? m : _model)})"
             : "the running model call";
         return _openTool is { } t ? $"{step}, tool call {t}" : step;
     }
 
     /// <summary>
-    /// One event from the stream.
+    /// The run client exited before the session's end (M6 of the review; L3): the run goes on (true) while the
+    /// session runs (busy, active) or has ended (its end is on its way); a session that is not running is interrupted
+    /// once (a prompt in flight) and, still not running, ends the run crashed with a note naming the exit code.
+    /// </summary>
+    public async Task<bool> ClientExitedAsync(int exitCode, CancellationToken cancellationToken)
+    {
+        string code = exitCode.ToString(CultureInfo.InvariantCulture);
+        Log($"the run client exited with code {code} before the session ended");
+        if (await GoesOnAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        try
+        {
+            _ = await _api.InterruptAsync(_root, cancellationToken).ConfigureAwait(false);
+        }
+        catch (LaunchException ex)
+        {
+            Log("interrupt after the client's exit failed: " + ex.Message);
+        }
+
+        if (await GoesOnAsync(cancellationToken).ConfigureAwait(false))
+        {
+            return true;
+        }
+
+        Finish(SessionEnd.Crashed, $"the run client exited with code {code} and the session is not running");
+        return false;
+    }
+
+    private async Task<bool> GoesOnAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            SessionState? state = await _api.SessionStateAsync(_root, cancellationToken).ConfigureAwait(false);
+            if (state is null)
+            {
+                return false;
+            }
+
+            return state.Ended || state.BusyWithoutIdle || await _api.IsActiveAsync(_root, cancellationToken).ConfigureAwait(false);
+        }
+        catch (LaunchException ex)
+        {
+            Log("the session's state could not be read after the client's exit; following on: " + ex.Message);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// One event from the stream: the type first, then the shape (L2).
     /// </summary>
     internal void Handle(JsonObject evt)
     {
         ArgumentNullException.ThrowIfNull(evt);
         string type = Json.Str(evt, "type") ?? string.Empty;
-        if (evt["data"] is not JsonObject data || Json.Str(data, "sessionID") is not { } session || !Follows(type, data, session))
+        if (!type.StartsWith("session.", StringComparison.Ordinal) && !type.StartsWith("permission.", StringComparison.Ordinal))
         {
             return;
         }
 
-        if (!KnownTypes.Contains(type) && (type.StartsWith("session.", StringComparison.Ordinal) || type.StartsWith("permission.", StringComparison.Ordinal)))
+        JsonObject? data = evt["data"] as JsonObject;
+        string? session = Json.Str(data, "sessionID");
+        if (!KnownTypes.Contains(type))
         {
-            MeteringFailure($"unknown opencode 2 event type {ContextLine.Escape(type)} on session {ContextLine.Escape(session)} (L2)");
+            if (session is null || _sessions.Contains(session))
+            {
+                MeteringFailure($"unknown opencode 2 event type {ContextLine.Escape(type)} {(session is null ? "without a session id" : "on session " + ContextLine.Escape(session))} (L2)");
+            }
+
+            return;
+        }
+
+        if (data is null || session is null)
+        {
+            MeteringFailure($"the opencode 2 event {type} has no data.sessionID (L2)");
+            return;
+        }
+
+        if (!Follows(type, data, session))
+        {
+            return;
+        }
+
+        if (Missing(type, data) is { } field)
+        {
+            MeteringFailure($"the opencode 2 event {type} on session {ContextLine.Escape(session)} has no valid {field} (L2)");
             return;
         }
 
@@ -434,12 +723,61 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// Whether the event's session is followed; a session.created whose parent is followed adds the new session.
+    /// The field a known event the follower depends on lacks (its 2.4.2 schema requires it), or null.
+    /// </summary>
+    private static string? Missing(string type, JsonObject data)
+    {
+        string[] strings = type switch
+        {
+            "session.step.started" or "session.step.ended" => ["assistantMessageID"],
+            "session.text.ended" => ["assistantMessageID", "text"],
+            "session.tool.input.started" => ["id", "name"],
+            "session.tool.success" or "session.tool.failed" => ["id"],
+            "session.forked" => ["parentID"],
+            _ => [],
+        };
+        if (strings.FirstOrDefault(k => Json.Str(data, k) is null) is { } missing)
+        {
+            return missing;
+        }
+
+        return type switch
+        {
+            "session.step.started" when Json.Str(data["model"] as JsonObject, "id") is null => "model.id",
+            "session.step.ended" when !ValidTokens(data["tokens"]) => "tokens",
+            _ => null,
+        };
+    }
+
+    /// <summary>
+    /// A token usage of 2.4.2 (TokenUsage.Info): input, output, reasoning and cache.read/write, each a non-negative
+    /// number.
+    /// </summary>
+    private static bool ValidTokens(JsonNode? node)
+    {
+        return node is JsonObject tokens && tokens["cache"] is JsonObject cache
+            && Count(tokens["input"]) && Count(tokens["output"]) && Count(tokens["reasoning"])
+            && Count(cache["read"]) && Count(cache["write"]);
+
+        static bool Count(JsonNode? n) =>
+            n is JsonValue v && v.GetValueKind() is JsonValueKind.Number && v.TryGetValue(out double d) && double.IsFinite(d) && d >= 0;
+    }
+
+    /// <summary>
+    /// Whether the event's session is followed; a session.created or session.forked whose parent is followed adds
+    /// the new session (up to <see cref="MaxSessions"/>; more is a metering failure).
     /// </summary>
     private bool Follows(string type, JsonObject data, string session)
     {
-        if (type is "session.created" && Json.Str(data, "parentID") is { } parent && _sessions.Contains(parent))
+        if (type is "session.created" or "session.forked" && Json.Str(data, "parentID") is { } parent && _sessions.Contains(parent)
+            && !_sessions.Contains(session))
         {
+            if (_sessions.Count >= MaxSessions)
+            {
+                MeteringFailure($"the opencode 2 session {_root} has more than {MaxSessions.ToString(CultureInfo.InvariantCulture)} child sessions to follow");
+                return false;
+            }
+
             _ = _sessions.Add(session);
         }
 
@@ -447,21 +785,17 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// A step started or ended, or the root's text ended (each names its assistant message); returns whether a step
-    /// was counted now.
+    /// A step started or ended, or the root's text ended (each names its assistant message, checked by
+    /// <see cref="Missing"/>); returns whether a step was counted now.
     /// </summary>
     private bool OnMessageEvent(string type, JsonObject evt, JsonObject data, bool root)
     {
-        if (Json.Str(data, "assistantMessageID") is not { } message)
-        {
-            return false;
-        }
-
+        string message = Json.Str(data, "assistantMessageID")!;
         switch (type)
         {
             case "session.step.started":
                 {
-                    _stepModels[message] = Json.Str(data["model"] as JsonObject, "id") ?? _model;
+                    _stepModels[message] = Json.Str(data["model"] as JsonObject, "id")!;
                     _openStep = root ? message : _openStep;
                     return false;
                 }
@@ -485,22 +819,19 @@ internal sealed class SessionFollower
         }
     }
 
-    private StreamActivity? OnToolStarted(JsonObject data, bool root)
+    private StreamActivity OnToolStarted(JsonObject data, bool root)
     {
-        if (Json.Str(data, "id") is not { } callId || Json.Str(data, "name") is not { } name)
-        {
-            return null;
-        }
-
+        string callId = Json.Str(data, "id")!;
+        string name = ContextLine.Escape(Json.Str(data, "name")!);
         _toolNames[callId] = name;
-        _openTool = root ? $"{name} {callId}" : _openTool;
-        return StreamActivity.ToolStart(name, callId);
+        _openTool = root ? $"{name} {ContextLine.Escape(callId)}" : _openTool;
+        return StreamActivity.ToolStart(name, ContextLine.Escape(callId));
     }
 
     private StreamActivity OnToolEnded(string type, JsonObject data, bool root)
     {
-        string? callId = Json.Str(data, "id");
-        string? name = callId is not null && _toolNames.TryGetValue(callId, out string? n) ? n : null;
+        string callId = Json.Str(data, "id")!;
+        string? name = _toolNames.TryGetValue(callId, out string? n) ? n : null;
         bool failed = type is "session.tool.failed";
         if (failed && Json.Str(data["error"] as JsonObject, "type") is "permission.rejected")
         {
@@ -509,14 +840,20 @@ internal sealed class SessionFollower
         }
 
         _openTool = root ? null : _openTool;
-        return StreamActivity.ToolEnd(name ?? "?", callId, failed ? StreamActivity.Error : StreamActivity.Completed);
+        return StreamActivity.ToolEnd(name ?? "?", ContextLine.Escape(callId), failed ? StreamActivity.Error : StreamActivity.Completed);
     }
 
     /// <summary>
-    /// The root session's execution ended: the run's end.
+    /// The root session's execution started (a call is open from now on) or ended (the run's end).
     /// </summary>
     private StreamActivity? OnExecution(string type, JsonObject data)
     {
+        if (type is "session.execution.started")
+        {
+            _executing = true;
+            return null;
+        }
+
         string? outcome = type switch
         {
             "session.execution.succeeded" => "succeeded",
@@ -535,6 +872,7 @@ internal sealed class SessionFollower
             _outcome.Texts.Add(data["error"]?.ToJsonString() ?? "error");
         }
 
+        _executing = false;
         Finish(outcome, note: null);
         return failed ? StreamActivity.Problem : null;
     }
@@ -599,29 +937,45 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// One message of the L3 re-read: a finished assistant message is a step (counted once, by its id), and, for the
-    /// root session, its text the report's when it is newer than what the stream gave.
+    /// One message of the L3 re-read: a finished assistant message is a step (counted once, by its id; one without
+    /// valid tokens is a metering failure, never priced at $0), and, for the root session, the text of the newest
+    /// finished message (or of one counted now) replaces what the stream gave for it.
     /// </summary>
-    private void FeedMessage(JsonObject message, bool root)
+    private void FeedMessage(JsonObject message, string session, bool root, string? newest)
     {
-        if (Json.Str(message, "type") is not "assistant" || Json.Str(message, "id") is not { } id || Json.Str(message, "finish") is not { } finish)
+        if (!Finished(message))
         {
             return;
         }
 
+        string id = Json.Str(message, "id")!;
         if (message["model"] is JsonObject model && Json.Str(model, "id") is { } modelId)
         {
             _ = _stepModels.TryAdd(id, modelId);
         }
 
-        if (!Step(id, root, StepTokens.FromV2Message(message), message["tokens"] as JsonObject, finish) || !root)
+        if (!ValidTokens(message["tokens"]))
+        {
+            if (!_counted.Contains(id))
+            {
+                MeteringFailure($"the re-read message {ContextLine.Escape(id)} of session {ContextLine.Escape(session)} has no valid tokens (L2)");
+            }
+
+            return;
+        }
+
+        bool counted = Step(id, root, StepTokens.FromV2Message(message), message["tokens"] as JsonObject, Json.Str(message, "finish"));
+        if (!root)
         {
             return;
         }
 
-        if (message["content"] is JsonArray content)
+        if ((counted || id == newest) && message["content"] is JsonArray content
+            && content.OfType<JsonObject>().Where(p => Json.Str(p, "type") is "text").ToList() is { Count: > 0 } parts)
         {
-            foreach (JsonObject part in content.OfType<JsonObject>().Where(p => Json.Str(p, "type") is "text"))
+            _outcome.Texts.Clear();
+            _outcome.LastMessageId = id;
+            foreach (JsonObject part in parts)
             {
                 Text(id, Json.Str(part, "text"));
             }
@@ -635,32 +989,61 @@ internal sealed class SessionFollower
     /// </summary>
     private void MeteringFailure(string reason)
     {
-        _log("metering failed: " + reason);
-        if (!MeteringFailed)
+        lock (_gate)
         {
-            MeteringFailed = true;
-            Notes.Add("metering failed: " + reason);
+            if (!MeteringFailed)
+            {
+                MeteringFailed = true;
+                Notes.Add("metering failed: " + reason);
+            }
         }
 
         _requestStop(WorkerStop.MeteringFailure);
+        Log("metering failed: " + reason);
     }
 
     private void Finish(string outcome, string? note)
     {
-        if (_ended.Task.IsCompleted)
+        lock (_gate)
         {
-            return;
-        }
+            if (_ended.Task.IsCompleted)
+            {
+                return;
+            }
 
-        if (note is not null)
-        {
-            Notes.Add(note);
-            _live?.SessionNote(note);
-        }
+            if (_resumedCall && outcome is not SessionEnd.Crashed)
+            {
+                // S6: a session that had a call open at a restart is never reported clean, however it ends.
+                NoteResumedLocked();
+            }
 
-        _live?.SessionEnded(outcome);
-        SessionEnd end = new(outcome, note);
-        Volatile.Write(ref _end, end);
-        _ = _ended.TrySetResult();
+            if (note is not null)
+            {
+                Notes.Add(note);
+                _live?.SessionNote(note);
+            }
+
+            _live?.SessionEnded(outcome);
+            SessionEnd end = new(outcome, note);
+            Volatile.Write(ref _end, end);
+            _ = _ended.TrySetResult();
+        }
     }
+
+    /// <summary>
+    /// The log, best effort: a log that cannot be written must not end the follower.
+    /// </summary>
+    private void Log(string line)
+    {
+        try
+        {
+            _log(line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // The run goes on; its status and notes still say what happened.
+        }
+    }
+
+    private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString(CultureInfo.InvariantCulture);
 }

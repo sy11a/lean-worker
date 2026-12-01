@@ -56,6 +56,11 @@ internal sealed class V2Client
     public string? ResumedAfterRestart { get; private set; }
 
     /// <summary>
+    /// The stop's note of a session still running after it (M5), or null; the run is then never a success.
+    /// </summary>
+    public string? StillRunning { get; private set; }
+
+    /// <summary>
     /// The follower's notes for the summary.
     /// </summary>
     public IReadOnlyList<string> Notes { get; private set; } = [];
@@ -102,7 +107,20 @@ internal sealed class V2Client
         SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, reason => drive?.Request(reason), line => Log(line));
         V2Stop stop = new(api, _sessionId, line => Log(line));
         drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
-            async (target, why) => await stop.StopAsync(target, async token => await follower.WaitEndedAsync(token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false));
+            async (target, why) =>
+            {
+                await stop.StopAsync(target, async token => await follower.WaitEndedAsync(token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false);
+                if (stop.StillRunning is not { } running)
+                {
+                    return;
+                }
+
+                // The session runs on past its stop: status shows it (a later real end overwrites the state).
+                live?.SessionNote(running);
+                live?.SessionEnded(V2Stop.StillRunningState);
+            },
+            async (code, token) => await follower.ClientExitedAsync(code, token).ConfigureAwait(false),
+            async () => await InterruptQuietlyAsync(api).ConfigureAwait(false));
         using V2Drive driven = drive;
         try
         {
@@ -119,7 +137,24 @@ internal sealed class V2Client
             End = follower.End;
             MeteringFailed = follower.MeteringFailed;
             ResumedAfterRestart = follower.ResumedAfterRestart;
-            Notes = [.. follower.Notes];
+            StillRunning = stop.StillRunning;
+            Notes = stop.StillRunning is { } running ? [.. follower.Notes, running] : [.. follower.Notes];
+        }
+    }
+
+    /// <summary>
+    /// The interrupt of a run that failed on the way (W5 before the client's group is signalled); never throws.
+    /// </summary>
+    private async Task InterruptQuietlyAsync(Opencode2Api api)
+    {
+        try
+        {
+            bool interrupted = await api.InterruptAsync(_sessionId, CancellationToken.None).ConfigureAwait(false);
+            Log($"interrupt after a launcher failure: {(interrupted ? "interrupted" : "nothing was running")}");
+        }
+        catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or OperationCanceledException)
+        {
+            Log("interrupt after a launcher failure failed: " + ex.Message);
         }
     }
 
@@ -201,7 +236,7 @@ internal sealed class V2Client
     {
         ArgumentNullException.ThrowIfNull(notes);
         notes.AddRange(Notes);
-        Finish(o, End, MeteringFailed, ResumedAfterRestart is not null);
+        Finish(o, End, MeteringFailed, ResumedAfterRestart is not null || StillRunning is not null);
         if (End?.Outcome is SessionEnd.Crashed)
         {
             return "crashed";

@@ -3,7 +3,11 @@
 // POST /api/session/<id>/interrupt ({interrupted: false}, or a failed call, goes straight to waiting), then up to
 // InterruptWait for the session's end (session.execution.interrupted or outcome: interrupted, the follower's end);
 // then SIGTERM to the run client (2.4.2 cancels the work on it) and up to TermWait for the end or the client's exit;
-// SIGKILL only after both. Every step is written to the log, so a harness case can read that no SIGKILL was sent.
+// SIGKILL only after both. Whenever the stop got past the first wait without seeing the end (no client left to signal,
+// the client gone after the SIGTERM, or the SIGKILL), it interrupts again and waits up to ConfirmWait, then reads the
+// session (GET /api/session/<id>, /api/session/active): a session still busy or active, or one that cannot be read,
+// is recorded in StillRunning (the run is never a success then). Every step is written to the log, so a harness case can
+// read that no SIGKILL was sent.
 
 using System.Globalization;
 
@@ -21,12 +25,27 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     /// </summary>
     public static readonly TimeSpan TermWait = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How long it waits for the end after the second interrupt, before it reads the session's state.
+    /// </summary>
+    public static readonly TimeSpan ConfirmWait = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The <c>session_state</c> of a run whose session was still running after its stop.
+    /// </summary>
+    public const string StillRunningState = "still-running";
+
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
 
     /// <summary>
     /// What the stop had to do: <c>interrupt</c> (the session ended on it), <c>term</c> or <c>kill</c>.
     /// </summary>
     public string Reached { get; private set; } = "none";
+
+    /// <summary>
+    /// The note of a session still running (busy or active, or unreadable) after the whole stop, or null.
+    /// </summary>
+    public string? StillRunning { get; private set; }
 
     /// <summary>
     /// Stops the run whose session's end <paramref name="waitEnded"/> waits for and whose client is
@@ -36,16 +55,7 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     {
         ArgumentNullException.ThrowIfNull(waitEnded);
         log($"stop ({why}): POST /api/session/{sessionId}/interrupt");
-        try
-        {
-            bool interrupted = await api.InterruptAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            log(interrupted ? "interrupt: interrupted" : "interrupt: nothing was running (interrupted: false); waiting for the end");
-        }
-        catch (LaunchException ex)
-        {
-            log("interrupt failed: " + ex.Message + "; waiting for the end");
-        }
-
+        await InterruptAsync(cancellationToken).ConfigureAwait(false);
         Reached = "interrupt";
         if (await WithinAsync(waitEnded, InterruptWait, cancellationToken).ConfigureAwait(false))
         {
@@ -56,21 +66,85 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         if (client?.HasExited is not false)
         {
             log($"no end within {Seconds(InterruptWait)} s of the interrupt, and no client to signal");
+            await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         Reached = "term";
         log($"no end within {Seconds(InterruptWait)} s of the interrupt: SIGTERM to the run client");
         client.Terminate();
-        if (await WithinAsync(async token => await EndOrExitAsync(waitEnded, client, token).ConfigureAwait(false), TermWait, cancellationToken).ConfigureAwait(false))
+        bool? ended = await EndOrExitWithinAsync(waitEnded, client, cancellationToken).ConfigureAwait(false);
+        if (ended is true)
         {
-            log("stopped after the SIGTERM");
+            log("session ended after the SIGTERM");
+            return;
+        }
+
+        if (ended is false)
+        {
+            log("the run client exited after the SIGTERM; the session has not ended");
+            await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         Reached = "kill";
         log($"no end within {Seconds(TermWait)} s of the SIGTERM: SIGKILL to the run client");
         client.Kill();
+        await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task InterruptAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            bool interrupted = await api.InterruptAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            log(interrupted ? "interrupt: interrupted" : "interrupt: nothing was running (interrupted: false); waiting for the end");
+        }
+        catch (LaunchException ex)
+        {
+            log("interrupt failed: " + ex.Message + "; waiting for the end");
+        }
+    }
+
+    /// <summary>
+    /// The session after a stop that did not see its end: interrupted again, up to <see cref="ConfirmWait"/> for the
+    /// end, then read; still busy or active (or unreadable) is <see cref="StillRunning"/>.
+    /// </summary>
+    private async Task ConfirmAsync(Func<CancellationToken, Task> waitEnded, string why, CancellationToken cancellationToken)
+    {
+        log($"POST /api/session/{sessionId}/interrupt again");
+        await InterruptAsync(cancellationToken).ConfigureAwait(false);
+        if (await WithinAsync(waitEnded, ConfirmWait, cancellationToken).ConfigureAwait(false))
+        {
+            log("session ended after the second interrupt");
+            return;
+        }
+
+        string? running;
+        try
+        {
+            SessionState? state = await api.SessionStateAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            bool active = await api.IsActiveAsync(sessionId, cancellationToken).ConfigureAwait(false);
+            running = (active, state?.BusyWithoutIdle is true) switch
+            {
+                (true, _) => "it is active",
+                (false, true) => "it is busy without idle",
+                _ => null,
+            };
+        }
+        catch (LaunchException ex)
+        {
+            running = "its state could not be read: " + ex.Message;
+        }
+
+        if (running is null)
+        {
+            log("the session is not running any more");
+            return;
+        }
+
+        StillRunning = $"the opencode 2 session {sessionId} was still running after the stop ({why}; {Reached}): {running}";
+        log(StillRunning);
     }
 
     /// <summary>
@@ -95,13 +169,34 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     }
 
     /// <summary>
+    /// After the SIGTERM: true when the session ended within <see cref="TermWait"/>, false when the client exited
+    /// first, null when neither happened.
+    /// </summary>
+    private async Task<bool?> EndOrExitWithinAsync(Func<CancellationToken, Task> waitEnded, IStopTarget client, CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource term = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            return await EndOrExitAsync(waitEnded, client, term.Token).WaitAsync(TermWait, _clock, cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
+        finally
+        {
+            await term.CancelAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
     /// Completes when the session ended or the client exited, whichever is first; true when the session ended.
     /// </summary>
     private static async Task<bool> EndOrExitAsync(Func<CancellationToken, Task> waitEnded, IStopTarget client, CancellationToken cancellationToken)
     {
         Task ended = waitEnded(cancellationToken);
         Task first = await Task.WhenAny(ended, client.ExitedAsync(cancellationToken)).ConfigureAwait(false);
-        return first == ended;
+        return first == ended && ended.IsCompletedSuccessfully;
     }
 
     private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString(CultureInfo.InvariantCulture);

@@ -51,11 +51,9 @@ internal static class WorkerProcess
         bool timedOut;
         try
         {
-            await p.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
-            p.StandardInput.Close();
             timedOut = v2 is null
-                ? await WaitForExitAsync(p, timeoutMinutes).ConfigureAwait(false)
-                : await WaitForSessionAsync(p, timeoutMinutes, v2, state).ConfigureAwait(false);
+                ? await FeedAndWaitAsync(p, stdin, timeoutMinutes).ConfigureAwait(false)
+                : await FeedAndFollowAsync(p, stdin, timeoutMinutes, v2, state).ConfigureAwait(false);
         }
         finally
         {
@@ -219,10 +217,51 @@ internal static class WorkerProcess
     }
 
     /// <summary>
-    /// The v2 wait (spec L1-L4, W5): the run goes on until the session ends, whatever the client does (a client that
-    /// exits early does not end it, L3). A stop the follower asked for, or the timeout, runs the drive's stop (interrupt
-    /// first) instead of a kill. After the end the client gets <see cref="V2Drive.ClientGrace"/> to exit on its own,
-    /// then a SIGTERM, and a SIGKILL only if that does not end it either.
+    /// v1: the task on the worker's stdin, then the wait for its exit.
+    /// </summary>
+    private static async Task<bool> FeedAndWaitAsync(Process p, string stdin, int timeoutMinutes)
+    {
+        await p.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
+        p.StandardInput.Close();
+        return await WaitForExitAsync(p, timeoutMinutes).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// v2: the task on the client's stdin (a client that exited before it read its prompt is not an error here: the
+    /// wait sees its exit, <see cref="V2Drive.ClientExited"/>), then the wait for the session. A failure on the way
+    /// (the stdin write, the wait, the stop itself) interrupts the session before the caller's finally signals the
+    /// client's group (W5): a SIGKILL alone would leave the session running (L3).
+    /// </summary>
+    private static async Task<bool> FeedAndFollowAsync(Process p, string stdin, int timeoutMinutes, V2Drive v2, MeterState state)
+    {
+        try
+        {
+            try
+            {
+                await p.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
+                p.StandardInput.Close();
+            }
+            catch (IOException)
+            {
+                // The pipe is closed: the client has exited.
+            }
+
+            return await WaitForSessionAsync(p, timeoutMinutes, v2, state).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            await v2.Interrupt().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// The v2 wait (spec L1-L4, W5): the run goes on until the session ends. A client that exits first ends it only
+    /// when its session is not running (<see cref="V2Drive.ClientExited"/>: crashed); a session that runs is followed
+    /// on (L3). A stop the follower asked for, or the timeout, runs the drive's stop (interrupt first) instead of a
+    /// kill; a stop reason pending when the session's end won the race still marks the stop (as v1 marks it on the
+    /// line). After the end the client gets <see cref="V2Drive.ClientGrace"/> to exit on its own, then a SIGTERM, and
+    /// a SIGKILL only if that does not end it either.
     /// </summary>
     private static async Task<bool> WaitForSessionAsync(Process p, int timeoutMinutes, V2Drive v2, MeterState state)
     {
@@ -233,7 +272,7 @@ internal static class WorkerProcess
         {
             try
             {
-                await v2.WaitSessionEnded(waits.Token).WaitAsync(TimeSpan.FromMinutes(timeoutMinutes), TimeProvider.System, waits.Token).ConfigureAwait(false);
+                await WaitEndOrClientAsync(client, TimeSpan.FromMinutes(timeoutMinutes), v2, waits.Token).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -242,13 +281,22 @@ internal static class WorkerProcess
             }
             catch (OperationCanceledException) when (v2.Reason is { } reason)
             {
-                lock (state.Gate) { (state.CapKilled, state.FirstStop) = (true, reason); }
                 why = reason is WorkerStop.MeteringFailure ? "metering failure" : "budget or no-usage";
             }
             finally
             {
-                // The wait on the session's end, when the timeout or a stop ended it first.
+                // The wait on the session's end (and the client's exit), when the timeout or a stop ended it first.
                 await waits.CancelAsync().ConfigureAwait(false);
+            }
+        }
+
+        if (v2.Reason is { } stop)
+        {
+            // Whichever side finished first: a cap or a metering failure asked for is the run's stop (v1: StopOnce).
+            lock (state.Gate)
+            {
+                state.CapKilled = true;
+                state.FirstStop ??= stop;
             }
         }
 
@@ -257,10 +305,10 @@ internal static class WorkerProcess
             await v2.Stop(client, why).ConfigureAwait(false);
         }
 
-        if (!client.HasExited && !p.WaitForExit(V2Drive.ClientGrace))
+        if (!client.HasExited && !await ExitsWithinAsync(p, V2Drive.ClientGrace).ConfigureAwait(false))
         {
             client.Terminate();
-            if (!p.WaitForExit(V2Stop.TermWait))
+            if (!await ExitsWithinAsync(p, V2Stop.TermWait).ConfigureAwait(false))
             {
                 KillQuietly(p);
             }
@@ -268,6 +316,40 @@ internal static class WorkerProcess
 
         await p.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
         return timedOut;
+    }
+
+    /// <summary>
+    /// Waits for the session's end within <paramref name="timeout"/> (a <see cref="TimeoutException"/> after it). The
+    /// client's exit is raced against it: an exit asks <see cref="V2Drive.ClientExited"/>, which either ends the run
+    /// (the session's end is then set) or lets the wait go on for the end alone.
+    /// </summary>
+    private static async Task WaitEndOrClientAsync(ClientProcess client, TimeSpan timeout, V2Drive v2, CancellationToken cancellationToken)
+    {
+        long start = TimeProvider.System.GetTimestamp();
+        Task ended = v2.WaitSessionEnded(cancellationToken);
+        Task<int> exited = client.ExitedAsync(cancellationToken);
+        Task first = await Task.WhenAny(ended, exited).WaitAsync(timeout, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+        if (first == exited && !ended.IsCompleted && exited.IsCompletedSuccessfully)
+        {
+            _ = await v2.ClientExited(await exited.ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+        }
+
+        TimeSpan left = timeout - TimeProvider.System.GetElapsedTime(start);
+        await ended.WaitAsync(left > TimeSpan.Zero ? left : TimeSpan.Zero, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<bool> ExitsWithinAsync(Process p, TimeSpan timeout)
+    {
+        using CancellationTokenSource wait = new(timeout, TimeProvider.System);
+        try
+        {
+            await p.WaitForExitAsync(wait.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return p.HasExited;
+        }
     }
 
     private static bool TryMeter(MeterState state, StreamWriter stream, Func<string, bool> record, Func<string, bool> onLine, string data)

@@ -104,15 +104,21 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `service.json`, and resumes the session at once with an appended "server restarted" message, redoing the cut model
   call (its tokens are spent twice); but it files sessions it creates under `$HOME`, whatever the directory header
   says. The choice of S1's mode, and what the launcher and `status` show after a restart, are made in the phase-3
-  pull request of S1 from these notes. What the launcher does (P3-04): a drop of the event stream after which
-  `GET /api/info` gives another pid is a restart. Under `serve --service` the session is active again within 15 s
-  (`GET /api/session/active`): the run goes on and records the note `resumed after a server restart; the cut call was
-  redone: <the open model call and its model, and the open tool call if any>`; it is not reported clean: **a resumed
-  run reports `error`** (the cut call, possibly a tool call, ran twice), whatever the session's outcome. Under plain
-  `serve` the session stays busy without idle and is not active: after 15 s the run ends `crashed` with the note
-  `server restarted`. A session that ended meanwhile ends the run with its outcome. Both notes are in the run's
-  summary and in `status.json` (`session_notes`, with `session_state`: the session's outcome, or `crashed`), and
-  `status` shows them in the run's row detail, live and after the end.
+  pull request of S1 from these notes. What the launcher does (P3-04): a restart is a drop of the event stream after
+  which `GET /api/info` gives another pid (also seen while the stream is silent: every 30 s of silence the pid is
+  read again), or a drop with a root call open (an execution started and not ended, a model or tool call open) after
+  which the session is active (a restarted server can get the same pid, for example pid 1 in a container; a mere
+  stream drop in the middle of a call is read the same way, fail closed). A restart stays pending until it is
+  handled: a reconnect attempt that fails before the re-read does not forget it. Under `serve --service` the session
+  is active again within 15 s (`GET /api/session/active`): the run goes on and records the note `resumed after a
+  server restart; the cut call was redone: <the call open at the drop and its model, and the open tool call if
+  any>`; it is not reported clean: **a resumed run reports `error`** (the cut call, possibly a tool call, ran twice),
+  whatever the session's outcome. Any end of a session that had a call open at a restart carries that note and is
+  never `success`, also when the session ended before the launcher saw it active again (the redone call can finish
+  inside the reconnect window). Under plain `serve` the session stays busy without idle and is not active: after
+  15 s the run ends `crashed` with the note `server restarted`. Both notes are in the run's summary and in
+  `status.json` (`session_notes`, with `session_state`: the session's outcome, `crashed`, or `still-running` when the
+  session ran on past its stop, W5), and `status` shows them in the run's row detail, live and after the end.
 
 ## 2. Identity (I)
 
@@ -258,8 +264,16 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   the budget cap (`budget-exceeded`), the no-usage rule (`no-usage`) and a metering failure (`error`, L2), never v1's
   tree kill: interrupt; up to 30 s for the session's end; SIGTERM to the client's pid only (never a group; 2.4.2 cancels
   the session's work on it); up to 10 s for the session's end or the client's exit; SIGKILL to the client only then.
-  When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then SIGTERM, then
-  after 10 s SIGKILL. After the client step the run waits up to 30 s more for the session's end. A v2 run's tool
+  A SIGKILL leaves the session running (L3), so whenever the stop got past the first wait without seeing the end (no
+  client left to signal, the client gone after the SIGTERM, or the SIGKILL), it interrupts again, waits up to 10 s
+  for the end, and reads the session (`GET /api/session/<id>`, `GET /api/session/active`): a session still busy
+  without idle or active, or one that cannot be read, is noted (`the opencode 2 session <id> was still running after
+  the stop (<why>; <step>): ...`, in the summary and `session_notes`) with `session_state: still-running`, and the run
+  is never `success`. A stop reason the follower asked for is the run's stop even when the session's end reached the
+  wait first (a cap reached on the last step reads `budget-exceeded`, as v1 marks it on the line). A launcher failure
+  on the way (the stdin write, the wait, the stop itself) interrupts the session before the client's group is
+  signalled. When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then
+  SIGTERM, then after 10 s SIGKILL. After the client step the run waits up to 30 s more for the session's end. A v2 run's tool
   processes are children of the server, not of the client, so no group of the run holds them: its evidence reads
   `leftovers: unknown` (plan G3).
 - **W6** Exit codes and status strings (`LaunchRun.cs` `Status()`, SKILL.md section 5). The new strings are
@@ -349,33 +363,56 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   until it passes a v2 run's client may be refused with 401 (the run then ends without a result). The follower
   subscribes to `GET /api/event` before the client starts, so no event of the run is missed; the end of the run is
   the session's end (`session.execution.succeeded`, `failed` or `interrupted` of the root session, or its `outcome` on
-  a re-read), never the client's exit: a client that exits early does not end the run.
+  a re-read), never the client's exit: a client that exits while its session runs (busy without idle, or active) does
+  not end the run, and the run follows the session on. A client that exits while the session is not running (it never
+  started: no password, a bad argument, a crash on start) is raced against the session's end: the session is
+  interrupted once (a prompt in flight) and read again, and if it is still neither busy nor active the run ends
+  `crashed` with the note `the run client exited with code <n> and the session is not running`. A session that has
+  ended is left to the follower, which reports its end.
 - **L2** Stdout of `run` is kept as `run.log`; no verdict, usage or status is taken from it alone (it is never
   metered). An unknown event type the launcher depends on is an error, not a skipped line. (D18) `HX-H3-contract`,
   `HX-L2-unknown-event`. As built: one `GET /api/event` reader per run, filtered to the run's session and its child
-  sessions (a `session.created` whose `parentID` is followed adds the child). It feeds the meter from every
+  sessions (a `session.created` or `session.forked` whose `parentID` is followed adds the child; at most 500
+  sessions, more is a metering failure). It feeds the meter from every
   `session.step.ended` (priced per step, counted once by its `assistantMessageID`), the fill gauge from the root
   session's steps only (a child has a context of its own), the outcome from the root's `session.text.ended`, the last
   step's `finish` and output and `session.tool.failed` with `permission.rejected`, and the live status from
   `session.tool.*`, `session.step.failed` and `session.retry.scheduled`. Every event is read through the verified
   connection (the same exit-8 mapping as every call: a refused password, a listener check that fails, no answer in
-  time, a transport error), each line and each event's data at most 4 MiB, and parsed strictly (no duplicate key; an
-  object with a string `type`). A `session.*` or `permission.*` type of a followed session outside 2.4.2's known set,
-  an event that is not such JSON, or a re-read that does not parse is a metering failure: the run is stopped (W5's
-  stop) and ends `error`, with the reason in its notes.
+  time, a transport error), each line and each event's data at most 4 MiB (a line is read through a fixed buffer and
+  fails as soon as 4 MiB of it arrived without its end), and parsed strictly (no duplicate key; an object with a
+  string `type`). The type is checked before the shape. A metering failure is: a `session.*` or `permission.*` type
+  outside 2.4.2's known set on a followed session or without a readable `data.sessionID`; a known type of these
+  families without `data.sessionID`; on a followed session, a known type missing a field 2.4.2 requires and the
+  follower depends on (`session.step.started` without `assistantMessageID` or `model.id`, `session.step.ended`
+  without `assistantMessageID` or `tokens` with `input`, `output`, `reasoning`, `cache.read` and `cache.write` as
+  non-negative numbers, `session.text.ended` without `assistantMessageID` or `text`, `session.tool.input.started`
+  without `id` or `name`, `session.tool.success`/`failed` without `id`, `session.forked` without `parentID`); a
+  re-read finished step without such tokens (never priced at $0); an event that is not such JSON, or a re-read that
+  does not parse; and any exception that ends the follower other than the run's own end (as v1's pump stops the
+  worker in its `finally`). A metering failure stops the run (W5's stop) and it ends `error`, with the reason in its
+  notes; a wrap-up never turns that `error` into `wrapped-up`. Tool names, call ids and model ids from the server are
+  escaped before they reach notes, `status.json` or the summary.
 - **L3** If the `run` client or the event stream drops while the session lives, the launcher follows the session
   to its end: it re-reads `GET /api/session/<id>` and `GET /api/session/<id>/message` for what it missed, then
   `GET /api/event` (live events only). Measured on 2.4.2 (#181): a `kill -9` of the client leaves the session
   running to `succeeded`; `GET /api/experimental/session/<id>/log?after=0` returns only a `log.synced` line and
   `follow=true` sends nothing live, so the log route is not a replay source on this version. (D18; lab L10)
-  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's pid from `GET /api/info` (for up to
-  2 min; a server that does not answer that long ends the run `crashed`), opens `GET /api/event` again first and
-  only then re-reads, so nothing falls between the re-read and the live events. The re-read covers the root session
+  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's pid from `GET /api/info`, opens
+  `GET /api/event` again first and only then re-reads, so nothing falls between the re-read and the live events.
+  An answer with another HTTP status during this (a 5xx while the service restarts, on `/api/info`, `/api/event`,
+  the session or its messages) is a drop too, retried every second; a session that cannot be followed again within
+  2 min of the drop ends the run `crashed`. An answer of the wrong shape stays a metering failure (L2). While the
+  stream is silent, every 30 s the launcher reads `GET /api/info`: a server that does not answer, or answers with
+  another pid (S6), ends the subscription as a drop. On a 2.4.2 server only the instruction entry's `PUT` may answer
+  204; a 204 to any other call (a get of the session) is an error, never "not found". The re-read covers the root session
   and every child session at any depth (`GET /api/session?parentID=<id>`, every page, so a child created during the
   drop is found and followed from then on; at most 500 sessions, more is a metering failure), every message page of
   each (`order=asc`, 200 per page, at most 100 pages). A finished assistant message is a step, counted once by its
-  id: a step seen live and again on the re-read, or a step a child finished during the drop, counts once. A session
-  that ended meanwhile ends the run; a session that no longer exists ends it `crashed`.
+  id: a step seen live and again on the re-read, or a step a child finished during the drop, counts once. The text of
+  the root's newest finished message on the re-read replaces what the stream gave for the report (a final text whose
+  `session.text.ended` fell into the drop is not lost). A session that ended meanwhile ends the run; a session that
+  no longer exists ends it `crashed`.
 - **L4** Interrupt is `POST /api/session/<id>/interrupt`; `{interrupted: false}` means nothing was running. The
   launcher then waits for `session.execution.interrupted` (or `outcome: interrupted` on the session). (D18)
   `HX-W5-timeout-interrupt`. As built: one stop for the budget cap, the no-usage rule, a metering failure and the
@@ -414,15 +451,22 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     `name`, `options` and `models`; `npm` refuses (no SDK is installed at run time);
   - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
     loopback host, with no user info (`https://user:pass@host` refuses). `apiKey`, when present, is exactly
-    `{env:NAME}` with `NAME` of `[A-Z0-9_]+` (no literal key on disk; the whole string must match, a trailing newline
-    included). `headers` is an object of plain strings;
+    `{env:NAME}` with `NAME` matching `^[A-Z][A-Z0-9_]*_API_KEY$` (no literal key on disk; the whole string must
+    match, a trailing newline included); `NAME` is never one of the server's password variables
+    (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the pattern would let it
+    through, so a config cannot send the server's password to a provider as its bearer key. `headers` is an object of
+    plain strings;
   - `models.<m>` holds only `name`, `limit`, `headers` (plain strings: the zai affinity headers v1 sets) and
     `options`. `limit` holds only `context`, `input` and `output`, each a non-negative integer. A model's `options` is
     an object that may not hold `baseURL`, `apiKey`, `headers` or `npm` (they would bypass the checks above), and
     every string in it, at any depth, is plain;
-  - a **plain string** is a JSON string without `{env:` and `{file:`: opencode substitutes both in any config string,
-    so a header, a name or a model option could carry a variable or a file's content to the provider. `{env:` is
-    allowed in `apiKey` only, in the exact form above; `{file:` nowhere.
+  - a **plain string** is a JSON string without `{env:` and `{file:`. opencode substitutes both in the config's raw
+    text, keys included, so a header name, a model id, a key inside a model's `options`, a name or a value could carry
+    a variable or a file's content to any `https://` host. The rule is therefore on the whole file, not only the
+    provider values: `{env:` and `{file:` (either case) refuse anywhere in `opencode.json`, in its raw text and in
+    every key and string of the parsed document (so an escaped form such as `{env:` is caught too), except as
+    the whole value of a provider's `options.apiKey` in the exact form above, which in the raw text must stand as the
+    plain JSON string `"{env:NAME}"`. `{file:` is allowed nowhere.
   
   `opencode2 install` writes no provider block; the operator adds one to `<v2 home>/.config/opencode/opencode.json`
   by hand (the file stays 0600), for example `"provider": {"zai": {"options": {"apiKey": "{env:ZAI_API_KEY}"}}}`; the key
