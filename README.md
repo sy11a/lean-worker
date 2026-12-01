@@ -132,8 +132,8 @@ The launcher picks the mode itself (`--mode auto`, the default). The mode is sho
 
 | Situation | Mode | What the worker runs |
 |---|---|---|
-| Subscription login (Pro, Max, Team, **Enterprise**), an API key with wrap-up on (the default), or another provider's model | **lean** | `claude -p --setting-sources ""` with CLAUDE.md, CLAUDE.local.md, AGENTS.md and `.claude/rules` excluded (`claudeMdExcludes`), no user/project/local settings (so none of your hooks or plugins; organisation-managed settings and hooks still apply), auto memory off, skills disabled, and no MCP. The launcher's own wrap-up hook is injected through `--settings` |
-| `ANTHROPIC_API_KEY` (or `--claude-settings` with an `apiKeyHelper`) and `--wrap-up-at 0` | **bare** | `claude -p --bare`: loads no CLAUDE.md, hooks, plugins, skills, auto-memory or MCP. Bare mode skips every hook, so it has no wrap-up; the budget is still enforced |
+| Subscription login (Pro, Max, Team, **Enterprise**), an API key, or another provider's model | **lean** | `claude -p --setting-sources ""` with CLAUDE.md, CLAUDE.local.md, AGENTS.md and `.claude/rules` excluded (`claudeMdExcludes`), no user/project/local settings (so none of your hooks or plugins; organisation-managed settings and hooks still apply), auto memory off, skills disabled, and no MCP. The launcher's own wrap-up hook is injected through `--settings` |
+| `ANTHROPIC_API_KEY` (or `--claude-settings` with an `apiKeyHelper`) and `--mode bare` | **bare** | `claude -p --bare`: loads no CLAUDE.md, hooks, plugins, skills, auto-memory or MCP. Bare mode skips every hook, so it has no wrap-up; the budget is still enforced |
 
 `--setting-sources ""` replaced the earlier `disableAllHooks` approach. Measured on a subscription
 login (Claude Code 2.1.284): the injected hook fires, the user's SessionStart hooks and plugins do
@@ -231,23 +231,26 @@ nobody records what is done and what is left. The launcher prevents that:
 
 1. It **meters spend live**: every API call the worker streams is priced with the price book
    (below), for Claude and for every other provider alike.
-2. Past **`wrapUpAt`** of the budget (default `0.8`; profile key or `--wrap-up-at`; `0` = off) it writes
-   `<run>/wrapup.json`. The worker's pre-tool hook (Claude Code: `LeanWorker hook`, injected through the
+2. Once the worker's **context fill reaches the model's line** (`context-line.json`, 40% by default) it
+   writes `<run>/wrapup.json`. `wrapUpAt` (the old budget share) is removed: an opencode v2 run that names it
+   is refused (exit 2), any other run ignores it with `WARNING: wrapUpAt is removed (W1)`. The worker's pre-tool hook (Claude Code: `LeanWorker hook`, injected through the
    run's `--settings`; opencode: a plugin in the run's clean config) then denies every tool call with an
    instruction to finish with a `HANDOFF` block: Done / Remaining / Files touched / State / Next step.
 3. At the **budget** the launcher stops the worker. This is the hard cap for every model; Claude Code's
    own `--max-budget-usd` is passed as a second net only for Claude models, because it prices other
    providers' models wrongly.
 4. The result shows `status: wrapped-up`, exit code `3`, and a `continue:` line. On the operator's go,
-   `--continue-from <run-dir>` (without `--task`) starts a **fresh** worker with the original task plus the
-   handoff, the previous run's profile and the full budget again. It does not resume the old session,
+   `--continue-from <run-dir>` (or the run id; without `--task`) starts a **fresh** worker with the original
+   task plus the handoff, the previous run's profile and the full budget again. The previous `report.md` is
+   copied to the new run's inbox as `previous-report.md` (a run without one is refused, exit 2), and the new
+   run records `continuesFrom` and `generation`. It does not resume the old session,
    which would re-read the whole context. `--runtime` and `--model` can be overridden, so a task can move
    to a cheaper model or to the other runtime. Continuing a continuation keeps the original task once.
 
 ```
 status:   wrapped-up  (subtype=success, reason=completed, exit=0)
 cost:     $0.0126 (list-price equivalent; subscription, not billed)
-budget:   $0.03, wrap-up at $0.009 (triggered), 8 hook checks
+budget:   $0.03, wrap-up at fill 40% (triggered), 8 hook checks
 continue: --continue-from ".lean-worker/runs/20260929-180127-glob12" (fresh worker, original task + this handoff; ask the operator first)
 --- worker report ---
 HANDOFF
@@ -258,8 +261,8 @@ HANDOFF
 
 Limits:
 
-- The remaining share must cover one final report turn. At a very large context it might not, and the
-  budget then stops the run with no report (`status: budget-exceeded`). Lower `wrapUpAt` for that profile.
+- The budget left at the line must cover one final report turn. If it does not, the budget stops the run
+  with no report (`status: budget-exceeded`). Raise the profile's budget or split the task.
 - The meter sees an API call when the runtime streams it. Claude Code streams a call before its tool runs;
   opencode reports a step when it finishes. Wrap-up can therefore fire one step late in opencode.
 - `hook checks` in the `budget:` line counts how often the hook ran. `0` with wrap-up on means the hook
@@ -500,7 +503,7 @@ dotnet run --project <skill-dir>/launcher -c Release -- --task .lean-worker/inbo
 | `--runtime claude\|opencode` | `claude` | Worker runtime (profile key `runtime`) |
 | `--model <id>` | from profile | `provider/model`, or a bare Anthropic id. Overrides the profile's model or chain |
 | `--effort`, `--variant`, `--tools A,B`, `--allow <pattern>` (repeatable), `--mcp-config`, `--max-budget-usd`, `--permission-mode` | from profile | Per-run overrides |
-| `--wrap-up-at <share>` | `0.8` | Share of the budget after which tools are blocked and the worker hands off; `0` = off (profile key `wrapUpAt`) |
+| `--wrap-up-at <share>` | removed | W1: the run wraps up at the line of `context-line.json`. Refused on an opencode v2 run (exit 2); ignored with a `WARNING` on any other run (so is the profile key `wrapUpAt`) |
 | `--prices <file>` | `<runs-root>/prices.json` | Price file merged over the shipped and personal ones (profile key `prices`) |
 | `--timeout-minutes <n>` | `60` | Kill the worker after n minutes |
 | `--no-project-notes` | off | Do not send `project.md` |
@@ -558,7 +561,7 @@ Exit codes:
   (`status: truncated`) exits `1` too: it is not a success, and neither is a run that changed the
   repository's own git metadata (`status: out-of-scope`).
 - `2`: the launcher failed, including a gate configuration refused before the worker ran.
-- `3`: the worker wrapped up near its budget and left a handoff. A run that changed the repository's
+- `3`: the worker wrapped up (its context fill reached the line) and left a handoff. A run that changed the repository's
   own git metadata is never a wrap-up: it exits `1`, and it does not invite a continuation. A run
   whose git metadata the launcher could not verify does not invite a continuation either.
 - `4`: the gate is stuck.

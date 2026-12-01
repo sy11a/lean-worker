@@ -171,7 +171,7 @@ public sealed class RunStatusClaudeStreamTests : IDisposable
     [Fact]
     public void The_wrap_up_flag_is_written_on_the_line_that_crosses_the_share()
     {
-        using StatusRig rig = new(new ClaudeRuntime(), budget: 4m, wrapUpAt: 0.5m);
+        using StatusRig rig = new(new ClaudeRuntime(), budget: 4m, wrapUp: true);
         rig.Feed(MessageStart);
         Assert.False(rig.Live()["wrapped_up"]!.GetValue<bool>());
 

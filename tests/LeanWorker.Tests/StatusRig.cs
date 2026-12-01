@@ -15,14 +15,14 @@ internal sealed class StatusRig : IDisposable
 
     private readonly TempDirs _dirs = new();
 
-    public StatusRig(IRuntime runtime, decimal budget = 100m, decimal? wrapUpAt = null, FillGauge? fill = null)
+    public StatusRig(IRuntime runtime, decimal budget = 100m, bool wrapUp = false, FillGauge? fill = null)
     {
         Runtime = runtime;
         RunDir = _dirs.Create("lw-rig");
         Clock = new FakeClock(StatusDocs.Now);
         Proc = new FakeProcRoot();
         Proc.Add(4000, 7432110);
-        Meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dirs.Create("lw-rig-meter"), budget, wrapUpAt, "HANDOFF", fill);
+        Meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dirs.Create("lw-rig-meter"), budget, wrapUp, "HANDOFF", fill);
         Outcome = new Outcome { Fill = fill };
         Status = new RunStatus(new RunStatusSpec(RunDir, "rig", "rig", 1, Profile: null, "opencode", "anthropic", "m", budget, WrapUpUsd: null, 60,
             StatusDocs.Now, Worktree: null), Proc.Fs, Clock, 4000);

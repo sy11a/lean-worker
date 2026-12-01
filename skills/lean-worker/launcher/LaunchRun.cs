@@ -49,7 +49,6 @@ internal sealed class LaunchRun
     private List<string> _denied = [];
     private List<string>? _writeScope;
     private decimal _budget;
-    private decimal _wrapUpAt;
     private List<GateSpec>? _gates;
 
     // ResolveSettings (hooks)
@@ -274,7 +273,7 @@ internal sealed class LaunchRun
             }
 
             ResolvePriceBookAndChain(); // C3, then C5 below: refused before the first side effect, the worktree
-            await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase()).ConfigureAwait(false); // 0.4, I5, S4, V1: 2/8/9 before PickModel
+            await ResolveRuntimeVersionAsync().ConfigureAwait(false); // 0.4, G11, I5, S4, V1: 2/8/9 before PickModel
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
             ResolveFillLimit();
@@ -301,7 +300,7 @@ internal sealed class LaunchRun
             // The exit code of the launcher: 0 for a success, 3 for a wrap-up (the run continues on the
             // operator's go), 1 for every other status — a failed run, and a run the provider's
             // output limit truncated (issue #115) alike.
-            int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 };
+            int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 }; // W6 (RunEnd.ExitCode)
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
             _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), LastGate is { Decision: GateChain.Continue } ? GateChain.Continue : null);
@@ -346,6 +345,8 @@ internal sealed class LaunchRun
         if (_o.ContinueFrom is not null)
         {
             _o.ContinueFrom = await Workspace.ResolveRelativeAsync(_o.ContinueFrom, cwd).ConfigureAwait(false);
+            // W4: a run dir, or a run id the run index resolves (either record layout, T6).
+            _o.ResolveContinueFromRun();
         }
 
         string anchor = _o.TaskFile is not null
@@ -491,29 +492,9 @@ internal sealed class LaunchRun
         JsonObject? prevSummary = null;
         if (_o.ContinueFrom is not null)
         {
-            string prevSummaryPath = Path.Combine(_o.ContinueFrom, "summary.json");
-            if (!File.Exists(prevSummaryPath) || !File.Exists(Path.Combine(_o.ContinueFrom, "task.md")))
+            prevSummary = await LoadPreviousAsync(_o.ContinueFrom).ConfigureAwait(false);
+            if (_continueRefusal is not null)
             {
-                throw new LaunchException($"--continue-from needs a finished run dir (summary.json + task.md): {_o.ContinueFrom}");
-            }
-
-            prevSummary = Json.ParseLenient(await File.ReadAllTextAsync(prevSummaryPath, CancellationToken.None).ConfigureAwait(false)).AsObject();
-            if (SummaryHasGitTamper(prevSummary))
-            {
-                // The run changed the repository's own git metadata: a fresh worker would run on a
-                // repository whose config carries what that run planted (issue #114). The operator
-                // has to look at the metadata first.
-                _continueRefusal = TamperRefusal();
-                return;
-            }
-
-            if (SummaryGitMetadataUnverified(prevSummary))
-            {
-                // The run could not vouch for the repository's own git metadata: the watch over it
-                // never started, so the launcher cannot tell whether that run changed it. A fresh
-                // worker would run on a repository whose config may carry what that run planted
-                // (issue #114). The operator has to look at the metadata first.
-                _continueRefusal = UnverifiedRefusal();
                 return;
             }
         }
@@ -538,6 +519,46 @@ internal sealed class LaunchRun
             throw new LaunchException($"--profile given but {profilesPath} does not exist");
         }
         _profile = profile;
+    }
+
+    /// <summary>
+    /// The summary of the run <paramref name="previous"/> a continuation continues, checked: a finished run dir
+    /// (summary.json + task.md), else exit 2; a run that touched or could not verify the repository's own git
+    /// metadata sets <see cref="_continueRefusal"/> (exit 1, issue #114); a run without its report.md is refused
+    /// (exit 2, W4). Records <see cref="Options.ContinuesFrom"/> (round 1 only) and <see cref="Options.Generation"/> (W4).
+    /// </summary>
+    private async Task<JsonObject> LoadPreviousAsync(string previous)
+    {
+        string prevSummaryPath = Path.Combine(previous, "summary.json");
+        if (!File.Exists(prevSummaryPath) || !File.Exists(Path.Combine(previous, "task.md")))
+        {
+            throw new LaunchException($"--continue-from needs a finished run dir (summary.json + task.md): {previous}");
+        }
+
+        JsonObject prevSummary = Json.ParseLenient(await File.ReadAllTextAsync(prevSummaryPath, CancellationToken.None).ConfigureAwait(false)).AsObject();
+        if (SummaryHasGitTamper(prevSummary))
+        {
+            // The run changed the repository's own git metadata: a fresh worker would run on a
+            // repository whose config carries what that run planted (issue #114). The operator
+            // has to look at the metadata first.
+            _continueRefusal = TamperRefusal();
+            return prevSummary;
+        }
+
+        if (SummaryGitMetadataUnverified(prevSummary))
+        {
+            // The run could not vouch for the repository's own git metadata: the watch over it
+            // never started, so the launcher cannot tell whether that run changed it. A fresh
+            // worker would run on a repository whose config may carry what that run planted
+            // (issue #114). The operator has to look at the metadata first.
+            _continueRefusal = UnverifiedRefusal();
+            return prevSummary;
+        }
+
+        // W4: the continuation hands the previous report on (a run without one is refused, exit 2). A later gate round
+        // continues nothing itself (as continued_from); it keeps its chain's generation.
+        _o.ResolveContinuation(prevSummary, firstRound: GateContext is null);
+        return prevSummary;
     }
 
     /// <summary>
@@ -612,6 +633,42 @@ internal sealed class LaunchRun
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// What names a <c>wrapUpAt</c> for this launch (W1 removed it), or null: <c>--wrap-up-at</c>, else the profile's
+    /// <c>wrapUpAt</c> key (whatever its value).
+    /// </summary>
+    private string? WrapUpAtSource()
+    {
+        if (_o.WrapUpAt is not null)
+        {
+            return "--wrap-up-at";
+        }
+
+        return _profile?.ContainsKey("wrapUpAt") is true ? $"the profile '{_profileName}' (key \"wrapUpAt\")" : null;
+    }
+
+    /// <summary>
+    /// G11 (operator ruling, 2026-11-30): a v2 run that names a <c>wrapUpAt</c> is refused (exit 2) with the reason;
+    /// null when the launch names none. <see cref="Options.ResolveOpencodeAsync"/> throws it once the run is v2.
+    /// </summary>
+    private string? WrapUpAtRefusal() => WrapUpAtSource() is { } source ? Options.WrapUpAtRefusal(source) : null;
+
+    /// <summary>
+    /// The runtime version (spec 0.4; <see cref="Options.ResolveOpencodeAsync"/>: exit 2, 8 or 9 before PickModel),
+    /// with G11: a v2 run that names a <c>wrapUpAt</c> is refused there (exit 2); a v1 or Claude run that names one
+    /// ignores it, says so on stderr (once per chain, in round 1) and wraps up on the line.
+    /// </summary>
+    private async Task ResolveRuntimeVersionAsync()
+    {
+        await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase(), WrapUpAtRefusal()).ConfigureAwait(false);
+        if (GateContext is not null || WrapUpAtSource() is not { } source)
+        {
+            return;
+        }
+
+        await Console.Error.WriteLineAsync(Options.WrapUpAtWarning(source)).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -726,13 +783,7 @@ internal sealed class LaunchRun
         _writeScope = _o.WriteScope.Count > 0 ? _o.WriteScope
             : Json.StrList(_profile, "writeScope") ?? Json.StrList(_prevSummary, "write_scope");
         _budget = _o.MaxBudgetUsd ?? Json.Dec(_profile, "maxBudgetUsd") ?? 2m;
-        // Share of the budget after which the wrap-up hook blocks tools; 0 turns it off.
-        _wrapUpAt = _o.WrapUpAt ?? Json.Dec(_profile, "wrapUpAt") ?? 0.8m;
-        if (_wrapUpAt is < 0 or >= 1)
-        {
-            throw new LaunchException(string.Create(CultureInfo.InvariantCulture, $"invalid wrap-up share {_wrapUpAt} (0 = off, else below 1)"));
-        }
-
+        // No wrap-up share: the run wraps up at the line (W1); a wrapUpAt was refused or warned about (G11).
         ResolveGate();
     }
 
@@ -988,7 +1039,8 @@ internal sealed class LaunchRun
         {
             mode = _o.Mode switch
             {
-                "auto" => _provider is not "anthropic" || _wrapUpAt > 0 || !_hasKey ? "lean" : "bare",
+                // Wrap-up is always on now (W1), and bare mode would turn it off: auto is lean.
+                "auto" => "lean",
                 "bare" or "lean" => _o.Mode,
                 _ => throw new LaunchException($"invalid mode '{_o.Mode}' (auto | bare | lean)"),
             };
@@ -999,8 +1051,9 @@ internal sealed class LaunchRun
             }
         }
         _mode = mode;
-        _wrapUp = _wrapUpAt > 0 && mode is not "bare";
-        if (_wrapUpAt > 0 && mode is "bare")
+        // W1: every run wraps up at the line, except a bare one (no hook can block its tools).
+        _wrapUp = mode is not "bare";
+        if (mode is "bare")
         {
             _notes.Add("bare mode skips hooks, so wrap-up is off; the budget is still enforced");
         }
@@ -1058,6 +1111,9 @@ internal sealed class LaunchRun
             ChainId = Path.GetFileName(RunDir);
         }
         await File.WriteAllTextAsync(Path.Combine(RunDir, "task.md"), taskText, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
+        // W4: the previous run's report.md, into this run's inbox (<runs-root>/inbox/<name>/previous-report.md).
+        string? copied = _o.CopyPreviousReport(Path.Combine(_runsRoot, "inbox", safeName));
+        _notes.AddRange(copied is null ? [] : [EvidenceBlock.OneLine(copied)]);
     }
 
     /// <summary>
@@ -1066,8 +1122,10 @@ internal sealed class LaunchRun
     /// </summary>
     private Task OpenStatusAsync()
     {
+        // W1: no dollar share, so wrap_up_usd is null; W4: the continuation's predecessor and generation.
         _live = RunStatus.Open(RunDir, _name, ChainId, Round, _profileName, _runtimeName, _provider, _model,
-            _budget, _wrapUp ? _budget * _wrapUpAt : null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack);
+            _budget, wrapUpUsd: null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack,
+            _o.ContinuesFrom, _o.Generation);
         return Task.CompletedTask;
     }
 
@@ -1172,9 +1230,9 @@ internal sealed class LaunchRun
         PriceBook prices = NonNull(_prices);
         RunSpec spec = new(RunDir, _provider, _model, _effort, _variant, _tools, _allowed, _denied, _budget, _wrapUp, _permissionMode,
             _mcpConfig, _runSystem, _o.ReplaceSystemPrompt, _mode, _cacheTtl, _o.KeepClaudeMd, _o.KeepMemory, _keepHooks,
-            !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot);
+            !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot, _o.Generation);
         // Locals declared before the try: needed by code after the try and the lambda inside.
-        _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp ? _wrapUpAt : null, Meter.HandoffInstruction, NonNull(_fill));
+        _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp, Meter.HandoffInstruction, NonNull(_fill));
         Meter meter = _meter;
         _stderrPath = Path.Combine(RunDir, "stderr.txt");
         Outcome outcome = _outcome;
@@ -1578,8 +1636,10 @@ internal sealed class LaunchRun
             return false;
         }
 
-        // Parse feeds the fill gauge with a finished step (C1, C6), so the no-usage streak is current after it.
+        // Parse feeds the fill gauge with a finished step (C1, C6), so the no-usage streak is current after it, and the
+        // W1 wrap-up is checked against the line right after (wrapup.json before this line's status write).
         Usage? u = runtime.Parse(obj, outcome);
+        _ = meter.CheckLine();
         if (u is null)
         {
             // A step without token numbers can carry no usage at all (opencode's step_finish without tokens).
@@ -2112,6 +2172,10 @@ internal sealed class LaunchRun
         }
     }
 
+    /// <summary>
+    /// The run's end (W6, in the order of <c>RunEnd.Order</c>): the worker step's (<see cref="WorkerStatus"/>), then
+    /// the wrap-up at the line (W1), then <c>out-of-scope</c>; <c>permission-denied</c> (W3) will come last (P3-08).
+    /// </summary>
     private string Status()
     {
         Meter meter = NonNull(_meter);
@@ -2132,8 +2196,14 @@ internal sealed class LaunchRun
             status = "out-of-scope";
         }
 
+        // W3's slot: permission-denied replaces success and wrapped-up here, after out-of-scope (P3-08).
         return status;
     }
+
+    /// <summary>
+    /// The line of the run's fill as the result block shows it ("40%").
+    /// </summary>
+    private static string LinePercent(double line) => (line * 100).ToString("0.##", CultureInfo.InvariantCulture) + "%";
 
     /// <summary>
     /// The status the worker step alone gives, before a wrap-up or git tampering changes it.
@@ -2548,7 +2618,7 @@ internal sealed class LaunchRun
             ["total_cost_usd"] = decimal.Round(meter.Spent, 6, MidpointRounding.ToEven),
             ["reported_cost_usd"] = _outcome.ReportedCost,
             ["budget_usd"] = _budget,
-            ["wrap_up_usd"] = _wrapUp ? _budget * _wrapUpAt : null,
+            ["wrap_up_usd"] = null, // W1: no dollar share; the key stays for the ledger's shape (the line: fill.line)
             ["wrapped_up"] = meter.WrappedUp,
             ["hook_checks"] = _hookChecks,
             ["continued_from"] = _o.ContinueFrom is not null && GateContext is null ? Path.GetFullPath(_o.ContinueFrom) : null,
@@ -2592,6 +2662,9 @@ internal sealed class LaunchRun
             _summary["ended_at"] = RunStatus.Stamp(DateTimeOffset.UtcNow);
         }
 
+        // W4: the run this one continues (its run id, null when none) and the run's generation.
+        _summary["continuesFrom"] = _o.ContinuesFrom;
+        _summary["generation"] = _o.Generation;
         AddRequested();
         AddGitMetadataVerified();
         NonNull(_meter).AddFillTo(_summary);
@@ -2741,7 +2814,7 @@ internal sealed class LaunchRun
         string costNote = _billing is "subscription" ? "list-price equivalent; subscription, not billed" : "list price; metered";
         string reported = _outcome.ReportedCost is { } rc && Math.Abs(rc - meter.Spent) > Math.Max(0.0005m, meter.Spent * 0.05m) ? string.Create(CultureInfo.InvariantCulture, $"; runtime reported ${rc:0.0000}") : string.Empty;
         await w.WriteLineAsync($"cost:     ${meter.Spent.ToString("0.0000", ic)} ({costNote}{reported})").ConfigureAwait(false);
-        string wrapUpText = _wrapUp ? string.Create(CultureInfo.InvariantCulture, $"wrap-up at ${(_budget * _wrapUpAt).ToString("0.####", ic)}{(meter.WrappedUp ? " (triggered)" : string.Empty)}, {_hookChecks} hook checks") : "wrap-up off";
+        string wrapUpText = _wrapUp ? string.Create(CultureInfo.InvariantCulture, $"wrap-up at fill {LinePercent(meter.FillLine)}{(meter.WrappedUp ? " (triggered)" : string.Empty)}, {_hookChecks} hook checks") : "wrap-up off";
         await w.WriteLineAsync($"budget:   ${_budget.ToString("0.####", ic)}, {wrapUpText}{StopText()}").ConfigureAwait(false);
         string? gateLine = FormatGateLine(ic);
         if (gateLine is not null)

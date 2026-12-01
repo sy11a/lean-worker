@@ -15,7 +15,7 @@ public class MeterTests
     public void Wraps_up_at_the_share_and_reports_the_cap_once()
     {
         string dir = Directory.CreateTempSubdirectory().FullName;
-        Meter meter = new(Book(), "anthropic", dir, budget: 10, wrapUpAt: 0.5m, "HANDOFF please");
+        Meter meter = new(Book(), "anthropic", dir, budget: 10, wrapUp: true, "HANDOFF please");
         Assert.False(meter.Add(new Usage("1", "m", 4, 0, 0, 0, 0, 0)));
         Assert.False(meter.WrappedUp);
         Assert.False(meter.Add(new Usage("2", "m", 2, 0, 0, 0, 0, 0)));
@@ -29,7 +29,7 @@ public class MeterTests
     [Fact]
     public void A_call_reported_twice_counts_once()
     {
-        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUpAt: null, string.Empty);
+        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUp: false, string.Empty);
         _ = meter.Add(new Usage("1", "m", 1, 0, 0, 0, 0, 0));
         _ = meter.Add(new Usage("1", "m", 3, 0, 0, 0, 0, 0));
         Assert.Equal(3m, meter.Spent);
@@ -41,7 +41,7 @@ public class MeterTests
     private static FillGauge Gauge() => new(new ModelLimit(Input: null, 100000, "server"), "anthropic/m", 0.4);
 
     private static Meter WithGauge(FillGauge gauge, decimal budget = 100) =>
-        new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, budget, wrapUpAt: null, string.Empty, gauge);
+        new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, budget, wrapUp: false, string.Empty, gauge);
 
     private static StepTokens Numbers(long input) => new(input, 0, 0, 0, 0);
 
@@ -102,7 +102,7 @@ public class MeterTests
     [Fact]
     public void A_meter_without_a_gauge_never_stops_for_no_usage()
     {
-        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUpAt: null, string.Empty);
+        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUp: false, string.Empty);
 
         Assert.False(meter.StopForNoUsage());
         Assert.False(meter.NoUsageStopped);

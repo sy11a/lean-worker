@@ -1,14 +1,15 @@
 // Live spend meter. The launcher feeds it every usage record the worker streams; it prices each API call with
-// the price book, writes <run>/wrapup.json once spend passes the wrap-up threshold (the runtime's pre-tool
-// hook then denies every tool call), and reports when the hard cap is reached so the launcher can stop the worker.
-// It also owns the run's context fill gauge (spec C1, C6), which the runtime feeds one finished step at a time.
+// the price book and reports when the hard cap is reached so the launcher can stop the worker. It also owns the
+// run's context fill gauge (spec C1, C6), which the runtime feeds one finished step at a time, and writes
+// <run>/wrapup.json once the fill reaches the model's line (spec W1, C2; the runtime's pre-tool hook then denies
+// every tool call). There is no budget share any more: wrapUpAt is removed (W1).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Meter(PriceBook prices, string provider, string runDir, decimal budget, decimal? wrapUpAt, string handoffText, FillGauge? fill = null)
+internal sealed class Meter(PriceBook prices, string provider, string runDir, decimal budget, bool wrapUp, string handoffText, FillGauge? fill = null)
 {
     private readonly object _lock = new();
     private readonly Dictionary<string, (Usage Usage, decimal Cost)> _calls = [];
@@ -86,25 +87,48 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
             _calls[u.Id] = (u, cost);
             Spent += cost;
 
-            if (wrapUpAt is { } share && !WrappedUp && Spent >= budget * share)
-            {
-                WrappedUp = true;
-                string reason = string.Create(CultureInfo.InvariantCulture, $"Budget nearly spent (about ${Spent:0.####} of ${budget:0.####}). Tool calls are now blocked. ") + handoffText;
-                File.WriteAllText(WrapUpFile, new JsonObject
-                {
-                    ["at"] = DateTimeOffset.Now.ToString("o"),
-                    ["spent_usd"] = Spent,
-                    ["threshold_usd"] = budget * share,
-                    ["budget_usd"] = budget,
-                    ["reason"] = reason,
-                }.ToJsonString(Json.Indented), Json.Utf8);
-            }
             if (!CapReached && Spent >= budget)
             {
                 CapReached = true;
                 return true;
             }
             return false;
+        }
+    }
+
+    /// <summary>
+    /// The W1 wrap-up: true, once, when wrap-up is on for the run and the gauge's last fill (C1; C4 for Claude) has
+    /// reached the run's line (<c>context-line.json</c>, C2); <c>wrapup.json</c> is then written (the Claude hook and
+    /// the v1 plugin read its <c>reason</c> and deny every tool call). A stale fill counts as its last value. Called
+    /// on the stream thread right after a finished step fed the gauge; the gauge is read before the meter's lock is
+    /// taken, so the two locks are never held together. Without a gauge, or with wrap-up off, never.
+    /// </summary>
+    public bool CheckLine()
+    {
+        if (!wrapUp || Fill is not { } gauge || gauge.Last?.Fill is not { } fill || fill.Share < gauge.Line)
+        {
+            return false;
+        }
+
+        lock (_lock)
+        {
+            if (WrappedUp)
+            {
+                return false;
+            }
+
+            WrappedUp = true;
+            CultureInfo ic = CultureInfo.InvariantCulture;
+            string reason = string.Create(ic, $"Context nearly full ({fill.Share:P0} of the window; the line is {gauge.Line:P0}). Tool calls are now blocked. ") + handoffText;
+            File.WriteAllText(WrapUpFile, new JsonObject
+            {
+                ["at"] = DateTimeOffset.Now.ToString("o"),
+                ["fill"] = fill.ToJson(gauge.Line),
+                ["spent_usd"] = Spent,
+                ["budget_usd"] = budget,
+                ["reason"] = reason,
+            }.ToJsonString(Json.Indented), Json.Utf8);
+            return true;
         }
     }
 

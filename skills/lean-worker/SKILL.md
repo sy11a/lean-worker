@@ -1,6 +1,6 @@
 ---
 name: lean-worker
-description: Delegate a well-scoped coding task (implement, test, refactor, search, review) from an orchestrating Claude Code or opencode session to a minimal-context worker on a cheap model chain; get back its report, cost and quota use, with a handoff near the budget. Also sets up .lean-worker/project.md and profiles.json.
+description: Delegate a well-scoped coding task (implement, test, refactor, search, review) from an orchestrating Claude Code or opencode session to a minimal-context worker on a cheap model chain; get back its report, cost and quota use, with a handoff when its context fills up. Also sets up .lean-worker/project.md and profiles.json.
 ---
 
 # Lean worker
@@ -14,9 +14,10 @@ project notes, the task and the tools you give it.
 The launcher is a small .NET console app in `launcher/` in this skill's base directory, which is
 shown when the skill loads. Below, `<skill-dir>` means that absolute path.
 
-The launcher meters the worker's spend live with the price book (`prices.json`). Past the wrap-up
-share of the budget (default 80%) every tool call is blocked, so the worker's last message is a
-`HANDOFF` block; at the budget the launcher stops the worker.
+The launcher meters the worker's spend live with the price book (`prices.json`) and its context
+fill. Once the fill reaches the model's line (`context-line.json`, 40% by default) every tool call
+is blocked, so the worker's last message is a `HANDOFF` block; at the budget the launcher stops the
+worker.
 
 ## Prerequisites (check once per session)
 
@@ -25,8 +26,8 @@ share of the budget (default 80%) every tool call is blocked, so the worker's la
 - **Workers in the claude runtime** (Anthropic models, and other providers through their
   Anthropic-compatible endpoints): `claude` is on PATH, logged in, and `claude --help` lists `--bare`.
   The launcher picks the mode itself: **lean** (the minimal profile built from flags: no CLAUDE.md,
-  AGENTS.md, rules, user settings, hooks, plugins, skills or MCP) on a subscription login or a key, and
-  **bare** (`claude --bare`) only with an API key and wrap-up off. Do not ask the user for an API key
+  AGENTS.md, rules, user settings, hooks, plugins, skills or MCP) on a subscription login or a key;
+  **bare** (`claude --bare`, an API key only, no wrap-up) only with `--mode bare`. Do not ask the user for an API key
   when they are on a subscription. Another provider's key is in its `keyEnv` variable (see `prices.json`)
   or in opencode's login.
 - **Workers in the opencode runtime** (a provider without an Anthropic-compatible endpoint, or a profile
@@ -51,7 +52,10 @@ their edits.
    call) and replace every `{...}` placeholder. Keep it under about 2k tokens and link to long documents instead of pasting them,
    because every line is paid on every worker call.
 2. **`.lean-worker/profiles.json`** holds the named worker profiles (runtime, model or model chain,
-   effort, tools, pre-approved commands, budget, `wrapUpAt`). Start from `<skill-dir>/templates/profiles.json`. Replace
+   effort, tools, pre-approved commands, budget). A profile has no wrap-up share: a worker wraps up when its
+   context fill reaches the model's line in `context-line.json`. `wrapUpAt` is removed. Delete it from an
+   existing profile: an opencode v2 run that names it is refused (exit 2), and any other run ignores it with
+   `WARNING: wrapUpAt is removed (W1)`. Start from `<skill-dir>/templates/profiles.json`. Replace
    the `{build command}` and `{test command}` placeholders with the project's real commands,
    and add a profile for any task class the project needs, such as a slow integration-test suite
    or a code generator. The worker can run only what `allowedTools` names, so the test command must be
@@ -234,7 +238,7 @@ model:    zai-coding-plan/glm-5.3 (first in chain), effort medium, profile code
 runtime:  claude, mode lean, hooks off (managed hooks still run), cache 5m
 work:     12 turns, 12 API calls, 3m41s
 cost:     $0.1123 (list-price equivalent; subscription, not billed)
-budget:   $3, wrap-up at $2.4, 12 hook checks
+budget:   $3, wrap-up at fill 40%, 12 hook checks
 tokens:   input 310 | cache write 0 | cache read 402,118 | output 9,870 (thinking 3,200)
 context:  first call 4,812 (cache read 98%) | peak 38,420
 quota:    5h 10% -> 12%, weekly 41% -> 42%
@@ -257,16 +261,42 @@ cgroup).
 
 ## 5. When it wraps up or fails
 
-- `status: wrapped-up` (exit 3): the worker reached the wrap-up share of its budget and left a
+The launcher checks the end states in this order (the first that applies wins): `budget-exceeded`,
+`no-usage`, then `truncated`, `timed-out`, `crashed`, `no-result`, `error`, `success`; a `success` (or an
+`error`) becomes `wrapped-up` when the fill reached the line; then `out-of-scope` replaces `success` and
+`wrapped-up`, and `permission-denied` (reserved, not produced yet) will replace them last.
+
+| Status | Exit | Meaning |
+|---|---|---|
+| `success` | 0 | the worker finished |
+| `wrapped-up` | 3 | the fill reached the line; a continuation is offered |
+| `budget-exceeded` | 1 | the launcher stopped the worker at the budget |
+| `no-usage` | 1 | three steps in a row without token numbers |
+| `permission-denied` | 1 | reserved: a run with a refused permission request (not produced yet) |
+| `truncated`, `timed-out`, `crashed`, `no-result`, `error`, `out-of-scope` | 1 | see below |
+| gate clean / stuck / error | 0 / 4 / 5 | see "Gate" |
+| launch refused (profile, identity, line file, unknown limit, a `wrapUpAt` on v2, a continuation without a report) | 2 | nothing ran |
+| the opencode 2 server does not answer | 8 | nothing ran |
+| the opencode 2 server's version is not accepted | 9 | nothing ran |
+
+`status --wait` keeps its codes (0, 1, 3, 6, 7, 8) and counts `budget-exceeded`, `no-usage` and
+`permission-denied` as failed (1).
+
+- `status: wrapped-up` (exit 3): the worker's context fill reached the model's line
+  (`context-line.json`), so its tools were blocked and it left a
   `HANDOFF` (Done / Remaining / Files touched / State / Next step). Tell the user the spend so far and
   the Remaining list, and **continue only on the user's go**. Then run the launcher with the
-  `continue:` line's arguments (`--continue-from "<run-dir>"`, no `--task`): a fresh worker gets the
-  original task plus the handoff, with the same profile and the full budget again. Never resume the
-  old session; it would re-read the whole context.
+  `continue:` line's arguments (`--continue-from "<run-dir>"`, no `--task`; the run id alone works too,
+  the run index finds its directory): a fresh worker gets the original task plus the handoff, with the
+  same profile and the full budget again. The previous run's `report.md` is copied into the new run's
+  inbox as `previous-report.md`, and the new run records `continuesFrom` (the previous run id) and its
+  `generation` (the previous one's + 1) in `summary.json` and `status.json`. A run without a
+  `report.md` cannot be continued (exit 2). Never resume the old session; it would re-read the whole
+  context.
 - An `escalate:` line means the run failed on a model that has a next one in the profile's chain.
   Offer it to the user in one sentence; run it only on their go.
 - `status: budget-exceeded`: the launcher stopped the worker at the budget before it could hand off.
-  Check the state with `git status`, then lower `wrapUpAt` for that profile or raise its budget.
+  Check the state with `git status`, then raise the profile's budget or split the task.
 - `status: no-usage` (exit 1): the launcher stopped the worker after three steps in a row without
   token numbers (the provider sent no usage, or only zeros), so neither its cost nor its context fill
   could be metered. The evidence block says so (`- no-usage: 3 steps in a row without token numbers`)

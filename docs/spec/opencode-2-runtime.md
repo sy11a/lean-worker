@@ -292,6 +292,14 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **W1** A worker wraps up when its fill (C1, C4 for the Claude runtime) reaches the line (C2). `wrapUpAt` and the
   dollar share are removed from options, profiles and the skill text; a profile that still names `wrapUpAt` is
   refused (exit 2) with the reason. (D13) `unit`, `HX-W1-wrapup-line`
+  As built (P3-07, operator ruling G11): `Meter.CheckLine` writes the same `wrapup.json` (its `reason` read by the
+  Claude hook and the v1 plugin; with `fill`, `spent_usd`, `budget_usd`) once the last fill of the root session
+  reaches the line, checked right after each finished step fed the gauge; a bare Claude run has no wrap-up. The
+  refusal applies to v2 runs only in phase 3: a `--wrap-up-at` or a profile's `wrapUpAt` refuses a v2 run (exit 2,
+  before the server is asked); a v1 or Claude run ignores it with `WARNING: wrapUpAt is removed (W1)` on stderr and
+  wraps up on the line. The refusal everywhere comes with phase 5. `--mode auto` is now always lean. A v2 run has no
+  tool block at the line yet (the guard does not read `wrapup.json`): it is `wrapped-up` when the session ends on
+  its own after the line.
 - **W2** At the dollar budget the launcher sets `blocked: "budget"` in the session's `metadata`; the guard plugin
   (P2) then refuses every tool but writing `report.md`, and the launcher sends one steering message asking for the
   report. After that turn the run ends as `budget-exceeded` (exit 1). (`PATCH /api/session/<id>` with a deny-all
@@ -305,6 +313,14 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `HX-W3-permission-denied`
 - **W4** A `--continue-from` run copies the predecessor's `report.md` into its inbox as `previous-report.md`, and
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
+  As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id that is not a directory
+  is looked up in the run index (its pointers name either record layout, T6; two run dirs under one id are refused,
+  exit 2). The previous run's `report.md` is copied to `<runs-root>/inbox/<name>/previous-report.md` (the task text
+  still carries the report as before); a previous run without `report.md` is refused (exit 2), after the git
+  metadata refusals (exit 1). `continuesFrom` (the previous run id; null on a run that continues nothing and on a
+  later gate round) and `generation` (the previous summary's `generation` + 1, a summary without one counting as
+  1; 1 for a run that continues nothing) go into `summary.json` and `status.json` (`run.continuesFrom`,
+  `run.generation`), and the generation into a v2 worker session's metadata.
 - **W5** A launcher timeout interrupts the session through the API (L4), waits up to 30 s for `interrupted`, then
   SIGTERMs the `run` client. SIGKILL is used only after both. The run ends as `timed-out`. (D18; lab L10, L11)
   `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60). As built (P3-04), the same stop serves
@@ -352,6 +368,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 
   `status --wait` keeps its codes (0, 1, 3, 6, 7) and counts the three new statuses as failed (1). (D13, D14, D17)
   `unit`
+  As built (P3-07): `RunEnd` holds the statuses, their order and their exit codes; `LaunchRun.Status()` decides in
+  that order (a v2 session's own `crashed`/`error` right after `no-usage`), and `permission-denied` has its slot
+  (last) without being produced (P3-08). `StatusWait.Judge` counts every end but `success` (exit 0) and
+  `wrapped-up` as failed.
 
 ## 7. Wakes (K)
 

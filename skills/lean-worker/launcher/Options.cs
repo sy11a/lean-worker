@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.Text.Json.Nodes;
+using Continuation = LeanWorker.ContinueFrom;
 
 namespace LeanWorker;
 
@@ -7,13 +9,16 @@ internal sealed class Options
     public const string Usage = """
         LeanWorker: run one task in a minimal-context worker (Claude Code or opencode).
         Exit codes: 0 = worker finished without error (or a gate chain ended clean); 1 = worker reported an error
-        (or the provider's output limit truncated the run); 2 = launcher failed; 3 = worker wrapped up near its
-        budget; 4 = a gate chain ended stuck (no decrease in two consecutive rounds, max rounds reached, or cost
+        (or the provider's output limit truncated the run, or it ended budget-exceeded, no-usage, out-of-scope, ...);
+        2 = launcher failed (or the launch was refused); 3 = worker wrapped up (its context fill reached the line of
+        context-line.json); 4 = a gate chain ended stuck (no decrease in two consecutive rounds, max rounds reached, or cost
         cap exceeded); 5 = a gate chain ended in an error; 8 = the opencode 2 server does not answer (or refuses the
         password, or gives no version); 9 = the opencode 2 server's version is not accepted.
 
           --task <file>              task prompt (required unless --continue-from)
-          --continue-from <run-dir>  fresh worker on a stopped run: its original task + its report as the handoff
+          --continue-from <run>      fresh worker on a stopped run (its run dir, or its run id looked up in the run
+                                     index): its original task + its report as the handoff, report.md copied to
+                                     <runs-root>/inbox/<name>/previous-report.md; refused (exit 2) without a report
                                      (replaces --task; profile defaults to that run's; model/runtime can be overridden)
           --profile <name>           profile from <runs-root>/profiles.json (default: its defaultProfile)
           --system <file>            per-task notes, appended after <runs-root>/project.md
@@ -34,8 +39,9 @@ internal sealed class Options
                                      files the run changed outside it are reported (profile key "writeScope")
           --mcp-config <file>        MCP servers for this run only (claude runtime; always --strict-mcp-config)
           --max-budget-usd <n>       spend cap for the run, metered by the launcher with prices.json
-          --wrap-up-at <share>       past this share of the budget tools are blocked and the worker writes a
-                                     handoff (default 0.8; 0 = off; profile key "wrapUpAt")
+          --wrap-up-at <share>       removed (W1): the run wraps up when its context fill reaches the model's line
+                                     (context-line.json); refused on an opencode v2 run (exit 2), ignored with a
+                                     WARNING on any other run (so is the profile key "wrapUpAt")
           --prices <file>            price file merged over the shipped and user ones (default <runs-root>/prices.json)
           --permission-mode <mode>   acceptEdits | dontAsk | plan | manual | auto | bypassPermissions
           --runs-root <dir>          default .lean-worker
@@ -51,7 +57,7 @@ internal sealed class Options
           --replace-system-prompt    replace Claude Code's system prompt instead of appending
           --mode <auto|bare|lean>    claude runtime. bare = claude --bare (API key; skips hooks, so no wrap-up);
                                      lean = the same minimal profile from flags (subscription login, key, or another
-                                     provider). auto (default) = lean, or bare when a key is set and wrap-up is off
+                                     provider). auto (default) = lean
           --no-bare                  alias for --mode lean
           --keep-claude-md           do not exclude CLAUDE.md / AGENTS.md / .claude/rules (opencode: keep project config)
           --keep-memory              lean mode: keep auto memory (off by default)
@@ -156,7 +162,90 @@ internal sealed class Options
     public List<string> AllowedTools = [];
     public List<string> WriteScope = [];
     public decimal? MaxBudgetUsd;
+    /// <summary>
+    /// A <c>--wrap-up-at</c> given (W1 removed it): only whether it was named matters (G11: a v2 run refuses it, any
+    /// other run ignores it with a warning); the value plays no part.
+    /// </summary>
     public decimal? WrapUpAt;
+
+    /// <summary>
+    /// W4: the run id this run continues (round 1 of a <c>--continue-from</c> run; null otherwise), set by
+    /// <see cref="ResolveContinuation"/>.
+    /// </summary>
+    internal string? ContinuesFrom;
+
+    /// <summary>
+    /// W4: the run's generation: the continued run's + 1, else 1 (<see cref="ResolveContinuation"/>).
+    /// </summary>
+    internal int Generation = Continuation.FirstGeneration;
+
+    /// <summary>
+    /// W4: a <see cref="ContinueFrom"/> that names no directory but a run id is the run dir the run index names for it
+    /// (either record layout, T6; <see cref="Continuation.Resolve"/>).
+    /// </summary>
+    internal void ResolveContinueFromRun()
+    {
+        if (ContinueFrom is null)
+        {
+            return;
+        }
+
+        ContinueFrom = Continuation.Resolve(ContinueFrom, name => Environment.GetEnvironmentVariable(name));
+    }
+
+    /// <summary>
+    /// W4: the continuation of the run in <see cref="ContinueFrom"/>, whose summary is <paramref name="previous"/>: a
+    /// run without its report.md is refused (exit 2); <see cref="ContinuesFrom"/> (in <paramref name="firstRound"/>
+    /// only: a later gate round continues nothing itself) and <see cref="Generation"/> are set.
+    /// </summary>
+    internal void ResolveContinuation(JsonObject previous, bool firstRound)
+    {
+        string run = ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from");
+        if (Continuation.MissingReport(run) is { } missing)
+        {
+            throw new LaunchException(missing);
+        }
+
+        ContinuesFrom = firstRound ? Continuation.RunOf(run) : null;
+        Generation = Continuation.Generation(previous);
+    }
+
+    /// <summary>
+    /// W4: copies the continued run's report.md to <c>previous-report.md</c> in <paramref name="inbox"/> and returns
+    /// the note that says so; null when this run continues nothing (<see cref="ContinuesFrom"/>).
+    /// </summary>
+    internal string? CopyPreviousReport(string inbox)
+    {
+        if (ContinuesFrom is null || ContinueFrom is null)
+        {
+            return null;
+        }
+
+        string copy = Path.GetFullPath(Continuation.CopyReport(ContinueFrom, inbox));
+        return string.Create(CultureInfo.InvariantCulture, $"continues {ContinuesFrom} (generation {Generation}); its report is in {copy}");
+    }
+
+    /// <summary>
+    /// The start of the G11 warning a v1 or Claude run gives for a <c>wrapUpAt</c> it ignores.
+    /// </summary>
+    internal const string WrapUpAtWarningStart = "WARNING: wrapUpAt is removed (W1)";
+
+    /// <summary>
+    /// G11 (operator ruling, 2026-11-30): why a v2 run that names a <c>wrapUpAt</c> (in <paramref name="source"/>) is
+    /// refused (exit 2).
+    /// </summary>
+    internal static string WrapUpAtRefusal(string source)
+    {
+        return $"wrapUpAt is removed (W1), and {source} names it: an opencode v2 run is refused with it. " +
+               $"Remove it; the run wraps up when its context fill reaches the model's line ({ContextLine.FileName}).";
+    }
+
+    /// <summary>
+    /// G11: the warning a v1 or Claude run gives for the <c>wrapUpAt</c> in <paramref name="source"/>, which it ignores.
+    /// </summary>
+    internal static string WrapUpAtWarning(string source) =>
+        $"{WrapUpAtWarningStart}: {source} is ignored; the run wraps up when its context fill reaches the model's line ({ContextLine.FileName})";
+
     public int TimeoutMinutes = 60;
     public int ReportMaxChars = 6000;
     public bool NoProjectNotes;
@@ -241,7 +330,7 @@ internal sealed class Options
     /// the worker session (I4) and the v2 run stops at the stub after it until the v2 client exists (P3-04). Nothing
     /// here writes anything.
     /// </summary>
-    internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes, string root)
+    internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes, string root, string? v2Refusal = null)
     {
         ArgumentNullException.ThrowIfNull(notes);
         Opencode2Server = null;
@@ -259,6 +348,12 @@ internal sealed class Options
         if ((Opencode ?? config!.OpencodeDefault) is not RuntimeConfig.V2)
         {
             return;
+        }
+
+        // What the launch asked for that a v2 run refuses (G11: a wrapUpAt), before the server is asked anything.
+        if (v2Refusal is not null)
+        {
+            throw new LaunchException(v2Refusal);
         }
 
         config ??= LoadRuntimeConfig();
