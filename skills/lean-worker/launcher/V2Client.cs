@@ -89,11 +89,27 @@ internal sealed class V2Client
         string id = Opencode2Runtime.WorkerMeta(ownerTrack, spec.RunDir).SessionId();
         Prepared client = Opencode2Runtime.ClientCommand(home, server, id, workingDirectory);
         SandboxPaths sandbox = new(Path.GetFullPath(workingDirectory), home.Root, passwordFile, spec.RunDir, NativeMethods.EffectiveUid());
-        return new V2Client(server, ownerTrack, id, spec, workingDirectory, client, stderrPath + ".launcher") { _sandbox = sandbox };
+        return new V2Client(server, ownerTrack, id, spec, workingDirectory, client, stderrPath + ".launcher")
+        {
+            _sandbox = sandbox,
+            _home = home,
+            _entry = o.Opencode2Entry,
+        };
     }
 
     // The paths the session's floor and its tool-shell sandbox are built from (spec P1, section 8a).
     private SandboxPaths? _sandbox;
+
+    // The checked home and the accepted version entry: the plugin list is checked against them again for the session's
+    // location after the create and after the run (spec P2; null only in a unit test that builds no launch).
+    private V2Home? _home;
+    private OpencodeVersion? _entry;
+
+    /// <summary>
+    /// The plugin check after the run (m8): why it failed (a plugin outside the pinned set appeared, or the guard is no
+    /// longer active, during the run), or null. The run is then never a success.
+    /// </summary>
+    public string? PluginsAfterRun { get; private set; }
 
     /// <summary>
     /// The worker step: the worker session created with its agent, model and floor and confirmed (its id noted in
@@ -110,6 +126,14 @@ internal sealed class V2Client
         ArgumentNullException.ThrowIfNull(outcome);
         outcome.Refused ??= new Refusals();
         await CreateSessionAsync().ConfigureAwait(false);
+
+        // M1: the guard must be active for the session's own location, not only the server's default one; before the
+        // client starts, so a refusal runs no tool.
+        if (_home is { } home && _entry is { } entry)
+        {
+            await V2WorkerChecks.CheckPluginsAtAsync(_server, home, entry, _workingDirectory, CancellationToken.None).ConfigureAwait(false);
+        }
+
         notes.Add($"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation 1)");
         live?.SessionCreated(_sessionId);
         using Opencode2Api api = new(_server);
@@ -148,11 +172,56 @@ internal sealed class V2Client
         }
         finally
         {
-            End = follower.End;
-            MeteringFailed = follower.MeteringFailed;
-            ResumedAfterRestart = follower.ResumedAfterRestart;
-            StillRunning = stop.StillRunning;
-            Notes = stop.StillRunning is { } running ? [.. follower.Notes, running] : [.. follower.Notes];
+            await AfterRunAsync(follower, stop, outcome).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// After the run, the follower stopped: its end, failures and notes kept; the refusals settled (M6: the rejected
+    /// asks no failure joined are counted now); the plugin list checked again (m8).
+    /// </summary>
+    private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome)
+    {
+        End = follower.End;
+        MeteringFailed = follower.MeteringFailed;
+        ResumedAfterRestart = follower.ResumedAfterRestart;
+        StillRunning = stop.StillRunning;
+        outcome.Denials = outcome.Refused?.Total ?? outcome.Denials;
+        PluginsAfterRun = await PluginsAfterRunAsync().ConfigureAwait(false);
+        List<string> all = [.. follower.Notes];
+        if (stop.StillRunning is { } running)
+        {
+            all.Add(running);
+        }
+
+        if (PluginsAfterRun is { } drift)
+        {
+            all.Add(drift);
+        }
+
+        Notes = all;
+    }
+
+    /// <summary>
+    /// m8: the plugin list checked again for the session's location after the run (a plugin dropped into a project
+    /// plugin folder during the run is hot-loaded by the server); the failure as a note, or null.
+    /// </summary>
+    private async Task<string?> PluginsAfterRunAsync()
+    {
+        if (_home is not { } home || _entry is not { } entry)
+        {
+            return null;
+        }
+
+        try
+        {
+            await V2WorkerChecks.CheckPluginsAtAsync(_server, home, entry, _workingDirectory, CancellationToken.None).ConfigureAwait(false);
+            return null;
+        }
+        catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or OperationCanceledException)
+        {
+            Log("plugin check after the run failed: " + ex.Message);
+            return "the plugin check after the run failed (D16, spec P2): " + ex.Message;
         }
     }
 
@@ -300,13 +369,14 @@ internal sealed class V2Client
     {
         ArgumentNullException.ThrowIfNull(notes);
         notes.AddRange(Notes);
-        Finish(o, End, MeteringFailed, ResumedAfterRestart is not null || StillRunning is not null);
+        bool error = ResumedAfterRestart is not null || StillRunning is not null || PluginsAfterRun is not null;
+        Finish(o, End, MeteringFailed, error);
         if (End?.Outcome is SessionEnd.Crashed)
         {
             return "crashed";
         }
 
-        return MeteringFailed || ResumedAfterRestart is not null || StillRunning is not null ? "error" : null;
+        return MeteringFailed || error ? "error" : null;
     }
 
     /// <summary>

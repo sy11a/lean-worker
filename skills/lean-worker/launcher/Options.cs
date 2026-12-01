@@ -277,8 +277,15 @@ internal sealed class Options
         await V2WorkerChecks.CheckPluginsAsync(server, home, entry, CancellationToken.None).ConfigureAwait(false);
         Opencode2Server = server;
         Opencode2Home = home;
+        Opencode2Entry = entry;
         Opencode2PasswordFile = config.Opencode2!.PasswordFile;
     }
+
+    /// <summary>
+    /// The accepted version entry of a v2 run's server (its pinned plugins, which the worker step checks the plugin
+    /// list against again for the session's location, spec P2); null for every other run.
+    /// </summary>
+    internal OpencodeVersion? Opencode2Entry;
 
     /// <summary>
     /// The checked v2 home of a v2 run (its client's binary and environment, spec L1); null for every other run.

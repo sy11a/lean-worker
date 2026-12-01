@@ -1,16 +1,21 @@
-// The refused actions of a v2 run (spec P5, plan G16), read from the event stream on every path a refusal takes:
+// The refused actions of a v2 run (spec P5, plan G16), read from the event stream on every path a refusal takes, each
+// refusal counted once, on its tool call's failure (M6):
 // - deny: a floor rule (or the guard's permission.hook("evaluate")) says deny: no request, only session.tool.failed
 //   with error.type "permission.rejected";
-// - ask: permission.asked (its source.id is the tool call), then permission.replied with reply "reject" (the run
-//   client rejects every ask); the tool's session.tool.failed that follows carries the same call id, so the two are
-//   joined by call id and one refusal counts once, in whichever order they arrive;
+// - ask: permission.asked, then permission.replied with reply "reject" (the run client rejects every ask); an ask only
+//   fills in the action and resources of the call it belongs to. That call is the one its source.id names when that id
+//   is a tool call this run saw (not measured: what a rejected ask's tool.failed carries); else the next refusal
+//   failure that no ask was joined to (asks come before their call's failure). The call's failure then counts the
+//   refusal, whatever its error type. A rejected ask whose call never fails counts once, under its request id, when the
+//   refusals are first read (after the follower stopped), and only if no failure for that call arrived by then;
 // - the guard's throw (its execute.before fallback): session.tool.failed with error.type "unknown" and a message that
 //   starts with the guard's prefix "lean-worker-guard: ".
-// Each refusal is itemised by action (the tool's name, or the ask's action) and resources (the call's input as
-// session.tool.called carried it: the model's own command for a shell call, the path for a file tool; the ask's
-// resources), counted, and written to the result block and summary.json's "refused" as {action, resources, count}.
-// Every string from the server is escaped and cut to a bound; at most MaxItems items are kept (the count of the rest
-// is still added to Total). The run's status becomes permission-denied in P3-08, not here.
+// Each refusal is itemised by action (the ask's action, else the tool's name) and resources (the ask's resources, else
+// the call's input as session.tool.called carried it: the model's own command for a shell call, the path for a file
+// tool), counted, and written to the result block and summary.json's "refused" as {action, resources, count}. Every
+// string from the server is escaped and cut to a bound; at most MaxItems items are kept (the count of the rest is still
+// added to Total). The counted keys are never dropped (m10), so a call is never counted twice. The run's status becomes
+// permission-denied in P3-08, not here.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -40,13 +45,42 @@ internal sealed class Refusals
     private readonly Dictionary<string, string> _toolNames = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string[]> _toolInputs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (string Action, string[] Resources, string? CallId)> _asks = new(StringComparer.Ordinal);
+
+    // Rejected asks not yet joined to a failure, in arrival order: (request id, action, resources, call id).
+    private readonly List<(string Request, string Action, string[] Resources, string? CallId)> _rejected = [];
     private readonly HashSet<string> _counted = new(StringComparer.Ordinal);
     private readonly List<(string Action, string[] Resources, int Count)> _items = [];
+    private long _total;
 
     /// <summary>
-    /// Every refusal counted, the ones beyond <see cref="MaxItems"/> included.
+    /// The refusals counted so far, while the run goes on (no rejected ask is settled).
     /// </summary>
-    public long Total { get; private set; }
+    public long Counted
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _total;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Every refusal counted, the ones beyond <see cref="MaxItems"/> included; read only after the follower stopped,
+    /// as it counts each rejected ask no failure joined (see the file's header).
+    /// </summary>
+    public long Total
+    {
+        get
+        {
+            lock (_gate)
+            {
+                Settle();
+                return _total;
+            }
+        }
+    }
 
     /// <summary>
     /// The event in <paramref name="type"/> with <paramref name="data"/>; any other type is ignored.
@@ -99,6 +133,7 @@ internal sealed class Refusals
     {
         lock (_gate)
         {
+            Settle();
             return [.. _items.Select(i => (JsonNode)new JsonObject
             {
                 ["action"] = i.Action,
@@ -115,9 +150,10 @@ internal sealed class Refusals
     {
         lock (_gate)
         {
+            Settle();
             List<string> lines = [.. _items.Select(i => (i.Action + " " + string.Join(", ", i.Resources)
                 + (i.Count > 1 ? " (x" + i.Count.ToString(CultureInfo.InvariantCulture) + ")" : string.Empty)).TrimEnd()),];
-            long rest = Total - _items.Sum(i => (long)i.Count);
+            long rest = _total - _items.Sum(i => (long)i.Count);
             if (rest > 0)
             {
                 lines.Add("... and " + rest.ToString(CultureInfo.InvariantCulture) + " more (not itemised)");
@@ -129,13 +165,25 @@ internal sealed class Refusals
 
     private void OnRejectedAsk(string request)
     {
-        if (!_asks.Remove(request, out (string Action, string[] Resources, string? CallId) ask))
+        (string Action, string[] Resources, string? CallId) ask = _asks.Remove(request, out (string Action, string[] Resources, string? CallId) asked)
+            ? asked
+            : ("permission", [], null);
+
+        // Its call already failed (and was counted): nothing more to count.
+        if (ask.CallId is { } call && _counted.Contains("call:" + call))
         {
-            Count("permission", [Text(request)], key: "ask:" + request);
             return;
         }
 
-        Count(Text(ask.Action), [.. ask.Resources.Select(r => Text(r))], key: ask.CallId is { } call ? "call:" + call : "ask:" + request);
+        if (_rejected.Count < MaxTracked)
+        {
+            _rejected.Add((request, ask.Action, ask.Resources, ask.CallId));
+        }
+        else
+        {
+            // Beyond the bound it is counted now, under its request id (a later failure of its call may count again).
+            Count(Text(ask.Action), [.. ask.Resources.Select(r => Text(r))], key: "ask:" + request);
+        }
     }
 
     private void OnToolFailed(string callId, JsonObject? error)
@@ -143,29 +191,62 @@ internal sealed class Refusals
         string? type = Json.Str(error, "type");
         bool rejected = type is "permission.rejected";
         bool guard = type is "unknown" && Json.Str(error, "message") is { } message && message.StartsWith(GuardPrefix, StringComparison.Ordinal);
-        if (!rejected && !guard)
+
+        // The ask of this call: by call id when the ask named a call this run saw, else (a refusal failure only) the
+        // oldest rejected ask that names no known call.
+        int at = _rejected.FindIndex(r => string.Equals(r.CallId, callId, StringComparison.Ordinal));
+        if (at < 0 && (rejected || guard))
+        {
+            at = _rejected.FindIndex(r => r.CallId is null || (!_toolNames.ContainsKey(r.CallId) && !_toolInputs.ContainsKey(r.CallId)));
+        }
+
+        if (at < 0 && !rejected && !guard)
         {
             return;
         }
 
-        string action = _toolNames.TryGetValue(callId, out string? name) ? name : "?";
-        string[] resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
+        string action;
+        string[] resources;
+        if (at >= 0)
+        {
+            (_, action, resources, _) = _rejected[at];
+            _rejected.RemoveAt(at);
+        }
+        else
+        {
+            action = _toolNames.TryGetValue(callId, out string? name) ? name : "?";
+            resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
+        }
+
         Count(Text(action), [.. resources.Select(r => Text(r))], key: "call:" + callId);
+    }
+
+    /// <summary>
+    /// Counts each rejected ask no failure joined, once, under its request id (the file's header).
+    /// </summary>
+    private void Settle()
+    {
+        foreach ((string request, string action, string[] resources, string? callId) in _rejected)
+        {
+            if (callId is not null && _counted.Contains("call:" + callId))
+            {
+                continue;
+            }
+
+            Count(Text(action), [.. resources.Select(r => Text(r))], key: "ask:" + request);
+        }
+
+        _rejected.Clear();
     }
 
     private void Count(string action, string[] resources, string key)
     {
-        if (_counted.Count >= MaxTracked)
-        {
-            _counted.Clear();
-        }
-
         if (!_counted.Add(key))
         {
             return;
         }
 
-        Total++;
+        _total++;
         int at = _items.FindIndex(i => i.Action == action && i.Resources.SequenceEqual(resources, StringComparer.Ordinal));
         if (at >= 0)
         {

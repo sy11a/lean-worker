@@ -278,8 +278,10 @@ const scanCommand = (cmd: string, directory: string): string | null => {
     return { nextI: k, denied: null }
   }
 
+  // Line starts come from the scanner's own state (an unquoted, unescaped newline it consumed), never from the
+  // character before `i`, which may have been quoted or escaped.
+  let atLineStart = true
   while (i < n) {
-    const atLineStart = i === 0 || cmd[i - 1] === "\n"
     if (atLineStart && heredocs.length > 0) {
       const top = heredocs[0]
       let j = i
@@ -294,6 +296,7 @@ const scanCommand = (cmd: string, directory: string): string | null => {
       i = j < n ? j + 1 : n
       continue
     }
+    atLineStart = false
 
     const c = cmd[i]
 
@@ -424,6 +427,7 @@ const scanCommand = (cmd: string, directory: string): string | null => {
       continue
     }
 
+    if (c === "\n") atLineStart = true
     i++
   }
   if (heredocs.length > 0) return "<<"

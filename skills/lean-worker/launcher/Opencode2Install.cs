@@ -347,7 +347,7 @@ internal sealed class Opencode2Install
     }
 
     /// <summary>
-    /// Writes the global config (<c>{"update": "disable", "plugins": [...]}</c>), <c>service.json</c>
+    /// Writes the global config (<c>{"update": "disable", "formatter": false, "lsp": false, "plugins": [...]}</c>), <c>service.json</c>
     /// (<c>{port, password}</c>) and the password file, all mode 600; returns whether the password was kept.
     /// </summary>
     private static bool WriteSettings(V2Home home, Opencode2Config server, string[] pluginFolders)
@@ -360,6 +360,8 @@ internal sealed class Opencode2Install
         JsonObject config = new()
         {
             ["update"] = "disable",
+            ["formatter"] = false,
+            ["lsp"] = false,
             ["plugins"] = new JsonArray([.. pluginFolders.Select(p => (JsonNode?)JsonValue.Create(p))]),
         };
         V2HomeFiles.WriteAtomic(home.ConfigFile, Json.Utf8.GetBytes(config.ToJsonString(Json.Indented) + "\n"), V2HomeFiles.Mode600);

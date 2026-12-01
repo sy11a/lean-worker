@@ -5,10 +5,12 @@
 // - the server's version entry pins lean-worker-guard (the guard is what sandboxes every tool shell, so a version
 //   without it runs no worker);
 // - the tool-shell sandbox: /usr/bin/bwrap (FloorV2.BwrapPath; PATH is never searched) is a regular file owned by root
-//   and writable by no one else, and it runs a sandbox of the kind the guard builds (a new pid namespace with its own
-//   /proc on a read-only root);
-// - D16 item 2: GET /api/plugin lists no local plugin outside the version's pinned folders, and lists the guard from its
-//   pinned folder as active (a guard that failed to load would leave every shell unsandboxed).
+//   and writable by no one else, as is every folder on its path (m7), and it runs a sandbox of the kind the guard builds
+//   (a new pid namespace with its own /proc on a read-only root);
+// - D16 item 2: GET /api/plugin lists no plugin but built-in ones and the version's pinned local folders (m4), and lists
+//   the guard from its pinned folder as active. The worker step (V2Client) checks the list again for the session's own
+//   location after the create (M1) and after the run (m8). Without the guard no shell runs at all (the floor's shell
+//   rules are asks only the guard raises), so these checks are what tells the operator why.
 // The seams (Options.SandboxProbe, the accepted list, the server handler) are in-process only.
 
 using System.Diagnostics;
@@ -117,7 +119,45 @@ internal static class V2WorkerChecks
             return $"{bwrap} cannot be opened ({ContextLine.Escape(ex.Message)}); install bubblewrap";
         }
 
-        return RunsSandbox(bwrap);
+        return ChainProblem(bwrap) ?? RunsSandbox(bwrap);
+    }
+
+    /// <summary>
+    /// m7: every folder on the path to <paramref name="file"/> (<c>/usr/bin</c>, <c>/usr</c>, <c>/</c>) is a folder,
+    /// not a link, owned by root and writable by no one else (else another user could swap the binary); or why not.
+    /// </summary>
+    private static string? ChainProblem(string file)
+    {
+        for (string? folder = Path.GetDirectoryName(file); folder is not null; folder = Path.GetDirectoryName(folder))
+        {
+            try
+            {
+                if (PluginPins.Entry(folder)?.Type is not EntryType.Directory)
+                {
+                    return $"{folder} on the path to {file} is not a folder (a link or missing)";
+                }
+
+                int fd = NativeMethods.OpenNonBlocking(folder, noFollow: true);
+                try
+                {
+                    (uint uid, int mode, _) = NativeMethods.StatOf(fd);
+                    if (uid is not 0 || (mode & 0b000_010_010) is not 0)
+                    {
+                        return $"{folder} on the path to {file} is not owned by root and writable only by root (owner {uid.ToString(CultureInfo.InvariantCulture)}, mode {Convert.ToString(mode, 8)})";
+                    }
+                }
+                finally
+                {
+                    NativeMethods.Close(fd);
+                }
+            }
+            catch (IOException ex)
+            {
+                return $"{folder} on the path to {file} cannot be checked ({ContextLine.Escape(ex.Message)})";
+            }
+        }
+
+        return null;
     }
 
     private static string? RunsSandbox(string bwrap)
@@ -171,15 +211,60 @@ internal static class V2WorkerChecks
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(entry);
         using Opencode2Api api = new(server);
-        JsonArray list = await api.PluginsAsync(cancellationToken).ConfigureAwait(false);
+        (_, JsonArray list) = await ReadUntilListedAsync(async token => (null, await api.PluginsAsync(token).ConfigureAwait(false)), cancellationToken).ConfigureAwait(false);
+        CheckPluginList(list, home, entry);
+    }
+
+    /// <summary>
+    /// <paramref name="read"/>, again every 500 ms while its list is empty, up to <see cref="PluginListWait"/>.
+    /// </summary>
+    private static async Task<(string? Location, JsonArray List)> ReadUntilListedAsync(
+        Func<CancellationToken, Task<(string? Location, JsonArray List)>> read, CancellationToken cancellationToken)
+    {
+        (string? Location, JsonArray List) answer = await read(cancellationToken).ConfigureAwait(false);
         DateTimeOffset until = DateTimeOffset.UtcNow + PluginListWait;
-        while (list.Count is 0 && DateTimeOffset.UtcNow < until)
+        while (answer.List.Count is 0 && DateTimeOffset.UtcNow < until)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, cancellationToken).ConfigureAwait(false);
-            list = await api.PluginsAsync(cancellationToken).ConfigureAwait(false);
+            answer = await read(cancellationToken).ConfigureAwait(false);
         }
 
+        return answer;
+    }
+
+    /// <summary>
+    /// The rule of <see cref="CheckPluginsAsync"/> for the location <paramref name="directory"/> (M1, m8): the plugin
+    /// list asked with the query location[directory] set to it, read again while empty, must answer for that location (its
+    /// <c>location.directory</c> the same real path; a server that ignores the query answers for its default location and
+    /// so refuses) and pass <see cref="CheckPluginList"/>. Run after the worker session's create (the guard active where
+    /// the session runs) and after the run (no plugin was dropped in during it).
+    /// </summary>
+    public static async Task CheckPluginsAtAsync(V2Connection server, V2Home home, OpencodeVersion entry, string directory, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(directory);
+        using Opencode2Api api = new(server);
+        (string? location, JsonArray list) = await ReadUntilListedAsync(async token => await api.PluginsAtAsync(directory, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+        CheckLocation(location, directory);
         CheckPluginList(list, home, entry);
+    }
+
+    /// <summary>
+    /// Refuses a plugin list answered for another location than <paramref name="directory"/> (the seam unit tests use).
+    /// </summary>
+    internal static void CheckLocation(string? location, string directory)
+    {
+        ArgumentNullException.ThrowIfNull(directory);
+        string asked = ResolvedPath.Of(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)));
+        if (location is not null && Path.IsPathFullyQualified(location)
+            && string.Equals(ResolvedPath.Of(Path.TrimEndingDirectorySeparator(location)), asked, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        throw new LaunchException($"GET /api/plugin for the location {ContextLine.Escape(directory)} answered for {(location is null ? "no location" : ContextLine.Escape(location))}, so whether {GuardName} is active where the worker session runs is not known (spec P2)");
     }
 
     /// <summary>
@@ -201,9 +286,16 @@ internal static class V2WorkerChecks
                 throw SessionInfo.Bad(what, "a plugin has no source.type");
             }
 
-            if (type is not "local")
+            // m4: only the measured built-in type passes besides the pinned local folders; package, sdk or any other
+            // source type refuses.
+            if (type is "builtin")
             {
                 continue;
+            }
+
+            if (type is not "local")
+            {
+                throw new LaunchException($"the opencode 2 server runs a plugin of source type {ContextLine.Escape(type)}, which is neither built in nor a pinned local folder (D16); remove it and restart the server");
             }
 
             string path = Json.Str(source, "path") ?? throw SessionInfo.Bad(what, "a local plugin has no source.path");

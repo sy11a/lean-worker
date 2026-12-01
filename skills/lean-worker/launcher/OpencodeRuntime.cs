@@ -79,6 +79,11 @@ internal sealed class OpencodeRuntime : IRuntime
         return xdg;
     }
 
+    /// <summary>
+    /// The v1 bash deny of every command naming a project plugin folder (<c>.opencode/plugin</c>, <c>plugins</c>).
+    /// </summary>
+    internal const string ProjectPluginDeny = "*.opencode/plugin*";
+
     private static JsonObject Permissions(RunSpec s)
     {
         JsonObject permission = new() { ["*"] = "deny" };
@@ -131,6 +136,13 @@ internal sealed class OpencodeRuntime : IRuntime
         edit["**/.git/**"] = "deny";
         edit[".git"] = "deny";
         edit["**/.git"] = "deny";
+
+        // m8 (spec P2, D16): a v1 worker may not write a project plugin folder, which an opencode 2 server running in
+        // the same repository hot-loads (HX-M7-plugin-load); v2 also checks its plugin list again after each run.
+        edit[".opencode/**"] = "deny";
+        edit["**/.opencode/**"] = "deny";
+        edit[".opencode"] = "deny";
+        edit["**/.opencode"] = "deny";
         permission["edit"] = edit;
     }
 
@@ -143,6 +155,10 @@ internal sealed class OpencodeRuntime : IRuntime
         }
 
         DenyBashPatterns(s.Denied, bash);
+
+        // m8: a command naming a project plugin folder (a list, not a boundary: v2's check after each run is).
+        _ = bash.Remove(ProjectPluginDeny);
+        bash[ProjectPluginDeny] = "deny";
 
         permission["bash"] = bash;
     }

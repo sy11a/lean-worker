@@ -3,7 +3,7 @@
 // the Meter (every session.step.ended, priced; deduplicated by its assistantMessageID, so a step seen again after a
 // reconnect is not counted twice), the fill gauge (the root session's steps only: a child has a context of its own),
 // the Outcome (the root's text, its last step's finish and output, and the refusals of every followed session through
-// Refusals, spec P5: permission.rejected, ask + reject joined by call id, the guard's throw) and the live status (tool
+// Refusals, spec P5: permission.rejected, a rejected ask joined to its call's failure, the guard's throw) and the live status (tool
 // calls, problems). Refusals are read from the live stream only: one that falls into a stream drop is not counted.
 //
 // L2, fail closed: the type is checked before the shape. A session.* or permission.* type outside the known set of
@@ -791,11 +791,12 @@ internal sealed class SessionFollower
             return;
         }
 
-        // Spec P5: every refusal path (deny, ask + reject joined by call id, the guard's throw), itemised.
+        // Spec P5: every refusal path (deny, a rejected ask joined to its call's failure, the guard's throw), itemised;
+        // the rejected asks no failure joined are counted once the follower stopped (V2Client).
         _outcome.Refused ??= new Refusals();
         Refusals refused = _outcome.Refused;
         refused.OnEvent(type, data);
-        _outcome.Denials = refused.Total;
+        _outcome.Denials = refused.Counted;
         bool root = string.Equals(session, _root, StringComparison.Ordinal);
         (StreamActivity? Activity, bool Usage) line = type switch
         {
@@ -918,8 +919,8 @@ internal sealed class SessionFollower
     {
         string callId = Json.Str(data, "id")!;
         string? name = _toolNames.TryGetValue(callId, out string? n) ? n : null;
-        // A refusal among the failures is counted by Refusals (Handle), joined with its permission.asked/replied by
-        // call id (spec P5, plan G16).
+        // A refusal among the failures is counted by Refusals (Handle), once, on this failure; a rejected ask only fills
+        // in its action and resources (spec P5, plan G16).
         bool failed = type is "session.tool.failed";
         _openTool = root ? null : _openTool;
         return StreamActivity.ToolEnd(name ?? "?", ContextLine.Escape(callId), failed ? StreamActivity.Error : StreamActivity.Completed);

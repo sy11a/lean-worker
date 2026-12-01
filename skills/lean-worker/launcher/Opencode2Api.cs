@@ -233,6 +233,21 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         return Data(answer, what) as JsonArray ?? throw SessionInfo.Bad(what, "data is not an array");
     }
 
+    /// <summary>
+    /// <c>GET /api/plugin?location[directory]=&lt;directory&gt;</c> (the openapi's deepObject query): the answer's
+    /// <c>location.directory</c> (null when absent) and its <c>data</c> array.
+    /// </summary>
+    public async Task<(string? Location, JsonArray Plugins)> PluginsAtAsync(string directory, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(directory);
+        const string what = "GET /api/plugin (location)";
+        string path = "/api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(directory);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, path, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonArray plugins = Data(answer, what) as JsonArray ?? throw SessionInfo.Bad(what, "data is not an array");
+        string? location = answer is JsonObject o && o["location"] is JsonObject l ? Json.Str(l, "directory") : null;
+        return (location, plugins);
+    }
+
     /// <inheritdoc/>
     public async Task<SessionState?> SessionStateAsync(string id, CancellationToken cancellationToken)
     {

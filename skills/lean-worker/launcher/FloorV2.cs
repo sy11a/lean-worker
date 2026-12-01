@@ -5,20 +5,27 @@
 //
 // Shell: a tool shell runs under the server (HX-M7-tool-env), so the guard (lean-worker-guard) rewrites every shell
 // command into `<Sandbox prefix> '<the model's command>'` in execute.before, and 2.4.2 evaluates the floor on that
-// rewritten text (HX-M7-plugin-api b2). The floor's shell rules are therefore written in that wrapped form: each allow
-// and deny pattern of the profile becomes `<prefix> '<pattern>'`, so a command the floor allows is always one that runs
-// inside the sandbox, and a raw (unwrapped) command never matches an allow. The floor sees the whole command as one
-// quoted word, so it cannot split a compound command; the guard does that on the model's command itself, evaluating
-// each simple command against these same rules (see lean-worker-guard/index.ts). Every v1 shell deny is also kept in
-// its raw form, as its twin.
+// rewritten text (HX-M7-plugin-api b2). The floor's shell rules are therefore written in that wrapped form, and the
+// floor holds **no shell allow at all**: each allowed pattern of the profile becomes `{shell, "<prefix> '<pattern>'",
+// ask}`. Only the guard's permission.hook("evaluate") raises an ask to allow, and only for the exact text its own
+// execute.before produced for that call in the same process (keyed by the call id, used once). Without the guard every
+// shell call is an ask, which the run client rejects; a prefix the model typed itself is never in the guard's set, so
+// the belt denies it. The floor sees the whole command as one quoted word, so it cannot split a compound command; the
+// guard does that on the model's command itself, evaluating each simple command against these same rules (see
+// lean-worker-guard/index.ts). Every v1 shell deny is also kept in its raw form, as its twin.
+//
+// Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
+// follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
+// shell rules (`find`, `rg --files`; `rg`, `grep`) with the search tools' command runners denied (`find -exec`,
+// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`).
 //
 // Files: the read, edit and write tools run inside the server, not in the sandbox, so the floor covers them as a class:
 // every edit-like action is denied .git, .opencode (its plugin folders included), the whole v2 home; every read-like and
 // edit-like action is denied both service.json files and the password file; external_directory is denied outright.
 // Patterns are given relative (v1's form) and absolute (as written and as the real path), since which form 2.4.2 hands
 // the evaluation is not measured; a deny on an action name 2.4.2 does not use is inert, so every candidate name is
-// denied. The guard adds a real-path check on every file tool's path (a symlink in the worktree cannot lead a server-side
-// edit or read out of it).
+// denied. The guard adds a real-path check on every file action's resources and serialises a session's tool calls (a
+// symlink swapped in by a parallel tool shell cannot lead a server-side edit or read out of the worktree).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -42,6 +49,12 @@ internal static class FloorV2
     /// </summary>
     public const string ShellAction = "shell";
 
+    /// <summary>
+    /// The effect of every allowed shell pattern: an ask, which only the guard's <c>evaluate</c> raises to allow (for the
+    /// exact text its own <c>execute.before</c> produced); without the guard the run client rejects it.
+    /// </summary>
+    public const string ShellEffect = "ask";
+
     public const string ExternalDirectory = "external_directory";
 
     /// <summary>
@@ -55,23 +68,58 @@ internal static class FloorV2
     /// </summary>
     public static readonly string[] ReadActions = ["read", "list", "glob", "grep"];
 
+    /// <summary>
+    /// The server-side actions that walk the file system (and may follow links out of the worktree): never allowed
+    /// (spec P1), until a harness case measures that 2.4.2 does not follow links.
+    /// </summary>
+    public static readonly string[] WalkingActions = ["list", "glob", "grep"];
+
+    // The tool sockets on disk that the read-only root would leave connectable (spec 8a, stated limits): each one that
+    // exists and is not a folder or a regular file is masked with /dev/null. Paths under the user's home are relative.
+    private static readonly string[] _knownSockets =
+    [
+        "/run/docker.sock", "/var/run/docker.sock", "/run/podman/podman.sock", "/run/containerd/containerd.sock",
+        "/run/containerd/containerd.sock.ttrpc", "/run/snapd.socket", "/run/snapd-snap.socket", "/run/dbus/system_bus_socket",
+        "/run/libvirt/libvirt-sock", "/run/libvirt/virtqemud-sock", "/run/libvirt/libvirt-sock-ro",
+        "~/.docker/run/docker.sock", "~/.docker/desktop/docker.sock", "~/.colima/default/docker.sock", "~/.rd/docker.sock",
+    ];
+
+    // The user's folders a writable bind must never make writable (spec 8a): systemd and session start-up, opencode v1's
+    // folders (ThisUsersV1Folders) and the lean-worker config directory (runtime.json, which names the v2 home and the
+    // password file). Relative to the user's home.
+    private static readonly string[] _protectedHomeFolders = [".config/systemd", ".config/environment.d", ".config/autostart"];
+
     // Claude Code tool names (the profile vocabulary) -> opencode 2 actions; v1's map with bash -> shell, and the write
-    // tool's own name besides edit.
+    // tool's own name besides edit. Glob and Grep are not here: they become sandboxed shell rules (_searchCommands).
     private static readonly Dictionary<string, string[]> _toolActions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["Read"] = ["read", "list"],
+        ["Read"] = ["read"],
         ["Edit"] = ["edit", "apply_patch"],
         ["Write"] = ["edit", "write"],
-        ["Glob"] = ["glob"],
-        ["Grep"] = ["grep"],
         ["Bash"] = [ShellAction],
         ["WebFetch"] = ["webfetch"],
         ["WebSearch"] = ["websearch"],
     };
 
+    // A profile's search tools as shell patterns run in the sandbox (M2), and the command runners of those commands,
+    // denied after every allow.
+    private static readonly Dictionary<string, string[]> _searchCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Glob"] = ["find", "find *", "rg --files", "rg --files *"],
+        ["Grep"] = ["rg", "rg *", "grep", "grep *"],
+    };
+
+    private static readonly string[] _searchDenies =
+        ["find *-exec*", "find *-ok*", "find *-delete*", "find *-fprint*", "find *-fls*", "rg *--pre*"];
+
     // git subcommands that do not write the repository (v1's profiles allow only these); any other allowed git command,
-    // or a bypass profile, makes the worktree's git dir writable in the sandbox.
+    // or a bypass profile, makes the git allow-list writable in the sandbox.
     private static readonly string[] _readOnlyGit = ["git diff", "git status", "git log", "git show", "git blame", "git rev-parse", "git ls-files", "git grep"];
+
+    // The git dir entries a sandbox that writes git may write (spec 8a): the per-worktree ones in the git dir, the shared
+    // ones in the common dir; refs/heads/<run branch> is added from HEAD. Nothing else in either folder is writable.
+    private static readonly string[] _gitWritableOwn = ["HEAD", "index", "ORIG_HEAD", "COMMIT_EDITMSG", "logs"];
+    private static readonly string[] _gitWritableCommon = ["objects", "logs", "packed-refs"];
 
     /// <summary>
     /// The floor of a worker session of <paramref name="spec"/> in <paramref name="paths"/> (see the file's header).
@@ -83,8 +131,16 @@ internal static class FloorV2
         ArgumentNullException.ThrowIfNull(paths);
         JsonArray rules = [Rule("*", "*", "deny")];
         bool shell = false;
+        List<string> searches = [];
         foreach (string tool in spec.Tools)
         {
+            if (_searchCommands.TryGetValue(tool, out string[]? commands))
+            {
+                shell = true;
+                searches.AddRange(commands);
+                continue;
+            }
+
             if (!_toolActions.TryGetValue(tool, out string[]? actions))
             {
                 throw new LaunchException($"tool '{ContextLine.Escape(tool)}' has no opencode equivalent");
@@ -103,11 +159,25 @@ internal static class FloorV2
         string? prefix = shell ? SandboxPrefix(spec, paths) : null;
         if (prefix is not null)
         {
-            AddShellAllows(spec, prefix, rules);
+            AddShellAsks(spec, searches, prefix, rules);
         }
 
         rules.Add(Rule(ExternalDirectory, "*", "deny"));
+        foreach (string action in WalkingActions)
+        {
+            rules.Add(Rule(action, "*", "deny"));
+        }
+
         AddShellDenies(spec.Denied, prefix, rules);
+        if (prefix is not null && searches.Count > 0)
+        {
+            foreach (string deny in _searchDenies)
+            {
+                rules.Add(Rule(ShellAction, deny, "deny"));
+                rules.Add(Rule(ShellAction, Wrapped(prefix, deny), "deny"));
+            }
+        }
+
         AddFileDenies(paths, rules);
         return rules;
     }
@@ -124,8 +194,8 @@ internal static class FloorV2
     public static string Quote(string text) => "'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     /// <summary>
-    /// Whether the sandbox makes the worktree's git dir writable: in bypass mode, or when the profile allows a git
-    /// command other than the read-only ones (<see cref="_readOnlyGit"/>).
+    /// Whether the sandbox makes the git allow-list writable: in bypass mode, or when the profile allows a git command
+    /// other than the read-only ones (<see cref="_readOnlyGit"/>).
     /// </summary>
     public static bool GitWritable(RunSpec spec)
     {
@@ -143,12 +213,15 @@ internal static class FloorV2
 
     /// <summary>
     /// The bwrap invocation every tool shell of the session runs in, up to and including <c>-- /bin/bash -c</c>
-    /// (spec section 8a): a new pid namespace with its own /proc (no other process's environ, cmdline or mem, nothing
-    /// outside to ptrace or pidfd_getfd), die-with-parent and a new session; a read-only root and /sys; the v2 home
-    /// hidden under an empty read-only tmpfs (only its <c>.gitconfig</c> identity shown, read-only); the password file
-    /// hidden under /dev/null; <c>/run/user/&lt;uid&gt;</c> hidden (no user bus, no systemd/private); writable only the
-    /// worktree (its <c>.git</c> read-only unless <see cref="GitWritable"/>, its <c>.opencode</c> an empty read-only
-    /// tmpfs), the per-run /tmp and the per-run HOME; the password variables unset.
+    /// (spec section 8a), in this order: a new pid namespace with its own /proc (no other process's environ, cmdline or
+    /// mem, nothing outside to ptrace or pidfd_getfd), die-with-parent, a new session and a new IPC namespace; a
+    /// read-only root and /sys; then the writable binds: the worktree (its <c>.git</c> read-only, or an empty read-only
+    /// folder when absent; its git dir and common dir read-only but for the allow-list when <see cref="GitWritable"/>;
+    /// its <c>.opencode</c> an empty read-only tmpfs), the per-run /tmp and the per-run HOME; then, after every writable
+    /// bind so none can uncover them: <c>/run/user/&lt;uid&gt;</c> hidden, the v2 home hidden under an empty read-only
+    /// tmpfs (only its <c>.gitconfig</c> identity shown, read-only), the password file's folder hidden likewise, the
+    /// protected user folders a writable bind holds bound read-only again, and the known sockets masked; the password
+    /// variables unset.
     /// </summary>
     public static string SandboxPrefix(RunSpec spec, SandboxPaths paths)
     {
@@ -156,48 +229,88 @@ internal static class FloorV2
         ArgumentNullException.ThrowIfNull(paths);
         string worktree = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Worktree)), "the worktree");
         string home = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.V2Home)), "the v2 home");
-        RefuseOverlaps(worktree, home, paths);
+        string passwordDir = Checked(Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(paths.PasswordFile))!), "the password file's folder");
+        string tmp = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Tmp)), "the run's sandbox tmp");
+        string shellHome = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Home)), "the run's sandbox HOME");
+        string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
         List<string> a =
         [
             BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
         ];
-        string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
-        if (Directory.Exists(runtimeDir))
-        {
-            a.AddRange(["--tmpfs", runtimeDir, "--remount-ro", runtimeDir]);
-        }
 
-        foreach (string hidden in Distinct(home, ResolvedPath.Of(home)))
-        {
-            string gitConfig = Path.Combine(hidden, PluginPins.GitConfigName);
-            a.AddRange(["--tmpfs", Checked(hidden, "the v2 home")]);
-            if (File.Exists(gitConfig))
-            {
-                a.AddRange(["--ro-bind", gitConfig, gitConfig]);
-            }
-
-            a.AddRange(["--remount-ro", hidden]);
-        }
-
-        foreach (string file in Distinct(Path.GetFullPath(paths.PasswordFile), ResolvedPath.Of(paths.PasswordFile)))
-        {
-            a.AddRange(["--ro-bind", "/dev/null", Checked(file, "the password file")]);
-        }
-
+        // The writable binds (each one is checked against every hidden or protected path below).
+        List<string> writable = [worktree, tmp, shellHome];
         a.AddRange(["--bind", worktree, worktree]);
-        AddGitBinds(worktree, GitWritable(spec), a);
+        AddGitBinds(worktree, GitWritable(spec), a, writable);
         string opencode = Path.Combine(worktree, ".opencode");
         a.AddRange(["--tmpfs", opencode, "--remount-ro", opencode]);
-        string tmp = Checked(paths.Tmp, "the run's sandbox tmp");
-        string shellHome = Checked(paths.Home, "the run's sandbox HOME");
         a.AddRange(["--bind", tmp, "/tmp", "--bind", shellHome, shellHome]);
+
+        List<string> hidden = [.. Distinct(home, ResolvedPath.Of(home)), .. Distinct(passwordDir, ResolvedPath.Of(passwordDir)), runtimeDir];
+        List<string> protectedFolders = ProtectedFolders();
+        RefuseOverlaps(worktree, writable, hidden, protectedFolders);
+        AddHiding(a, home, passwordDir, runtimeDir, protectedFolders, writable);
         a.AddRange(["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR"]);
         a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
         a.AddRange(["--setenv", "XDG_CONFIG_HOME", shellHome + "/.config", "--setenv", "XDG_DATA_HOME", shellHome + "/.local/share"]);
         a.AddRange(["--setenv", "XDG_STATE_HOME", shellHome + "/.local/state", "--setenv", "XDG_CACHE_HOME", shellHome + "/.cache"]);
         a.AddRange(["--", InnerShell, "-c"]);
         return string.Join(' ', a);
+    }
+
+    /// <summary>
+    /// The hidden and protected paths, after every writable bind (bwrap mounts in order, a later mount on top): the
+    /// runtime dir, the v2 home, the password file's folder, the protected folders a writable bind holds, the known
+    /// sockets.
+    /// </summary>
+    private static void AddHiding(List<string> a, string home, string passwordDir, string runtimeDir, List<string> protectedFolders, List<string> writable)
+    {
+        if (Directory.Exists(runtimeDir))
+        {
+            a.AddRange(["--tmpfs", runtimeDir, "--remount-ro", runtimeDir]);
+        }
+
+        foreach (string hiddenHome in Distinct(home, ResolvedPath.Of(home)))
+        {
+            string gitConfig = Path.Combine(hiddenHome, PluginPins.GitConfigName);
+            a.AddRange(["--tmpfs", Checked(hiddenHome, "the v2 home")]);
+            if (File.Exists(gitConfig))
+            {
+                a.AddRange(["--ro-bind", gitConfig, gitConfig]);
+            }
+
+            a.AddRange(["--remount-ro", hiddenHome]);
+        }
+
+        // m2: the whole folder of the password copy (its temporary and backup neighbours too).
+        // (An absent folder holds no password copy, and the read-only root keeps one from being made.)
+        foreach (string folder in Distinct(passwordDir, ResolvedPath.Of(passwordDir)).Where(f => Directory.Exists(f)))
+        {
+            string hiddenFolder = Checked(folder, "the password file's folder");
+            a.AddRange(["--tmpfs", hiddenFolder, "--remount-ro", hiddenFolder]);
+        }
+
+        // m3: a protected folder a writable bind holds is bound read-only again (an absent one masked with an empty
+        // read-only folder, so it cannot be made); the overlap check refused every writable bind inside one.
+        foreach (string folder in protectedFolders.Where(p => writable.Exists(w => ResolvedPath.IsAtOrUnder(p, w))))
+        {
+            string shown = Checked(folder, "a protected folder");
+            if (PluginPins.Entry(folder)?.Type is EntryType.Directory or EntryType.Regular)
+            {
+                a.AddRange(["--ro-bind", shown, shown]);
+            }
+            else
+            {
+                a.AddRange(["--tmpfs", shown, "--remount-ro", shown]);
+            }
+        }
+
+        // m6: the known sockets on disk.
+        foreach (string socket in KnownSockets())
+        {
+            a.AddRange(["--ro-bind", "/dev/null", Checked(socket, "a masked socket")]);
+        }
     }
 
     /// <summary>
@@ -215,24 +328,28 @@ internal static class FloorV2
         }
     }
 
-    private static void AddShellAllows(RunSpec spec, string prefix, JsonArray rules)
+    private static void AddShellAsks(RunSpec spec, List<string> searches, string prefix, JsonArray rules)
     {
+        List<string> patterns = [];
         if (spec.PermissionMode is "bypassPermissions")
         {
-            rules.Add(Rule(ShellAction, Wrapped(prefix, "*"), "allow"));
-            return;
+            patterns.Add("*");
+        }
+        else
+        {
+            foreach (string inner in spec.Allowed.Select(p => Inner(p)).OfType<string>())
+            {
+                // v1's split: an inner pattern ending in ":*" is the bare command and "<command> *"; any other ":*" is "*".
+                patterns.AddRange(inner.EndsWith(":*", StringComparison.Ordinal)
+                    ? [inner[..^2], inner[..^2] + " *"]
+                    : [inner.Replace(":*", "*", StringComparison.Ordinal)]);
+            }
         }
 
-        foreach (string inner in spec.Allowed.Select(p => Inner(p)).OfType<string>())
+        patterns.AddRange(searches);
+        foreach (string pattern in patterns.Distinct(StringComparer.Ordinal))
         {
-            // v1's split: an inner pattern ending in ":*" is the bare command and "<command> *"; any other ":*" is "*".
-            string[] patterns = inner.EndsWith(":*", StringComparison.Ordinal)
-                ? [inner[..^2], inner[..^2] + " *"]
-                : [inner.Replace(":*", "*", StringComparison.Ordinal)];
-            foreach (string pattern in patterns)
-            {
-                rules.Add(Rule(ShellAction, Wrapped(prefix, pattern), "allow"));
-            }
+            rules.Add(Rule(ShellAction, Wrapped(prefix, pattern), ShellEffect));
         }
     }
 
@@ -292,17 +409,24 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// The git binds: the worktree's <c>.git</c> (a folder, or a linked worktree's <c>gitdir:</c> file) is bound over
-    /// itself, so it cannot be replaced; read-only unless <paramref name="writable"/>. When writable, a linked
-    /// worktree's git dir and common dir are bound writable too, and the config files and hooks stay read-only (they
-    /// would run code in the launcher's and the operator's later git calls).
+    /// The git binds (spec 8a; M4). The worktree's <c>.git</c> (a folder, or a linked worktree's <c>gitdir:</c> file) is
+    /// bound read-only over itself, so it can be neither written nor replaced; an absent one is masked with an empty
+    /// read-only folder, so no tool shell can create one (git skips an empty <c>.git</c> folder and looks further up).
+    /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). Only when
+    /// <paramref name="writable"/>, the allow-list is bound writable over them, each entry only when it exists as a
+    /// folder or a regular file: in the git dir <c>HEAD</c>, <c>index</c>, <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>,
+    /// <c>logs</c>; in the common dir <c>objects</c>, <c>logs</c>, <c>packed-refs</c> and <c>refs/heads/&lt;branch&gt;</c>
+    /// of the branch HEAD names. <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>commondir</c>,
+    /// <c>gitdir</c>, <c>worktrees/</c>, <c>modules/</c> and every other ref stay read-only, and an absent one cannot be
+    /// created, as its folder is read-only.
     /// </summary>
-    private static void AddGitBinds(string worktree, bool writable, List<string> a)
+    private static void AddGitBinds(string worktree, bool writable, List<string> a, List<string> writableBinds)
     {
         string dotGit = Path.Combine(worktree, ".git");
         EntryType? type = PluginPins.Entry(dotGit)?.Type;
         if (type is null)
         {
+            a.AddRange(["--tmpfs", dotGit, "--remount-ro", dotGit]);
             return;
         }
 
@@ -311,43 +435,67 @@ internal static class FloorV2
             throw new LaunchException($"{ContextLine.Escape(dotGit)} is neither a folder nor a gitdir file, so the tool-shell sandbox cannot protect it");
         }
 
+        a.AddRange(["--ro-bind", dotGit, dotGit]);
+        string gitDir = type is EntryType.Directory ? dotGit : Checked(LinkedGitDir(dotGit), "the worktree's git dir");
+        string common = gitDir;
+        string commonFile = Path.Combine(gitDir, "commondir");
+        if (PluginPins.Entry(commonFile)?.Type is EntryType.Regular)
+        {
+            common = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(File.ReadAllText(commonFile).Trim(), gitDir)), "the common git dir");
+        }
+
+        foreach (string dir in new[] { gitDir, common }.Distinct(StringComparer.Ordinal).Where(d => !string.Equals(d, dotGit, StringComparison.Ordinal)))
+        {
+            a.AddRange(["--ro-bind", dir, dir]);
+        }
+
         if (!writable)
         {
-            a.AddRange(["--ro-bind", dotGit, dotGit]);
             return;
         }
 
-        List<string> gitDirs = [];
-        if (type is EntryType.Directory)
+        List<string> entries = [.. _gitWritableOwn.Select(n => Path.Combine(gitDir, n)), .. _gitWritableCommon.Select(n => Path.Combine(common, n))];
+        if (HeadBranch(gitDir) is { } branch)
         {
-            a.AddRange(["--bind", dotGit, dotGit]);
-            gitDirs.Add(dotGit);
-        }
-        else
-        {
-            a.AddRange(["--ro-bind", dotGit, dotGit]);
-            string gitDir = Checked(LinkedGitDir(dotGit), "the worktree's git dir");
-            a.AddRange(["--bind", gitDir, gitDir]);
-            gitDirs.Add(gitDir);
-            string commonFile = Path.Combine(gitDir, "commondir");
-            if (File.Exists(commonFile))
-            {
-                string common = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(File.ReadAllText(commonFile).Trim(), gitDir)), "the common git dir");
-                a.AddRange(["--bind", common, common]);
-                gitDirs.Add(common);
-            }
+            entries.Add(Path.Combine(common, "refs", "heads", branch));
         }
 
-        foreach (string dir in gitDirs)
+        foreach (string entry in entries.Distinct(StringComparer.Ordinal))
         {
-            foreach (string name in (string[])["config", "config.worktree", "hooks"])
+            if (PluginPins.Entry(entry)?.Type is not (EntryType.Directory or EntryType.Regular))
             {
-                string path = Path.Combine(dir, name);
-                if (PluginPins.Entry(path) is not null)
-                {
-                    a.AddRange(["--ro-bind", path, path]);
-                }
+                continue;
             }
+
+            string bound = Checked(entry, "a git allow-list entry");
+            a.AddRange(["--bind", bound, bound]);
+            writableBinds.Add(bound);
+        }
+    }
+
+    /// <summary>
+    /// The branch <c>&lt;gitDir&gt;/HEAD</c> names (<c>ref: refs/heads/&lt;branch&gt;</c>), or null (detached, unreadable,
+    /// or a name with a <c>.</c>/<c>..</c> part or a character the sandbox prefix does not take).
+    /// </summary>
+    private static string? HeadBranch(string gitDir)
+    {
+        try
+        {
+            string head = File.ReadAllText(Path.Combine(gitDir, "HEAD")).Trim();
+            const string refHead = "ref: refs/heads/";
+            if (!head.StartsWith(refHead, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            string branch = head[refHead.Length..];
+            bool plain = branch.Length > 0 && branch.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '/' or '+' or '@' or '=' or ',' or '-')
+                         && branch.Split('/').All(part => part.Length > 0 && part is not "." and not "..");
+            return plain ? branch : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
         }
     }
 
@@ -361,28 +509,85 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// The worktree must not hold or lie in the v2 home, hold the password file or the user's home (whose
-    /// <c>.config/systemd</c> and v1 folders would then be writable).
+    /// The user's folders no writable bind may make writable (<see cref="_protectedHomeFolders"/>, the v1 folders, the
+    /// lean-worker config directory), as written and as real paths.
     /// </summary>
-    private static void RefuseOverlaps(string worktree, string home, SandboxPaths paths)
+    private static List<string> ProtectedFolders()
     {
-        string realWorktree = ResolvedPath.Of(worktree);
-        string realHome = ResolvedPath.Of(home);
+        List<string> folders = [];
+        string userHome = NativeMethods.PasswdHome() ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (Path.IsPathFullyQualified(userHome))
+        {
+            folders.AddRange(_protectedHomeFolders.Select(f => Path.Combine(userHome, f)));
+        }
+
+        folders.AddRange(V2Home.ThisUsersV1Folders());
+        try
+        {
+            folders.Add(ConfigDir.FromEnvironment().Root);
+        }
+        catch (LaunchException)
+        {
+            // No config directory is known here: nothing of it to protect.
+        }
+
+        return [.. folders.Select(f => Path.TrimEndingDirectorySeparator(Path.GetFullPath(f)))
+            .SelectMany(f => Distinct(f, ResolvedPath.Of(f))).Distinct(StringComparer.Ordinal),];
+    }
+
+    /// <summary>
+    /// The known sockets (<see cref="_knownSockets"/>) that exist as neither a folder, a regular file nor a link.
+    /// </summary>
+    private static List<string> KnownSockets()
+    {
+        string? userHome = NativeMethods.PasswdHome();
+        List<string> found = [];
+        foreach (string known in _knownSockets)
+        {
+            string? path = known;
+            if (known.StartsWith("~/", StringComparison.Ordinal))
+            {
+                path = userHome is { } h && Path.IsPathFullyQualified(h) ? Path.Combine(h, known[2..]) : null;
+            }
+
+            if (path is not null && PluginPins.Entry(path)?.Type is EntryType.Other && !found.Contains(path, StringComparer.Ordinal))
+            {
+                found.Add(path);
+            }
+        }
+
+        return found;
+    }
+
+    /// <summary>
+    /// m3: every writable bind (the worktree, the git allow-list, the per-run tmp and HOME) is checked against every
+    /// hidden path (the v2 home, the password file's folder, <c>/run/user/&lt;uid&gt;</c>) and every protected folder: a
+    /// writable bind at or under one, or one that holds a hidden path, refuses; a protected folder under a writable bind
+    /// is bound read-only again in the prefix. The worktree must not hold the user's home either (whose start-up files no
+    /// list covers).
+    /// </summary>
+    private static void RefuseOverlaps(string worktree, List<string> writable, List<string> hidden, List<string> protectedFolders)
+    {
         string userHome = NativeMethods.PasswdHome() ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         List<string> why = [];
-        if (ResolvedPath.IsAtOrUnder(realWorktree, realHome) || ResolvedPath.IsAtOrUnder(realHome, realWorktree))
+        foreach (string bind in writable)
         {
-            why.Add("overlaps the v2 home");
+            string real = ResolvedPath.Of(bind);
+            foreach (string path in hidden.Concat(protectedFolders))
+            {
+                string realPath = ResolvedPath.Of(path);
+                bool inside = ResolvedPath.IsAtOrUnder(real, realPath) || ResolvedPath.IsAtOrUnder(bind, path);
+                bool holdsHidden = hidden.Contains(path, StringComparer.Ordinal) && (ResolvedPath.IsAtOrUnder(realPath, real) || ResolvedPath.IsAtOrUnder(path, bind));
+                if (inside || holdsHidden)
+                {
+                    why.Add($"the writable {ContextLine.Escape(bind)} {(inside ? "lies in" : "holds")} {ContextLine.Escape(path)}");
+                }
+            }
         }
 
-        if (ResolvedPath.IsAtOrUnder(ResolvedPath.Of(paths.PasswordFile), realWorktree))
+        if (userHome.Length > 0 && Path.IsPathFullyQualified(userHome) && ResolvedPath.IsAtOrUnder(ResolvedPath.Of(userHome), ResolvedPath.Of(worktree)))
         {
-            why.Add("holds the opencode 2 password file");
-        }
-
-        if (userHome.Length > 0 && ResolvedPath.IsAtOrUnder(ResolvedPath.Of(userHome), realWorktree))
-        {
-            why.Add("holds the user's home");
+            why.Add("the worktree holds the user's home");
         }
 
         if (why.Count is 0)
@@ -390,7 +595,7 @@ internal static class FloorV2
             return;
         }
 
-        throw new LaunchException($"the run's working directory {ContextLine.Escape(worktree)} {string.Join(" and ", why)}, so the tool-shell sandbox cannot keep tool shells out of it (spec P2)");
+        throw new LaunchException($"the tool-shell sandbox of {ContextLine.Escape(worktree)} cannot keep tool shells out of what it must hide or protect ({string.Join("; ", why.Distinct(StringComparer.Ordinal))}), so no v2 run starts there (spec P2, 8a)");
     }
 
     /// <summary>

@@ -7,9 +7,11 @@ copies the folders that the version's entry in `opencode-versions.json` pins to 
 checks each against its listed `sha256-` folder hash and lists it in the v2 home's global config. A launch checks the
 hash again before every v2 run.
 
-- `lean-worker-guard/` (P3-05; spec P2, section 8a): the redirect guard, the `evaluate` belt over the floor, the
-  blocked mode, and the tool-shell sandbox (every shell command rewritten into a `bwrap` invocation). Every v2 worker
-  launch refuses unless the server's version entry pins it and `GET /api/plugin` lists it active. Its redirect scanner
+- `lean-worker-guard/` (P3-05; spec P2, section 8a): the redirect guard, the `evaluate` hook (the only thing that
+  raises the floor's shell asks to allow, for the exact sandboxed text it issued per call, and the belt over the
+  floor), one tool call at a time per session, the blocked mode, and the tool-shell sandbox (every shell command
+  rewritten into a `bwrap` invocation). Every v2 worker launch refuses unless the server's version entry pins it and
+  `GET /api/plugin` lists it active, for the server's default location and for the session's own. Its redirect scanner
   is kept text-identical to `launcher/opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines.
 - `lean-worker-reload/` lands in P3-11/P3-12.
 
