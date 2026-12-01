@@ -244,6 +244,32 @@ public sealed class SandboxCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// P3-05 fix rounds 6 and 7: a second run in the same folder without git, where run 1 left the mask's mount point (an
+    /// empty <c>.git</c> folder), is not refused at launch (the floor, the guard and the D16 climb take the empty
+    /// <c>.git</c> as absent) and both of its shell calls run.
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_no_git_second_runAsync()
+    {
+        string dotGit = Path.Combine(_rig.Home.Work, ".git");
+        GuardRun first = await GuardRun.RunAsync(_rig, GuardRun.Seq(GuardRun.Shell("echo lw-run1")), o => o.PermissionMode = "bypassPermissions");
+        string left = "absent";
+        if (Directory.Exists(dotGit))
+        {
+            left = Directory.EnumerateFileSystemEntries(dotGit).Any() ? "a folder with entries" : "an empty folder";
+        }
+
+        GuardRun second = await GuardRun.RunAsync(_rig, GuardRun.Seq(GuardRun.Shell("echo lw-run2-a"), GuardRun.Shell("echo lw-run2-b")), o => o.PermissionMode = "bypassPermissions");
+
+        GuardRun.Note(nameof(HX_P5_no_git_second_runAsync), ".git after run 1: " + left + "\nrun 1: " + first.Describe() + "\nrun 2: " + second.Describe());
+        Assert.Contains("lw-run1", first.CallIds.Length is 1 ? first.Output(first.CallIds[0]) ?? string.Empty : string.Empty, StringComparison.Ordinal);
+        Assert.Equal(0, second.Code);
+        Assert.Equal(2, second.CallIds.Length);
+        Assert.Contains("lw-run2-a", second.Output(second.CallIds[0]) ?? string.Empty, StringComparison.Ordinal);
+        Assert.True(second.Output(second.CallIds[1])?.Contains("lw-run2-b", StringComparison.Ordinal) is true, "run 2's second shell call was refused: " + second.Failure(second.CallIds[1])?.ToJsonString());
+    }
+
+    /// <summary>
     /// Measurement 8: with formatter and lsp off, writing and editing <c>.ts</c>, <c>.py</c>, <c>.go</c> and <c>.rs</c>
     /// files starts no process under the server (outside the sandbox): the server's descendants are polled through the
     /// run and none appears that was not there before.

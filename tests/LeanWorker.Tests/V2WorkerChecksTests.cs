@@ -152,7 +152,7 @@ public sealed class V2WorkerChecksTests : IDisposable
     public void A_project_plugin_folder_up_to_and_at_the_git_root_is_refused(string name)
     {
         string repo = _dirs.Create("lw-v2c-repo");
-        _ = Directory.CreateDirectory(Path.Combine(repo, ".git"));
+        RealGit(repo);
         string deep = Directory.CreateDirectory(Path.Combine(repo, "a", "b")).FullName;
         MakePluginEntry(repo, name, "folder");
 
@@ -177,10 +177,94 @@ public sealed class V2WorkerChecksTests : IDisposable
         string above = _dirs.Create("lw-v2c-above");
         MakePluginEntry(above, "plugin", "folder");
         string repo = Directory.CreateDirectory(Path.Combine(above, "repo")).FullName;
-        _ = Directory.CreateDirectory(Path.Combine(repo, ".git"));
+        RealGit(repo);
 
         V2WorkerChecks.RefuseProjectPlugins(repo);
         V2WorkerChecks.RefuseProjectPlugins(Directory.CreateDirectory(Path.Combine(repo, "sub")).FullName);
+    }
+
+    /// <summary>
+    /// A <c>.git</c> folder with an entry (git init's <c>HEAD</c>): a real git root for the climb.
+    /// </summary>
+    private static void RealGit(string folder)
+    {
+        string dotGit = Directory.CreateDirectory(Path.Combine(folder, ".git")).FullName;
+        File.WriteAllText(Path.Combine(dotGit, "HEAD"), "ref: refs/heads/main\n");
+    }
+
+    // ---- P3-05 fix round 7: an empty or unreadable .git does not stop the climb ----
+
+    [Theory]
+    [InlineData("plugin")]
+    [InlineData("plugins")]
+    public void A_parents_plugin_folder_above_an_empty_dot_git_inside_a_real_repository_is_refused(string name)
+    {
+        string repo = _dirs.Create("lw-v2c-emptyin");
+        RealGit(repo);
+        MakePluginEntry(repo, name, "folder");
+        string wt = Directory.CreateDirectory(Path.Combine(repo, "a", "wt")).FullName;
+        _ = Directory.CreateDirectory(Path.Combine(wt, ".git"));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(wt));
+
+        Assert.Contains(Path.Combine(repo, ".opencode", name) + " exists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_parents_plugin_folder_above_an_unreadable_dot_git_inside_a_real_repository_is_refused()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "running as root: chmod 000 does not stop a privileged process from listing");
+        string repo = _dirs.Create("lw-v2c-lockedin");
+        RealGit(repo);
+        MakePluginEntry(repo, "plugin", "folder");
+        string wt = Directory.CreateDirectory(Path.Combine(repo, "wt")).FullName;
+        string dotGit = Directory.CreateDirectory(Path.Combine(wt, ".git")).FullName;
+        File.WriteAllText(Path.Combine(dotGit, "HEAD"), "x\n");
+        File.SetUnixFileMode(dotGit, UnixFileMode.None);
+        try
+        {
+            LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(wt));
+
+            Assert.Contains(Path.Combine(repo, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(dotGit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public void A_real_git_root_above_an_empty_dot_git_still_bounds_the_climb()
+    {
+        string above = _dirs.Create("lw-v2c-bound");
+        MakePluginEntry(above, "plugin", "folder");
+        string repo = Directory.CreateDirectory(Path.Combine(above, "repo")).FullName;
+        RealGit(repo);
+        string wt = Directory.CreateDirectory(Path.Combine(repo, "wt")).FullName;
+        _ = Directory.CreateDirectory(Path.Combine(wt, ".git"));
+
+        V2WorkerChecks.RefuseProjectPlugins(wt);
+    }
+
+    [Fact]
+    public void Without_a_real_git_root_every_folder_up_to_the_outermost_empty_dot_git_is_checked()
+    {
+        // No real .git up to the file system root (the temp root holds none): the fallback covers up to the outermost
+        // skipped (empty) .git, here two folders above the directory, and not the folder above that.
+        string above = _dirs.Create("lw-v2c-fallback");
+        string top = Directory.CreateDirectory(Path.Combine(above, "top")).FullName;
+        _ = Directory.CreateDirectory(Path.Combine(top, ".git"));
+        string mid = Directory.CreateDirectory(Path.Combine(top, "mid")).FullName;
+        _ = Directory.CreateDirectory(Path.Combine(mid, ".git"));
+        string child = Directory.CreateDirectory(Path.Combine(mid, "child")).FullName;
+        MakePluginEntry(above, "plugin", "folder");
+
+        V2WorkerChecks.RefuseProjectPlugins(child);
+
+        MakePluginEntry(top, "plugins", "folder");
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(child));
+
+        Assert.Contains(Path.Combine(top, ".opencode", "plugins") + " exists", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

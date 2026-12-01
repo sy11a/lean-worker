@@ -585,6 +585,117 @@ public sealed class FloorV2Tests : IDisposable
         Assert.True(IndexOf(t, "--tmpfs", dotGit, "--remount-ro", dotGit) > IndexOf(t, "--bind", bare, bare));
     }
 
+    // ---- an empty .git folder (P3-05 fix round 6: the mask's leftover mount point) ----
+
+    [Fact]
+    public void An_empty_dot_git_folder_is_masked_like_an_absent_one()
+    {
+        string wt = ResolvedPath.Of(_dirs.Create("lw-fv2-emptygit"));
+        string dotGit = Directory.CreateDirectory(Path.Combine(wt, ".git")).FullName;
+
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), Paths(worktree: wt)));
+
+        Assert.True(IndexOf(t, "--tmpfs", dotGit, "--remount-ro", dotGit) > IndexOf(t, "--bind", wt, wt));
+        Assert.Equal(-1, IndexOf(t, "--ro-bind", dotGit, dotGit));
+    }
+
+    [Theory]
+    [InlineData(".keep")]
+    [InlineData("HEAD")]
+    public void A_dot_git_folder_with_one_entry_is_bound_read_only_not_masked(string entry)
+    {
+        string wt = ResolvedPath.Of(_dirs.Create("lw-fv2-onegit"));
+        string dotGit = Directory.CreateDirectory(Path.Combine(wt, ".git")).FullName;
+        File.WriteAllText(Path.Combine(dotGit, entry), "x\n");
+
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), Paths(worktree: wt)));
+
+        Assert.True(IndexOf(t, "--ro-bind", dotGit, dotGit) >= 0);
+        Assert.Equal(-1, IndexOf(t, "--tmpfs", dotGit));
+    }
+
+    /// <summary>
+    /// Fail closed: a <c>.git</c> folder that cannot be listed is never masked as absent. Today the prefix is refused
+    /// (statx of <c>.git/commondir</c> fails with EACCES) rather than built with the read-only bind the AddGitBinds
+    /// comment names; either is closed, so the case accepts both.
+    /// </summary>
+    [Fact]
+    public void A_dot_git_folder_that_cannot_be_listed_is_never_masked_as_absent()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "running as root: chmod 000 does not stop a privileged process from listing");
+        string wt = ResolvedPath.Of(_dirs.Create("lw-fv2-lockedgit"));
+        string dotGit = Directory.CreateDirectory(Path.Combine(wt, ".git")).FullName;
+        File.SetUnixFileMode(dotGit, UnixFileMode.None);
+        try
+        {
+            string? prefix = null;
+            Exception? refused = Record.Exception(() => prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), Paths(worktree: wt)));
+
+            if (refused is not null)
+            {
+                Assert.Contains(dotGit, Assert.IsType<LaunchException>(refused).Message, StringComparison.Ordinal);
+                return;
+            }
+
+            string[] t = Tokens(prefix!);
+            Assert.True(IndexOf(t, "--ro-bind", dotGit, dotGit) >= 0);
+            Assert.Equal(-1, IndexOf(t, "--tmpfs", dotGit));
+        }
+        finally
+        {
+            File.SetUnixFileMode(dotGit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public void IsEmptyFolder_is_true_for_an_empty_folder() => Assert.True(FloorV2.IsEmptyFolder(_dirs.Create("lw-fv2-empty")));
+
+    [Theory]
+    [InlineData(".hidden-file")]
+    [InlineData(".hidden-folder")]
+    [InlineData("a-link-to-a-folder")]
+    [InlineData("a-dangling-link")]
+    public void IsEmptyFolder_is_false_for_a_folder_with_one_entry_of_any_kind(string entry)
+    {
+        string dir = _dirs.Create("lw-fv2-one");
+        string path = Path.Combine(dir, entry);
+        if (entry is ".hidden-file")
+        {
+            File.WriteAllText(path, "x");
+        }
+        else if (entry is ".hidden-folder")
+        {
+            _ = Directory.CreateDirectory(path);
+        }
+        else if (entry is "a-link-to-a-folder")
+        {
+            _ = Directory.CreateSymbolicLink(path, _dirs.Create("lw-fv2-target"));
+        }
+        else
+        {
+            _ = File.CreateSymbolicLink(path, Path.Combine(dir, "not-there"));
+        }
+
+        Assert.False(FloorV2.IsEmptyFolder(dir));
+    }
+
+    [Fact]
+    public void IsEmptyFolder_is_null_for_a_folder_that_cannot_be_listed()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "running as root: chmod 000 does not stop a privileged process from listing");
+        string dir = _dirs.Create("lw-fv2-locked");
+        File.WriteAllText(Path.Combine(dir, "x"), "x");
+        File.SetUnixFileMode(dir, UnixFileMode.None);
+        try
+        {
+            Assert.Null(FloorV2.IsEmptyFolder(dir));
+        }
+        finally
+        {
+            File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     [Fact]
     public void A_dot_git_that_is_a_link_is_refused()
     {
