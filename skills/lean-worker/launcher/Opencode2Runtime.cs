@@ -114,14 +114,16 @@ internal static class Opencode2Runtime
     /// <summary>
     /// The run client of a v2 run (spec L1, L2): <c>&lt;home&gt;/bin/opencode run --server &lt;url&gt; -s &lt;id&gt; --format json</c>,
     /// the task on stdin as v1 delivers it, no <c>--agent</c> or <c>-m</c> (set on create, A8). Its environment is
-    /// <see cref="ClientEnvironment"/> of the launcher's own. Its stdout is kept as <c>run.log</c>, never metered (L2).
+    /// <see cref="ClientEnvironment"/> of the launcher's own and <paramref name="server"/>'s password. Its stdout is kept
+    /// as <c>run.log</c>, never metered (L2). The password is only in <see cref="Prepared.Env"/>: never in the argv nor
+    /// in <see cref="Prepared.CommandText"/> (<c>command.txt</c>), and nothing logs or shows <see cref="Prepared.Env"/>.
     /// </summary>
     public static Prepared ClientCommand(V2Home home, V2Connection server, string sessionId, string workingDirectory)
     {
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(sessionId);
-        Dictionary<string, string?> env = ClientEnvironment(home, System.Environment.GetEnvironmentVariables());
+        Dictionary<string, string?> env = ClientEnvironment(home, server, System.Environment.GetEnvironmentVariables());
         string url = server.Url.ToString().TrimEnd('/');
         List<string> args = ["run", "--server", url, "-s", sessionId, "--format", "json"];
         return new Prepared(home.Binary, args, env, home.Binary + " " + string.Join(' ', args.Select(a => Runtimes.Quote(a))),
@@ -129,23 +131,33 @@ internal static class Opencode2Runtime
     }
 
     /// <summary>
-    /// The password variables a client could take the server's password from; the run client gets none of them.
+    /// The password variables a client could take the server's password from. The launcher's own values of both are
+    /// removed from the run client's environment; the run client then gets exactly <see cref="ClientPasswordVariable"/>,
+    /// set to the server's password, and never <c>OPENCODE_SERVER_PASSWORD</c>.
     /// </summary>
     public static readonly string[] PasswordVariables = ["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"];
+
+    /// <summary>
+    /// The one password variable the run client gets (spec L1, operator decision #232): 2.4.2's <c>run --server</c>
+    /// does not read <c>service.json</c> and, with no password variable, exits 1 ("requires a password; set
+    /// OPENCODE_PASSWORD"; harness case HX-L1-client).
+    /// </summary>
+    public const string ClientPasswordVariable = "OPENCODE_PASSWORD";
 
     /// <summary>
     /// The run client's environment as changes to <paramref name="launcher"/> (the launcher's own environment; a
     /// harness passes one of its own, for example with a password variable set, to observe what the client gets): every
     /// variable of <paramref name="launcher"/> removed (null), then <see cref="V2Home.Environment"/>, then PATH and LANG
-    /// from <paramref name="launcher"/>. So none of <see cref="V2Home.ClearedVariables"/>, no config content and no
-    /// <see cref="PasswordVariables"/>: the client has to find the password the way the v2 home gives it to every
-    /// client of that home (its <c>HOME</c> and XDG folders are the home's, so <c>service.json</c>, plan section 9;
-    /// whether 2.4.2's <c>run --server</c> does is measured by the harness case HX-L1-client). A password variable
-    /// that would reach the client anyway is an <see cref="InvalidOperationException"/>.
+    /// from <paramref name="launcher"/>, then <see cref="ClientPasswordVariable"/> set to <paramref name="server"/>'s
+    /// password (read from the password file and verified with the connection, S2-S4). So none of
+    /// <see cref="V2Home.ClearedVariables"/>, no config content, no password taken from <paramref name="launcher"/>,
+    /// and no <c>OPENCODE_SERVER_PASSWORD</c> (that would be an <see cref="InvalidOperationException"/>). Only the v2
+    /// run client gets this environment: gates, hooks and the v1 worker never see the server's password.
     /// </summary>
-    internal static Dictionary<string, string?> ClientEnvironment(V2Home home, System.Collections.IDictionary launcher)
+    internal static Dictionary<string, string?> ClientEnvironment(V2Home home, V2Connection server, System.Collections.IDictionary launcher)
     {
         ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(launcher);
         Dictionary<string, string?> env = new(StringComparer.Ordinal);
         foreach (string name in launcher.Keys.OfType<string>())
@@ -166,9 +178,13 @@ internal static class Opencode2Runtime
             }
         }
 
-        return PasswordVariables.Any(p => env.TryGetValue(p, out string? v) && v is not null)
-            ? throw new InvalidOperationException("the run client's environment would carry a password variable")
-            : env;
+        if (PasswordVariables.Any(p => env.TryGetValue(p, out string? v) && v is not null))
+        {
+            throw new InvalidOperationException("the run client's environment would carry a password variable of the launcher or the v2 home");
+        }
+
+        env[ClientPasswordVariable] = server.Password;
+        return env;
     }
 
     /// <summary>

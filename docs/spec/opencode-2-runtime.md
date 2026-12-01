@@ -46,8 +46,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   from `<v2 home>/.config/opencode/service.json` = `{"port": <port>, "password": "<password>"}` (mode 600), which
   `opencode2 install` writes: the port from `runtime.json`'s url, the password made once (32 random bytes, base64url)
   and kept on a later install. The unit sets no password variable (`OPENCODE_PASSWORD` and
-  `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server sees no
-  password (operator ruling G2, `HX-M7-plugin-load`). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
+  `OPENCODE_SERVER_PASSWORD` never appear) and has no `EnvironmentFile`, so a tool shell under the server inherits no
+  password (operator ruling G2, `HX-M7-plugin-load`). The one process outside the server that holds the password in
+  its environment is a v2 run's client (`OPENCODE_PASSWORD`, operator decision #232, L1); that a tool shell cannot
+  read it there is P3-05's floor (L1). `ExecStartPre=<LEAN_WORKER_BIN> opencode2 check --home <v2
   home>` runs the home and V3 checks before every start, a restart after a crash included (V3); `check` refuses
   unless `--home` resolves to the same real path as `runtime.json`'s v2 home, and `ExecStart=` and
   `WorkingDirectory=` use that same root, so a `runtime.json` edited after the unit was generated stops the server
@@ -85,7 +87,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **S2** The server's URL, the password file and the v2 home are read from `runtime.json` (section 13); nothing
   guesses a port or falls back to the default port 4096. The launcher and every v2 client read the password from
   `runtime.json`'s `passwordFile` (default `<state>/opencode2/server.password`, outside the v2 home, mode 600, the
-  copy `opencode2 install` writes next to `service.json`), never from `service.json`. (D3) `unit`
+  copy `opencode2 install` writes next to `service.json`), never from `service.json`; a v2 run's client gets it from
+  the launcher as `OPENCODE_PASSWORD` (L1). (D3) `unit`
 - **S3** The reachability and version call is `GET /api/info` (HTTP Basic, user `opencode`), which returns
   `{version, pid, urls, ...}`; it has no health field, so an answer with a `version` is the health check. It is
   what S4 and V1 call. `run --server` only warns on a version mismatch, so V1 is the launcher's own check. (D4, D16)
@@ -371,14 +374,20 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   the client's `OPENCODE_CONFIG_CONTENT`, which `--server` ignores. The id is noted in the summary and recorded as
   `session_id` in `status.json`. The client is `<v2 home>/bin/opencode run --server <url> -s <id> --format json` with
   the task on stdin as v1 delivers it, in the run's worktree (else its workspace). Its environment is
-  `V2Home.Environment()` plus `PATH` and `LANG` from the launcher's, and nothing else: every other variable is
-  removed, so none of `V2Home.ClearedVariables`, no config content and no password variable
-  (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`; one that would reach the client is a launcher error). The client
-  has to find the password the way the v2 home gives it to every client of that home: its `HOME` and XDG folders are
-  the home's, so `service.json`. **Stated limit:** whether 2.4.2's `run --server` finds the password there, with no
-  password variable, is not measured yet; `HX-L1-client` measures it (the seam is
-  `Opencode2Runtime.ClientEnvironment(home, environment)`, which takes the launcher's environment as a parameter), and
-  until it passes a v2 run's client may be refused with 401 (the run then ends without a result). The follower
+  `V2Home.Environment()` plus `PATH` and `LANG` from the launcher's, plus `OPENCODE_PASSWORD` set to the server's
+  password, and nothing else: every other variable of the launcher is removed, so none of `V2Home.ClearedVariables`,
+  no config content, and neither password variable (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) as the
+  launcher's own environment holds it (one that would reach the client from there is a launcher error). Measured
+  (`HX-L1-client`): 2.4.2's `run --server` does not read `service.json`; with no password variable it exits 1
+  ("requires a password; set OPENCODE_PASSWORD"). So, by operator decision #232, the client gets exactly
+  `OPENCODE_PASSWORD`, its value taken from the verified connection (`V2Connection`, read from `runtime.json`'s
+  `passwordFile`, S2), never from the launcher's environment; it never gets `OPENCODE_SERVER_PASSWORD`. The seam is
+  `Opencode2Runtime.ClientEnvironment(home, server, environment)`, which takes the launcher's environment as a
+  parameter so the harness observes what the client gets. Only the v2 run client gets the password: no gate, hook or
+  v1 worker does, and it is never in the argv, `command.txt`, `run.log`, `stderr.txt.launcher`, `status.json`,
+  `summary.json`, a note or an error message (`Prepared.Env` is never logged or shown). **P3-05 floor requirement:**
+  a tool shell cannot read another process's `/proc/<pid>/environ` (so not the client's password), the same class
+  of rule as no ptrace of the server. The follower
   subscribes to `GET /api/event` before the client starts, so no event of the run is missed; the end of the run is
   the session's end (`session.execution.succeeded`, `failed` or `interrupted` of the root session, or its `outcome` on
   a re-read), never the client's exit: a client that exits while its session runs (busy without idle, or active) does
@@ -611,7 +620,7 @@ until the pilot ends.
 | `context-line.json` | same directory | the operator (entries above 0.40), PRs of this repository for the defaults it ships | below |
 | `opencode-versions.json` | `skills/lean-worker/launcher/`, embedded in the build | pull requests (V2) | below |
 | v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
-| password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2) |
+| password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2); the launcher passes it to a v2 run's client as `OPENCODE_PASSWORD` only (operator decision #232, L1) |
 | run records | `<state>/runs/<track@>/<run>/` | the launcher | T6 |
 | orchestrator records | `<state>/orchestrators/<track@>.json` | the session-start hook | T5 |
 | undelivered wakes | `<state>/wakes/undelivered.jsonl` | the launcher | K4 |
@@ -656,8 +665,9 @@ A v2 run's record (T6) has, besides v1's files: `run.log` (the client's stdout, 
 **Stated limits** (P3-04):
 - a resumed run reports `error`: after a `serve --service` restart the run records `resumed after a server restart`
   with the redone call, and is never a clean success, whatever the session's outcome (S6);
-- whether 2.4.2's `run --server` finds the password through the v2 home's `service.json`, with no password variable,
-  is measured by `HX-L1-client`, not assumed (L1);
+- a v2 run's client holds the server's password in its environment (`OPENCODE_PASSWORD`, operator decision #232:
+  2.4.2's `run --server` does not read `service.json`, `HX-L1-client`); that no tool shell reads another process's
+  `/proc/<pid>/environ` (as it does not ptrace the server) is P3-05's floor, not enforced before then (L1);
 - a v2 run's leftovers are `unknown`: tool processes are children of the server (W5, plan G3);
 - the provider block is the operator's: install writes none, and only providers bundled in the binary are
   supported (V3);
