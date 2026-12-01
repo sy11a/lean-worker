@@ -1,0 +1,163 @@
+// `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (spec I2, I3, I6, plan G6, G7): starts an
+// opencode 2 orchestrator by creating its session, never a binary. The track is --track, else the repository's name
+// (I2: the main worktree's directory name, the same from a linked worktree). The checks of a v2 launch run first (the
+// v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9); then I3: a live orchestrator session of the
+// track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2). Else the session is created with
+// metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's git root
+// (location.directory), confirmed with a get, and its id and the TUI line are printed: 2.4.2 has no `attach`, the TUI
+// is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
+// so only the confirmed id is printed).
+//
+// Not closed here: two starts racing past the I3 check both create a session (each with its own id); a Claude
+// orchestrator's T5 record is not seen yet (TrackSessions).
+
+using System.Globalization;
+using System.Security.Cryptography;
+
+namespace LeanWorker;
+
+internal static class OrchestratorCommand
+{
+    public const string Usage = "usage: LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]";
+
+    /// <summary>
+    /// The handoff file of a track when --handoff is not given, under the git root (G6).
+    /// </summary>
+    public static readonly string DefaultHandoff = Path.Combine(".lean-worker", "handoff.md");
+
+    /// <summary>
+    /// What the command takes from its host, the in-process seam of a test: the working directory, the checks of a v2
+    /// launch (the verified server, whose fake handler then answers the session calls too, and the checked v2 home),
+    /// and the clock of the run id.
+    /// </summary>
+    internal sealed record Host(string WorkingDirectory, Func<CancellationToken, Task<(V2Connection Server, V2Home Home)>> Connect, TimeProvider Clock);
+
+    /// <summary>
+    /// This process's host: its working directory, runtime.json from the environment, this user's v1 folders, the
+    /// accepted list built into the launcher, and the system clock.
+    /// </summary>
+    public static Host ForHost()
+    {
+        return new Host(Directory.GetCurrentDirectory(),
+            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), OpencodeVersions.Shipped(),
+                handler: null, listener: null, token).ConfigureAwait(false),
+            TimeProvider.System);
+    }
+
+    /// <summary>
+    /// Runs the command with <paramref name="args"/> (after <c>orchestrator</c>): 0 when the session is created, 2 on a
+    /// usage error or a refusal (I3 among them), 8 or 9 when the server checks refuse (S4, V1). The reason goes to
+    /// <paramref name="error"/>.
+    /// </summary>
+    public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, Host? host = null)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(output);
+        ArgumentNullException.ThrowIfNull(error);
+        try
+        {
+            host ??= ForHost();
+            (string? trackOption, string? handoffOption) = Parse(args);
+            string cwd = host.WorkingDirectory;
+            string root = (await Git.RunAsync(cwd, "rev-parse", "--show-toplevel").ConfigureAwait(false))?.Trim() is { Length: > 0 } top
+                ? Path.GetFullPath(top)
+                : throw new LaunchException($"{ContextLine.Escape(cwd)} is not inside a git repository; an orchestrator session is placed in its git root");
+            string track = trackOption ?? await DefaultTrackAsync(cwd).ConfigureAwait(false);
+            string handoff = handoffOption is null ? Path.Combine(root, DefaultHandoff) : Path.GetFullPath(handoffOption, cwd);
+            (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
+            using Opencode2Api api = new(server);
+            TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
+            if (sessions.Live(SessionMeta.Orchestrator) is { Count: > 0 } live)
+            {
+                throw new LaunchException($"track {track} already has a live orchestrator session ({string.Join(", ", live.Select(s => $"{ContextLine.Escape(s.Info.Id)} generation {s.Meta.Generation.ToString(CultureInfo.InvariantCulture)}"))}) (I3); "
+                                          + "open that one, archive it first, or start under another track with --track <repo>/<name>");
+            }
+
+            SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
+            SessionInfo session = await api.CreateConfirmedAsync(meta, root, CancellationToken.None).ConfigureAwait(false);
+            await output.WriteLineAsync($"opencode2 orchestrator: session {session.Id} (track {track}, generation 1, handoff {ContextLine.Escape(handoff)}, directory {ContextLine.Escape(root)})").ConfigureAwait(false);
+            await output.WriteLineAsync(TuiLine(home, server.Url, session.Id)).ConfigureAwait(false);
+            return 0;
+        }
+        catch (LaunchRefusedException ex)
+        {
+            await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
+            if (ex.Detail is { } detail)
+            {
+                await error.WriteLineAsync($"lean-worker: {detail}").ConfigureAwait(false);
+            }
+
+            return ex.ExitCode;
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException)
+        {
+            await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
+            return 2;
+        }
+    }
+
+    /// <summary>
+    /// I2: the name of the repository <paramref name="dir"/> is in (the main worktree's directory name, also from a
+    /// linked worktree), which must be a track name; otherwise --track is needed.
+    /// </summary>
+    public static async Task<string> DefaultTrackAsync(string dir)
+    {
+        string? name = await Git.RepositoryNameAsync(dir).ConfigureAwait(false);
+        return OwnerKeys.ValidTrack(name)
+            ? name!
+            : throw new LaunchException(name is null
+                ? $"{ContextLine.Escape(dir)} is not inside a git repository, so it has no default track (I2); pass --track <repo>[/<name>]"
+                : $"the repository name \"{ContextLine.Escape(name)}\" is not a track name (I1); pass --track <repo>[/<name>]");
+    }
+
+    /// <summary>
+    /// The command that opens <paramref name="sessionId"/> in the TUI of the v2 home (2.4.2: no attach, G7/A4).
+    /// </summary>
+    public static string TuiLine(V2Home home, Uri url, string sessionId)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        return $"{ContextLine.Escape(home.Binary)} --server {ServerProbe.Shown(url)} -s {ContextLine.Escape(sessionId)}";
+    }
+
+    /// <summary>
+    /// The run of an orchestrator session (its <c>run</c> key, and with the track its session id): the start's UTC
+    /// time and 8 random hex digits, so a new start never reuses an archived session's id (a create with an existing
+    /// id returns that session unchanged).
+    /// </summary>
+    internal static string NewRunId(TimeProvider clock)
+    {
+        ArgumentNullException.ThrowIfNull(clock);
+        return string.Create(CultureInfo.InvariantCulture, $"{clock.GetUtcNow():yyyyMMdd-HHmmss}-orchestrator-{RandomNumberGenerator.GetHexString(8, lowercase: true)}");
+    }
+
+    private static (string? Track, string? Handoff) Parse(string[] args)
+    {
+        string? track = null;
+        string? handoff = null;
+        for (int i = 0; i < args.Length; i += 2)
+        {
+            string? value = i + 1 < args.Length && args[i + 1].Length > 0 ? args[i + 1] : null;
+            switch (args[i])
+            {
+                case "--track" when track is null && value is not null:
+                    {
+                        track = OwnerKeys.ValidTrack(value)
+                            ? value
+                            : throw new LaunchException($"--track needs a track <repo> or <repo>/<name>, each part 1 to {OwnerKeys.TrackPartLength} characters of A-Z, a-z, 0-9 and ._-");
+                        break;
+                    }
+
+                case "--handoff" when handoff is null && value is not null:
+                    {
+                        handoff = value;
+                        break;
+                    }
+
+                default:
+                    throw new LaunchException(Usage);
+            }
+        }
+
+        return (track, handoff);
+    }
+}

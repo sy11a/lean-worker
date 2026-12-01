@@ -27,18 +27,55 @@ namespace LeanWorker;
 internal static class ListenerCheck
 {
     /// <summary>
-    /// How long the check reads /proc again while the server's side of the connection is not listed yet or not yet
-    /// accepted (inode 0); then it refuses. Within the probe's 5 s. (An inode not among the holder's descriptors is
-    /// read again twice at most.)
+    /// How long the check reads /proc again while the server's side of the connection is not listed yet, still in
+    /// SYN_RECV, or not yet accepted (inode 0); then it refuses. The opencode 2.4.2 server (Bun) listens with
+    /// TCP_DEFER_ACCEPT (measured: TcpExtTCPDeferAcceptDrop rises, the server side stays SYN_RECV): as no byte is sent
+    /// before this check, the kernel drops our bare ACK and the server side completes the handshake only when the
+    /// server's SYN-ACK is retransmitted, about 1 s after the SYN and again about 3 s after it. 5 s covers both with
+    /// margin; the client's per-call timeout (10 s) exceeds it, and the probe's 5 s (spec S4) cuts it short, which is
+    /// S4's "no answer within 5 s" (exit 8), naming the check's last finding (<see cref="LastFinding"/>). (An inode not
+    /// among the holder's descriptors is read again twice at most.)
     /// </summary>
-    public static readonly TimeSpan RetryWindow = TimeSpan.FromSeconds(1);
+    public static readonly TimeSpan RetryWindow = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// The longest pause between two reads of /proc (the backoff doubles from 10 ms up to this).
+    /// </summary>
+    private const int MaxDelayMs = 160;
+
+    /// <summary>
+    /// The check's last finding when the caller's time ran out during it, kept for the request whose connection it
+    /// checked (in the request's options under <see cref="Key"/>, set by <see cref="V2Call.Request"/>; filled by the
+    /// probe's ConnectCallback from <see cref="ListenerCheckCanceledException"/>): <see cref="V2Call.SendAsync"/>'s
+    /// "no answer" names it.
+    /// </summary>
+    internal sealed class LastFinding
+    {
+        /// <summary>
+        /// The request option that carries it.
+        /// </summary>
+        public static readonly HttpRequestOptionsKey<LastFinding> Key = new("LeanWorker.ListenerCheck.LastFinding");
+
+        private string? _text;
+
+        /// <summary>
+        /// The last finding, or null.
+        /// </summary>
+        public string? Text
+        {
+            get => Volatile.Read(ref _text);
+            set => Volatile.Write(ref _text, value);
+        }
+    }
 
     /// <summary>
     /// Returns when the connection from <paramref name="client"/> (our socket's local endpoint) to
     /// <paramref name="server"/> is accepted by a socket of this user held by <paramref name="expected"/>, and the one
     /// socket listening for <paramref name="server"/> is this user's; otherwise throws
     /// <see cref="LaunchRefusedException"/> (exit 8, "cannot verify the process listening on &lt;url&gt;", the reason in
-    /// its detail). <paramref name="proc"/> is the /proc seam (null: the real one).
+    /// its detail). <paramref name="proc"/> is the /proc seam (null: the real one). A cancellation of
+    /// <paramref name="cancellationToken"/> ends the check with <see cref="OperationCanceledException"/>: a
+    /// <see cref="ListenerCheckCanceledException"/> naming the last finding when one was pending.
     /// </summary>
     public static async Task VerifyAsync(IPEndPoint server, IPEndPoint client, ListenerIdentity expected, Uri url, IListenerProc? proc = null,
                                          CancellationToken cancellationToken = default)
@@ -57,43 +94,75 @@ internal static class ListenerCheck
         long start = Stopwatch.GetTimestamp();
         int delay = 10;
         int notHeld = 0;
-        while (true)
+        string? pending = null;
+        try
         {
-            string tcp;
-            string tcp6;
-            try
+            while (true)
             {
-                tcp = proc.ReadNetTcp(ipv6: false);
-                tcp6 = proc.ReadNetTcp(ipv6: true);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                throw Refused(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
-            }
-
-            ServerSocketFinding finding = Examine(tcp, tcp6, server, client, euid);
-            if (finding.Refusal is null)
-            {
-                if (HeldBy(finding.Inode, expected, proc))
+                ServerSocketFinding finding = Once((server, client, euid), expected, url, proc, ref notHeld, cancellationToken);
+                if (finding.Refusal is null)
                 {
                     return;
                 }
 
-                // accept() names the socket's inode just before it installs the descriptor: two more reads cover that
-                // gap; a holder that is still not seen is not the expected one.
-                notHeld++;
-                finding = ServerSocketFinding.Refuse("the server side of this connection (inode " + finding.Inode.ToString(CultureInfo.InvariantCulture)
-                                                     + ") is not an open socket of " + expected, retryable: notHeld <= 2);
-            }
+                TimeSpan left = RetryWindow - Stopwatch.GetElapsedTime(start);
+                if (!finding.Retryable || left <= TimeSpan.Zero)
+                {
+                    throw Refused(url, finding.Refusal);
+                }
 
-            if (!finding.Retryable || Stopwatch.GetElapsedTime(start) >= RetryWindow)
-            {
-                throw Refused(url, finding.Refusal!);
+                // The pause never runs past the window: the last read comes at its end, not after it.
+                pending = finding.Refusal;
+                TimeSpan pause = TimeSpan.FromTicks(Math.Min(TimeSpan.FromMilliseconds(delay).Ticks, left.Ticks));
+                await Task.Delay(pause, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+                delay = Math.Min(delay * 2, MaxDelayMs);
             }
-
-            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
-            delay = Math.Min(delay * 2, 160);
         }
+        catch (OperationCanceledException ex) when (pending is not null)
+        {
+            throw new ListenerCheckCanceledException(pending, ex);
+        }
+    }
+
+    /// <summary>
+    /// One look at /proc: a finding with no refusal when the server side of the connection is held by
+    /// <paramref name="expected"/>; otherwise the refusal (an inode not among the holder's descriptors counts in
+    /// <paramref name="notHeld"/>, retryable twice). The reads cannot be cancelled, so a cancellation is honoured
+    /// before them.
+    /// </summary>
+    private static ServerSocketFinding Once((IPEndPoint Server, IPEndPoint Client, uint Euid) connection, ListenerIdentity expected, Uri url, IListenerProc proc,
+                                            ref int notHeld, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string tcp;
+        string tcp6;
+        try
+        {
+            tcp = proc.ReadNetTcp(ipv6: false);
+            tcp6 = proc.ReadNetTcp(ipv6: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw Refused(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
+        }
+
+        ServerSocketFinding finding = Examine(tcp, tcp6, connection.Server, connection.Client, connection.Euid);
+        if (finding.Refusal is not null)
+        {
+            return finding;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (HeldBy(finding.Inode, expected, proc))
+        {
+            return finding;
+        }
+
+        // accept() names the socket's inode just before it installs the descriptor: two more reads cover that gap; a
+        // holder that is still not seen is not the expected one.
+        notHeld++;
+        return ServerSocketFinding.Refuse("the server side of this connection (inode " + finding.Inode.ToString(CultureInfo.InvariantCulture)
+                                          + ") is not an open socket of " + expected, retryable: notHeld <= 2);
     }
 
     /// <summary>
@@ -103,8 +172,10 @@ internal static class ListenerCheck
     /// IPv6-only counts too, as /proc does not show the flag), owned by <paramref name="euid"/>; then exactly one
     /// ESTABLISHED entry whose local endpoint is <paramref name="server"/> and whose remote endpoint is
     /// <paramref name="client"/> (an IPv4 address also as its IPv4-mapped form), owned by <paramref name="euid"/> and
-    /// with a non-zero inode: that inode. A missing ESTABLISHED entry or inode 0 (not accepted yet) is retryable;
-    /// garbled input and everything else is not.
+    /// with a non-zero inode: that inode. A missing ESTABLISHED entry (with a reason of its own when exactly one
+    /// SYN_RECV entry for the same 4-tuple is there: deferred accept, the handshake not complete on the server) or
+    /// inode 0 (not accepted yet) is retryable; garbled input and everything else is not. A SYN_RECV entry is never
+    /// accepted in place of the ESTABLISHED one.
     /// </summary>
     public static ServerSocketFinding Examine(string tcp, string tcp6, IPEndPoint server, IPEndPoint client, uint euid)
     {
@@ -144,11 +215,12 @@ internal static class ListenerCheck
 
         HashSet<IPAddress> serverAddresses = Forms(server.Address);
         HashSet<IPAddress> clientAddresses = Forms(client.Address);
-        List<ProcTcpEntry> accepted = [.. entries.Where(e => e.State is ProcNetTcp.Established && e.LocalPort == server.Port && serverAddresses.Contains(e.LocalAddress) && e.RemotePort == client.Port && clientAddresses.Contains(e.RemoteAddress))];
+        List<ProcTcpEntry> serverSide = [.. entries.Where(e => e.LocalPort == server.Port && serverAddresses.Contains(e.LocalAddress) && e.RemotePort == client.Port && clientAddresses.Contains(e.RemoteAddress))];
+        List<ProcTcpEntry> accepted = [.. serverSide.Where(e => e.State is ProcNetTcp.Established)];
         string connection = "this connection (" + client + " to " + server + ")";
         if (accepted.Count is 0)
         {
-            return ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
+            return NotEstablished(serverSide, connection);
         }
 
         if (accepted.Count > 1)
@@ -227,6 +299,19 @@ internal static class ListenerCheck
         }
 
         return systemd;
+    }
+
+    /// <summary>
+    /// The retryable refusal when no ESTABLISHED entry is the server side of <paramref name="connection"/>:
+    /// <paramref name="serverSide"/> holds the entries of its exact reversed 4-tuple in any state. Exactly one in
+    /// SYN_RECV is deferred accept (the handshake not complete on the server yet); anything else is "no established
+    /// socket".
+    /// </summary>
+    private static ServerSocketFinding NotEstablished(List<ProcTcpEntry> serverSide, string connection)
+    {
+        return serverSide.Count(e => e.State is ProcNetTcp.SynRecv) is 1
+            ? ServerSocketFinding.Refuse("the server side of " + connection + " is still in SYN_RECV (deferred accept): the handshake is not complete on the server", retryable: true)
+            : ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
     }
 
     private static LaunchRefusedException Refused(Uri url, string why) =>

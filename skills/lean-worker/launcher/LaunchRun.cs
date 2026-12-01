@@ -272,7 +272,7 @@ internal sealed class LaunchRun
             }
 
             ResolvePriceBookAndChain(); // C3, then C5 below: refused before the first side effect, the worktree
-            await _o.ResolveOpencodeAsync(_runtimeName, _notes).ConfigureAwait(false); // 0.4, S4, V1: 2/8/9 before PickModel's quota cache
+            await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase()).ConfigureAwait(false); // 0.4, I5, S4, V1: 2/8/9 before PickModel
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
             ResolveFillLimit();
@@ -285,7 +285,7 @@ internal sealed class LaunchRun
             await PrepareTaskAsync().ConfigureAwait(false);
             // The repository the launcher was called in (round 1 resolves it for the whole chain).
             await _o.ResolveOwnerTrackAsync(GitLabelBase()).ConfigureAwait(false);
-            OpenStatus();
+            await OpenStatusAsync().ConfigureAwait(false);
             await WriteSystemAsync().ConfigureAwait(false);
             await ExecuteAsync().ConfigureAwait(false);
             _status = Status();
@@ -1035,12 +1035,21 @@ internal sealed class LaunchRun
 
     /// <summary>
     /// The live status file (status.json), right after the run dir exists: what it records about
-    /// this run from its start.
+    /// this run from its start. A v2 run then creates its worker session (spec I4, L1), whose id status.json records,
+    /// and stops at the P3-04 stub (<see cref="Options.CreateOpencode2SessionAsync"/>, <see cref="Options.Opencode2NotBuiltYet"/>).
     /// </summary>
-    private void OpenStatus()
+    private async Task OpenStatusAsync()
     {
         _live = RunStatus.Open(RunDir, _name, ChainId, Round, _profileName, _runtimeName, _provider, _model,
             _budget, _wrapUp ? _budget * _wrapUpAt : null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack);
+        string? session = await _o.CreateOpencode2SessionAsync(RunDir, _workspaceRoot, _notes).ConfigureAwait(false);
+        if (session is null)
+        {
+            return;
+        }
+
+        _live?.SessionCreated(session);
+        throw _o.Opencode2NotBuiltYet();
     }
 
     /// <summary>

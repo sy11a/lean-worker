@@ -218,6 +218,10 @@ public sealed class ServerProbeTests
     [InlineData("not json")]
     [InlineData("")]
     [InlineData("<html>ok</html>")]
+    [InlineData("{\"version\":\"2.4.2\",\"version\":\"2.4.2\"}")]
+    [InlineData("{\"version\":\"2.4.2\",\"version\":\"9.9.9\"}")]
+    [InlineData("{\"version\":\"2.4.2\",\"\\u0076ersion\":\"2.4.2\"}")]
+    [InlineData("{\"version\":\"2.4.2\",\"build\":{\"commit\":\"a\",\"commit\":\"b\"}}")]
     public async Task An_answer_without_a_string_version_is_server_down_with_the_no_version_textAsync(string body)
     {
         using FakeHandler handler = Answer(HttpStatusCode.OK, body);

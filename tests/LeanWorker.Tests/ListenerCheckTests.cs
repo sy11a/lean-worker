@@ -188,7 +188,8 @@ public sealed class ListenerCheckTests
     {
         if (ex.Message == ServerProbe.DownMessage(url, Unit))
         {
-            Assert.Equal("no answer within 5 s", ex.Detail);
+            // The timeout may name the check's pending finding after it ("; the listener check had not passed: ...").
+            Assert.StartsWith("no answer within 5 s", ex.Detail, StringComparison.Ordinal);
             return;
         }
 

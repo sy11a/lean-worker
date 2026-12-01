@@ -111,25 +111,39 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **I1** A track name is `<repo>` or `<repo>/<name>`, matching `^[A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64})?$`.
   On disk (T6) the `/` is written as `@`. (D6) `unit`
 - **I2** An orchestrator's track is the name of the git repository it is started in (the main worktree's directory
-  name, the same from a linked worktree), unless `--track <name>` is given. (D6) `unit`
+  name, the same from a linked worktree), unless `--track <name>` is given. An opencode orchestrator is started by
+  `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (plan G7): after the checks of a v2 launch
+  (S4, V1, V3) and I3 it creates the session (I4's shape with `role: orchestrator`, `owner` = its own track,
+  `generation` 1, `handoff` = the absolute `--handoff`, default `<git root>/.lean-worker/handoff.md`, and `run` = the
+  start's UTC time, `-orchestrator-` and 8 random hex digits) in the current directory's git root, confirms it with
+  `GET /api/session/<id>`, and prints the id and the TUI command `<v2 home>/bin/opencode --server <url> -s <id>`
+  (2.4.2 has no `attach`, `HX-M7-attach`); it starts no binary itself. (D6) `unit`
 - **I3** Starting an orchestrator under a track that already has a live orchestrator session is refused (exit 2).
-  Live: an opencode session with that track's metadata that is not archived and not `lost`, or a Claude record
-  (T5) whose pid is alive. (D6) `unit`, `HX-I3-track-taken`
-- **I4** The launcher creates every worker session itself with metadata `{track, role, run, owner, generation}`,
-  where `role` is `worker`, `owner` the launching orchestrator's track and `generation` 1, or the continued run's
-  plus one (W4). It is `POST /api/session` with `metadata` (opaque, inherited by child sessions) and a
-  launcher-chosen `id` (`ses` + the run's hash, as K2). (D6, D18) `HX-I4-worker-metadata`
+  Live: an opencode session with that track's metadata and `role: orchestrator` that is not archived (2.4.2 has no
+  `lost` state: `outcome` is `succeeded`, `failed` or `interrupted`), or a Claude record (T5) whose pid is alive
+  (checked once T5's records exist, P3-06). (D6) `unit`, `HX-I3-track-taken`
+- **I4** The launcher creates every worker session itself with metadata `{track, role, run, owner, generation,
+  runDir}`, where `role` is `worker`, `owner` the launching orchestrator's track, `track` the same owner track (the
+  role tells a worker from its orchestrator), `runDir` the run directory's absolute path (plan G6) and `generation`
+  1, or the continued run's plus one (W4); an orchestrator's session carries `handoff` (its handoff file's absolute
+  path, plan G6) instead of `runDir`. It is `POST /api/session` with `metadata` (opaque, inherited by child
+  sessions), `location: {directory}` (the run's worktree; 2.4.2 ignores the `x-opencode-directory` header and a
+  `location[directory]` query, MEASURED.md G2) and a launcher-chosen `id` (`ses_lw` + the first 24 hex digits of
+  SHA-256 of `<track>/<run>`, as K2); an existing id is answered with that session unchanged, so the launcher
+  confirms id, metadata and directory with `GET /api/session/<id>` (L1) and records the id in `status.json`
+  (`session_id`). (D6, D18) `HX-I4-worker-metadata`
 - **I5** The owner track of a worker launch comes from `--owner-track <track>`, else `LEAN_WORKER_TRACK` in the
   environment (set by the orchestrator's start: T5 for Claude, the session metadata for opencode), else, when the
   launch has a calling session (session keys found, or a parent run), the repository name (I2). None: refused on
   v2 (exit 2); on v1 the launch goes on with `WARNING: no owner track: pass --owner-track or set LEAN_WORKER_TRACK`
   on stderr and `owner_track: null` in `status.json` and `summary.json`. The owner keys gain `track:<name>`, so
   `status --owner track:<name>` finds the run. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
-- **I6** A successor session inherits track and owner and has `generation + 1` and `predecessor: <session id>`,
-  all inside `metadata`. (D11) `HX-R3-succession`
+- **I6** A successor session inherits track, owner and `handoff` and has `generation + 1` and
+  `predecessor: <session id>`, all inside `metadata`. (D11) `HX-R3-succession`
 - **I7** Sessions of a track are found by paging `GET /api/session?parentID=null&archived=false` (50 a page,
-  `cursor`) and matching `metadata.track` in the client: the list route has no metadata filter. (D6) `unit`,
-  `HX-I4-worker-metadata`
+  `cursor`) and matching `metadata.track` in the client: the list route has no metadata filter. A later page sends
+  only `cursor` (it carries the first page's filters). At most 100 pages are read; more is refused (exit 2). (D6)
+  `unit`, `HX-I4-worker-metadata`
 
 ## 3. Status (T)
 
@@ -262,7 +276,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   gets 409: a retry that finds the owner's session changed (a succession) is handled by K5, not resent blindly.
   (D15) `unit`, `HX-K2-wake-retry`
 - **K3** Opencode owner: `POST /api/session/<id>/synthetic` `{id, text, delivery: "steer"}`, the session resolved
-  (I7) as the not archived root session whose metadata has `track` = the owner and the highest `generation`. The
+  (I7) as the not archived root session whose metadata has `track` = the owner, `role: orchestrator` and the highest
+  `generation`. The
   launcher never sends to an archived session: a synthetic message starts an archived session's agent and leaves it
   archived. Claude
   owner: msg-relay, command line unchanged. (D15) `HX-K3-wake-opencode`, `unit` (msg-relay, sy11a_tools)

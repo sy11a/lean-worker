@@ -22,7 +22,8 @@ internal sealed class Options
           --opencode <v1|v2>         opencode runtime version for an opencode run (default: opencodeDefault in
                                      runtime.json in the config directory, else v1); v2 checks the opencode 2 server
                                      of runtime.json first (exit 8 when it does not answer, 9 when its version is not
-                                     accepted); ignored, with a note, for a claude run
+                                     accepted); ignored, with a note, for a claude run; a v2 run needs an owner
+                                     track (exit 2 without one) and creates its worker session on the server
           --model <id>               override the profile's model (or model chain); provider/model, e.g.
                                      zai-coding-plan/glm-5.3; a bare id is an Anthropic model
           --effort <level>           low | medium | high | xhigh | max (claude runtime)
@@ -66,7 +67,8 @@ internal sealed class Options
                                      the session's environment
           --owner-track <track>      the owner track of the run, <repo> or <repo>/<name> (default:
                                      LEAN_WORKER_TRACK, else the repository's name when the launch has a
-                                     calling session); `status --owner track:<track>` lists the run
+                                     calling session); `status --owner track:<track>` lists the run; required
+                                     for an opencode v2 run
 
         Other commands:
           hook --run-dir <dir>       the worker's pre-tool hook (installed by the launcher)
@@ -121,6 +123,10 @@ internal sealed class Options
           opencode2 unit [--output <file>]
                                      the systemd user unit of the opencode 2 server (serve --service) from
                                      runtime.json, printed or written to <file> (mode 644); never runs systemctl
+          opencode2 orchestrator [--track <track>] [--handoff <path>]
+                                     create an orchestrator session on the opencode 2 server (track: the repository's
+                                     name; handoff: <git root>/.lean-worker/handoff.md) and print its id and the TUI
+                                     command; exit 2 while the track has a live orchestrator session
         """;
 
     public string? TaskFile;
@@ -191,6 +197,12 @@ internal sealed class Options
     internal ListenerIdentity? ServerListener;
 
     /// <summary>
+    /// The opencode 2 server a v2 run passed its checks against (<see cref="ResolveOpencodeAsync"/>); null for every
+    /// other run. Every call the run makes to the server goes through it.
+    /// </summary>
+    internal V2Connection? Opencode2Server;
+
+    /// <summary>
     /// --opencode v1|v2 (spec 0.4), checked here, so another value is a usage error before anything starts.
     /// </summary>
     private bool TrySetOpencode(string arg, Func<string> next)
@@ -215,13 +227,16 @@ internal sealed class Options
     /// ignored), and neither does an opencode run with <c>--opencode v1</c>. An opencode run without the flag reads it:
     /// a missing file is v1, a broken one refuses that run (exit 2, no silent fall-back to v1, which could override an
     /// intended v2 default; the message says to pass <c>--opencode v1</c> meanwhile). On v2 the server checks run
-    /// (<see cref="Opencode2Runtime.CheckServerAsync"/>: exit 2, 8 or 9) against this user's v1 folders
-    /// (<see cref="V2Home.ThisUsersV1Folders"/>), and a run that passes them stops at the stub until the v2 client
-    /// exists (P3-04). Nothing here writes anything.
+    /// (<see cref="Opencode2Runtime.ConnectAsync"/>: exit 2, 8 or 9) against this user's v1 folders
+    /// (<see cref="V2Home.ThisUsersV1Folders"/>), then the owner track is resolved in <paramref name="root"/> (spec I5:
+    /// none is exit 2, still before any side effect); the verified server is left in <see cref="Opencode2Server"/> for
+    /// the worker session (I4) and the v2 run stops at the stub after it until the v2 client exists (P3-04). Nothing
+    /// here writes anything.
     /// </summary>
-    internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes)
+    internal async Task ResolveOpencodeAsync(string runtimeName, List<string> notes, string root)
     {
         ArgumentNullException.ThrowIfNull(notes);
+        Opencode2Server = null;
         if (runtimeName is not "opencode")
         {
             if (Opencode is { } ignored)
@@ -239,9 +254,10 @@ internal sealed class Options
         }
 
         config ??= LoadRuntimeConfig();
-        string serverVersion = await Opencode2Runtime.CheckServerAsync(config, V2Home.ThisUsersV1Folders(),
+        (V2Connection server, _) = await Opencode2Runtime.ConnectAsync(config, V2Home.ThisUsersV1Folders(),
             AcceptedVersions ?? OpencodeVersions.Shipped(), ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
-        throw Opencode2Runtime.NotBuiltYet(serverVersion);
+        await ResolveOwnerTrackAsync(root, required: true).ConfigureAwait(false);
+        Opencode2Server = server;
     }
 
     /// <summary>
@@ -274,19 +290,48 @@ internal sealed class Options
     /// checked here, so a key the index could not hold is a usage error before anything starts.
     /// </summary>
     /// <summary>
-    /// Resolves <see cref="OwnerTrack"/> once for the launch (spec I5, on v1), in the repository
+    /// Resolves <see cref="OwnerTrack"/> once for the launch (spec I5), in the repository
     /// <paramref name="root"/>; a gate chain's later rounds keep it, and its warnings are not repeated.
+    /// <paramref name="required"/> (an opencode 2 launch): no track is a <see cref="LaunchException"/> (exit 2) with
+    /// <see cref="OwnerKeys.NoTrackRefusal"/>, in every round; v1 goes on with the warning.
     /// </summary>
-    internal async Task ResolveOwnerTrackAsync(string root)
+    internal async Task ResolveOwnerTrackAsync(string root, bool required = false)
     {
-        if (_ownerTrackResolved)
+        string? track = _ownerTrackResolved
+            ? OwnerTrack
+            : await OwnerKeys.TrackAtLaunchAsync(OwnerTrack, Owner, root, Console.Error, required).ConfigureAwait(false);
+        _ownerTrackResolved = true;
+        OwnerTrack = track ?? (required ? throw new LaunchException(OwnerKeys.NoTrackRefusal) : null);
+    }
+
+    /// <summary>
+    /// The worker session of a v2 run (spec I4, L1), after the run dir and status.json exist and before the worker
+    /// step: created by the launcher (<see cref="Opencode2Runtime.CreateWorkerSessionAsync"/>: track and owner = the
+    /// owner track, role worker, the run, <paramref name="runDir"/>, generation 1) in <paramref name="worktree"/> (the
+    /// run's worktree, else its workspace) and confirmed with a get; its id is noted in <paramref name="notes"/> and
+    /// returned (the caller records it in status.json). Null, with nothing done, for any other run.
+    /// </summary>
+    internal async Task<string?> CreateOpencode2SessionAsync(string runDir, string worktree, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        if (Opencode2Server is not { } server)
         {
-            return;
+            return null;
         }
 
-        OwnerTrack = await OwnerKeys.TrackAtLaunchAsync(OwnerTrack, Owner, root, Console.Error).ConfigureAwait(false);
-        _ownerTrackResolved = true;
+        // I5 refused a v2 launch without an owner track before anything was written.
+        string ownerTrack = OwnerTrack ?? throw new LaunchException(OwnerKeys.NoTrackRefusal);
+        string id = await Opencode2Runtime.CreateWorkerSessionAsync(server, ownerTrack, runDir, worktree, CancellationToken.None).ConfigureAwait(false);
+        notes.Add($"opencode 2 session {id} (track {ownerTrack}, worker, generation 1)");
+        return id;
     }
+
+    /// <summary>
+    /// The stop of a v2 run after its session exists: the worker step is the client of P3-04, so until then the run
+    /// ends here (<see cref="Opencode2Runtime.NotBuiltYet"/>, exit 2).
+    /// </summary>
+    internal LaunchException Opencode2NotBuiltYet() =>
+        Opencode2Runtime.NotBuiltYet(Opencode2Server?.Version ?? throw new InvalidOperationException("not a v2 run"));
 
     private bool TrySetOwner(string arg, Func<string> next)
     {

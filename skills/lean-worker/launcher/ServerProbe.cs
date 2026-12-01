@@ -77,7 +77,15 @@ internal sealed class ServerProbe
     /// password is then never sent), the password is refused (401, 403), the answer is another HTTP error, larger than
     /// <see cref="MaxBody"/> or has no non-empty string <c>version</c>.
     /// </summary>
-    public async Task<string> VersionAsync(Uri url, string password, string unit, CancellationToken cancellationToken = default)
+    public async Task<string> VersionAsync(Uri url, string password, string unit, CancellationToken cancellationToken = default) =>
+        (await ConnectAsync(url, password, unit, cancellationToken).ConfigureAwait(false)).Version;
+
+    /// <summary>
+    /// <see cref="VersionAsync"/>, returning the verified server: its version and the listener identity the connection
+    /// was verified against (read once here), which every later call through <see cref="Opencode2Api"/> verifies again on
+    /// each connection it opens. Throws as <see cref="VersionAsync"/> does.
+    /// </summary>
+    public async Task<V2Connection> ConnectAsync(Uri url, string password, string unit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(url);
         ArgumentNullException.ThrowIfNull(password);
@@ -86,46 +94,30 @@ internal sealed class ServerProbe
         cts.CancelAfter(_timeout);
         ListenerIdentity? listener = _handler is not null ? null
             : _listener ?? ListenerIdentity.Cgroup(await UnitCgroup.ReadAsync(unit, url, cts.Token).ConfigureAwait(false));
-        using SocketsHttpHandler? own = listener is null ? null : DirectHandler(url, listener);
+        using SocketsHttpHandler? own = listener is null ? null : DirectHandler(url, listener, _proc, _timeout);
         using HttpClient client = new(_handler ?? own!, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
-        using HttpRequestMessage request = new(HttpMethod.Get, new Uri(url, "/api/info"));
-        request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + password)));
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        byte[] body;
-        try
+        using HttpRequestMessage request = V2Call.Request(HttpMethod.Get, url, "/api/info", password, body: null);
+        V2Call.Answer answer = await V2Call.SendAsync(client, request, down, prefix: string.Empty, _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
+        if (answer.Status is not HttpStatusCode.OK)
         {
-            using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);
-            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            {
-                throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"the server refused the password (HTTP {Code(response.StatusCode)}); check the password file");
-            }
-
-            if (response.StatusCode is not HttpStatusCode.OK)
-            {
-                throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"GET /api/info answered HTTP {Code(response.StatusCode)}");
-            }
-
-            body = await ReadCappedAsync(response, cts.Token).ConfigureAwait(false)
-                ?? throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"the /api/info answer is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes");
-        }
-        catch (HttpRequestException ex) when (ex.InnerException is LaunchRefusedException refused)
-        {
-            // The listener check in ConnectCallback refused; the handler wraps what the callback throws.
-            throw new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"no answer within {_timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s");
-        }
-        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException)
-        {
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, ContextLine.Escape(ex.Message));
+            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"GET /api/info answered HTTP {V2Call.Code(answer.Status)}");
         }
 
-        return VersionOf(body) ?? throw new LaunchRefusedException(LaunchRefused.ServerDown,
+        byte[] body = answer.Body
+            ?? throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"the /api/info answer is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes");
+        string version = VersionOf(body) ?? throw new LaunchRefusedException(LaunchRefused.ServerDown,
             $"opencode 2 server at {Shown(url)} gave no version on /api/info; check that {unit} runs opencode 2",
             "the answer is not a JSON object with a non-empty string \"version\"");
+        return listener is not null
+            ? V2Connection.Verified(url, password, unit, version, listener, _proc)
+            : V2Connection.ForTest(url, password, unit, version, _handler!);
     }
+
+    /// <summary>
+    /// The <c>Authorization</c> header of every call to the server: HTTP Basic, user <c>opencode</c> (S3).
+    /// </summary>
+    internal static AuthenticationHeaderValue Basic(string password) =>
+        new("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + password)));
 
     /// <summary>
     /// V1: throws <see cref="LaunchRefusedException"/> with exit 9 unless <paramref name="accepted"/> lists
@@ -150,24 +142,36 @@ internal sealed class ServerProbe
     /// The handler of a real probe: straight to the loopback socket (no proxy from the environment, no redirect that
     /// could carry the request elsewhere, no cookies). Its ConnectCallback connects to <paramref name="url"/>'s own
     /// address and port, then runs <see cref="ListenerCheck.VerifyAsync"/> on this connection (the server side of it,
-    /// found by our socket's local endpoint) before handing the socket to the handler: until that passes, no byte of
-    /// the request (and so no password) is written.
+    /// found by our socket's local endpoint; a finding still pending when the time runs out is kept in the request's
+    /// options for <see cref="V2Call.SendAsync"/>) before handing the socket to the handler: until that passes, no byte of
+    /// the request (and so no password) is written. Shared by <see cref="Opencode2Api"/>: every connection either opens
+    /// is verified this way (<paramref name="proc"/>: the /proc seam, null for the real one).
     /// </summary>
-    private SocketsHttpHandler DirectHandler(Uri url, ListenerIdentity listener)
+    internal static SocketsHttpHandler DirectHandler(Uri url, ListenerIdentity listener, IListenerProc? proc, TimeSpan connectTimeout)
     {
+        ArgumentNullException.ThrowIfNull(url);
+        ArgumentNullException.ThrowIfNull(listener);
         IPEndPoint endpoint = new(IPAddress.Parse(url.DnsSafeHost), url.Port);
-        IListenerProc? proc = _proc;
         return new SocketsHttpHandler
         {
             UseProxy = false,
             AllowAutoRedirect = false,
             UseCookies = false,
-            ConnectTimeout = _timeout,
-            ConnectCallback = async (_, token) => await ConnectVerifiedAsync(endpoint, listener, url, proc, token).ConfigureAwait(false),
+            ConnectTimeout = connectTimeout,
+            ConnectCallback = async (context, token) =>
+                await ConnectVerifiedAsync(endpoint, listener, url, proc, LastFindingOf(context.InitialRequestMessage), token).ConfigureAwait(false),
         };
     }
 
-    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc, CancellationToken cancellationToken)
+    /// <summary>
+    /// Where the listener check keeps its last finding for <paramref name="request"/> (set by
+    /// <see cref="V2Call.Request"/>); null for a request made otherwise.
+    /// </summary>
+    private static ListenerCheck.LastFinding? LastFindingOf(HttpRequestMessage request) =>
+        request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last : null;
+
+    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc,
+                                                                ListenerCheck.LastFinding? last, CancellationToken cancellationToken)
     {
         Socket? socket = new(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
@@ -181,18 +185,27 @@ internal sealed class ServerProbe
             socket = null;
             return stream;
         }
+        catch (ListenerCheckCanceledException ex) when (last is not null)
+        {
+            last.Text = ex.Finding;
+            throw;
+        }
         finally
         {
             socket?.Dispose();
         }
     }
 
-    private static async Task<byte[]?> ReadCappedAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    /// <summary>
+    /// The body of <paramref name="response"/>, or null when it is larger than <paramref name="max"/> bytes.
+    /// </summary>
+    internal static async Task<byte[]?> ReadCappedAsync(HttpResponseMessage response, int max, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(response);
         Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await using (stream.ConfigureAwait(false))
         {
-            byte[] buffer = new byte[MaxBody + 1];
+            byte[] buffer = new byte[max + 1];
             int total = 0;
             while (total < buffer.Length)
             {
@@ -205,7 +218,7 @@ internal sealed class ServerProbe
                 total += n;
             }
 
-            if (total > MaxBody)
+            if (total > max)
             {
                 return null;
             }
@@ -219,7 +232,7 @@ internal sealed class ServerProbe
     {
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(body);
+            using JsonDocument doc = StrictJson.ParseDocument(body);
             return doc.RootElement.ValueKind is JsonValueKind.Object
                    && doc.RootElement.TryGetProperty("version", out JsonElement v)
                    && v.ValueKind is JsonValueKind.String
@@ -232,6 +245,4 @@ internal sealed class ServerProbe
             return null;
         }
     }
-
-    private static string Code(HttpStatusCode status) => ((int)status).ToString(CultureInfo.InvariantCulture);
 }
