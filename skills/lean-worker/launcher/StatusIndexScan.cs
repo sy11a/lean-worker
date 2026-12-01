@@ -3,6 +3,9 @@
 // input through StatusFile, matched against the caller's owner keys (and, transitively, through
 // parent_run), and turned into rows; the launcher identity of the ended rule is the pointer's.
 // Pointers of runs that provably ended long ago are deleted here, one file at a time.
+// A pointer names its run dir by its absolute path, in either layout (spec T6, plan G10): <runs-root>/runs/<run>/
+// (v1, Claude) or <state>/runs/<track@>/<run>/ (v2, RunRecords); both are read the same way, and a v2 record that
+// `sweep-runs` removed reads as gone, so its pointer is reaped like any other gone run's.
 
 using System.Text.Json.Nodes;
 

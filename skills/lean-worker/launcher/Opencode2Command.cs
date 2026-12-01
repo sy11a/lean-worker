@@ -1,6 +1,7 @@
 // `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]`, `LeanWorker opencode2
 // check` (spec 0.5, S1, V3) and `LeanWorker opencode2 orchestrator` (I2, I3): the operator's commands for the opencode 2
-// server. install fills the v2 home (Opencode2Install); unit prints or writes the systemd user unit (UnitText); check
+// server. install fills the v2 home (Opencode2Install); unit prints or writes the systemd user unit (UnitText), and
+// with --sweep-timer prints the daily sweep's timer and service (SweepTimerText, T6); check
 // runs the home and V3 checks without a server (the unit's ExecStartPre); orchestrator creates an orchestrator's
 // session (OrchestratorCommand). None runs systemctl, starts the binary or prints the password. A refusal exits 2
 // with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
@@ -14,6 +15,7 @@ internal static class Opencode2Command
     public const string Usage = """
         Usage: LeanWorker opencode2 install <version>
                LeanWorker opencode2 unit [--output <file>]
+               LeanWorker opencode2 unit --sweep-timer
                LeanWorker opencode2 check --home <v2 home>
                LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]
 
@@ -25,6 +27,9 @@ internal static class Opencode2Command
                               the server
           unit                prints the systemd user unit of the server (serve --service) from runtime.json, or
                               writes it to --output <file> (mode 644); never runs systemctl
+          unit --sweep-timer  prints lean-worker-sweep-runs.timer (daily, Persistent=true) and
+                              lean-worker-sweep-runs.service (<launcher> sweep-runs --apply, the state directory pinned);
+                              never writes, enables or starts them
           check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
                               without a server (the unit runs it before every start); refuses unless <dir> is
                               runtime.json's v2 home; exit 0 or 2
@@ -42,10 +47,12 @@ internal static class Opencode2Command
     /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> takes the <c>--home</c> argument
     /// and returns the checked version). <c>orchestrator</c> is <see cref="OrchestratorCommand.RunAsync"/> (its own exit
     /// codes: 0, 2, 8 or 9) with <paramref name="orchestrator"/> as its host (null: <see cref="OrchestratorCommand.ForHost"/>).
+    /// <c>unit --sweep-timer</c> prints the sweep's timer and service (<see cref="SweepTimerText.Build"/>) from
+    /// <paramref name="sweepTimer"/> (null: <see cref="SweepTimerText.Inputs.ForHost"/>); it reads no runtime.json.
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
                                            Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null,
-                                           OrchestratorCommand.Host? orchestrator = null)
+                                           OrchestratorCommand.Host? orchestrator = null, Func<SweepTimerText.Inputs>? sweepTimer = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -67,7 +74,7 @@ internal static class Opencode2Command
                     }
 
                 case "unit":
-                    return await UnitAsync(args[1..], output, (unit ?? UnitForHost)()).ConfigureAwait(false);
+                    return await UnitCommandAsync(args[1..], output, unit, sweepTimer).ConfigureAwait(false);
                 case "check" when args.Length is 3 && args[1] is "--home" && args[2].Length > 0:
                     {
                         string version = (check ?? CheckForHost)(args[2]);
@@ -177,6 +184,22 @@ internal static class Opencode2Command
     /// </summary>
     private static string? OperatorVariable(string name) =>
         name is "HOME" || name.StartsWith("XDG_", StringComparison.Ordinal) ? null : Environment.GetEnvironmentVariable(name);
+
+    /// <summary>
+    /// <c>unit --sweep-timer</c>: the sweep's timer and service (<see cref="SweepTimerText.Build"/>, from
+    /// <paramref name="sweepTimer"/>, null: this host's), printed only; any other <c>unit</c> call: the server's unit
+    /// (<see cref="UnitAsync"/>, from <paramref name="unit"/>, null: <see cref="UnitForHost"/>).
+    /// </summary>
+    private static async Task<int> UnitCommandAsync(string[] args, TextWriter output, Func<UnitInputs>? unit, Func<SweepTimerText.Inputs>? sweepTimer)
+    {
+        if (args is ["--sweep-timer"])
+        {
+            await output.WriteAsync(SweepTimerText.Build((sweepTimer ?? SweepTimerText.Inputs.ForHost)())).ConfigureAwait(false);
+            return 0;
+        }
+
+        return await UnitAsync(args, output, (unit ?? UnitForHost)()).ConfigureAwait(false);
+    }
 
     private static async Task<int> UnitAsync(string[] args, TextWriter output, UnitInputs inputs)
     {

@@ -193,11 +193,37 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **T5** A Claude Code `SessionStart` hook (`LeanWorker hook session-start`) writes
   `<state>/orchestrators/<track@>.json` = `{schema:1, track, sessionId, pid, transcriptPath, startedAt}`; I3 is
   checked there. The row's liveness is the pid, its fill is C4. It shows no step or tool. (D8) `unit`
-- **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `~/.local/state/lean-worker`,
-  moved by `LEAN_WORKER_STATE_DIR` as today; `<run>` is the run id of the index). The index pointer files stay in
-  `<state>/runs/`. `LeanWorker sweep-runs`, run daily by a user timer, removes record directories older than 30
-  days and first appends one line per run to `<state>/verdicts.jsonl` (`{run, track, owner, status, exit,
-  endedAt, model, cost}`), which is kept. (D9) `unit`
+- **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `LEAN_WORKER_STATE_DIR`, else
+  `$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<run>` is the run id of the index). Phase 3
+  applies it to **v2 runs only** (plan G10): their worktree keeps `.lean-worker/inbox/` only (no `runs/<run>/`, no
+  `system/<sha>.md`; the `runs.jsonl` ledger of the runs root is still appended, so `cost` and `stats` count them);
+  v1 and Claude runs keep `<runs-root>/runs/<run>/` until phase 5. `<track@>` is the run's owner track (I5) with
+  every `/` written as `@`; a v2 run without a track (none can launch, I5) would use the literal folder `_`. A track
+  with a part that starts with `.` (so no `.` or `..` part) is refused at launch (exit 2) beside I1's rules, before the
+  worktree; so is a v2 launch when no state directory is known, or when `<state>/runs` or the track folder is a link.
+  Both folders are made with mode 0700. A v2 run's `summary.json` carries `ended_at` (UTC). The index pointer files
+  stay directly in `<state>/runs/` and name either layout by the run dir's absolute path; every reader of the index
+  (`status`, `--wait`, the scan, the reaper) lists both, and the track folders are never taken for pointers.
+  `status --here` still reads the runs roots only, so it does not show v2 runs (P3-10 adds them to `lw status`).
+  `LeanWorker sweep-runs [--older-than-days N] [--apply]` (default 30, 0 to 36500; a dry run without `--apply`)
+  removes the record directories under `<state>/runs/<track@>/` (never the v1 layout, never a pointer) whose age is
+  over N days: the age is `summary.json`'s `ended_at`, else the record folder's last write time. A run still live is
+  never swept: `status.json` cannot be read, or neither it nor `summary.json` is there, or its `phase` is not `done`
+  or `failed`, or its launcher pid is alive with the recorded start ticks (same boot), or `/proc` cannot tell. Before a
+  folder is removed one line `{run, track, owner, status, exit, endedAt, model, cost}` is appended to
+  `<state>/verdicts.jsonl` (mode 0600, flushed to disk, kept): `track` is the folder's track (`null` for `_`),
+  `owner` the first owner key of `status.json`, `status` `summary.json`'s (else `status.json`'s end), `exit` the
+  launcher's exit code from `status.json`'s end, `endedAt` `summary.json`'s `ended_at` (else `status.json`'s end
+  time), `model` and `cost` (`total_cost_usd`) `summary.json`'s; `null` for what the record does not hold. A run
+  (track and run id) already in the file is not appended again, so a crash between the append and the removal leaves
+  both and the next sweep removes the folder without a second line; the file is held exclusively for the whole
+  `--apply` sweep, so a second sweep is refused (exit 2). Links are never followed: a track folder or record that is a
+  link is refused (reported, not removed); a link inside a record is removed as a link. Exit 0 done, 1 a record was
+  refused or could not be removed, 2 usage, no state directory, or `<state>/runs` or `verdicts.jsonl` a link. The
+  daily user timer is `lean-worker-sweep-runs.timer` (`OnCalendar=daily`, `Persistent=true`) with
+  `lean-worker-sweep-runs.service` (`Type=oneshot`, `ExecStart=<launcher> sweep-runs --apply`,
+  `Environment=LEAN_WORKER_STATE_DIR=<state>` as the generating shell resolves it), printed by `LeanWorker opencode2
+  unit --sweep-timer` and, like the server's unit (S1), never written or enabled by the launcher. (D9) `unit`
 - **T7** `status --here` includes the runs of linked worktrees of the repository. (D20; v1 as well) `unit`
 - **T8** An undelivered wake and a `budget-exceeded`, `no-usage` or `permission-denied` run are visible in the
   default table without a flag. (D13, D14, D15, D17) `unit`
@@ -932,7 +958,10 @@ until the pilot ends.
 | `opencode-versions.json` | `skills/lean-worker/launcher/`, embedded in the build | pull requests (V2) | below |
 | v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
 | password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2); the launcher passes it to a v2 run's client as `OPENCODE_PASSWORD` only (operator decision #232, L1) |
-| run records | `<state>/runs/<track@>/<run>/` | the launcher | T6 |
+| run records | `<state>/runs/<track@>/<run>/` (v2 runs; `_` without a track; v1 and Claude runs: `<runs-root>/runs/<run>/` until phase 5) | the launcher; removed by `sweep-runs` | T6 |
+| run index | `<state>/runs/*.json` (pointer files, beside the track folders) | the launcher | `lean-worker.pointer/1`, T6 |
+| verdicts | `<state>/verdicts.jsonl` (0600, kept) | `sweep-runs`, one line per removed run | `{run, track, owner, status, exit, endedAt, model, cost}`, T6 |
+| sweep units | `lean-worker-sweep-runs.timer`, `lean-worker-sweep-runs.service` | printed by `LeanWorker opencode2 unit --sweep-timer` (the operator installs them) | T6 |
 | orchestrator records | `<state>/orchestrators/<track@>.json` | the session-start hook | T5 |
 | undelivered wakes | `<state>/wakes/undelivered.jsonl` | the launcher | K4 |
 
@@ -969,9 +998,10 @@ The shipped list is `{"schema": 1, "accepted": []}`; a test or the harness gives
 
 Unknown keys in any of these files are an error, not ignored; a `schema` other than 1 is refused.
 
-A v2 run's record (T6) has, besides v1's files: `run.log` (the client's stdout, never metered, L2) instead of
-`stream.jsonl`, `stderr.txt.launcher` (the follower's and the stop's steps, L3, L4, W5), and in `status.json`
-`session_id` (L1), `session_state` and `session_notes` (S6).
+A v2 run's record (T6) is `<state>/runs/<track@>/<run>/` and has, besides v1's files: `run.log` (the client's
+stdout, never metered, L2) instead of `stream.jsonl`, `stderr.txt.launcher` (the follower's and the stop's steps, L3,
+L4, W5), `sandbox/` (the tool shell's `HOME` and `/tmp`, section 8a), in `status.json` `session_id` (L1),
+`session_state` and `session_notes` (S6), and in `summary.json` `ended_at` (the age `sweep-runs` measures).
 
 **Stated limits** (P3-04):
 - a resumed run reports `error`: after a `serve --service` restart the run records `resumed after a server restart`
