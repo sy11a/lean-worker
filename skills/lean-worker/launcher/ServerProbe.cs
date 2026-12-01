@@ -142,7 +142,8 @@ internal sealed class ServerProbe
     /// The handler of a real probe: straight to the loopback socket (no proxy from the environment, no redirect that
     /// could carry the request elsewhere, no cookies). Its ConnectCallback connects to <paramref name="url"/>'s own
     /// address and port, then runs <see cref="ListenerCheck.VerifyAsync"/> on this connection (the server side of it,
-    /// found by our socket's local endpoint) before handing the socket to the handler: until that passes, no byte of
+    /// found by our socket's local endpoint; a finding still pending when the time runs out is kept in the request's
+    /// options for <see cref="V2Call.SendAsync"/>) before handing the socket to the handler: until that passes, no byte of
     /// the request (and so no password) is written. Shared by <see cref="Opencode2Api"/>: every connection either opens
     /// is verified this way (<paramref name="proc"/>: the /proc seam, null for the real one).
     /// </summary>
@@ -157,11 +158,20 @@ internal sealed class ServerProbe
             AllowAutoRedirect = false,
             UseCookies = false,
             ConnectTimeout = connectTimeout,
-            ConnectCallback = async (_, token) => await ConnectVerifiedAsync(endpoint, listener, url, proc, token).ConfigureAwait(false),
+            ConnectCallback = async (context, token) =>
+                await ConnectVerifiedAsync(endpoint, listener, url, proc, LastFindingOf(context.InitialRequestMessage), token).ConfigureAwait(false),
         };
     }
 
-    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc, CancellationToken cancellationToken)
+    /// <summary>
+    /// Where the listener check keeps its last finding for <paramref name="request"/> (set by
+    /// <see cref="V2Call.Request"/>); null for a request made otherwise.
+    /// </summary>
+    private static ListenerCheck.LastFinding? LastFindingOf(HttpRequestMessage request) =>
+        request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last : null;
+
+    private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc,
+                                                                ListenerCheck.LastFinding? last, CancellationToken cancellationToken)
     {
         Socket? socket = new(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
@@ -174,6 +184,11 @@ internal sealed class ServerProbe
             NetworkStream stream = new(socket, ownsSocket: true);
             socket = null;
             return stream;
+        }
+        catch (ListenerCheckCanceledException ex) when (last is not null)
+        {
+            last.Text = ex.Finding;
+            throw;
         }
         finally
         {
@@ -217,8 +232,7 @@ internal sealed class ServerProbe
     {
         try
         {
-            StrictJson.Check(body);
-            using JsonDocument doc = JsonDocument.Parse(body);
+            using JsonDocument doc = StrictJson.ParseDocument(body);
             return doc.RootElement.ValueKind is JsonValueKind.Object
                    && doc.RootElement.TryGetProperty("version", out JsonElement v)
                    && v.ValueKind is JsonValueKind.String

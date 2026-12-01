@@ -1,7 +1,9 @@
 // One HTTP call to the opencode 2 server, shared by the server probe (ServerProbe, S3/S4) and the launcher's client
 // (Opencode2Api): the request with HTTP Basic (user opencode) and its JSON body, and the send with the failures that
 // mean "the server does not answer" mapped to exit 8 (LaunchRefusedException, S4): a refused password (401, 403), the
-// listener check of the verified connection (ConnectCallback), no answer in time, or a transport error. What another
+// listener check of the verified connection (ConnectCallback), no answer in time (naming the listener check's last
+// finding when the time ran out during it: ListenerCheck.LastFinding, carried in the request's options), or a
+// transport error. What another
 // status or a body means is left to the caller.
 
 using System.Globalization;
@@ -27,6 +29,7 @@ internal static class V2Call
     public static HttpRequestMessage Request(HttpMethod method, Uri url, string pathAndQuery, string password, JsonObject? body)
     {
         HttpRequestMessage request = new(method, new Uri(url, pathAndQuery));
+        request.Options.Set(ListenerCheck.LastFinding.Key, new ListenerCheck.LastFinding());
         request.Headers.Authorization = ServerProbe.Basic(password);
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (body is not null)
@@ -66,7 +69,12 @@ internal static class V2Call
         }
         catch (OperationCanceledException) when (!caller.IsCancellationRequested)
         {
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}no answer within {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s");
+            // A listener check still pending when the time ran out (for example the server side still in SYN_RECV) is
+            // named after the timeout.
+            string pending = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) && last.Text is { } finding
+                ? "; the listener check had not passed: " + finding
+                : string.Empty;
+            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{prefix}no answer within {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s{pending}");
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
         {
