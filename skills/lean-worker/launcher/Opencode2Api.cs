@@ -227,7 +227,9 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         throw new LaunchException($"the opencode 2 server's answer to {what} has more than {MaxMessagePages.ToString(CultureInfo.InvariantCulture)} pages");
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// The server's pid from <c>GET /api/info</c>; an answer without a positive pid is an error.
+    /// </summary>
     public async Task<long> ServerPidAsync(CancellationToken cancellationToken)
     {
         const string what = "GET /api/info";
@@ -235,6 +237,14 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         return answer?["pid"] is JsonValue v && v.TryGetValue(out long pid) && pid > 0
             ? pid
             : throw SessionInfo.Bad(what, "no pid");
+    }
+
+    /// <inheritdoc/>
+    public async Task<ServerIdentity> ServerIdentityAsync(CancellationToken cancellationToken)
+    {
+        long pid = await ServerPidAsync(cancellationToken).ConfigureAwait(false);
+        ProcProbe probe = pid <= int.MaxValue ? ProcFs.Host.Stat((int)pid) : ProcProbe.Failed("pid out of range");
+        return new ServerIdentity(pid, probe.Kind is ProbeKind.Present && !probe.Stat.Exited ? probe.Stat.StartTicks : null);
     }
 
     /// <inheritdoc/>

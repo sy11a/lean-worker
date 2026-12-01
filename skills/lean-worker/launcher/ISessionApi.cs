@@ -32,9 +32,10 @@ internal interface ISessionApi
     Task<IReadOnlyList<string>> ChildSessionsAsync(string id, CancellationToken cancellationToken);
 
     /// <summary>
-    /// The server's pid from <c>GET /api/info</c> (a changed pid after a stream drop is a restart, S6).
+    /// The server's identity: its pid from <c>GET /api/info</c> and that process's start time from
+    /// <c>/proc/&lt;pid&gt;/stat</c> (null when it cannot be read). A changed identity is a restart (S6).
     /// </summary>
-    Task<long> ServerPidAsync(CancellationToken cancellationToken);
+    Task<ServerIdentity> ServerIdentityAsync(CancellationToken cancellationToken);
 
     /// <summary>
     /// Whether <c>GET /api/session/active</c> lists <paramref name="id"/> (running).

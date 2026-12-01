@@ -104,11 +104,13 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `service.json`, and resumes the session at once with an appended "server restarted" message, redoing the cut model
   call (its tokens are spent twice); but it files sessions it creates under `$HOME`, whatever the directory header
   says. The choice of S1's mode, and what the launcher and `status` show after a restart, are made in the phase-3
-  pull request of S1 from these notes. What the launcher does (P3-04): a restart is a drop of the event stream after
-  which `GET /api/info` gives another pid (also seen while the stream is silent: every 30 s of silence the pid is
-  read again), or a drop with a root call open (an execution started and not ended, a model or tool call open) after
-  which the session is active (a restarted server can get the same pid, for example pid 1 in a container; a mere
-  stream drop in the middle of a call is read the same way, fail closed). A restart stays pending until it is
+  pull request of S1 from these notes. What the launcher does (P3-04): a restart means the server process changed,
+  and only that. The launcher records the server's identity when it begins to follow: the pid from `GET /api/info`
+  and that process's start time (field 22 of `/proc/<pid>/stat`). It compares it on every reconnect after a drop and
+  in the liveness check (every 30 s of a silent stream): another pid, or the same pid with another start time, is a
+  restart; a start time that cannot be read is a restart too (fail closed). A drop of the stream while the same
+  server process keeps running cuts no call and redoes none: it is a drop (L3: re-read and catch up), with no
+  resume note, whatever was open at the drop. A restart stays pending until it is
   handled: a reconnect attempt that fails before the re-read does not forget it. Under `serve --service` the session
   is active again within 15 s (`GET /api/session/active`): the run goes on and records the note `resumed after a
   server restart; the cut call was redone: <the call open at the drop and its model, and the open tool call if
@@ -398,13 +400,16 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `GET /api/event` (live events only). Measured on 2.4.2 (#181): a `kill -9` of the client leaves the session
   running to `succeeded`; `GET /api/experimental/session/<id>/log?after=0` returns only a `log.synced` line and
   `follow=true` sends nothing live, so the log route is not a replay source on this version. (D18; lab L10)
-  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's pid from `GET /api/info`, opens
+  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's identity (S6: the pid from
+  `GET /api/info` and its start time from `/proc/<pid>/stat`; another process is a restart), opens
   `GET /api/event` again first and only then re-reads, so nothing falls between the re-read and the live events.
   An answer with another HTTP status during this (a 5xx while the service restarts, on `/api/info`, `/api/event`,
   the session or its messages) is a drop too, retried every second; a session that cannot be followed again within
   2 min of the drop ends the run `crashed`. An answer of the wrong shape stays a metering failure (L2). While the
-  stream is silent, every 30 s the launcher reads `GET /api/info`: a server that does not answer, or answers with
-  another pid (S6), ends the subscription as a drop. On a 2.4.2 server only the instruction entry's `PUT` may answer
+  stream is silent, every 30 s the launcher reads the server's identity again: a server that does not answer, or is
+  another process (S6: another pid or start time, or a start time that cannot be read), ends the subscription as a
+  drop. A drop with the same server process is only a drop: the re-read catches up and the run is not marked
+  resumed. On a 2.4.2 server only the instruction entry's `PUT` may answer
   204; a 204 to any other call (a get of the session) is an error, never "not found". The re-read covers the root session
   and every child session at any depth (`GET /api/session?parentID=<id>`, every page, so a child created during the
   drop is found and followed from then on; at most 500 sessions, more is a metering failure), every message page of

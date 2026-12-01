@@ -14,15 +14,19 @@
 //
 // The end of the run is the root session's end (session.execution.succeeded/failed/interrupted, or outcome on a
 // re-read), never the client's exit; a client that exits while the session is not running (never started) ends the run
-// crashed (ClientExitedAsync). When the stream drops (or is idle and GET /api/info fails or shows another pid): the
-// server's pid is read again from /api/info; the stream is opened again first and only then are GET /api/session/<id>
+// crashed (ClientExitedAsync). When the stream drops (or is idle and GET /api/info fails or shows another server
+// process): the server's identity is read again (ServerIdentity: the pid from /api/info, its start time from
+// /proc/<pid>/stat); the stream is opened again first and only then are GET /api/session/<id>
 // and the messages of the root and of every child session (GET /api/session?parentID=..., so a child created during
 // the drop is found too) re-read (so nothing falls between the re-read and the live events; the dedup by message id
 // absorbs the overlap), the missed steps are fed, and an ended session ends the run. A non-200 answer during this is a
 // drop too, retried within ReconnectWindow from the drop.
 //
-// A server restart (S6) is a changed pid, or a root call open at the drop with the session active after it. It stays
-// pending until it is handled (an attempt that fails before the re-read does not forget it). Under serve --service the
+// A server restart (S6) is a change of the server process, and only that: another pid, or the same pid with another
+// start time (an unreadable start time counts as a change, fail closed). The identity is recorded when following
+// begins and compared on every reconnect and in the liveness check. A plain drop with the same identity is a drop: the
+// re-read catches up, with no resume note. A restart stays pending until it is handled (an attempt that fails before
+// the re-read does not forget it). Under serve --service the
 // session is active again and the cut model call is redone: the run records "resumed after a server restart" naming it
 // and is not reported clean; any end of a session that had a call open at a restart carries that note. Under plain
 // serve it stays busy without idle and not active, and the run ends crashed with the note "server restarted".
@@ -52,7 +56,7 @@ internal sealed class SessionFollower
     public static readonly TimeSpan ResumeWindow = TimeSpan.FromSeconds(15);
 
     /// <summary>
-    /// How long the stream may stay silent before the server's liveness is checked (GET /api/info: the same pid).
+    /// How long the stream may stay silent before the server's liveness is checked (the same server process).
     /// </summary>
     public static readonly TimeSpan LivenessStep = TimeSpan.FromSeconds(30);
 
@@ -113,7 +117,7 @@ internal sealed class SessionFollower
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private SessionEnd? _end;
-    private long _pid;
+    private ServerIdentity _server;
     private string? _openStep;
     private string? _openTool;
     private bool _executing;
@@ -183,7 +187,7 @@ internal sealed class SessionFollower
     public async Task<long> WaitConnectedAsync(CancellationToken cancellationToken)
     {
         await _connected.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        return _pid;
+        return _server.Pid;
     }
 
     /// <summary>
@@ -195,7 +199,7 @@ internal sealed class SessionFollower
     {
         try
         {
-            _pid = await _api.ServerPidAsync(cancellationToken).ConfigureAwait(false);
+            _server = await _api.ServerIdentityAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is LaunchException)
         {
@@ -325,8 +329,8 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// The next event; while the stream is silent, every <see cref="LivenessStep"/> the server's pid is read again: a
-    /// server that does not answer, or answers with another pid (a restart), ends this subscription as a drop.
+    /// The next event; while the stream is silent, every <see cref="LivenessStep"/> the server's identity is read again:
+    /// a server that does not answer, or is another process (a restart), ends this subscription as a drop.
     /// </summary>
     private async Task<bool> NextAsync(IAsyncEnumerator<JsonObject> events, CancellationTokenSource stream, CancellationToken cancellationToken)
     {
@@ -368,29 +372,29 @@ internal sealed class SessionFollower
     }
 
     /// <summary>
-    /// The liveness check of a silent stream: null when the server answers with the same pid, else why the stream is
-    /// given up (a changed pid is a restart, kept pending until it is handled).
+    /// The liveness check of a silent stream: null when the same server process answers (the same pid and start time),
+    /// else why the stream is given up (another process is a restart, kept pending until it is handled).
     /// </summary>
     private async Task<string?> LivenessAsync(CancellationToken cancellationToken)
     {
-        long pid;
+        ServerIdentity now;
         try
         {
-            pid = await _api.ServerPidAsync(cancellationToken).ConfigureAwait(false);
+            now = await _api.ServerIdentityAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException)
         {
             return $"the event stream was silent for {Seconds(LivenessStep)} s and GET /api/info failed: {ex.Message}";
         }
 
-        if (pid == _pid)
+        if (_server.IsSameProcess(now))
         {
             return null;
         }
 
         BeginOutage();
-        MarkRestart(pid);
-        return $"the event stream was silent for {Seconds(LivenessStep)} s and the server's pid changed";
+        MarkRestart(now);
+        return $"the event stream was silent for {Seconds(LivenessStep)} s and the server is another process ({now})";
     }
 
     /// <summary>
@@ -421,16 +425,20 @@ internal sealed class SessionFollower
         _cutCall = null;
     }
 
-    private void MarkRestart(long pid)
+    /// <summary>
+    /// S6: the server is another process (another pid, another start time, or a start time that cannot be read).
+    /// </summary>
+    private void MarkRestart(ServerIdentity now)
     {
-        _pid = pid;
+        ServerIdentity before = _server;
+        _server = now;
         _restartPending = true;
         _resumedCall |= _callOpenAtDrop;
-        Log($"server restarted (pid {pid.ToString(CultureInfo.InvariantCulture)})");
+        Log($"server restarted (was {before}, now {now})");
     }
 
     /// <summary>
-    /// The server again after a drop: its pid (a changed one marks a restart), within <see cref="ReconnectWindow"/>
+    /// The server again after a drop: its identity (another process marks a restart), within <see cref="ReconnectWindow"/>
     /// from the drop, every attempt after the first a poll step later; false when the window ran out (the run ended
     /// crashed).
     /// </summary>
@@ -455,10 +463,10 @@ internal sealed class SessionFollower
 
             try
             {
-                long pid = await _api.ServerPidAsync(cancellationToken).ConfigureAwait(false);
-                if (pid != _pid)
+                ServerIdentity now = await _api.ServerIdentityAsync(cancellationToken).ConfigureAwait(false);
+                if (!_server.IsSameProcess(now))
                 {
-                    MarkRestart(pid);
+                    MarkRestart(now);
                 }
 
                 return true;
@@ -472,8 +480,8 @@ internal sealed class SessionFollower
 
     /// <summary>
     /// L3: the session and the messages of it and its children again (the stream is already open), the missed steps
-    /// fed; an ended session ends the run; a root call open at the drop with the session active now is a restart too
-    /// (S6); a pending restart is handled (a resumed session noted, a cut one ends the run crashed).
+    /// fed; an ended session ends the run; a pending restart (S6: another server process) is handled (a resumed
+    /// session noted, a cut one ends the run crashed). A drop with the same server process needs nothing more.
     /// </summary>
     private async Task CatchUpAsync(CancellationToken cancellationToken)
     {
@@ -489,13 +497,6 @@ internal sealed class SessionFollower
         {
             Finish(state.Outcome!, note: null);
             return;
-        }
-
-        if (!_restartPending && _callOpenAtDrop && await _api.IsActiveAsync(_root, cancellationToken).ConfigureAwait(false))
-        {
-            Log("a root call was open at the drop and the session is active after it: handled as a server restart (S6)");
-            _restartPending = true;
-            _resumedCall = true;
         }
 
         if (!_restartPending)
