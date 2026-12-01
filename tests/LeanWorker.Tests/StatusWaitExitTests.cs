@@ -55,6 +55,59 @@ public sealed class StatusWaitExitTests : IDisposable
         Assert.EndsWith("(exit " + code.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", r.Lines[^1], StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// W6 (P3-07): every end of <see cref="RunEnd.Order"/> recorded with the launcher's own exit code: the wait returns
+    /// that run's code when it is the only one, and a failed end beside a wrapped-up one still makes it 1 (the new ends,
+    /// permission-denied's reserved slot included, count as failed).
+    /// </summary>
+    [Theory]
+    [InlineData("success", 0)]
+    [InlineData("wrapped-up", 3)]
+    [InlineData("budget-exceeded", 1)]
+    [InlineData("no-usage", 1)]
+    [InlineData("permission-denied", 1)]
+    [InlineData("truncated", 1)]
+    [InlineData("timed-out", 1)]
+    [InlineData("crashed", 1)]
+    [InlineData("no-result", 1)]
+    [InlineData("error", 1)]
+    [InlineData("out-of-scope", 1)]
+    public async Task W6_every_end_of_the_order_alone_waits_to_its_own_exit_codeAsync(string status, int code)
+    {
+        Assert.Contains(status, RunEnd.Order, StringComparer.Ordinal);
+        Assert.Equal(code, RunEnd.ExitCode(status));
+        StatusLiveRig.Live run = _rig.Add("alone");
+        _rig.At(Seconds(10), () => _rig.End(run, status, exitCode: code));
+
+        StatusLiveRig.Result r = await _rig.CallAsync("--owner", StatusLiveRig.Key, "--wait", "--timeout", "30m");
+
+        Assert.Equal(code, r.Code);
+        Assert.EndsWith("(exit " + code.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")", r.Lines[^1], StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// W6: beside a wrapped-up run, a success leaves the wait at 3 and every failed end of the order makes it 1.
+    /// </summary>
+    [Theory]
+    [InlineData("success", 3)]
+    [InlineData("wrapped-up", 3)]
+    [InlineData("budget-exceeded", 1)]
+    [InlineData("no-usage", 1)]
+    [InlineData("permission-denied", 1)]
+    [InlineData("out-of-scope", 1)]
+    [InlineData("crashed", 1)]
+    public async Task W6_a_failed_end_beside_a_wrap_up_makes_the_wait_1Async(string status, int code)
+    {
+        StatusLiveRig.Live wrapped = _rig.Add("wrapped");
+        StatusLiveRig.Live other = _rig.Add("other");
+        _rig.At(Seconds(10), () => _rig.End(wrapped, RunEnd.WrappedUp, exitCode: RunEnd.WrappedUpCode));
+        _rig.At(Seconds(20), () => _rig.End(other, status, exitCode: RunEnd.ExitCode(status)));
+
+        StatusLiveRig.Result r = await _rig.CallAsync("--owner", StatusLiveRig.Key, "--wait", "--timeout", "30m");
+
+        Assert.Equal(code, r.Code);
+    }
+
     [Theory]
     [InlineData("exit4")]
     [InlineData("exit5")]

@@ -149,6 +149,43 @@ public class OptionsParseTests
         Assert.Contains("9 = the opencode 2 server's version is not accepted", Options.Usage, StringComparison.Ordinal);
     }
 
+    // ---- --wrap-up-at (W1 removed it; G11: refused on v2, warned about elsewhere) ----
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("0.3")]
+    [InlineData("1")]
+    public void Wrap_up_at_is_still_parsed_so_the_launch_can_refuse_or_warn_about_it(string value)
+    {
+        Options o = Options.Parse(["--wrap-up-at", value, "--task", "t.md"]);
+
+        _ = Assert.NotNull(o.WrapUpAt);
+        Assert.Equal("t.md", o.TaskFile);
+    }
+
+    [Fact]
+    public void Wrap_up_at_is_unset_without_the_flag() => Assert.Null(Options.Parse(["--task", "t.md"]).WrapUpAt);
+
+    [Fact]
+    public void The_usage_text_says_wrap_up_at_is_removed_refused_on_v2_and_warned_about_elsewhere()
+    {
+        Assert.Contains("--wrap-up-at <share>       removed (W1): the run wraps up when its context fill reaches the model's line", Options.Usage, StringComparison.Ordinal);
+        Assert.Contains("refused on an opencode v2 run (exit 2)", Options.Usage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_G11_refusal_and_warning_texts_name_their_source_and_the_line_file()
+    {
+        Assert.Equal(
+            "wrapUpAt is removed (W1), and --wrap-up-at names it: an opencode v2 run is refused with it. " +
+            "Remove it; the run wraps up when its context fill reaches the model's line (context-line.json).",
+            Options.WrapUpAtRefusal("--wrap-up-at"));
+        Assert.Equal(
+            "WARNING: wrapUpAt is removed (W1): the profile 'p' (key \"wrapUpAt\") is ignored; the run wraps up when its context fill reaches the model's line (context-line.json)",
+            Options.WrapUpAtWarning("the profile 'p' (key \"wrapUpAt\")"));
+        Assert.StartsWith(Options.WrapUpAtWarningStart, Options.WrapUpAtWarning("x"), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_unknown_option_fails_with_a_pointer_to_help()
     {

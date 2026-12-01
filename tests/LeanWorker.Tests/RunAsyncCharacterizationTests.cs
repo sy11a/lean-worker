@@ -268,6 +268,8 @@ public class RunAsyncCharacterizationTests
 
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, SuccessStream, o => { o.TaskFile = null; o.Name = null; o.ContinueFrom = firstDir; });
 
+        string firstRun = Path.GetFileName(firstDir);
+        string copyNote = "continues " + firstRun + " (generation 2); its report is in " + Path.Combine(root, "inbox", "golden", "previous-report.md");
         Assert.Equal(0, code);
         Assert.Equal(RunAsyncGolden.LinesWithEvidence(stdout,
             "LEAN-WORKER RESULT",
@@ -281,12 +283,14 @@ public class RunAsyncCharacterizationTests
             "tokens:   input 1,000 | cache write 0 | cache read 9,200 | output 50 (thinking 7)",
             "context:  first call 10,200 (cache read 90%) | peak 10,200",
             "note:     " + RunAsyncGolden.BareWrapUpNote,
+            "note:     " + copyNote.Replace(root, "<ROOT>", StringComparison.Ordinal),
             "WARNING:  1 permission denial(s); see stream.jsonl. Add the needed commands to the profile's allowedTools.",
             "--- worker report ---",
             "DONE"), RunAsyncGolden.Normalize(stdout, root));
 
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         Assert.NotEqual(firstDir, runDir, StringComparer.Ordinal);
+        await AssertContinuationRecordAsync(root, firstDir, runDir);
         string nl = Environment.NewLine;
         Assert.Equal(
             "do nothing" + nl + nl + "## Continuation (lean-worker)" + nl + nl +
@@ -309,12 +313,31 @@ public class RunAsyncCharacterizationTests
         Assert.Equal("anthropic", s["provider"]!.GetValue<string>());
         Assert.False(s["wrapped_up"]!.GetValue<bool>());
         Assert.Null(s["escalate_to"]);
-        Assert.Equal([RunAsyncGolden.BareWrapUpNote], RunAsyncGolden.Notes_(s));
+        Assert.Equal([RunAsyncGolden.BareWrapUpNote, copyNote], RunAsyncGolden.Notes_(s));
         string[] rows = await File.ReadAllLinesAsync(Path.Combine(root, "runs.jsonl"), TestContext.Current.CancellationToken);
         Assert.Equal(2, rows.Length);
         Assert.True(JsonNode.DeepEquals(JsonNode.Parse(rows[1]), s), rows[1]);
         RunAsyncGolden.AssertFiles(runDir, "command.txt", "report.md", "status.json", "stderr.txt", "stream.jsonl", "summary.json", "system.md", "task.md");
         StatusFileAssert.Done(runDir, s);
+    }
+
+    /// <summary>
+    /// W4: the previous run's report.md is copied into this run's inbox byte for byte, and summary.json and status.json
+    /// record the run it continues (its run id) and generation 2.
+    /// </summary>
+    private static async Task AssertContinuationRecordAsync(string root, string firstDir, string runDir)
+    {
+        CancellationToken cancel = TestContext.Current.CancellationToken;
+        Assert.Equal(
+            await File.ReadAllTextAsync(Path.Combine(firstDir, "report.md"), cancel),
+            await File.ReadAllTextAsync(Path.Combine(root, "inbox", "golden", "previous-report.md"), cancel));
+        string firstRun = Path.GetFileName(firstDir);
+        JsonObject s = RunAsyncGolden.Summary(runDir);
+        Assert.Equal(firstRun, s["continuesFrom"]!.GetValue<string>());
+        Assert.Equal(2, s["generation"]!.GetValue<int>());
+        JsonObject statusRun = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runDir, "status.json"), cancel))!["run"]!.AsObject();
+        Assert.Equal(firstRun, statusRun["continuesFrom"]!.GetValue<string>());
+        Assert.Equal(2, statusRun["generation"]!.GetValue<int>());
     }
 
     [Fact]
@@ -344,13 +367,31 @@ public class RunAsyncCharacterizationTests
         Assert.False(Directory.Exists(Path.Combine(root, "runs")));
     }
 
+    // W1/G11: --wrap-up-at is removed; a Claude run ignores any value (1, once refused, included) with one warning.
     [Fact]
-    public async Task Wrap_up_at_one_is_a_launch_errorAsync()
+    public async Task Wrap_up_at_one_on_a_claude_run_is_ignored_with_one_warning_and_the_run_goes_onAsync()
     {
         string root = RunAsyncGolden.NewRoot();
-        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(root, "exit 0", o => o.WrapUpAt = 1m));
-        Assert.Equal("invalid wrap-up share 1 (0 = off, else below 1)", ex.Message);
-        Assert.False(Directory.Exists(Path.Combine(root, "runs")));
+        TextWriter oldError = Console.Error;
+        await using StringWriter error = new();
+        int code;
+        string stdout;
+        try
+        {
+            Console.SetError(error);
+            (code, stdout) = await RunAsyncGolden.RunAsync(root, SuccessStream, o => o.WrapUpAt = 1m);
+        }
+        finally
+        {
+            Console.SetError(oldError);
+        }
+
+        Assert.Equal(0, code);
+        string warning = Assert.Single(error.ToString().Split('\n'), l => l.StartsWith(Options.WrapUpAtWarningStart, StringComparison.Ordinal));
+        Assert.Equal(Options.WrapUpAtWarning("--wrap-up-at"), warning.TrimEnd('\r'));
+        JsonObject s = RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout));
+        Assert.Equal("success", s["status"]!.GetValue<string>());
+        Assert.Null(s["wrap_up_usd"]);
     }
 
     [Fact]

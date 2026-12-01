@@ -14,10 +14,6 @@ namespace LeanWorker.Tests;
 [UnsupportedOSPlatform("windows")]
 public sealed class GitMetadataHardeningTests : IDisposable
 {
-    private const string UsageStream =
-        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":1000,\"output_tokens\":1000}}}'\n" +
-        RunAsyncGolden.SuccessStream;
-
     private const string RunName = "scratch";
     private const string Branch = "scratch-branch";
     private const string SkipNote = "changed-files: skipped, the run changed the repository's git metadata";
@@ -299,12 +295,15 @@ public sealed class GitMetadataHardeningTests : IDisposable
 
     // ---- the wrap-up and the continuation ----
 
-    private static void WrapUpAtTheBudget(Options o)
-    {
-        o.MaxBudgetUsd = 0.007m;
-        o.WrapUpAt = 0.8m;
-        o.Mode = "auto";
-    }
+    /// <summary>
+    /// W1: a finished main-chain step of 90,000 + 1,000 tokens crosses 40 % of claude-haiku-4-5's 200,000-token window.
+    /// </summary>
+    private const string LineStream =
+        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":90000,\"output_tokens\":1000}}}'\n" +
+        RunAsyncGolden.SuccessStream;
+
+    // W1: a lean run (wrap-up on) whose step crosses the context line; the budget is far away.
+    private static void WrapUpOnTheLine(Options o) => o.Mode = "lean";
 
     // The control of the next row: an untouched repository still wraps up and invites the continuation.
     [Fact]
@@ -312,9 +311,10 @@ public sealed class GitMetadataHardeningTests : IDisposable
     {
         (_, _, string root) = await NewRepoAsync();
 
-        (int code, string stdout, JsonObject s) = await RunAsync(root, "true", UsageStream, o => WrapUpAtTheBudget(o));
+        (int code, string stdout, JsonObject s) = await RunAsync(root, "true", LineStream, o => WrapUpOnTheLine(o));
 
         Assert.Equal("wrapped-up", Status(s));
+        Assert.True(s["wrapped_up"]!.GetValue<bool>());
         Assert.Equal(3, code);
         Assert.Contains("continue:", stdout, StringComparison.Ordinal);
     }
@@ -327,8 +327,9 @@ public sealed class GitMetadataHardeningTests : IDisposable
         (_, string repo, string root) = await NewRepoAsync();
         string worker = "printf '[core]\\n\\thooksPath = /dev/null\\n' >> '" + Path.Combine(repo, ".git", "config") + "'";
 
-        (int code, string stdout, JsonObject s) = await RunAsync(root, worker, UsageStream, o => WrapUpAtTheBudget(o));
+        (int code, string stdout, JsonObject s) = await RunAsync(root, worker, LineStream, o => WrapUpOnTheLine(o));
 
+        Assert.True(s["wrapped_up"]!.GetValue<bool>());
         Assert.Equal("out-of-scope", Status(s));
         Assert.Equal(1, code);
         Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
@@ -446,11 +447,13 @@ public sealed class GitMetadataHardeningTests : IDisposable
         try
         {
             Console.SetError(error);
-            _ = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(root, "touch '" + marker + "'\n" + RunAsyncGolden.SuccessStream, o =>
+            // An invalid cache TTL is refused by the hook settings, which are resolved after the worktree is made.
+            LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunAsyncGolden.RunAsync(root, "touch '" + marker + "'\n" + RunAsyncGolden.SuccessStream, o =>
             {
                 InWorktree(o);
-                o.WrapUpAt = 1m;
+                o.CacheTtl = "2h";
             }));
+            Assert.Equal("invalid cache TTL '2h' (5m | 1h | default)", ex.Message);
         }
         finally
         {

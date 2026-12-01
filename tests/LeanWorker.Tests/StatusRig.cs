@@ -45,13 +45,14 @@ internal sealed class StatusRig : IDisposable
     public RunStatus Status { get; }
 
     /// <summary>
-    /// One stream line, as the launcher handles it: the runtime parses it, the Meter prices its
-    /// usage, then the writer sees it.
+    /// One stream line, as the launcher handles it: the runtime parses it (a finished step feeds the gauge), the
+    /// Meter checks the context line (W1), prices its usage, then the writer sees it.
     /// </summary>
     public void Feed(string line)
     {
         JsonObject obj = JsonNode.Parse(line)!.AsObject();
         Usage? usage = Runtime.Parse(obj, Outcome);
+        _ = Meter.CheckLine();
         if (usage is null)
         {
             Status.OnLine(Runtime, obj, usage: false);
