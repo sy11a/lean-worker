@@ -644,6 +644,25 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
+    /// The folder the run dir is claimed in (<see cref="PrepareTaskAsync"/>), resolved once the runtime version is known
+    /// (<see cref="Options.ResolveOpencodeAsync"/>).
+    /// </summary>
+    private string _recordsFolder = string.Empty;
+
+    /// <summary>
+    /// Whether the run's record lives in the state directory (spec T6, plan G10): v2 runs only.
+    /// </summary>
+    private bool StateRecord => _o.StateRecord;
+
+    /// <summary>
+    /// The folder the run dir is claimed in (spec T6, plan G10; <see cref="Options.RecordsFolder"/>): a v2 run's is
+    /// <c>&lt;state&gt;/runs/&lt;track@&gt;</c>, so its worktree keeps <c>.lean-worker/inbox/</c> only; every other
+    /// run's is <c>&lt;runs-root&gt;/runs</c> as before. A track that cannot name a folder, or no state directory,
+    /// refuses the launch here (exit 2), before the worktree or any other side effect. Nothing is made here.
+    /// </summary>
+    private void ResolveRecordsFolder() => _recordsFolder = _o.RecordsFolder(_runsRoot);
+
+    /// <summary>
     /// The settings anchored on the workspace (after the worktree): options, the gate, the hook settings and the
     /// MCP config they name. The price book, the context line, the runtime policy and the model chain are
     /// resolved before the worktree (<see cref="ResolvePriceBookAndChain"/>).
@@ -841,11 +860,13 @@ internal sealed class LaunchRun
 
     /// <summary>
     /// The launch's input files and its API key (<c>_hasKey</c>, which <see cref="PickModel"/> needs), checked
-    /// before the worktree. The MCP config comes from the hook settings and is checked after them
+    /// before the worktree, after the run's record folder (<see cref="ResolveRecordsFolder"/>: a v2 track that cannot
+    /// name one is refused here, exit 2). The MCP config comes from the hook settings and is checked after them
     /// (<see cref="ValidateMcpConfig"/>).
     /// </summary>
     private async Task ValidateInputsAsync()
     {
+        ResolveRecordsFolder();
         if (_o.TaskFile is null && _o.ContinueFrom is null)
         {
             throw new LaunchException("--task <file> or --continue-from <run-dir> is required");
@@ -1027,8 +1048,10 @@ internal sealed class LaunchRun
         }
         string safeName = Launcher.SafeName(name);
         _started = DateTimeOffset.Now;
-        // A run dir of the same name (same name, same second) gets the launcher's pid as a suffix.
-        RunDir = Launcher.ClaimRunDir(Path.Combine(_runsRoot, "runs"), string.Create(CultureInfo.InvariantCulture, $"{_started:yyyyMMdd-HHmmss}-{safeName}"), Environment.ProcessId);
+        // A run dir of the same name (same name, same second) gets the launcher's pid as a suffix. A v2 run's folder
+        // under the state directory is made first (0700; refused when it or <state>/runs is a link, T6).
+        _o.EnsureRecordsFolder(_recordsFolder);
+        RunDir = Launcher.ClaimRunDir(_recordsFolder, string.Create(CultureInfo.InvariantCulture, $"{_started:yyyyMMdd-HHmmss}-{safeName}"), Environment.ProcessId);
         if (GateContext is null)
         {
             // Round 1 anchors the chain; later rounds inherit round 1's run-dir name as their chain id.
@@ -1128,9 +1151,15 @@ internal sealed class LaunchRun
         if (parts.Count > 0)
         {
             string content = string.Join(Environment.NewLine + Environment.NewLine, parts);
-            string sha12 = Launcher.Sha12(content);
-            runSystem = Path.GetFullPath(Path.Combine(_runsRoot, "system", $"{sha12}.md"));
-            Launcher.AtomicWrite(runSystem, content);
+            // A v2 run's client reads system.md of its run dir (V2Client), so it writes no shared copy under the runs
+            // root: its worktree keeps .lean-worker/inbox/ only (T6).
+            if (!StateRecord)
+            {
+                string sha12 = Launcher.Sha12(content);
+                runSystem = Path.GetFullPath(Path.Combine(_runsRoot, "system", $"{sha12}.md"));
+                Launcher.AtomicWrite(runSystem, content);
+            }
+
             await File.WriteAllTextAsync(Path.Combine(RunDir, "system.md"), content, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
         }
         _runSystem = runSystem;
@@ -2555,6 +2584,12 @@ internal sealed class LaunchRun
         {
             // Spec P5: a v2 run's refused actions, itemised {action, resources, count}; absent for every other run.
             _summary["refused"] = refused;
+        }
+
+        if (StateRecord)
+        {
+            // Spec T6: when a v2 run's record was closed (UTC), the age `sweep-runs` measures; absent for every other run.
+            _summary["ended_at"] = RunStatus.Stamp(DateTimeOffset.UtcNow);
         }
 
         AddRequested();

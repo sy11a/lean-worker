@@ -36,6 +36,7 @@ internal static class Program
                 "status" => await StatusCommand.RunAsync(args[1..], Console.Out, StatusReader.Host(), Directory.GetCurrentDirectory(), StatusEnvironment.Host(),
                     StatusHost.For(TimeProvider.System)).ConfigureAwait(false),
                 "sweep-worktrees" => await WorktreeSweep.RunAsync(args[1..]).ConfigureAwait(false),
+                "sweep-runs" => SweepRunsCommand.Run(args[1..], Console.Out, Console.Error),
                 "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };

@@ -137,7 +137,7 @@ public sealed class IdentityCases : IAsyncDisposable
         OpencodeApi.Answer answer = await raw.SendAsync(HttpMethod.Get, "/api/session/" + id, body: null, Cancel);
         Assert.True(answer.Status is 200, "GET /api/session/" + id + ": " + answer);
         JsonObject session = answer.Json!["data"]!.AsObject();
-        string runDir = Path.GetDirectoryName(Assert.Single(Directory.GetFiles(_rig.RunsRoot, "status.json", SearchOption.AllDirectories)))!;
+        string runDir = Path.GetDirectoryName(Assert.Single(Directory.GetFiles(_rig.Records, "status.json", SearchOption.AllDirectories)))!;
         JsonObject expected = new()
         {
             ["track"] = OwnerTrack,

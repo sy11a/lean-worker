@@ -114,6 +114,11 @@ internal sealed class Options
                                      origin/<default branch>, that no process works in and that is older than
                                      --older-than-days (default 3) goes; --apply removes it (a dry run otherwise);
                                      locked or protected worktrees (*-pinned, pinned, --protect) stay
+          sweep-runs [--older-than-days <n>] [--apply]
+                                     remove the opencode 2 run records (<state>/runs/<track@>/<run>/) that ended more
+                                     than --older-than-days (default 30) ago, after appending one line per run to
+                                     <state>/verdicts.jsonl; live runs and links are never swept; a dry run without
+                                     --apply; v1 and Claude records are not touched
           opencode2 install <version>
                                      install an accepted opencode 2 version (opencode-versions.json) into the v2 home
                                      of runtime.json: package integrity checked before unpacking, lib/<version>/, the
@@ -123,6 +128,9 @@ internal sealed class Options
           opencode2 unit [--output <file>]
                                      the systemd user unit of the opencode 2 server (serve --service) from
                                      runtime.json, printed or written to <file> (mode 644); never runs systemctl
+          opencode2 unit --sweep-timer
+                                     prints lean-worker-sweep-runs.timer (daily, Persistent=true) and its .service
+                                     (sweep-runs --apply); never writes or enables them
           opencode2 orchestrator [--track <track>] [--handoff <path>]
                                      create an orchestrator session on the opencode 2 server (track: the repository's
                                      name; handoff: <git root>/.lean-worker/handoff.md) and print its id and the TUI
@@ -298,6 +306,34 @@ internal sealed class Options
     /// and the sandbox hides it (spec P1, section 8a); null for every other run.
     /// </summary>
     internal string? Opencode2PasswordFile;
+
+    /// <summary>
+    /// Whether the run's record lives in the state directory (spec T6, plan G10): a v2 run's, once
+    /// <see cref="ResolveOpencodeAsync"/> passed it; v1 and Claude runs keep the runs root.
+    /// </summary>
+    internal bool StateRecord => Opencode2Server is not null;
+
+    /// <summary>
+    /// The folder the run dir is claimed in (spec T6, plan G10): a v2 run's is <c>&lt;state&gt;/runs/&lt;track@&gt;</c>
+    /// (<see cref="RunRecords.TrackRunsForHost"/>, with <see cref="OwnerTrack"/>, which a v2 launch always has, else
+    /// <c>_</c>); every other run's is <c>&lt;runs-root&gt;/runs</c> under <paramref name="runsRoot"/>. A track that
+    /// cannot name a folder, or no state directory, is a <see cref="LaunchException"/> (exit 2). Nothing is made here.
+    /// </summary>
+    internal string RecordsFolder(string runsRoot) => StateRecord ? RunRecords.TrackRunsForHost(OwnerTrack) : Path.Combine(runsRoot, "runs");
+
+    /// <summary>
+    /// Makes a v2 run's record folder <paramref name="folder"/> (<see cref="RunRecords.Ensure"/>: 0700, never through
+    /// a link); nothing for every other run, whose runs folder the claim makes as before.
+    /// </summary>
+    internal void EnsureRecordsFolder(string folder)
+    {
+        if (!StateRecord)
+        {
+            return;
+        }
+
+        RunRecords.Ensure(folder);
+    }
 
     /// <summary>
     /// In-process seam for tests only: replaces <see cref="V2WorkerChecks.SandboxProblem"/> (null: the sandbox runs; a

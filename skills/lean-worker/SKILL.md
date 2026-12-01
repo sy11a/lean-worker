@@ -389,3 +389,13 @@ per-run path would break it), `command.txt`, `stream.jsonl`, `summary.json` and 
 `.lean-worker/runs.jsonl` with the profile, runtime, provider, model, billing, status, turns,
 API calls, cost, budget, wrap-up, token split, first-call and peak context, the first call's
 cache-read tokens and its cache-read share, and quota used.
+
+An opencode 2 run (`--opencode v2`) keeps its record outside the repository instead:
+`<state>/runs/<track@>/<run>/` (`<state>` is `LEAN_WORKER_STATE_DIR`, else
+`$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<track@>` is the owner track
+with `/` written as `@`), with `run.log` instead of `stream.jsonl` and `system.md` read from
+there; its worktree keeps `.lean-worker/inbox/` only, and the `runs.jsonl` line is still appended.
+The result block's `run:` line names that path. `LeanWorker sweep-runs` (a dry run; `--apply`
+removes) clears such records that ended over 30 days ago (`--older-than-days N`), first
+appending one line per run to `<state>/verdicts.jsonl`; `LeanWorker opencode2 unit --sweep-timer`
+prints a daily systemd user timer for it, which you install yourself.

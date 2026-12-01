@@ -181,6 +181,38 @@ public sealed class StatusIndexTests : IDisposable
         Assert.Equal(["20261122-135850-1-r1.json"], names);
     }
 
+    /// <summary>
+    /// Spec T6 (P3-06): the index lists a pointer naming a v1 run dir (<c>&lt;runs-root&gt;/runs/&lt;run&gt;</c>) and one
+    /// naming a v2 record (<c>&lt;state&gt;/runs/&lt;track@&gt;/&lt;run&gt;</c>, beside the pointers), and the track folder
+    /// itself is never taken for a pointer.
+    /// </summary>
+    [Fact]
+    public async Task Pointers_naming_a_v1_run_dir_and_a_v2_record_are_both_listedAsync()
+    {
+        using StatusIndexRig rig = new();
+        StatusIndexRig.Added v1 = rig.Add("v1-run");
+        DateTimeOffset started = StatusDocs.Now - TimeSpan.FromMinutes(4);
+        string id = StatusIndexRig.Id(started, "v2-run");
+        string dir = Path.Combine(rig.Folder, "repo@oc2", id);
+        _ = Directory.CreateDirectory(dir);
+        JsonObject doc = StatusDocs.Make("v2-run", worker: StatusDocs.Worker(), startedAt: started);
+        JsonObject run = doc["run"]!.AsObject();
+        run["id"] = id;
+        run["dir"] = dir;
+        run["chain_id"] = id;
+        await File.WriteAllTextAsync(Path.Combine(dir, "status.json"), doc.ToJsonString(), TestContext.Current.CancellationToken);
+        string v2Pointer = rig.NextName(started);
+        _ = rig.WritePointer(v2Pointer, StatusIndexRig.Pointer(dir, id, parent: null, [], doc["launcher"]!.DeepClone().AsObject(), started).ToJsonString());
+
+        (List<string> names, bool complete) = StatusIndex.List(rig.Folder, ReadBudget.Default());
+        (int code, string json) = await rig.AllAsync("--json");
+
+        Assert.True(complete);
+        Assert.Equal([v1.Pointer, v2Pointer], names.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal(0, code);
+        Assert.Equal(["v1-run", "v2-run"], StatusIndexRig.JsonNames(json).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
     [Fact]
     public void A_missing_folder_or_a_folder_that_is_a_link_lists_nothing()
     {

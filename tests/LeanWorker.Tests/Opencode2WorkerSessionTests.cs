@@ -99,14 +99,15 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// The session's events: connected; then, once the client ran, one step of 1000 input tokens with the text DONE and
     /// the session's success (the session shows busy from the subscription and idle before its end, as 2.4.2 does).
     /// </summary>
-    private static async IAsyncEnumerable<JsonObject> SessionEventsAsync(FakeV2Server server, string root, string marker, AtSubscribe seen,
+    private static async IAsyncEnumerable<JsonObject> SessionEventsAsync(FakeV2Server server, string records, string marker, AtSubscribe seen,
                                                                          [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         JsonObject session = server.Sessions[0];
         string id = session["id"]!.GetValue<string>();
         session["time"]!["busy"] = 1;
         seen.ClientHadRun = File.Exists(marker);
-        string status = Assert.Single(Directory.GetFiles(root, "status.json", SearchOption.AllDirectories));
+        // T6 (P3-06): a v2 run's status.json is in its record under <state>/runs/<track@>/<run>/, not in the repository.
+        string status = Assert.Single(Directory.GetFiles(records, "status.json", SearchOption.AllDirectories));
         seen.StatusSessionId = JsonNode.Parse(await File.ReadAllTextAsync(status, cancellationToken))?["session_id"]?.GetValue<string>();
         yield return V2Events.Connected();
         for (int i = 0; i < 1500 && !File.Exists(marker); i++)
@@ -126,7 +127,12 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// <summary>
     /// One launch: the repository, the run dir, the session id and the exit code.
     /// </summary>
-    private sealed record Launched(string Repo, string RunDir, string Id, int Code);
+    private sealed record Launched(string Repo, string RunDir, string Id, int Code, string State);
+
+    /// <summary>
+    /// The folder a v2 run of <see cref="Track"/> keeps its record in: <c>&lt;state&gt;/runs/repo@oc2</c> (T6).
+    /// </summary>
+    private static string TrackRecords(string state) => Path.Combine(state, "runs", "repo@oc2");
 
     /// <summary>
     /// A v2 launch against <paramref name="server"/> with the client of <see cref="WriteClient"/> touching
@@ -140,7 +146,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         // The run's worktree goes beside the repository (Workspace); removed with the temp folders.
         _dirs.Track(WorktreesOf(repo));
         WriteClient(home, clientRan);
-        server.Events = token => SessionEventsAsync(server, root, clientRan, seen, token);
+        server.Events = token => SessionEventsAsync(server, TrackRecords(state), clientRan, seen, token);
         (int code, string stdout) = await RunHardeningOpencode2Tests.LaunchAsync(root, "touch '" + stubRan + "'\n" + RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o =>
         {
             o.Name = "job";
@@ -151,7 +157,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
             V2Fixture.Launch(o, server, home);
         });
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
-        return new Launched(repo, runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code);
+        return new Launched(repo, runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code, state);
     }
 
     /// <summary>
@@ -207,6 +213,8 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         Assert.Contains("step_finish", await File.ReadAllTextAsync(Path.Combine(runDir, "run.log"), TestContext.Current.CancellationToken), StringComparison.Ordinal);
         JsonObject status = StatusFileAssert.Read(runDir);
         Assert.Equal(id, status["session_id"]!.GetValue<string>());
+        // T6: the record is <state>/runs/<track@>/<run>/.
+        Assert.Equal(ResolvedPath.Of(TrackRecords(launched.State)), ResolvedPath.Of(Path.GetDirectoryName(runDir)!));
         Assert.Equal(Track, status["owner_track"]!.GetValue<string>());
     }
 
@@ -231,8 +239,10 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         Assert.All((string[])["command.txt", "stderr.txt.launcher", "status.json", "summary.json", "run.log"],
             name => Assert.True(File.Exists(Path.Combine(launched.RunDir, name)), name + " was not written"));
         string root = Path.Combine(launched.Repo, ".lean-worker");
+        // The state's runs folder holds the record (T6) and the index pointer; the password file beside it is the source.
         IEnumerable<string> written = Directory.GetFiles(launched.RunDir, "*", SearchOption.AllDirectories)
-            .Concat(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+            .Concat(Directory.GetFiles(root, "*", SearchOption.AllDirectories))
+            .Concat(Directory.GetFiles(Path.Combine(launched.State, "runs"), "*", SearchOption.AllDirectories));
         string[] files = [.. written.Select(f => Path.GetFullPath(f)).Distinct(StringComparer.Ordinal)];
         Assert.All(files, file =>
             Assert.False(File.ReadAllText(file).Contains(RunHardeningOpencode2Tests.PasswordText, StringComparison.Ordinal), file + " holds the server's password"));

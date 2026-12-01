@@ -4,6 +4,11 @@
 // rewritten; `status` finds the runs of a session through it, whichever runs root they live under.
 // LEAN_WORKER_STATE_DIR moves the index (to <that>/runs), for tests and tools.
 //
+// A pointer's run_dir names either layout (spec T6, plan G10): <runs-root>/runs/<run>/ (v1 and Claude runs) or
+// <state>/runs/<track@>/<run>/ (v2 runs; RunRecords), the latter in subfolders of this very folder. The listing takes
+// the file entries of this folder only, so a track folder is never taken for a pointer, and every reader (status,
+// --wait, the scan) reads each pointer's run dir wherever it is; the run id is the run dir's name in both.
+//
 // A pointer is as untrusted as a status file (any process of the user can write the folder): the
 // reader takes it through StatusFile and checks every field it uses. Deleting (reaping) is limited
 // to regular files directly in the index folder whose name has the pointer form, and to the
@@ -281,7 +286,9 @@ internal static class StatusIndex
     /// budget: only names of the pointer form, never a path below the folder. The listing itself
     /// runs on the thread with the deadline (.NET's enumeration stats an entry that is a link to
     /// tell whether its target is a directory), and Complete is false when it did not finish. A
-    /// folder that is missing or is itself a symbolic link lists nothing.
+    /// folder that is missing or is itself a symbolic link lists nothing. The v2 records' track
+    /// folders (<see cref="RunRecords"/>) are directories, so they are never listed; the pointers
+    /// that name the runs in them are, like every other pointer (both layouts, spec T6).
     /// </summary>
     public static (List<string> Names, bool Complete) List(string folder, ReadBudget budget) => budget.List(add => Collect(folder, n => IsPointerName(n), add));
 
