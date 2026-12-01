@@ -497,7 +497,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   edit action, in `.git` or `.opencode`, and whenever the session's floor, evaluated again in the guard (`*` any
   text, `?` one character, last match wins), says deny. D16 (plan section 9): a v2 worker launch also refuses (exit
   2) when its working directory, the run's worktree, or a folder above either up to its git root holds
-  `.opencode/plugin` or `.opencode/plugins`, and when `GET /api/plugin` lists a local plugin outside the version's
+  `.opencode/plugin` or `.opencode/plugins` (the climb stops at the first `.git` entry, except an empty or unlistable
+  `.git` folder, such as the sandbox mask's leftover mount point, which git skips too; with no other `.git` above,
+  every folder up to the outermost skipped one is checked), and when `GET /api/plugin` lists a local plugin outside the version's
   pinned folders or a plugin of any source type but `builtin` and `local`; v1's floor denies edits of `.opencode`
   and every bash command naming `.opencode/plugin` (a list, not a boundary: v2's check after the run is). Stated
   limits: the guard's matcher reimplements opencode's wildcard (a difference refuses or allows a simple command the

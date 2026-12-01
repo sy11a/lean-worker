@@ -39,19 +39,32 @@ internal static class V2WorkerChecks
     /// <summary>
     /// D16 item 1: refuses when <paramref name="directory"/> or a folder above it, up to and including the first that
     /// holds <c>.git</c> (its git root; without one, only <paramref name="directory"/>), holds
-    /// <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included).
+    /// <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included). An empty <c>.git</c> folder (the
+    /// mount point the tool-shell sandbox's mask leaves behind, <see cref="FloorV2.IsEmptyFolder"/>) or one that cannot
+    /// be listed does not stop the climb: git, and so opencode's project root, skips a <c>.git</c> that is no repository
+    /// and climbs on, so stopping there would leave a parent's plugin folder unchecked (fail closed: more folders
+    /// checked). When no folder above holds a real <c>.git</c>, the check still covers every folder up to the outermost
+    /// skipped one (a tool that does take any <c>.git</c> entry as the root would stop there).
     /// </summary>
     public static void RefuseProjectPlugins(string directory)
     {
         ArgumentNullException.ThrowIfNull(directory);
         string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         List<string> folders = [];
+        int skipped = 0;
         while (current is not null)
         {
             folders.Add(current);
-            if (PluginPins.Entry(Path.Combine(current, ".git")) is not null)
+            string dotGit = Path.Combine(current, ".git");
+            EntryType? type = PluginPins.Entry(dotGit)?.Type;
+            if (type is not null && (type is not EntryType.Directory || FloorV2.IsEmptyFolder(dotGit) is false))
             {
                 break;
+            }
+
+            if (type is not null)
+            {
+                skipped = folders.Count;
             }
 
             current = Path.GetDirectoryName(current);
@@ -59,7 +72,7 @@ internal static class V2WorkerChecks
 
         if (current is null)
         {
-            folders = [folders[0]];
+            folders = folders.GetRange(0, Math.Max(skipped, 1));
         }
 
         foreach (string folder in folders)

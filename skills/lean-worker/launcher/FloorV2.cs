@@ -459,7 +459,7 @@ internal static class FloorV2
     {
         string dotGit = Path.Combine(worktree, ".git");
         EntryType? type = PluginPins.Entry(dotGit)?.Type;
-        if (type is null || (type is EntryType.Directory && IsEmptyFolder(dotGit)))
+        if (type is null || (type is EntryType.Directory && IsEmptyFolder(dotGit) is true))
         {
             a.AddRange(["--tmpfs", dotGit, "--remount-ro", dotGit]);
             return;
@@ -595,15 +595,11 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// <see cref="PluginPins.Entry"/> for a known socket path, except that EACCES (a folder on the path the user cannot
-    /// search, such as a root-only <c>/run/podman</c>) reads as absent: the user cannot <c>connect()</c> to it either,
-    /// so it needs no mask. Every other failure refuses.
-    /// </summary>
-    /// <summary>
     /// True when the folder <paramref name="path"/> holds no entry at all (hidden ones included); false when it holds
-    /// one or cannot be listed (the caller then keeps its rules for a folder: fail closed).
+    /// one; null when it cannot be listed (each caller picks its fail-closed side: the floor keeps its rules for a
+    /// folder, the D16 plugin climb goes on).
     /// </summary>
-    private static bool IsEmptyFolder(string path)
+    internal static bool? IsEmptyFolder(string path)
     {
         try
         {
@@ -618,10 +614,15 @@ internal static class FloorV2
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return false;
+            return null;
         }
     }
 
+    /// <summary>
+    /// <see cref="PluginPins.Entry"/> for a known socket path, except that EACCES (a folder on the path the user cannot
+    /// search, such as a root-only <c>/run/podman</c>) reads as absent: the user cannot <c>connect()</c> to it either,
+    /// so it needs no mask. Every other failure refuses.
+    /// </summary>
     private static (EntryType Type, uint Links)? SocketEntry(string path)
     {
         try { return NativeMethods.EntryOf(path); }
