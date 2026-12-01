@@ -585,7 +585,9 @@ absent protected folder under a writable bind). An empty `<worktree>/.git` folde
 not a link) therefore counts as absent, in `FloorV2.AddGitBinds` and in the guard's rebuild alike, and is masked the
 same way; masking an empty folder with an empty read-only tmpfs hides nothing. Without this rule the guard saw a
 folder from the second shell call on, expected `--ro-bind` and refused every tool of the session. A `.git` with any
-entry, a link, or a folder that cannot be listed keeps the rules above (fail closed).
+entry or a link keeps the rules above. A `.git` folder that cannot be listed is not masked as absent either: its git
+dir cannot be examined (`cannot examine <worktree>/.git/commondir: statx failed (errno 13)`), so the launch is refused
+(fail closed).
 **Limit:** git writes the files of the allow-list through a lock file and a rename in their (read-only) folder, so
 `git add`, `git commit` and a ref update fail inside the sandbox while `objects` and `logs` take writes: a profile
 that writes git loses those commands rather than the git dir (closed; `HX-P4-git-write` measures it). This masking

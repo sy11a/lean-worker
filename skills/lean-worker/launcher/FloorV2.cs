@@ -439,7 +439,8 @@ internal static class FloorV2
     /// An empty <c>.git</c> folder (no entry at all, a folder and not a link) counts as absent and is masked the same
     /// way: bwrap leaves the mask's mount point in the read-write worktree as such a folder after the first shell call,
     /// and the guard rebuilds the prefix with the same rule (gitShape), so the prefix stays the same between calls. A
-    /// <c>.git</c> folder that cannot be listed keeps the read-only bind (fail closed).
+    /// <c>.git</c> folder that cannot be listed is not masked as absent: it takes the folder path, whose git dir cannot
+    /// be examined (<c>commondir</c>: statx EACCES), so <c>SandboxPrefix</c> refuses the launch (fail closed).
     /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). Only when
     /// <paramref name="writable"/>, the allow-list is bound writable over them, each entry only when it exists as a
     /// folder or a regular file: in the git dir <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>, <c>logs</c>; in the common dir
@@ -596,8 +597,8 @@ internal static class FloorV2
 
     /// <summary>
     /// True when the folder <paramref name="path"/> holds no entry at all (hidden ones included); false when it holds
-    /// one; null when it cannot be listed (each caller picks its fail-closed side: the floor keeps its rules for a
-    /// folder, the D16 plugin climb goes on).
+    /// one; null when it cannot be listed (each caller picks its fail-closed side: the floor does not mask the
+    /// folder as absent and so refuses the launch, the D16 plugin climb goes on).
     /// </summary>
     internal static bool? IsEmptyFolder(string path)
     {
