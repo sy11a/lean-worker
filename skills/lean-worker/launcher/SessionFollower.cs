@@ -15,16 +15,20 @@
 // The end of the run is the root session's end (session.execution.succeeded/failed/interrupted, or outcome on a
 // re-read), never the client's exit; a client that exits while the session is not running (never started) ends the run
 // crashed (ClientExitedAsync). When the stream drops (or is idle and GET /api/info fails or shows another server
-// process): the server's identity is read again (ServerIdentity: the pid from /api/info, its start time from
-// /proc/<pid>/stat); the stream is opened again first and only then are GET /api/session/<id>
+// process): the server's identity is read again (ServerIdentity: the pid of the process holding the server side of a
+// connection opened for GET /api/info, from its listener check, and its start time from /proc/<pid>/stat); the stream
+// is opened again first and only then are GET /api/session/<id>
 // and the messages of the root and of every child session (GET /api/session?parentID=..., so a child created during
 // the drop is found too) re-read (so nothing falls between the re-read and the live events; the dedup by message id
-// absorbs the overlap), the missed steps are fed, and an ended session ends the run. A non-200 answer during this is a
-// drop too, retried within ReconnectWindow from the drop.
+// absorbs the overlap), the missed steps are fed, and an ended session ends the run; then the identity is read once
+// more before the outage ends. A 5xx or 429 during this is a drop too, retried within ReconnectWindow from the drop;
+// any other non-200 is a metering failure. Every end that is the follower's own (crashed) is stopped by the launcher
+// (WorkerProcess.FeedAndFollowAsync, N1), so a session that runs on is interrupted and confirmed.
 //
 // A server restart (S6) is a change of the server process, and only that: another pid, or the same pid with another
-// start time (an unreadable start time counts as a change, fail closed). The identity is recorded when following
-// begins and compared on every reconnect and in the liveness check. A plain drop with the same identity is a drop: the
+// start time (an unreadable start time counts as a change, fail closed; unreadable when following begins, the launch
+// is refused, exit 8). The identity is recorded when following begins and compared on every reconnect, after the
+// catch-up and in the liveness check. A root call counts as open at a drop while no root execution.* event was seen. A plain drop with the same identity is a drop: the
 // re-read catches up, with no resume note. A restart stays pending until it is handled (an attempt that fails before
 // the re-read does not forget it). Under serve --service the
 // session is active again and the cut model call is redone: the run records "resumed after a server restart" naming it
@@ -121,6 +125,7 @@ internal sealed class SessionFollower
     private string? _openStep;
     private string? _openTool;
     private bool _executing;
+    private bool _rootExecutionSeen;
 
     // The current outage (a drop not yet caught up): since when, how many reconnects it took, what was open at the
     // drop, and whether a restart seen in it still waits to be handled (S6). A restart with a root call open at the drop
@@ -200,6 +205,12 @@ internal sealed class SessionFollower
         try
         {
             _server = await _api.ServerIdentityAsync(cancellationToken).ConfigureAwait(false);
+
+            // S6 compares the start time on every reconnect: one that cannot be read now would make every later
+            // silence a restart, so the launch is refused here, before the client starts (minor 8).
+            _ = _server.StartTicks ?? throw new LaunchRefusedException(LaunchRefused.ServerDown,
+                "cannot identify the opencode 2 server process",
+                $"the start time of the server process ({_server}) cannot be read from /proc/<pid>/stat, so a server restart could not be told from a silence (S6)");
         }
         catch (Exception ex) when (ex is LaunchException)
         {
@@ -269,14 +280,16 @@ internal sealed class SessionFollower
         {
             Dropped($"{ex.Message} ({ex.Detail})");
         }
-        catch (LaunchException ex) when (ex.HttpStatus is not null)
+        catch (LaunchException ex) when (Retryable(ex.HttpStatus))
         {
-            // A non-200 (a 5xx while the service restarts): a drop, retried within the reconnect window.
+            // A 5xx (the service restarting) or a 429: a drop, retried within the reconnect window.
             Dropped(ex.Message);
         }
         catch (LaunchException ex)
         {
-            // An answer of another shape (an event that is not JSON, a re-read that does not parse): fail closed.
+            // Any other 4xx, or an answer of another shape (an event that is not JSON, a re-read that does not parse):
+            // fail closed.
+            _lastDrop = ex.Message;
             MeteringFailure(ex.Message);
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException)
@@ -286,6 +299,11 @@ internal sealed class SessionFollower
 
         return true;
     }
+
+    /// <summary>
+    /// The HTTP statuses that are a drop to retry (N1): a 5xx and 429. Any other non-200 is a metering failure.
+    /// </summary>
+    private static bool Retryable(int? status) => status is (>= 500 and <= 599) or 429;
 
     private void Dropped(string why)
     {
@@ -312,6 +330,7 @@ internal sealed class SessionFollower
         if (!first)
         {
             await CatchUpAsync(cancellationToken).ConfigureAwait(false);
+            await SameServerAfterCatchUpAsync(cancellationToken).ConfigureAwait(false);
             EndOutage();
         }
 
@@ -326,6 +345,28 @@ internal sealed class SessionFollower
         }
 
         Dropped("the event stream ended");
+    }
+
+    /// <summary>
+    /// Minor 7: the server's identity read again after the catch-up, before the outage ends. A server that restarted
+    /// between the identity read of the reconnect and the new stream is marked now (the restart stays pending) and the
+    /// subscription ends as a drop, so the next reconnect handles it, instead of a later silence or drop.
+    /// </summary>
+    private async Task SameServerAfterCatchUpAsync(CancellationToken cancellationToken)
+    {
+        if (_ended.Task.IsCompleted)
+        {
+            return;
+        }
+
+        ServerIdentity now = await _api.ServerIdentityAsync(cancellationToken).ConfigureAwait(false);
+        if (_server.IsSameProcess(now))
+        {
+            return;
+        }
+
+        MarkRestart(now);
+        throw new IOException($"the server is another process after the re-read ({now})");
     }
 
     /// <summary>
@@ -410,7 +451,8 @@ internal sealed class SessionFollower
         _outage = true;
         _outageStart = _clock.GetTimestamp();
         _attempts = 0;
-        _callOpenAtDrop = _executing || _openStep is not null || _openTool is not null;
+        // A root call is open also while no root execution.* event was seen yet: its start can fall into the drop.
+        _callOpenAtDrop = _executing || _openStep is not null || _openTool is not null || !_rootExecutionSeen;
         _cutCall = CutCall();
     }
 
@@ -471,9 +513,17 @@ internal sealed class SessionFollower
 
                 return true;
             }
-            catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException)
+            catch (Exception ex) when (ex is LaunchRefusedException or HttpRequestException or IOException
+                                           || (ex is LaunchException l && Retryable(l.HttpStatus)))
             {
                 _lastDrop = "GET /api/info: " + ex.Message;
+            }
+            catch (LaunchException ex)
+            {
+                // Any other 4xx, or an answer of another shape: a metering failure (the stop is asked for); the
+                // follower goes on trying, so the stop can see the session's end.
+                _lastDrop = "GET /api/info: " + ex.Message;
+                MeteringFailure(_lastDrop);
             }
         }
     }
@@ -849,6 +899,7 @@ internal sealed class SessionFollower
     /// </summary>
     private StreamActivity? OnExecution(string type, JsonObject data)
     {
+        _rootExecutionSeen |= type.StartsWith("session.execution.", StringComparison.Ordinal);
         if (type is "session.execution.started")
         {
             _executing = true;

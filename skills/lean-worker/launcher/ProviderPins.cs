@@ -10,8 +10,9 @@
 // so a header name, a model id or an option could carry a variable or a file's content to any https:// host. Neither
 // may appear anywhere in the file (its raw text, and every key and string of the parsed document, so an escaped form
 // is caught too; either case), except as the whole value of a provider's options.apiKey, and that value may only be
-// {env:NAME} with NAME matching ^[A-Z][A-Z0-9_]*_API_KEY$, never a password variable of the server
-// (Opencode2Runtime.PasswordVariables, UnitText.PasswordVariables) nor any OPENCODE_* name.
+// {env:<ID>_API_KEY}, <ID> being that provider's own id upper-cased with '-' turned into '_' (provider.zai-coding-plan:
+// {env:ZAI_CODING_PLAN_API_KEY}), so one provider's key cannot be sent to another provider's baseURL; never a password
+// variable of the server (Opencode2Runtime.PasswordVariables, UnitText.PasswordVariables) nor any OPENCODE_* name.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -40,17 +41,29 @@ internal static partial class ProviderPins
 
     private static readonly string[] _markers = ["{env:", "{file:"];
 
-    private const string ApiKeyRule = "{env:NAME} with NAME matching ^[A-Z][A-Z0-9_]*_API_KEY$, not a server password variable nor OPENCODE_*";
+    private const string ApiKeyRule = "{env:<ID>_API_KEY}, <ID> the provider's own id upper-cased with - turned into _, not a server password variable nor OPENCODE_*";
 
     /// <summary>
-    /// The variable an apiKey value names: <c>{env:NAME}</c> with NAME an <c>*_API_KEY</c> name that is no password
-    /// variable of the server and no <c>OPENCODE_*</c> name; else null.
+    /// The one variable the apiKey of provider <paramref name="providerId"/> may name: <c>&lt;ID&gt;_API_KEY</c>, the id
+    /// upper-cased (invariant) with <c>-</c> turned into <c>_</c>.
     /// </summary>
-    internal static string? ApiKeyName(string value)
+    internal static string KeyVariable(string providerId)
+    {
+        ArgumentNullException.ThrowIfNull(providerId);
+        return providerId.ToUpperInvariant().Replace('-', '_') + "_API_KEY";
+    }
+
+    /// <summary>
+    /// The variable the apiKey value of provider <paramref name="providerId"/> names: <c>{env:NAME}</c> with NAME
+    /// exactly <see cref="KeyVariable"/> of that provider, a name that is no password variable of the server and no
+    /// <c>OPENCODE_*</c> name; else null.
+    /// </summary>
+    internal static string? ApiKeyName(string value, string providerId)
     {
         ArgumentNullException.ThrowIfNull(value);
         Match m = EnvKey().Match(value);
-        return m.Success && AllowedName(m.Groups["name"].Value) ? m.Groups["name"].Value : null;
+        string name = m.Groups["name"].Value;
+        return m.Success && string.Equals(name, KeyVariable(providerId), StringComparison.Ordinal) && AllowedName(name) ? name : null;
     }
 
     private static bool AllowedName(string name)
@@ -140,7 +153,7 @@ internal static partial class ProviderPins
             case JsonValue v when v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? s) && HasMarker(s):
                 {
                     bool apiKey = path.Count is 4 && path[0] is "provider" && path[2] is "options" && path[3] is "apiKey";
-                    names.Add(apiKey && ApiKeyName(s) is { } name ? name : throw Substituted(file, path, apiKey ? "apiKey" : "a value"));
+                    names.Add(apiKey && ApiKeyName(s, path[1]) is { } name ? name : throw Substituted(file, path, apiKey ? "apiKey" : "a value"));
                     break;
                 }
         }
@@ -178,7 +191,7 @@ internal static partial class ProviderPins
 
             if (entry.ContainsKey("options"))
             {
-                Options(Obj(entry["options"], at + ".options", file), at + ".options", file);
+                Options(Obj(entry["options"], at + ".options", file), id, at + ".options", file);
             }
 
             if (entry.ContainsKey("models"))
@@ -191,7 +204,7 @@ internal static partial class ProviderPins
         }
     }
 
-    private static void Options(JsonObject options, string at, string file)
+    private static void Options(JsonObject options, string id, string at, string file)
     {
         Keys(options, _optionKeys, at, file);
         if (options.ContainsKey("baseURL"))
@@ -205,9 +218,9 @@ internal static partial class ProviderPins
         }
 
         if (options.ContainsKey("apiKey")
-            && !(options["apiKey"] is JsonValue v && v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? key) && ApiKeyName(key) is not null))
+            && !(options["apiKey"] is JsonValue v && v.GetValueKind() is JsonValueKind.String && v.TryGetValue(out string? key) && ApiKeyName(key, id) is not null))
         {
-            throw Refuse(file, at + ".apiKey", $"must be exactly {ApiKeyRule} (no literal key on disk)");
+            throw Refuse(file, at + ".apiKey", $"must be exactly {{env:{KeyVariable(id)}}}: {ApiKeyRule} (no literal key on disk)");
         }
 
         if (!options.ContainsKey("headers"))

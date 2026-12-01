@@ -32,8 +32,10 @@ internal interface ISessionApi
     Task<IReadOnlyList<string>> ChildSessionsAsync(string id, CancellationToken cancellationToken);
 
     /// <summary>
-    /// The server's identity: its pid from <c>GET /api/info</c> and that process's start time from
-    /// <c>/proc/&lt;pid&gt;/stat</c> (null when it cannot be read). A changed identity is a restart (S6).
+    /// The server's identity: its pid (on a verified connection, the process the listener check saw holding the server
+    /// side of a connection opened for <c>GET /api/info</c> alone; a <c>pid</c> in the answer that is not that process
+    /// is refused, exit 8) and that process's start time from <c>/proc/&lt;pid&gt;/stat</c> (null when it cannot be
+    /// read). A changed identity is a restart (S6).
     /// </summary>
     Task<ServerIdentity> ServerIdentityAsync(CancellationToken cancellationToken);
 

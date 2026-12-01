@@ -57,6 +57,7 @@ internal static class ListenerCheck
         public static readonly HttpRequestOptionsKey<LastFinding> Key = new("LeanWorker.ListenerCheck.LastFinding");
 
         private string? _text;
+        private IReadOnlyList<int>? _holders;
 
         /// <summary>
         /// The last finding, or null.
@@ -65,6 +66,16 @@ internal static class ListenerCheck
         {
             get => Volatile.Read(ref _text);
             set => Volatile.Write(ref _text, value);
+        }
+
+        /// <summary>
+        /// The processes the check saw holding the server side of the connection it passed for this request, or null
+        /// when no connection was opened (and so checked) for it.
+        /// </summary>
+        public IReadOnlyList<int>? Holders
+        {
+            get => Volatile.Read(ref _holders);
+            set => Volatile.Write(ref _holders, value);
         }
     }
 
@@ -78,7 +89,16 @@ internal static class ListenerCheck
     /// <see cref="ListenerCheckCanceledException"/> naming the last finding when one was pending.
     /// </summary>
     public static async Task VerifyAsync(IPEndPoint server, IPEndPoint client, ListenerIdentity expected, Uri url, IListenerProc? proc = null,
-                                         CancellationToken cancellationToken = default)
+                                         CancellationToken cancellationToken = default) =>
+        _ = await HoldersAsync(server, client, expected, url, proc, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// <see cref="VerifyAsync"/>, returning the processes of <paramref name="expected"/> seen holding the server side
+    /// of this connection (never empty: the check passes only when one is seen). The server's identity (S6) is taken
+    /// from these, not from what the server says about itself.
+    /// </summary>
+    public static async Task<IReadOnlyList<int>> HoldersAsync(IPEndPoint server, IPEndPoint client, ListenerIdentity expected, Uri url, IListenerProc? proc = null,
+                                                              CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(client);
@@ -99,10 +119,10 @@ internal static class ListenerCheck
         {
             while (true)
             {
-                ServerSocketFinding finding = Once((server, client, euid), expected, url, proc, ref notHeld, cancellationToken);
+                ServerSocketFinding finding = Once((server, client, euid), expected, url, proc, ref notHeld, out IReadOnlyList<int> holders, cancellationToken);
                 if (finding.Refusal is null)
                 {
-                    return;
+                    return holders;
                 }
 
                 TimeSpan left = RetryWindow - Stopwatch.GetElapsedTime(start);
@@ -131,8 +151,9 @@ internal static class ListenerCheck
     /// before them.
     /// </summary>
     private static ServerSocketFinding Once((IPEndPoint Server, IPEndPoint Client, uint Euid) connection, ListenerIdentity expected, Uri url, IListenerProc proc,
-                                            ref int notHeld, CancellationToken cancellationToken)
+                                            ref int notHeld, out IReadOnlyList<int> holders, CancellationToken cancellationToken)
     {
+        holders = [];
         cancellationToken.ThrowIfCancellationRequested();
         string tcp;
         string tcp6;
@@ -153,7 +174,8 @@ internal static class ListenerCheck
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (HeldBy(finding.Inode, expected, proc))
+        holders = Holders(finding.Inode, expected, proc);
+        if (holders.Count > 0)
         {
             return finding;
         }
@@ -244,17 +266,24 @@ internal static class ListenerCheck
     /// through <paramref name="proc"/>. A process that ends, or whose cgroup or descriptors cannot be read (another
     /// user's), does not count, so the answer is false unless a holder is really seen.
     /// </summary>
-    public static bool HeldBy(ulong inode, ListenerIdentity expected, IListenerProc proc)
+    public static bool HeldBy(ulong inode, ListenerIdentity expected, IListenerProc proc) => Holders(inode, expected, proc).Count > 0;
+
+    /// <summary>
+    /// The processes of <paramref name="expected"/> that have <c>socket:[inode]</c> among their open descriptors (the
+    /// same reads as <see cref="HeldBy"/>); empty when none is seen.
+    /// </summary>
+    public static IReadOnlyList<int> Holders(ulong inode, ListenerIdentity expected, IListenerProc proc)
     {
         ArgumentNullException.ThrowIfNull(expected);
         ArgumentNullException.ThrowIfNull(proc);
         if (inode is 0)
         {
-            return false;
+            return [];
         }
 
         string target = "socket:[" + inode.ToString(CultureInfo.InvariantCulture) + "]";
         IEnumerable<int> pids = expected.Pid is { } pid ? [pid] : proc.Pids();
+        List<int> holders = [];
         foreach (int p in pids)
         {
             if (expected.CgroupPath is not null && (proc.ReadCgroup(p) is not { } text || !expected.Contains(CgroupOf(text))))
@@ -264,11 +293,11 @@ internal static class ListenerCheck
 
             if (proc.FdTargets(p).Contains(target, StringComparer.Ordinal))
             {
-                return true;
+                holders.Add(p);
             }
         }
 
-        return false;
+        return holders;
     }
 
     /// <summary>

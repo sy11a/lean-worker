@@ -16,6 +16,9 @@ internal sealed class V2Client
     /// </summary>
     public static readonly TimeSpan EndWait = TimeSpan.FromSeconds(30);
 
+    // How often WaitOwnEndAsync reads the session after a crashed end.
+    private static readonly TimeSpan _ownEndPoll = TimeSpan.FromSeconds(1);
+
     private readonly V2Connection _server;
     private readonly string _ownerTrack;
     private readonly string _sessionId;
@@ -109,7 +112,7 @@ internal sealed class V2Client
         drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
             async (target, why) =>
             {
-                await stop.StopAsync(target, async token => await follower.WaitEndedAsync(token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false);
+                await stop.StopAsync(target, async token => await WaitOwnEndAsync(follower, api, token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false);
                 if (stop.StillRunning is not { } running)
                 {
                     return;
@@ -120,7 +123,8 @@ internal sealed class V2Client
                 live?.SessionEnded(V2Stop.StillRunningState);
             },
             async (code, token) => await follower.ClientExitedAsync(code, token).ConfigureAwait(false),
-            async () => await InterruptQuietlyAsync(api).ConfigureAwait(false));
+            async () => await InterruptQuietlyAsync(api).ConfigureAwait(false),
+            () => follower.End is { Outcome: not SessionEnd.Crashed });
         using V2Drive driven = drive;
         try
         {
@@ -129,7 +133,10 @@ internal sealed class V2Client
                 (int exitCode, bool timedOut, bool capKilled) = await Launcher.RunWorkerAsync(Prepared, taskText, streamPath, stderrPath, timeoutMinutes,
                     _ => true, _ => false, live, drive).ConfigureAwait(false);
                 await WaitEndAsync(follower).ConfigureAwait(false);
-                return (exitCode, timedOut, capKilled && Prepared.StoppedByMeter);
+
+                // The stop reason read again after the end wait: a cap reached on a step metered during the stop, the
+                // client's grace or this wait is the run's stop too, never a success (minor 1).
+                return (exitCode, timedOut, (capKilled && Prepared.StoppedByMeter) || drive.Reason is WorkerStop.Meter);
             }).ConfigureAwait(false);
         }
         finally
@@ -139,6 +146,39 @@ internal sealed class V2Client
             ResumedAfterRestart = follower.ResumedAfterRestart;
             StillRunning = stop.StillRunning;
             Notes = stop.StillRunning is { } running ? [.. follower.Notes, running] : [.. follower.Notes];
+        }
+    }
+
+    /// <summary>
+    /// What V2Stop waits for: the session's own end. The follower's own end (crashed: the server lost, a restart that
+    /// cut the session, the client gone while the session was not running) is not the session's: from then on the
+    /// session's state on the server decides (its outcome, or the session gone), read every second; a state that cannot
+    /// be read is not an end. So a stop after a crashed end goes on to its confirm and records a session still running.
+    /// </summary>
+    private async Task WaitOwnEndAsync(SessionFollower follower, ISessionApi api, CancellationToken cancellationToken)
+    {
+        SessionEnd end = await follower.WaitEndedAsync(cancellationToken).ConfigureAwait(false);
+        if (end.Outcome is not SessionEnd.Crashed)
+        {
+            return;
+        }
+
+        while (true)
+        {
+            try
+            {
+                SessionState? state = await api.SessionStateAsync(_sessionId, cancellationToken).ConfigureAwait(false);
+                if (state?.Ended is not false)
+                {
+                    return;
+                }
+            }
+            catch (LaunchException)
+            {
+                // Unreadable: not an end; the stop's confirm records it.
+            }
+
+            await Task.Delay(_ownEndPoll, TimeProvider.System, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -230,7 +270,8 @@ internal sealed class V2Client
     /// Settles <paramref name="o"/> from the session's end (<see cref="Finish(Outcome, SessionEnd, bool, bool)"/>),
     /// adds the follower's notes to <paramref name="notes"/>, and returns the run's status when the session decides it
     /// (<c>crashed</c>: a session a plain serve restart cut, or a server lost for good, S6; <c>error</c>: a metering
-    /// failure, L2), else null.
+    /// failure, L2, a session resumed after a restart, S6, or one still running after its stop, W5, so a wrap-up never
+    /// turns it into <c>wrapped-up</c>), else null.
     /// </summary>
     public string? Finish(Outcome o, List<string> notes)
     {
@@ -242,7 +283,7 @@ internal sealed class V2Client
             return "crashed";
         }
 
-        return MeteringFailed ? "error" : null;
+        return MeteringFailed || ResumedAfterRestart is not null || StillRunning is not null ? "error" : null;
     }
 
     /// <summary>
@@ -266,11 +307,22 @@ internal sealed class V2Client
         o.Subtype = o.IsError ? "error" : "success";
     }
 
+    /// <summary>
+    /// The log, best effort (minor 5): a log that cannot be written must not abort the stop, the interrupt or the
+    /// follower halfway; the run's status and notes still say what happened.
+    /// </summary>
     private void Log(string line)
     {
-        lock (_logGate)
+        try
         {
-            File.AppendAllText(_logPath, $"{DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture)} opencode 2: {line}{Environment.NewLine}", Json.Utf8);
+            lock (_logGate)
+            {
+                File.AppendAllText(_logPath, $"{DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture)} opencode 2: {line}{Environment.NewLine}", Json.Utf8);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Dropped: the log is the only thing lost.
         }
     }
 }

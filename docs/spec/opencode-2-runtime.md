@@ -105,10 +105,16 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   call (its tokens are spent twice); but it files sessions it creates under `$HOME`, whatever the directory header
   says. The choice of S1's mode, and what the launcher and `status` show after a restart, are made in the phase-3
   pull request of S1 from these notes. What the launcher does (P3-04): a restart means the server process changed,
-  and only that. The launcher records the server's identity when it begins to follow: the pid from `GET /api/info`
-  and that process's start time (field 22 of `/proc/<pid>/stat`). It compares it on every reconnect after a drop and
-  in the liveness check (every 30 s of a silent stream): another pid, or the same pid with another start time, is a
-  restart; a start time that cannot be read is a restart too (fail closed). A drop of the stream while the same
+  and only that. The launcher records the server's identity when it begins to follow: the pid of the process that
+  holds the server side of a verified connection opened for `GET /api/info` alone (the listener check's holder, not
+  the pid the server reports about itself; when the `pid` of `/api/info` is not that holder, in another pid namespace
+  for example, the launch is refused, exit 8) and that process's start time (field 22 of `/proc/<pid>/stat`). A start
+  time that cannot be read when following begins refuses the launch (exit 8) before the client starts. It compares
+  the identity on every reconnect after a drop, again after the re-read that catches up (a restart in between is not
+  left to a later drop), and in the liveness check (every 30 s of a silent stream): another pid, or the same pid with
+  another start time, is a restart; a start time that cannot be read later is a restart too (fail closed). A root
+  call counts as open at a drop also while no root `session.execution.*` event has been seen yet (its start can fall
+  into the drop). A drop of the stream while the same
   server process keeps running cuts no call and redoes none: it is a drop (L3: re-read and catch up), with no
   resume note, whatever was open at the drop. A restart stays pending until it is
   handled: a reconnect attempt that fails before the re-read does not forget it. Under `serve --service` the session
@@ -271,10 +277,16 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   for the end, and reads the session (`GET /api/session/<id>`, `GET /api/session/active`): a session still busy
   without idle or active, or one that cannot be read, is noted (`the opencode 2 session <id> was still running after
   the stop (<why>; <step>): ...`, in the summary and `session_notes`) with `session_state: still-running`, and the run
-  is never `success`. A stop reason the follower asked for is the run's stop even when the session's end reached the
-  wait first (a cap reached on the last step reads `budget-exceeded`, as v1 marks it on the line). A launcher failure
-  on the way (the stdin write, the wait, the stop itself) interrupts the session before the client's group is
-  signalled. When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then
+  is never `success`. **Every end of a v2 run other than the session's own outcome stops the session** with this
+  stop (the interrupt, then the confirm): the follower's own `crashed` (the server lost for the reconnect window, a
+  restart that cut the session, the session gone, the client exiting while the session is not running), a metering
+  failure, the timeout, a cap, and a launcher failure on the way (the stdin write, the wait, the stop itself; then
+  before the client's group is signalled). A `crashed` end does not end the stop's waits: they wait for the session's
+  own end, read from the server, so a session that runs on is recorded `still-running`. One place enforces this
+  (`WorkerProcess.FeedAndFollowAsync`). A stop reason the follower asked for is the run's stop even when the
+  session's end reached the wait first (a cap reached on the last step reads `budget-exceeded`, as v1 marks it on the
+  line); it is read again after the stop, the client's exit and the end wait, so a cap reached during the stop is never
+  `success`. A run with a `still-running` or a resumed note ends `error`, never `wrapped-up`. When the session ended (on its own or after a stop), the client gets 30 s to exit on its own, then
   SIGTERM, then after 10 s SIGKILL. After the client step the run waits up to 30 s more for the session's end. A v2 run's tool
   processes are children of the server, not of the client, so no group of the run holds them: its evidence reads
   `leftovers: unknown` (plan G3).
@@ -400,12 +412,13 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `GET /api/event` (live events only). Measured on 2.4.2 (#181): a `kill -9` of the client leaves the session
   running to `succeeded`; `GET /api/experimental/session/<id>/log?after=0` returns only a `log.synced` line and
   `follow=true` sends nothing live, so the log route is not a replay source on this version. (D18; lab L10)
-  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's identity (S6: the pid from
-  `GET /api/info` and its start time from `/proc/<pid>/stat`; another process is a restart), opens
-  `GET /api/event` again first and only then re-reads, so nothing falls between the re-read and the live events.
-  An answer with another HTTP status during this (a 5xx while the service restarts, on `/api/info`, `/api/event`,
-  the session or its messages) is a drop too, retried every second; a session that cannot be followed again within
-  2 min of the drop ends the run `crashed`. An answer of the wrong shape stays a metering failure (L2). While the
+  `HX-L3-client-dies`. As built: after a drop the launcher reads the server's identity (S6: the listener check's
+  holder of the `/api/info` connection and its start time from `/proc/<pid>/stat`; another process is a restart),
+  opens `GET /api/event` again first and only then re-reads, so nothing falls between the re-read and the live
+  events. A 5xx or a 429 during this (on `/api/info`, `/api/event`, the session or its messages; a 5xx while the
+  service restarts) is a drop too, retried every second; any other non-200 answer (a 4xx) is a metering failure,
+  as is an answer of the wrong shape (L2). A session that cannot be followed again within 2 min of the drop ends the
+  run `crashed`, and the session is then stopped (W5: interrupt and confirm). While the
   stream is silent, every 30 s the launcher reads the server's identity again: a server that does not answer, or is
   another process (S6: another pid or start time, or a start time that cannot be read), ends the subscription as a
   drop. A drop with the same server process is only a drop: the re-read catches up and the run is not marked
@@ -456,11 +469,15 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     `name`, `options` and `models`; `npm` refuses (no SDK is installed at run time);
   - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
     loopback host, with no user info (`https://user:pass@host` refuses). `apiKey`, when present, is exactly
-    `{env:NAME}` with `NAME` matching `^[A-Z][A-Z0-9_]*_API_KEY$` (no literal key on disk; the whole string must
-    match, a trailing newline included); `NAME` is never one of the server's password variables
-    (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the pattern would let it
-    through, so a config cannot send the server's password to a provider as its bearer key. `headers` is an object of
-    plain strings;
+    `{env:<ID>_API_KEY}`, where `<ID>` is that entry's own provider id upper-cased with `-` turned into `_`
+    (`provider.zai`: `{env:ZAI_API_KEY}`; `provider.zai-coding-plan`: `{env:ZAI_CODING_PLAN_API_KEY}`; an id whose
+    name would not match `^[A-Z][A-Z0-9_]*_API_KEY$`, one with a `.` for example, can hold no `apiKey`). No literal
+    key is on disk; the whole string must match, a trailing newline included. Binding the name to the provider keeps
+    one provider's key (say `ANTHROPIC_API_KEY`, in the server's environment for another use) from being sent to the
+    `baseURL` of a made-up provider. The name is never one of the server's password variables
+    (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the rule would let it
+    through (a provider id `opencode`), so a config cannot send the server's password to a provider as its bearer
+    key. `headers` is an object of plain strings;
   - `models.<m>` holds only `name`, `limit`, `headers` (plain strings: the zai affinity headers v1 sets) and
     `options`. `limit` holds only `context`, `input` and `output`, each a non-negative integer. A model's `options` is
     an object that may not hold `baseURL`, `apiKey`, `headers` or `npm` (they would bypass the checks above), and
@@ -471,7 +488,7 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     provider values: `{env:` and `{file:` (either case) refuse anywhere in `opencode.json`, in its raw text and in
     every key and string of the parsed document (so an escaped form such as `{env:` is caught too), except as
     the whole value of a provider's `options.apiKey` in the exact form above, which in the raw text must stand as the
-    plain JSON string `"{env:NAME}"`. `{file:` is allowed nowhere.
+    plain JSON string `"{env:<ID>_API_KEY}"`. `{file:` is allowed nowhere.
   
   `opencode2 install` writes no provider block; the operator adds one to `<v2 home>/.config/opencode/opencode.json`
   by hand (the file stays 0600), for example `"provider": {"zai": {"options": {"apiKey": "{env:ZAI_API_KEY}"}}}`; the key

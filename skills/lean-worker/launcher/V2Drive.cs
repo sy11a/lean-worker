@@ -6,12 +6,18 @@ namespace LeanWorker;
 /// asks for (<see cref="Request"/>: the cap, no-usage, a metering failure; it cancels <see cref="Requested"/>) or the
 /// timeout runs <see cref="Stop"/> (<see cref="V2Stop"/>: interrupt, wait, SIGTERM, SIGKILL) instead of v1's tree kill.
 /// A client that exits before the session's end asks <see cref="ClientExited"/> whether the run goes on (the session
-/// runs) or ended (crashed: it never ran). A launcher failure on the way sends <see cref="Interrupt"/> before the
-/// client's group is signalled.
+/// runs) or ended (crashed: it never ran). Every end other than the session's own (<see cref="EndedOnItsOwn"/>) runs
+/// <see cref="Stop"/> (N1: <see cref="WorkerProcess"/>'s FeedAndFollowAsync, the one place); <see cref="Interrupt"/> is
+/// the fallback when that stop itself fails on a launcher failure.
 /// </summary>
 internal sealed class V2Drive(Func<CancellationToken, Task> waitSessionEnded, Func<IStopTarget, string, Task> stop,
-                              Func<int, CancellationToken, Task<bool>> clientExited, Func<Task> interrupt) : IDisposable
+                              Func<int, CancellationToken, Task<bool>> clientExited, Func<Task> interrupt, Func<bool> endedOnItsOwn) : IDisposable
 {
+    /// <summary>
+    /// Whether the session ended with its own outcome (succeeded, failed, interrupted), not the follower's crashed.
+    /// </summary>
+    public bool EndedOnItsOwn => endedOnItsOwn();
+
     /// <summary>
     /// The client exited with the code before the session's end: true when the run goes on (the session runs), false
     /// when the run ended (the session's end is then recorded as crashed).

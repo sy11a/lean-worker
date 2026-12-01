@@ -180,7 +180,13 @@ internal sealed class ServerProbe
             await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
             IPEndPoint client = socket.LocalEndPoint as IPEndPoint
                 ?? throw new LaunchRefusedException(LaunchRefused.ServerDown, "cannot verify the process listening on " + Shown(url), "the connected socket has no local IP endpoint");
-            await ListenerCheck.VerifyAsync(endpoint, client, listener, url, proc, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<int> holders = await ListenerCheck.HoldersAsync(endpoint, client, listener, url, proc, cancellationToken).ConfigureAwait(false);
+            if (last is not null)
+            {
+                // The server's identity (S6) is read from these, not from the pid the server reports about itself.
+                last.Holders = holders;
+            }
+
             NetworkStream stream = new(socket, ownsSocket: true);
             socket = null;
             return stream;

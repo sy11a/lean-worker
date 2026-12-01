@@ -39,6 +39,8 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     private readonly TimeSpan _timeout;
     private readonly SocketsHttpHandler? _own;
     private readonly HttpClient _client;
+    private readonly SocketsHttpHandler? _freshOwn;
+    private readonly HttpClient? _fresh;
 
     /// <summary>
     /// A client of <paramref name="server"/> with <paramref name="timeout"/> per call (null: <see cref="DefaultTimeout"/>).
@@ -52,6 +54,12 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         {
             _own = ServerProbe.DirectHandler(server.Url, server.Listener, server.Proc, _timeout);
             _client = new HttpClient(_own, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+
+            // The identity read (S6) opens a connection of its own every time (none is reused), so the listener check
+            // of that very connection names the process that answers it.
+            _freshOwn = ServerProbe.DirectHandler(server.Url, server.Listener, server.Proc, _timeout);
+            _freshOwn.PooledConnectionLifetime = TimeSpan.Zero;
+            _fresh = new HttpClient(_freshOwn, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
         }
         else
         {
@@ -63,6 +71,8 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     {
         _client.Dispose();
         _own?.Dispose();
+        _fresh?.Dispose();
+        _freshOwn?.Dispose();
     }
 
     /// <summary>
@@ -232,17 +242,48 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     /// </summary>
     public async Task<long> ServerPidAsync(CancellationToken cancellationToken)
     {
-        const string what = "GET /api/info";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/info", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return PidOf(answer);
+    }
+
+    private const string InfoWhat = "GET /api/info";
+
+    private static long PidOf(JsonNode? answer)
+    {
         return answer?["pid"] is JsonValue v && v.TryGetValue(out long pid) && pid > 0
             ? pid
-            : throw SessionInfo.Bad(what, "no pid");
+            : throw SessionInfo.Bad(InfoWhat, "no pid");
+    }
+
+    /// <summary>
+    /// The server's pid (S6) on a verified connection: <c>GET /api/info</c> over a connection opened for it alone, and
+    /// the pid taken from that connection's listener check (the process holding its server side), not from what the
+    /// server says. A pid the server gives that is not one of those holders (another pid namespace, say) is refused
+    /// (exit 8), and so is an answer whose connection was not checked for it.
+    /// </summary>
+    private async Task<long> HolderPidAsync(HttpClient fresh, CancellationToken cancellationToken)
+    {
+        string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
+        (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        long said = PidOf(answer);
+        if (holders is not { Count: > 0 })
+        {
+            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{InfoWhat}: the connection it came on was not checked for it, so which process answered is not known");
+        }
+
+        return holders.Any(h => h == said)
+            ? said
+            : throw new LaunchRefusedException(LaunchRefused.ServerDown, down,
+                $"{InfoWhat}: the server gives pid {said.ToString(CultureInfo.InvariantCulture)}, but the server side of the verified connection is held by "
+                + string.Join(", ", holders.Select(p => p.ToString(CultureInfo.InvariantCulture))));
     }
 
     /// <inheritdoc/>
     public async Task<ServerIdentity> ServerIdentityAsync(CancellationToken cancellationToken)
     {
-        long pid = await ServerPidAsync(cancellationToken).ConfigureAwait(false);
+        long pid = _fresh is { } fresh
+            ? await HolderPidAsync(fresh, cancellationToken).ConfigureAwait(false)
+            : await ServerPidAsync(cancellationToken).ConfigureAwait(false);
         ProcProbe probe = pid <= int.MaxValue ? ProcFs.Host.Stat((int)pid) : ProcProbe.Failed("pid out of range");
         return new ServerIdentity(pid, probe.Kind is ProbeKind.Present && !probe.Stat.Exited ? probe.Stat.StartTicks : null);
     }
@@ -361,17 +402,26 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
     /// error, so a get never reads it as "not found"); any other status is a <see cref="LaunchException"/> with its
     /// <see cref="LaunchException.HttpStatus"/>.
     /// </summary>
-    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, CancellationToken cancellationToken)
+    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, CancellationToken cancellationToken) =>
+        (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, cancellationToken).ConfigureAwait(false)).Answer;
+
+    /// <summary>
+    /// <see cref="SendAsync"/> on <paramref name="client"/>, with the holders the listener check saw when it opened a
+    /// connection for this request (null when none was opened for it).
+    /// </summary>
+    private async Task<(JsonNode? Answer, IReadOnlyList<int>? Holders)> SendOnAsync(HttpClient client, HttpMethod method, string pathAndQuery, JsonObject? body, string what,
+                                                                                   bool notFoundIsNull, CancellationToken cancellationToken)
     {
         string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_timeout);
         using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body);
-        V2Call.Answer answer = await V2Call.SendAsync(_client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
+        V2Call.Answer answer = await V2Call.SendAsync(client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<int>? holders = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last.Holders : null;
         bool noContent = method == HttpMethod.Put;
         if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || (noContent && answer.Status is HttpStatusCode.NoContent))
         {
-            return null;
+            return (null, holders);
         }
 
         if (answer.Status is not HttpStatusCode.OK)
@@ -379,7 +429,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
             throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(answer.Status)}") { HttpStatus = (int)answer.Status };
         }
 
-        return Parse(answer.Body ?? throw new LaunchException($"the opencode 2 server's answer to {what} is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes"), what);
+        return (Parse(answer.Body ?? throw new LaunchException($"the opencode 2 server's answer to {what} is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes"), what), holders);
     }
 
     private static JsonNode? Parse(byte[] bytes, string what)

@@ -54,41 +54,41 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     public async Task StopAsync(IStopTarget? client, Func<CancellationToken, Task> waitEnded, string why, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(waitEnded);
-        log($"stop ({why}): POST /api/session/{sessionId}/interrupt");
+        Write($"stop ({why}): POST /api/session/{sessionId}/interrupt");
         await InterruptAsync(cancellationToken).ConfigureAwait(false);
         Reached = "interrupt";
         if (await WithinAsync(waitEnded, InterruptWait, cancellationToken).ConfigureAwait(false))
         {
-            log("session ended after the interrupt");
+            Write("session ended after the interrupt");
             return;
         }
 
         if (client?.HasExited is not false)
         {
-            log($"no end within {Seconds(InterruptWait)} s of the interrupt, and no client to signal");
+            Write($"no end within {Seconds(InterruptWait)} s of the interrupt, and no client to signal");
             await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         Reached = "term";
-        log($"no end within {Seconds(InterruptWait)} s of the interrupt: SIGTERM to the run client");
+        Write($"no end within {Seconds(InterruptWait)} s of the interrupt: SIGTERM to the run client");
         client.Terminate();
         bool? ended = await EndOrExitWithinAsync(waitEnded, client, cancellationToken).ConfigureAwait(false);
         if (ended is true)
         {
-            log("session ended after the SIGTERM");
+            Write("session ended after the SIGTERM");
             return;
         }
 
         if (ended is false)
         {
-            log("the run client exited after the SIGTERM; the session has not ended");
+            Write("the run client exited after the SIGTERM; the session has not ended");
             await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
             return;
         }
 
         Reached = "kill";
-        log($"no end within {Seconds(TermWait)} s of the SIGTERM: SIGKILL to the run client");
+        Write($"no end within {Seconds(TermWait)} s of the SIGTERM: SIGKILL to the run client");
         client.Kill();
         await ConfirmAsync(waitEnded, why, cancellationToken).ConfigureAwait(false);
     }
@@ -98,11 +98,11 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         try
         {
             bool interrupted = await api.InterruptAsync(sessionId, cancellationToken).ConfigureAwait(false);
-            log(interrupted ? "interrupt: interrupted" : "interrupt: nothing was running (interrupted: false); waiting for the end");
+            Write(interrupted ? "interrupt: interrupted" : "interrupt: nothing was running (interrupted: false); waiting for the end");
         }
         catch (LaunchException ex)
         {
-            log("interrupt failed: " + ex.Message + "; waiting for the end");
+            Write("interrupt failed: " + ex.Message + "; waiting for the end");
         }
     }
 
@@ -112,11 +112,11 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
     /// </summary>
     private async Task ConfirmAsync(Func<CancellationToken, Task> waitEnded, string why, CancellationToken cancellationToken)
     {
-        log($"POST /api/session/{sessionId}/interrupt again");
+        Write($"POST /api/session/{sessionId}/interrupt again");
         await InterruptAsync(cancellationToken).ConfigureAwait(false);
         if (await WithinAsync(waitEnded, ConfirmWait, cancellationToken).ConfigureAwait(false))
         {
-            log("session ended after the second interrupt");
+            Write("session ended after the second interrupt");
             return;
         }
 
@@ -139,12 +139,12 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
 
         if (running is null)
         {
-            log("the session is not running any more");
+            Write("the session is not running any more");
             return;
         }
 
         StillRunning = $"the opencode 2 session {sessionId} was still running after the stop ({why}; {Reached}): {running}";
-        log(StillRunning);
+        Write(StillRunning);
     }
 
     /// <summary>
@@ -197,6 +197,21 @@ internal sealed class V2Stop(ISessionApi api, string sessionId, Action<string> l
         Task ended = waitEnded(cancellationToken);
         Task first = await Task.WhenAny(ended, client.ExitedAsync(cancellationToken)).ConfigureAwait(false);
         return first == ended && ended.IsCompletedSuccessfully;
+    }
+
+    /// <summary>
+    /// One step to the log, best effort: a log that cannot be written must not abort the stop halfway (minor 5).
+    /// </summary>
+    private void Write(string line)
+    {
+        try
+        {
+            log(line);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // The stop goes on; StillRunning still records a session that runs on.
+        }
     }
 
     private static string Seconds(TimeSpan t) => t.TotalSeconds.ToString(CultureInfo.InvariantCulture);
