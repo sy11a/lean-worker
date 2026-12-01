@@ -78,6 +78,39 @@ public sealed class ContinueFromLaunchTests : IDisposable
         _ = Assert.Single(await File.ReadAllLinesAsync(Path.Combine(root, "runs.jsonl"), TestContext.Current.CancellationToken));
     }
 
+    /// <summary>
+    /// W4: a previous run whose report.md is a link, a folder or over the 1 MiB cap is refused with the reason (a
+    /// LaunchException, exit 2) before anything of the new run exists, whether the run dir is given or reached by run id.
+    /// </summary>
+    [Theory]
+    [InlineData("link", false)]
+    [InlineData("link", true)]
+    [InlineData("folder", false)]
+    [InlineData("folder", true)]
+    [InlineData("over the cap", false)]
+    [InlineData("over the cap", true)]
+    public async Task A_previous_report_md_the_rule_refuses_is_refused_with_the_reason_before_the_new_run_existsAsync(string kind, bool byRunId)
+    {
+        string root = _dirs.NewRoot();
+        string state = _dirs.Create("lw-cfl-state");
+        (_, string first) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.ErrorStream, stateDir: state);
+        string firstDir = RunAsyncGolden.RunDirFrom(first);
+        string reason = ContinueFromTests.SpoilReport(firstDir, kind, _dirs.Create("lw-cfl-scratch"));
+        string marker = Path.Combine(_dirs.Create("lw-cfl-mark"), "worker-ran");
+        await Task.Delay(_nextSecond, TimeProvider.System, TestContext.Current.CancellationToken);
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"),
+                Continuing(byRunId ? Path.GetFileName(firstDir) : firstDir), stateDir: state));
+
+        Assert.StartsWith("--continue-from: the previous run's ", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(Path.Combine(Path.GetFileName(firstDir), "report.md") + " " + reason + " (W4: ", ex.Message, StringComparison.Ordinal);
+        Assert.False(File.Exists(marker), "the worker ran");
+        _ = Assert.Single(Directory.GetDirectories(Path.Combine(root, "runs")));
+        Assert.False(Directory.Exists(Path.Combine(root, "inbox")), "an inbox was made");
+        _ = Assert.Single(await File.ReadAllLinesAsync(Path.Combine(root, "runs.jsonl"), TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task A_run_id_no_pointer_names_is_the_not_found_errorAsync()
     {

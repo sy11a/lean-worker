@@ -37,8 +37,22 @@ cmd() { (cd "$cwd" && $L "$1" --runs-root "$rr" "${@:2}") > "$scratch/out.txt" 2
 field() { jq -r "$1" "$last/summary.json"; }
 patterns() { jq -r 'select(.type=="assistant") | .message.content[]? | select(.type=="tool_use") | .input.pattern' "$last/stream.jsonl" | sort -u | tr -d '*\n'; }
 
-echo "== 1. wrap-up triggers (claude, haiku)"
-run --task "$glob12" "${haiku[@]}" --max-budget-usd 0.03 --wrap-up-at 0.3
+# W1/G11: --wrap-up-at is gone (refused on an opencode v2 run, ignored with a warning on any other); a run wraps up when
+# its context fill reaches the model's line. The wrap-up cases cross it through a config dir of their own, whose
+# context-line.json lays a line of 1 % of a 200000-token window (2000 tokens) over their models: the first finished
+# step crosses it, and the hook denies the tool calls after it. The caller's LEAN_WORKER_CONFIG_DIR comes back after.
+wrapcfg="$scratch/wrap-up-config"
+mkdir -p "$wrapcfg"
+printf '{"schema": 1, "models": {"anthropic/claude-haiku-4-5": {"window": 200000, "line": 0.01}, "zai-coding-plan/glm-5.3": {"window": 200000, "line": 0.01}}}\n' > "$wrapcfg/context-line.json"
+wrap_run() {
+    local had="${LEAN_WORKER_CONFIG_DIR+1}" old="${LEAN_WORKER_CONFIG_DIR-}"
+    export LEAN_WORKER_CONFIG_DIR="$wrapcfg"
+    run "$@"
+    if [ -n "$had" ]; then export LEAN_WORKER_CONFIG_DIR="$old"; else unset LEAN_WORKER_CONFIG_DIR; fi
+}
+
+echo "== 1. wrap-up triggers at the context line (claude, haiku)"
+wrap_run --task "$glob12" "${haiku[@]}" --max-budget-usd 0.03
 run1="$last"
 check "exit 3 and status wrapped-up" '[ $code = 3 ] && [ "$(field .status)" = wrapped-up ]'
 check "wrapup.json written, report starts with HANDOFF" '[ -f "$last/wrapup.json" ] && head -1 "$last/report.md" | grep -q HANDOFF'
@@ -64,8 +78,14 @@ check "--keep-hooks: project hook ran" '[ -e "$scratch/project-hook-ran" ]'
 rm -rf "$cwd/.claude"
 
 echo "== 4. wrap-up off"
-run --task "$count" "${haiku[@]}" --max-budget-usd 0.03 --wrap-up-at 0
-check "no hook injected, wrap-up off in the result" '[ "$(jq ".hooks // null" "$last/settings.json")" = null ] && grep -q "wrap-up off" "$scratch/out.txt"'
+# W1: --wrap-up-at 0 no longer turns wrap-up off (G11: ignored with a warning); only bare mode does, and it needs an
+# API key (it never reads a subscription login), so the case runs only with ANTHROPIC_API_KEY set.
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+    run --task "$count" "${haiku[@]}" --max-budget-usd 0.03 --mode bare
+    check "bare: no hook injected, no wrapup.json, wrap-up off in the result" '[ ! -f "$last/wrapup.json" ] && { [ ! -f "$last/settings.json" ] || [ "$(jq ".hooks // null" "$last/settings.json")" = null ]; } && grep -q "wrap-up off" "$scratch/out.txt"'
+else
+    echo "  skip  bare mode needs ANTHROPIC_API_KEY"
+fi
 
 echo "== 6. a price change takes effect without a rebuild"
 printf '{"models":{"anthropic/claude-haiku-4-5":{"input":100,"output":500,"cacheRead":10,"cacheWrite":125}}}\n' > "$scratch/dear.json"
@@ -90,13 +110,13 @@ if [ $claude_only = 0 ]; then
 fi
 
 if [ $claude_only = 0 ]; then
-    echo "== 1g. wrap-up on GLM through z.ai's Anthropic endpoint (claude runtime)"
-    run --task "$glob12" "${glm[@]}" --max-budget-usd 0.01 --wrap-up-at 0.3
+    echo "== 1g. wrap-up at the context line on GLM through z.ai's Anthropic endpoint (claude runtime)"
+    wrap_run --task "$glob12" "${glm[@]}" --max-budget-usd 0.01
     glmrun="$last"
     check "wrapped-up, input tokens metered (z.ai reports them in message_delta)" '[ "$(field .status)" = wrapped-up ] && [ "$(field .tokens.input)" -gt 0 ]'
 
-    echo "== 1o. wrap-up in the opencode runtime"
-    run --runtime opencode --task "$glob12" "${glm[@]}" --max-budget-usd 0.02 --wrap-up-at 0.3
+    echo "== 1o. wrap-up at the context line in the opencode runtime (v1)"
+    wrap_run --runtime opencode --opencode v1 --task "$glob12" "${glm[@]}" --max-budget-usd 0.02
     check "wrapped-up with a HANDOFF report" '[ $code = 3 ] && grep -q HANDOFF "$last/report.md"'
     check "the provider block is not recorded" '! grep -q "apiKey" "$last/opencode-config.json"'
 

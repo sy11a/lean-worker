@@ -8,7 +8,10 @@ namespace LeanWorker.Tests;
 /// run id the run index resolves through its pointers, whichever record layout they name (T6:
 /// <c>&lt;runs-root&gt;/runs/&lt;run&gt;/</c> or <c>&lt;state&gt;/runs/&lt;track@&gt;/&lt;run&gt;/</c>); two run dirs under one id are
 /// refused (exit 2); a run without report.md is refused (exit 2); the report is copied as previous-report.md; the
-/// generation is the previous one's + 1; a v2 worker session's metadata carries the generation.
+/// generation is the previous one's + 1; a v2 worker session's metadata carries the generation. A pointer is untrusted:
+/// the run dir it names is used only when it is a real folder named for the run id, directly in a known runs root's
+/// runs/ or a track folder of &lt;state&gt;/runs/, whose own status.json names the run id; any other pointer is skipped.
+/// The report is handed on only as a regular file, not a link, of at most 1 MiB; else exit 2 with the reason.
 /// </summary>
 public sealed class ContinueFromTests : IDisposable
 {
@@ -42,23 +45,37 @@ public sealed class ContinueFromTests : IDisposable
         return dir;
     }
 
+    /// <summary>
+    /// The run dir <paramref name="parts"/> names, made, with a status.json whose run.id is <paramref name="id"/> (an
+    /// index pointer is accepted only for a run dir whose own status.json names the run id).
+    /// </summary>
+    private static string Recorded(string id, params string[] parts)
+    {
+        string dir = MakeRun(parts);
+        File.WriteAllText(Path.Combine(dir, RunStatus.FileName), new JsonObject { ["run"] = new JsonObject { ["id"] = id } }.ToJsonString());
+        return dir;
+    }
+
+    private const string OtherRunId = "20261201-120000-other";
+
     // ---- Resolve
 
     [Fact]
     public void A_run_id_resolves_through_a_pointer_of_the_runs_root_layout()
     {
         string state = _dirs.Create("lw-cf-state");
-        string runDir = MakeRun(_dirs.Create("lw-cf-root"), "runs", RunId);
+        string root = _dirs.Create("lw-cf-root");
+        string runDir = Recorded(RunId, root, "runs", RunId);
         Point(state, runDir);
 
-        Assert.Equal(runDir, ContinueFrom.Resolve(RunId, EnvOf(state)));
+        Assert.Equal(runDir, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
     }
 
     [Fact]
     public void A_run_id_resolves_through_a_pointer_of_the_v2_state_layout()
     {
         string state = _dirs.Create("lw-cf-state");
-        string runDir = MakeRun(state, "runs", "repo@oc2", RunId);
+        string runDir = Recorded(RunId, state, "runs", "repo@oc2", RunId);
         Point(state, runDir);
 
         Assert.Equal(runDir, ContinueFrom.Resolve(RunId, EnvOf(state)));
@@ -68,23 +85,25 @@ public sealed class ContinueFromTests : IDisposable
     public void Two_pointers_of_one_run_dir_are_one_run_dir()
     {
         string state = _dirs.Create("lw-cf-state");
-        string runDir = MakeRun(_dirs.Create("lw-cf-root"), "runs", RunId);
+        string root = _dirs.Create("lw-cf-root");
+        string runDir = Recorded(RunId, root, "runs", RunId);
         Point(state, runDir, round: 1);
         Point(state, runDir, round: 2);
 
-        Assert.Equal(runDir, ContinueFrom.Resolve(RunId, EnvOf(state)));
+        Assert.Equal(runDir, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
     }
 
     [Fact]
     public void Two_run_dirs_under_one_run_id_are_refused_and_named()
     {
         string state = _dirs.Create("lw-cf-state");
-        string v1 = MakeRun(_dirs.Create("lw-cf-root"), "runs", RunId);
-        string v2 = MakeRun(state, "runs", "repo@oc2", RunId);
+        string root = _dirs.Create("lw-cf-root");
+        string v1 = Recorded(RunId, root, "runs", RunId);
+        string v2 = Recorded(RunId, state, "runs", "repo@oc2", RunId);
         Point(state, v1, round: 1);
         Point(state, v2, round: 2);
 
-        LaunchException ex = Assert.Throws<LaunchException>(() => ContinueFrom.Resolve(RunId, EnvOf(state)));
+        LaunchException ex = Assert.Throws<LaunchException>(() => ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
 
         Assert.StartsWith("--continue-from " + RunId + ": the run index names 2 run dirs for that run id (", ex.Message, StringComparison.Ordinal);
         Assert.Contains(v1, ex.Message, StringComparison.Ordinal);
@@ -118,6 +137,128 @@ public sealed class ContinueFromTests : IDisposable
     [Fact]
     public void Without_a_state_directory_the_value_comes_back_unchanged() => Assert.Equal(RunId, ContinueFrom.Resolve(RunId, _ => null));
 
+    // ---- Resolve: a pointer is untrusted, so the run dir it names is checked; a pointer that fails is skipped
+
+    [Fact]
+    public void A_pointer_whose_run_dir_is_a_link_is_skipped_even_when_the_link_leads_into_a_known_runs_root()
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string realRoot = _dirs.Create("lw-cf-real");
+        _ = Recorded(RunId, realRoot, "runs", RunId);
+        string root = _dirs.Create("lw-cf-root");
+        string link = Path.Combine(MakeRun(root, "runs"), RunId);
+        _ = Directory.CreateSymbolicLink(link, Path.Combine(realRoot, "runs", RunId));
+        Point(state, link);
+
+        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root, realRoot]));
+    }
+
+    [Fact]
+    public void A_run_dir_not_named_for_the_run_id_is_not_accepted()
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string root = _dirs.Create("lw-cf-root");
+        string folder = StatusIndex.Folder(EnvOf(state))!;
+        // Both name RunId in their status.json; only the folder name differs.
+        string named = Recorded(RunId, root, "runs", RunId);
+        string misnamed = Recorded(RunId, root, "runs", OtherRunId);
+
+        Assert.True(ContinueFrom.Accepted(named, RunId, folder, [root]));
+        Assert.False(ContinueFrom.Accepted(misnamed, RunId, folder, [root]));
+    }
+
+    /// <summary>
+    /// A real run dir named for the run id, with a status.json naming it, that lies outside every known runs root's
+    /// <c>runs/</c> and every track folder of <c>&lt;state&gt;/runs/</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("an unknown runs root")]
+    [InlineData("below a run dir of a known runs root")]
+    [InlineData("a runs root given relative")]
+    [InlineData("a folder of <state>/runs that is no track")]
+    [InlineData("<state>/runs itself")]
+    [InlineData("<state> outside runs")]
+    public void A_pointer_whose_run_dir_lies_outside_the_known_places_is_skipped(string where)
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string root = _dirs.Create("lw-cf-root");
+        Assert.False(RunRecords.TryTrackOf("a@b@c", out _));
+        (string RunDir, string[] Roots) pick = where switch
+        {
+            "an unknown runs root" => (Recorded(RunId, _dirs.Create("lw-cf-stranger"), "runs", RunId), [root]),
+            "below a run dir of a known runs root" => (Recorded(RunId, root, "runs", OtherRunId, RunId), [root]),
+            "a runs root given relative" => (Recorded(RunId, root, "runs", RunId), [Path.GetRelativePath(Environment.CurrentDirectory, root)]),
+            "a folder of <state>/runs that is no track" => (Recorded(RunId, state, "runs", "a@b@c", RunId), []),
+            "<state>/runs itself" => (Recorded(RunId, state, "runs", RunId), []),
+            _ => (Recorded(RunId, state, "elsewhere", "repo@oc2", RunId), []),
+        };
+        Point(state, pick.RunDir);
+
+        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), pick.Roots));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("""{"run":{"id":"20261201-120000-other"}}""")]
+    [InlineData("""{"run":{}}""")]
+    [InlineData("""{"id":"20261201-120000-job"}""")]
+    [InlineData("""{"run":{"id":"20261201-120000-job"}""")]
+    [InlineData("""["20261201-120000-job"]""")]
+    public void A_pointer_whose_run_dirs_status_json_does_not_name_the_run_id_is_skipped(string? status)
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string root = _dirs.Create("lw-cf-root");
+        string v1 = MakeRun(root, "runs", RunId);
+        string v2 = MakeRun(state, "runs", "repo@oc2", RunId);
+        if (status is not null)
+        {
+            File.WriteAllText(Path.Combine(v1, RunStatus.FileName), status);
+            File.WriteAllText(Path.Combine(v2, RunStatus.FileName), status);
+        }
+
+        Point(state, v1, round: 1);
+        Point(state, v2, round: 2);
+
+        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
+    }
+
+    [Fact]
+    public void A_pointer_whose_status_json_is_a_link_is_skipped()
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string root = _dirs.Create("lw-cf-root");
+        string elsewhere = Recorded(RunId, _dirs.Create("lw-cf-stranger"), RunId);
+        string runDir = MakeRun(root, "runs", RunId);
+        _ = File.CreateSymbolicLink(Path.Combine(runDir, RunStatus.FileName), Path.Combine(elsewhere, RunStatus.FileName));
+        Point(state, runDir);
+
+        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_skipped_pointer_beside_an_accepted_one_neither_counts_as_a_second_run_dir_nor_is_chosen(bool acceptedIsV1)
+    {
+        string state = _dirs.Create("lw-cf-state");
+        string root = _dirs.Create("lw-cf-root");
+        string v1 = Recorded(acceptedIsV1 ? RunId : OtherRunId, root, "runs", RunId);
+        string v2 = Recorded(acceptedIsV1 ? OtherRunId : RunId, state, "runs", "repo@oc2", RunId);
+        Point(state, v1, round: 1);
+        Point(state, v2, round: 2);
+
+        Assert.Equal(acceptedIsV1 ? v1 : v2, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
+    }
+
+    [Fact]
+    public void The_two_argument_resolve_knows_no_runs_root_so_a_runs_root_pointer_is_skipped()
+    {
+        string state = _dirs.Create("lw-cf-state");
+        Point(state, Recorded(RunId, _dirs.Create("lw-cf-root"), "runs", RunId));
+
+        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state)));
+    }
+
     // ---- the report, the run id, the generation
 
     [Fact]
@@ -149,6 +290,93 @@ public sealed class ContinueFromTests : IDisposable
         File.WriteAllText(Path.Combine(runDir, "report.md"), "second");
         _ = ContinueFrom.CopyReport(runDir, inbox);
         Assert.Equal("second", File.ReadAllText(copy));
+    }
+
+    /// <summary>
+    /// Makes <paramref name="runDir"/>'s report.md one the W4 rule refuses: a link to a regular file in
+    /// <paramref name="scratch"/>, a folder, or a regular file one byte over <see cref="ContinueFrom.ReportLimit"/>.
+    /// Returns the reason the refusal names.
+    /// </summary>
+    internal static string SpoilReport(string runDir, string kind, string scratch)
+    {
+        string report = Path.Combine(runDir, "report.md");
+        File.Delete(report);
+        if (kind is "link")
+        {
+            string target = Path.Combine(scratch, "elsewhere.md");
+            File.WriteAllText(target, "a report from elsewhere");
+            _ = File.CreateSymbolicLink(report, target);
+            return "is a symbolic link";
+        }
+
+        if (kind is "folder")
+        {
+            _ = Directory.CreateDirectory(report);
+            return "is not a regular file";
+        }
+
+        File.WriteAllBytes(report, new byte[ContinueFrom.ReportLimit + 1]);
+        return "is larger than 1 MiB";
+    }
+
+    [Theory]
+    [InlineData("link")]
+    [InlineData("folder")]
+    [InlineData("over the cap")]
+    public void A_report_md_that_is_a_link_a_folder_or_over_the_cap_is_refused_with_the_reason_and_nothing_is_copied(string kind)
+    {
+        string runDir = MakeRun(_dirs.Create("lw-cf-root"), RunId);
+        string reason = SpoilReport(runDir, kind, _dirs.Create("lw-cf-scratch"));
+        string inbox = Path.Combine(_dirs.Create("lw-cf-inbox"), "inbox", "job");
+
+        string? problem = ContinueFrom.MissingReport(runDir);
+
+        Assert.Equal("--continue-from: the previous run's " + Path.Combine(runDir, "report.md") + " " + reason +
+                     " (W4: the report is handed on only when it is a regular file, not a link, directly in the run dir, of at most 1048576 bytes); " +
+                     "look at that run dir, or start a fresh run with --task instead", problem);
+        Assert.Equal(problem, Assert.Throws<LaunchException>(() => ContinueFrom.CopyReport(runDir, inbox)).Message);
+        Assert.False(Directory.Exists(inbox), "an inbox was made");
+        Options o = new() { ContinueFrom = runDir };
+        Assert.Equal(problem, Assert.Throws<LaunchException>(() => o.ResolveContinuation([], firstRound: true)).Message);
+        Assert.Null(o.ContinuesFrom);
+        Assert.Equal(problem, Assert.Throws<LaunchException>(() => o.PreviousReportText()).Message);
+    }
+
+    [Fact]
+    public void The_report_cap_is_one_MiB() => Assert.Equal(1_048_576, ContinueFrom.ReportLimit);
+
+    [Fact]
+    public void A_regular_report_of_exactly_the_cap_is_still_copied_byte_for_byte()
+    {
+        string runDir = MakeRun(_dirs.Create("lw-cf-root"), RunId);
+        byte[] bytes = new byte[ContinueFrom.ReportLimit];
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            bytes[i] = (byte)((i * 31) + 7);
+        }
+
+        bytes[0] = 0xEF;
+        bytes[1] = 0xBB;
+        bytes[2] = 0xBF;
+        File.WriteAllBytes(Path.Combine(runDir, "report.md"), bytes);
+        string inbox = Path.Combine(_dirs.Create("lw-cf-inbox"), "inbox", "job");
+
+        Assert.Null(ContinueFrom.MissingReport(runDir));
+        string copy = ContinueFrom.CopyReport(runDir, inbox);
+
+        Assert.Equal(bytes, File.ReadAllBytes(copy));
+    }
+
+    [Fact]
+    public void An_empty_regular_report_is_an_empty_report_not_a_refusal()
+    {
+        string runDir = MakeRun(_dirs.Create("lw-cf-root"), RunId);
+        File.WriteAllBytes(Path.Combine(runDir, "report.md"), []);
+        string inbox = Path.Combine(_dirs.Create("lw-cf-inbox"), "inbox", "job");
+
+        Assert.Null(ContinueFrom.MissingReport(runDir));
+        Assert.Empty(File.ReadAllBytes(ContinueFrom.CopyReport(runDir, inbox)));
+        Assert.Equal(string.Empty, new Options { ContinueFrom = runDir }.PreviousReportText());
     }
 
     [Fact]

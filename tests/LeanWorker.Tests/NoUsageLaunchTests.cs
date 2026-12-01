@@ -403,6 +403,8 @@ public sealed class NoUsageLaunchTests : IDisposable
         JsonObject s = RunAsyncGolden.Summary(runDir);
         Assert.Equal("budget-exceeded", s["status"]!.GetValue<string>());
         Assert.Equal(2, s["no_usage_steps_max"]!.GetValue<int>());
+        // W1: wrapup.json was never written, so the run claims no wrap-up.
+        Assert.False(s["wrapped_up"]!.GetValue<bool>());
     }
 
     [Fact]

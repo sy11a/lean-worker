@@ -100,6 +100,31 @@ public class MeterTests
         Assert.Equal("Context nearly full (45 % of the window; the line is 40 %). Tool calls are now blocked. HANDOFF please", marker["reason"]!.GetValue<string>());
     }
 
+    /// <summary>
+    /// The state follows the marker: when wrapup.json cannot be written (its path is a folder), the failure goes up as
+    /// an exception both callers take as a metering failure, the run claims no wrap-up, and a later step over the line,
+    /// once the file can be written, wraps up after all.
+    /// </summary>
+    [Fact]
+    public void W1_when_wrapup_json_cannot_be_written_the_run_claims_no_wrap_up_and_the_failure_goes_up()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = Directory.CreateDirectory(meter.WrapUpFile);
+        _ = gauge.Step(Numbers(45_000));
+
+        Exception? ex = Record.Exception(() => meter.CheckLine());
+
+        Assert.True(ex is IOException or UnauthorizedAccessException, $"not a metering failure the callers catch: {ex}");
+        Assert.False(meter.WrappedUp);
+
+        Directory.Delete(meter.WrapUpFile);
+        _ = gauge.Step(Numbers(46_000));
+        Assert.True(meter.CheckLine());
+        Assert.True(meter.WrappedUp);
+        Assert.True(File.Exists(meter.WrapUpFile));
+    }
+
     [Fact]
     public void W1_a_bare_run_never_wraps_up_however_full_the_context()
     {
