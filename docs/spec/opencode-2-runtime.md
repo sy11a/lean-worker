@@ -62,7 +62,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`, `GIT_CONFIG_NOSYSTEM=1`, `OPENCODE_DISABLE_DEFAULT_PLUGINS=1`),
   `LEAN_WORKER_CONFIG_DIR=<the real lean-worker config dir>` and
   `LEAN_WORKER_BIN=<the launcher's own executable>` (for the plugins, plan G18), and
-  `NUGET_PACKAGES=<real home>/.nuget/packages` (the caller's `NUGET_PACKAGES` when set; ruling G2); then
+  `NUGET_PACKAGES=<real home>/.nuget/packages` (the caller's `NUGET_PACKAGES` when set; ruling G2);
+  `SHELL=/bin/bash` (the user manager would pass on the login shell; the guard's quoting is POSIX and it refuses
+  every shell call under another `SHELL`, P2); then
   `UnsetEnvironment=` with the cleared variables, none of which the unit sets: `OPENCODE_CONFIG OPENCODE_CONFIG_DIR
   OPENCODE_CONFIG_CONTENT OPENCODE_PERMISSION OPENCODE_SERVER_USERNAME OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
   NODE_PATH NODE_OPTIONS BUN_OPTIONS BUN_INSTALL BUN_CONFIG_REGISTRY BUN_CONFIG_NO_VERIFY NPM_CONFIG_REGISTRY
@@ -372,7 +374,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   (`ln -s /proc w/p`, then a grep of every `/proc/*/environ`; v1's ripgrep calls pass `--follow`), so they are denied
   outright, and a profile's `Glob` and `Grep` become sandboxed shell asks: `find`, `find *`, `rg --files`,
   `rg --files *` and `rg`, `rg *`, `grep`, `grep *`, with the command runners of those tools denied (`find *-exec*`,
-  `*-ok*`, `*-delete*`, `*-fprint*`, `*-fls*`; `rg *--pre*`). This limit is lifted only after a harness case
+  `*-ok*`, `*-delete*`, `*-fprint*`, `*-fls*`; `rg *--pre*`). These globs read the text as written, so a quoted or
+  escaped flag (`'-exec'`, `-e\xec`, `--pr""e`) passes them: they are the second belt, the guard's argv parse (P2)
+  the first. This limit is lifted only after a harness case
   measures that 2.4.2's search tools do not follow links. Every v1 deny has a v2 twin: v1's `*` deny, its edit denies
   of `.git` and `.opencode` and its bash denies. Stated limits: 2.4.2's action names other than `shell` and
   `external_directory`, and whether a file tool's resource is relative or absolute, are not measured (both forms are
@@ -390,11 +394,18 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   dropped into a project plugin folder during the run is hot-loaded), and its failure makes the run an `error`. It
   registers only `tool.hook("execute.before")`, `tool.hook("execute.after")` and `permission.hook("evaluate")`, each
   checked against its own list first. It reads the session (`ctx.session.get`: `location.directory`,
-  `metadata.runDir`, `metadata.blocked`, `permissions`) on every call, never the environment; a session it cannot read
-  refuses every tool (fail closed). **One tool call at a time per session**: `execute.before` takes the session's
-  lock, released by `execute.after` and by every failure path the guard sees (its own throw, a deny in `evaluate` for
-  the call it names, the call's `session.tool.failed`/`success` event); a call that cannot take it within 300 s is
-  refused. So no tool shell can swap a checked folder for a link between a server-side file tool's real-path check and
+  `metadata.runDir`, `metadata.blocked`, `permissions`) on every call; of the environment it reads only `SHELL`: a
+  shell call is refused unless the server's `SHELL` is an absolute path to `bash` or `sh` (the guard's `'\''` quoting
+  is POSIX; under fish `\'` would end the wrapped word early), and the unit pins `SHELL=/bin/bash` (S1). A session it
+  cannot read refuses every tool (fail closed). **One tool call at a time per session**: `execute.before` takes the
+  session's lock, released by `execute.after` and by every failure path the guard sees (its own throw, a deny in
+  `evaluate` for the call it names, the call's `session.tool.failed`/`success` event); a call that cannot take it
+  within 300 s is refused. Each take of the lock has its own token (a guard-wide counter), mapped to the call's session
+  and id; only that mapping releases it, and the first release deletes it, so a late or repeated end event for the same
+  id releases nothing. A call id the session used before is refused (checked with the lock held, so the earlier call's
+  mapping is gone; the set of used ids is never cleared, and past 100 000 ids every call of the session is refused): a
+  provider that reuses ids (`call_0` in every step) gets its reused calls refused rather than another call's lock
+  released. So no tool shell can swap a checked folder for a link between a server-side file tool's real-path check and
   its use (bwrap's pid 1 exit kills anything a shell left running; the test run measures it). `execute.before`: while
   `metadata.blocked` is set, every tool but a write (`edit`/`write`) of `<runDir>/report.md` is refused (W2); a tool
   name the guard does not know (`shell`, `read`, `edit`, `write`, `apply_patch`, `patch`, `multiedit`, `webfetch`,
@@ -406,12 +417,26 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   operators are recognised from the tokenizer's own quote and escape state, never from the character before, so
   `\>&` splits at `&` as bash does), with and without its leading `NAME=value` assignments, must be asked by the
   session's last matching shell rule in the wrapped form; then the command is rewritten into the sandbox and that
-  exact text is recorded for the call id. The sandbox prefix must have `FloorV2.SandboxPrefix`'s shape (its fixed
-  head, then only `--bind S S`, `--bind <tmp> /tmp`, `--ro-bind`, `--tmpfs`, `--remount-ro`, then exactly its
-  environment part; no writable bind of `/`, after a hiding mount, or holding the v2 home, `/run/user/<uid>` or the
-  password file's folder; the worktree bound writable with its `.opencode` masked and `.git` read-only or masked; the
-  v2 home hidden, taken from the guard's own folder; `/run/user/<uid>` and the password file's folder hidden when
-  they exist), else every shell call is refused. Every `read` and writing tool's path (a patch's file lines too) must
+  exact text is recorded for the call id. **Search commands are parsed as bash parses them**: every simple command
+  holding a word named `find`, `rg`, `grep`, `egrep` or `fgrep` (after quote removal, any path) is split into argv
+  (quotes removed, escapes applied, a redirection and its target dropped, a comment ended); it is refused when it
+  holds a construct the parser does not model (`$` or a backtick outside single quotes, a command or process
+  substitution, an unquoted `{` in a word, an unquoted glob whose text before it is empty or starts with `-`, so it
+  could expand to a flag: `./*.c` passes, `*.c` does not; a heredoc or here-string), and when any argument after the
+  tool's name is, or is a prefix of at least 3 characters of, a flag that runs or writes: `find` `-exec`, `-execdir`,
+  `-ok`, `-okdir`, `-delete`, `-fprint`, `-fprint0`, `-fprintf`, `-fls`; `rg` `--pre`, `--pre-glob`, `--search-zip`
+  and `z` in a short-option cluster; and when a `grep` or `rg` `-f`/`--file` pattern file lies outside the worktree
+  (a relative one is refused when the command holds a `cd`, `pushd` or `popd`). The sandbox prefix is **rebuilt by the
+  guard and compared token by token** (m9): the fixed head; `--bind W W` for the session's directory; the git binds
+  read from the same files `FloorV2` reads (`.git` masked, or read-only with the git dir and common dir read-only,
+  then the allow-list binds in `FloorV2`'s order, each present only if it existed at launch); `W/.opencode` masked;
+  `--bind <runDir>/sandbox/tmp /tmp --bind <runDir>/sandbox/home …`; `/run/user/<uid>` masked (required when it
+  exists); the v2 home (taken from the guard's own folder, as written and real) masked with only its `.gitconfig`
+  shown; the password file's folder (from the floor's read denies, as written and real) masked (required when it
+  exists); then the parts taken from the operator's machine, which the guard cannot list, each held to a form that
+  uncovers nothing: a protected folder `--ro-bind P P` or masked, `P` under a writable bind and neither at, under nor
+  over a hidden path, and `--ro-bind /dev/null <socket>`; then exactly the environment part with `HOME` =
+  `<runDir>/sandbox/home`. Any other prefix refuses every shell call. Every `read` and writing tool's path (a patch's file lines too) must
   lie in the worktree both as written and as its real path (so a symlink the worker made does not lead a server-side
   read or write out), and a write must not lie in a `.git` or `.opencode` folder; a write whose paths cannot be read
   is refused. A refused shell command is rewritten into the no-op `: 'lean-worker-guard refused' '<why>'`, which the
@@ -444,7 +469,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   "permission.rejected"`; an `ask` makes `permission.asked`, then `permission.replied` with `reply: "reject"` from the
   `run` client, and the ask only fills in the action and resources of its call: the call its `source.id` names when
   that is a tool call the run saw, else the next refusal failure no ask was joined to (an ask comes before its call's
-  failure). That call's failure counts it, whatever its error type. A rejected ask whose call never fails counts once,
+  failure). That call's failure counts it, whatever its error type. The join runs the other way too: an ask that names
+  no known call and arrives after a refusal failure no ask was joined to belongs to the most recent such failure, which
+  already counted it. A rejected ask whose call never fails counts once,
   under its request id, when the refusals are first read after the follower stopped, and only if no failure for its
   call arrived by then. What a rejected ask's `tool.failed` carries is not measured (`HX-P4-*` must record it); the
   guard's throw is `session.tool.failed {type: "unknown"}` whose message starts `lean-worker-guard: `. Counted keys
@@ -493,18 +520,33 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 **Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
 other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an
 allow-list is bound writable over them, each entry only when it exists as a folder or a regular file: in the git dir
-`HEAD`, `index`, `ORIG_HEAD`, `COMMIT_EDITMSG`, `logs`; in the common dir `objects`, `logs`, `packed-refs` and
-`refs/heads/<branch>` of the branch `HEAD` names. `config`, `config.worktree`, `hooks`, `info`, `commondir`, `gitdir`,
+`ORIG_HEAD`, `COMMIT_EDITMSG`, `logs`; in the common dir `objects`, `logs`, `packed-refs` and `refs/heads/<branch>` of
+the branch `HEAD` names. `HEAD` and `index` are not on it (a crafted index written in place, or `HEAD`, could add a
+gitlink that git outside the sandbox recurses into; git's own writes of them go through a rename, which failed in the
+sandbox anyway). `config`, `config.worktree`, `hooks`, `info`, `commondir`, `gitdir`,
 `worktrees/`, `modules/` and every other ref stay read-only, and an absent one cannot be created, as its folder is
 read-only (no mask is bound into the git dir: an empty `commondir` placeholder would make every git call there die).
+After the run the launcher looks for a symlink under the allow-list folders (`logs/` of the git dir, `logs/` and
+`objects/` of the common dir; git outside the sandbox would follow one when it writes a reflog line or a loose object):
+each one found is an `error:` note and a `git-tamper: git-symlink: …` finding, so the git-status pass is skipped.
 An absent `<worktree>/.git` is masked with an empty read-only folder, so no tool shell can create one (git skips an
 empty `.git` folder and looks further up; bwrap leaves the empty folder in the worktree, as it does `.opencode`).
 **Limit:** git writes the files of the allow-list through a lock file and a rename in their (read-only) folder, so
 `git add`, `git commit` and a ref update fail inside the sandbox while `objects` and `logs` take writes: a profile
 that writes git loses those commands rather than the git dir (closed; `HX-P4-git-write` measures it). The server's own
 git calls in `location.directory` (snapshots, the vcs member) are not pinned (no `core.hooksPath`, `core.fsmonitor`,
-`diff.external` override reaches them), unlike the launcher's (`Git.Pin`): this masking is what keeps a tool shell
-from planting a config, hook, `commondir` or `.git` they would read.
+`diff.external` override reaches them), unlike the launcher's (`Git.Pin`). This masking keeps a tool shell from
+planting a config, hook or `commondir` in the worktree's own git dir or common dir, and from creating or replacing the
+worktree's top-level `.git`. It does **not** cover a `.git` deeper in the worktree: a tool shell can write `sub/.git`
+(a folder with a config of its own, or a submodule's `gitdir:` file repointed at a folder it made) and
+`sub/.gitattributes`, and git recurses into `sub` when the index or `HEAD` holds a gitlink there. So: every git call
+of the launcher carries `-c submodule.recurse=false`, and every `status` and `diff` `--ignore-submodules=all`
+(`Git.NoRecursion`; a diff of two commits, which reads no work tree, may name `--ignore-submodules=none` to see a
+gitlink change); `index` and `HEAD` are not writable in the sandbox; and, as **a stated limit** because the server's
+git is not pinned, a v2 launch refuses (exit 2) a repository with submodules: a `.gitmodules` entry at its top level,
+or a gitlink in its index or in `HEAD`'s tree (`V2WorkerChecks.RefuseSubmodulesAsync`, run for the launch directory
+and the repository root, and again for the session's directory before the create). A nested repository without a
+gitlink is not recursed into by git: its folder reads as untracked.
 
 The server-side file tools are not in the sandbox: the floor (P1), the guard's real-path check and its one-call-at-a-
 time lock (P2) hold them. **Formatters and LSP servers** that the server starts on files a worker wrote (outside the

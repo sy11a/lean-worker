@@ -32,6 +32,17 @@ internal static class UnitText
     public const string NugetVariable = "NUGET_PACKAGES";
 
     /// <summary>
+    /// The server's shell variable: the user manager would otherwise pass on the login shell (fish, zsh, ...), and the
+    /// guard's <c>'\''</c> quoting holds only in a POSIX shell.
+    /// </summary>
+    public const string ShellVariable = "SHELL";
+
+    /// <summary>
+    /// The shell the unit pins (<see cref="ShellVariable"/>).
+    /// </summary>
+    public const string ServerShell = "/bin/bash";
+
+    /// <summary>
     /// The variables a unit must never set: the server reads its password from <c>service.json</c> only.
     /// </summary>
     public static readonly string[] PasswordVariables = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"];
@@ -46,7 +57,7 @@ internal static class UnitText
     /// <see cref="V2Home.ProjectConfigSwitches"/>, the <see cref="V2Home.CodeLoadSwitches"/> and
     /// <c>GIT_CONFIG_GLOBAL</c>), then <see cref="ConfigDirVariable"/>
     /// = <paramref name="configDir"/>, <see cref="LauncherVariable"/> = <paramref name="launcher"/>,
-    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>UnsetEnvironment=</c> with the
+    /// <see cref="NugetVariable"/> = <paramref name="nugetPackages"/>, <c>SHELL=/bin/bash</c>, <c>UnsetEnvironment=</c> with the
     /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,
     /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. Every path and value
     /// must be made of <c>A-Z a-z 0-9 / . _ @ + -</c> only (no quoting, no specifier <c>%</c>, no <c>$</c>, space, quote,
@@ -73,6 +84,9 @@ internal static class UnitText
         string launcherPath = AbsolutePath(launcher, LauncherVariable);
         variables.Add((LauncherVariable, launcherPath));
         variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
+        // The shell 2.4.2 runs a tool shell's (wrapped) command with is pinned: the guard's quoting is POSIX, and the
+        // guard refuses every shell call when the server's SHELL is not bash or sh (spec 8a).
+        variables.Add((ShellVariable, ServerShell));
 
         if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal) || V2Home.ClearedVariables.Contains(v.Name, StringComparer.Ordinal)))
         {

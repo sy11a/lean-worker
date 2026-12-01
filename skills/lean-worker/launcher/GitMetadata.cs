@@ -55,6 +55,68 @@ internal static class GitMetadata
     }
 
     /// <summary>
+    /// The symlinks under the git allow-list folders a v2 tool-shell sandbox may write (<see cref="FloorV2.GitWritableFolders"/>:
+    /// the own git dir's <c>logs</c>, the common git dir's <c>logs</c> and <c>objects</c>), the folders themselves
+    /// included, labelled like the watched files. Git outside the sandbox follows such a link when it writes a reflog line
+    /// or a loose object, so it would write outside the repository. No git call; links are never followed. An entry that
+    /// cannot be examined is reported too (the launcher cannot tell). Linux only (empty elsewhere).
+    /// </summary>
+    public static List<string> SymlinksUnder(Dirs dirs, string labelBase)
+    {
+        ArgumentNullException.ThrowIfNull(dirs);
+        ArgumentNullException.ThrowIfNull(labelBase);
+        List<string> found = [];
+        if (!OperatingSystem.IsLinux())
+        {
+            return found;
+        }
+
+        List<string> roots = [];
+        foreach (string dir in new[] { dirs.Own, dirs.Common }.OfType<string>().Distinct(StringComparer.Ordinal))
+        {
+            roots.AddRange(FloorV2.GitWritableFolders.Select(f => Path.Combine(dir, f)));
+        }
+
+        Stack<string> pending = new(roots.Distinct(StringComparer.Ordinal));
+        while (pending.Count > 0)
+        {
+            string path = pending.Pop();
+            EntryType? type;
+            try
+            {
+                type = NativeMethods.EntryOf(path)?.Type;
+            }
+            catch (IOException)
+            {
+                found.Add(Label(path, labelBase) + " (cannot be examined)");
+                continue;
+            }
+
+            if (type is EntryType.Symlink)
+            {
+                found.Add(Label(path, labelBase));
+            }
+            else if (type is EntryType.Directory)
+            {
+                try
+                {
+                    foreach (string child in Directory.EnumerateFileSystemEntries(path))
+                    {
+                        pending.Push(child);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    found.Add(Label(path, labelBase) + " (cannot be listed)");
+                }
+            }
+        }
+
+        found.Sort(StringComparer.Ordinal);
+        return found;
+    }
+
+    /// <summary>
     /// The hashes of the watched files: the label of every file → its hash. No git call at all:
     /// the directories are the ones git resolved before the worker ran. Null when the pass could
     /// not be made at all (an I/O error reading the tree, or any other error while hashing it).

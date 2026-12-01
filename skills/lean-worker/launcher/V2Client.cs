@@ -298,6 +298,7 @@ internal sealed class V2Client
         // and the sandbox folders exist before the session does.
         SandboxPaths sandbox = _sandbox ?? throw new InvalidOperationException("a v2 client without its sandbox paths");
         V2WorkerChecks.RefuseProjectPlugins(_workingDirectory);
+        await V2WorkerChecks.RefuseSubmodulesAsync(_workingDirectory).ConfigureAwait(false);
         WorkerSessionBody body = Opencode2Runtime.WorkerBody(_spec, sandbox);
         FloorV2.CreateSandboxFolders(sandbox);
         string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,

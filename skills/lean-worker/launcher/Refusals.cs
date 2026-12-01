@@ -6,8 +6,10 @@
 //   fills in the action and resources of the call it belongs to. That call is the one its source.id names when that id
 //   is a tool call this run saw (not measured: what a rejected ask's tool.failed carries); else the next refusal
 //   failure that no ask was joined to (asks come before their call's failure). The call's failure then counts the
-//   refusal, whatever its error type. A rejected ask whose call never fails counts once, under its request id, when the
-//   refusals are first read (after the follower stopped), and only if no failure for that call arrived by then;
+//   refusal, whatever its error type. The join also runs the other way: an ask that names no known call and arrives
+//   after a refusal failure no ask was joined to belongs to the most recent such failure, which already counted it. A
+//   rejected ask whose call never fails counts once, under its request id, when the refusals are first read (after the
+//   follower stopped), and only if no failure for that call arrived by then;
 // - the guard's throw (its execute.before fallback): session.tool.failed with error.type "unknown" and a message that
 //   starts with the guard's prefix "lean-worker-guard: ".
 // Each refusal is itemised by action (the ask's action, else the tool's name) and resources (the ask's resources, else
@@ -49,6 +51,9 @@ internal sealed class Refusals
     // Rejected asks not yet joined to a failure, in arrival order: (request id, action, resources, call id).
     private readonly List<(string Request, string Action, string[] Resources, string? CallId)> _rejected = [];
     private readonly HashSet<string> _counted = new(StringComparer.Ordinal);
+
+    // Call ids of refusal failures counted with no ask joined, in arrival order (the ask may still come, M6).
+    private readonly List<string> _unjoined = [];
     private readonly List<(string Action, string[] Resources, int Count)> _items = [];
     private long _total;
 
@@ -172,6 +177,15 @@ internal sealed class Refusals
         // Its call already failed (and was counted): nothing more to count.
         if (ask.CallId is { } call && _counted.Contains("call:" + call))
         {
+            _ = _unjoined.Remove(call);
+            return;
+        }
+
+        // The other direction of the join (M6): an ask that names no known call, arriving after a refusal failure that
+        // no ask was joined to, belongs to the most recent such failure, which already counted the refusal.
+        if (!KnownCall(ask.CallId) && _unjoined.Count > 0)
+        {
+            _unjoined.RemoveAt(_unjoined.Count - 1);
             return;
         }
 
@@ -197,7 +211,7 @@ internal sealed class Refusals
         int at = _rejected.FindIndex(r => string.Equals(r.CallId, callId, StringComparison.Ordinal));
         if (at < 0 && (rejected || guard))
         {
-            at = _rejected.FindIndex(r => r.CallId is null || (!_toolNames.ContainsKey(r.CallId) && !_toolInputs.ContainsKey(r.CallId)));
+            at = _rejected.FindIndex(r => !KnownCall(r.CallId));
         }
 
         if (at < 0 && !rejected && !guard)
@@ -218,8 +232,26 @@ internal sealed class Refusals
             resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
         }
 
+        bool counted = !_counted.Contains("call:" + callId);
         Count(Text(action), [.. resources.Select(r => Text(r))], key: "call:" + callId);
+        if (at >= 0 || !counted)
+        {
+            return;
+        }
+
+        // A refusal counted with no ask joined: a call-id-less ask that arrives later joins it (OnRejectedAsk).
+        if (_unjoined.Count >= MaxTracked)
+        {
+            _unjoined.RemoveAt(0);
+        }
+
+        _unjoined.Add(callId);
     }
+
+    /// <summary>
+    /// Whether <paramref name="callId"/> names a tool call this run saw (its input start or its call event).
+    /// </summary>
+    private bool KnownCall(string? callId) => callId is not null && (_toolNames.ContainsKey(callId) || _toolInputs.ContainsKey(callId));
 
     /// <summary>
     /// Counts each rejected ask no failure joined, once, under its request id (the file's header).

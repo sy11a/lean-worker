@@ -150,6 +150,16 @@ internal static class WriteScope
     }
 
     /// <summary>
+    /// The symlinks under the writable git allow-list folders of the git dirs <paramref name="before"/> resolved
+    /// (<see cref="GitMetadata.SymlinksUnder"/>); empty when it carries none.
+    /// </summary>
+    public static List<string> GitSymlinks(Snapshot before, string labelBase)
+    {
+        ArgumentNullException.ThrowIfNull(before);
+        return before.GitDirs is { } dirs ? GitMetadata.SymlinksUnder(dirs, labelBase) : [];
+    }
+
+    /// <summary>
     /// The watched files that were readable before the run and cannot be read after it: the
     /// launcher cannot tell whether the run changed them.
     /// </summary>

@@ -2,6 +2,8 @@
 // fail closed), each a refusal (exit 2) before any side effect:
 // - D16 item 1: the working directory (and every folder up to its git root) holds no .opencode/plugin or
 //   .opencode/plugins, of any type: opencode loads every .ts/.js there with no config entry (HX-M7-plugin-load);
+// - N2: the repository has no submodules (no .gitmodules, no gitlink in the index or HEAD's tree): the server's own git
+//   is unpinned and could recurse into a submodule's .git a tool shell rewrote (a stated limit of spec 8a);
 // - the server's version entry pins lean-worker-guard (the guard is what sandboxes every tool shell, so a version
 //   without it runs no worker);
 // - the tool-shell sandbox: /usr/bin/bwrap (FloorV2.BwrapPath; PATH is never searched) is a regular file owned by root
@@ -71,6 +73,80 @@ internal static class V2WorkerChecks
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// N2 (spec 8a, stated limits): refuses when the repository <paramref name="directory"/> lies in has submodules: a
+    /// <c>.gitmodules</c> entry (any type) at its top level, or a gitlink (mode 160000) in its index or in <c>HEAD</c>'s
+    /// tree. A tool shell can write a submodule's <c>.git</c> (its own config, its own filters), and the opencode 2
+    /// server's own git (its snapshots) is not pinned, so it could recurse into it outside the sandbox. A directory that
+    /// is not in a git work tree passes (nothing runs git there); a git answer that cannot be read refuses.
+    /// </summary>
+    public static async Task RefuseSubmodulesAsync(string directory)
+    {
+        ArgumentNullException.ThrowIfNull(directory);
+        Git.Result? top = await Git.RunResultAsync(directory, "rev-parse", "--show-toplevel").ConfigureAwait(false);
+        if (top is null || top.ExitCode is not 0 || top.Stdout.Trim() is not { Length: > 0 } root)
+        {
+            return;
+        }
+
+        string refusal = $"so no v2 run starts in {ContextLine.Escape(directory)} (spec 8a: a tool shell could rewrite a submodule's .git, which the server's unpinned git recurses into outside the sandbox); run with --opencode v1";
+        string modules = Path.Combine(root, ".gitmodules");
+        if (PluginPins.Entry(modules) is not null)
+        {
+            throw new LaunchException($"{ContextLine.Escape(modules)} exists: the repository has submodules, {refusal}");
+        }
+
+        Git.Result? index = await Git.RunResultAsync(root, "ls-files", "--stage", "-z").ConfigureAwait(false);
+        if (index is null || index.ExitCode is not 0)
+        {
+            throw new LaunchException($"the index of {ContextLine.Escape(root)} cannot be listed, so whether it holds a submodule is not known, {refusal}");
+        }
+
+        if (Gitlink(index.Stdout) is { } staged)
+        {
+            throw new LaunchException($"the index of {ContextLine.Escape(root)} holds the submodule {ContextLine.Escape(staged)}, {refusal}");
+        }
+
+        Git.Result? head = await Git.RunResultAsync(root, "rev-parse", "--verify", "--quiet", "HEAD^{tree}").ConfigureAwait(false);
+        if (head is null || head.ExitCode is not 0)
+        {
+            // No commit yet (an unborn branch): HEAD has no tree to hold a gitlink.
+            return;
+        }
+
+        Git.Result? tree = await Git.RunResultAsync(root, "ls-tree", "-r", "-z", "--full-tree", head.Stdout.Trim()).ConfigureAwait(false);
+        if (tree is null || tree.ExitCode is not 0)
+        {
+            throw new LaunchException($"HEAD's tree of {ContextLine.Escape(root)} cannot be listed, so whether it holds a submodule is not known, {refusal}");
+        }
+
+        if (Gitlink(tree.Stdout) is not { } committed)
+        {
+            return;
+        }
+
+        throw new LaunchException($"HEAD of {ContextLine.Escape(root)} holds the submodule {ContextLine.Escape(committed)}, {refusal}");
+    }
+
+    /// <summary>
+    /// The path of the first gitlink (mode <c>160000</c>) in a NUL-separated <c>ls-files --stage</c> or <c>ls-tree</c>
+    /// listing (<c>&lt;mode&gt; ...\t&lt;path&gt;</c>), or null.
+    /// </summary>
+    internal static string? Gitlink(string listing)
+    {
+        ArgumentNullException.ThrowIfNull(listing);
+        foreach (string entry in listing.Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (entry.StartsWith("160000 ", StringComparison.Ordinal))
+            {
+                int tab = entry.IndexOf('\t', StringComparison.Ordinal);
+                return tab >= 0 ? entry[(tab + 1)..] : entry;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

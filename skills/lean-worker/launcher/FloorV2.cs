@@ -17,7 +17,9 @@
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
 // shell rules (`find`, `rg --files`; `rg`, `grep`) with the search tools' command runners denied (`find -exec`,
-// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`).
+// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`). These globs read the text as written, so a
+// quoted or escaped flag passes them: they are the second belt. The first is the guard, which parses every find, rg and
+// grep piece into argv as bash does and refuses a runner flag (or a prefix of one) however it is quoted.
 //
 // Files: the read, edit and write tools run inside the server, not in the sandbox, so the floor covers them as a class:
 // every edit-like action is denied .git, .opencode (its plugin folders included), the whole v2 home; every read-like and
@@ -117,8 +119,18 @@ internal static class FloorV2
     private static readonly string[] _readOnlyGit = ["git diff", "git status", "git log", "git show", "git blame", "git rev-parse", "git ls-files", "git grep"];
 
     // The git dir entries a sandbox that writes git may write (spec 8a): the per-worktree ones in the git dir, the shared
-    // ones in the common dir; refs/heads/<run branch> is added from HEAD. Nothing else in either folder is writable.
-    private static readonly string[] _gitWritableOwn = ["HEAD", "index", "ORIG_HEAD", "COMMIT_EDITMSG", "logs"];
+    // ones in the common dir; refs/heads/<run branch> is added from HEAD. Nothing else in either folder is writable. HEAD
+    // and index are not on it (N2): a crafted index (written in place, keeping the inode) or HEAD could add a gitlink that
+    // git outside the sandbox recurses into; git's own writes to them replace the file by rename, which a bind of the
+    // file never allowed anyway (deviation 2), so nothing is lost.
+    private static readonly string[] _gitWritableOwn = ["ORIG_HEAD", "COMMIT_EDITMSG", "logs"];
+
+    /// <summary>
+    /// The folders of the git allow-list (spec 8a): the git dir's <c>logs</c> and the common dir's <c>objects</c> and
+    /// <c>logs</c>. A symlink under them is a launch-level error after the run (git outside the sandbox follows it when it
+    /// writes a reflog line or a loose object), and the git-status pass is skipped (LaunchRun).
+    /// </summary>
+    public static readonly string[] GitWritableFolders = ["logs", "objects"];
     private static readonly string[] _gitWritableCommon = ["objects", "logs", "packed-refs"];
 
     /// <summary>
@@ -414,11 +426,12 @@ internal static class FloorV2
     /// read-only folder, so no tool shell can create one (git skips an empty <c>.git</c> folder and looks further up).
     /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). Only when
     /// <paramref name="writable"/>, the allow-list is bound writable over them, each entry only when it exists as a
-    /// folder or a regular file: in the git dir <c>HEAD</c>, <c>index</c>, <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>,
-    /// <c>logs</c>; in the common dir <c>objects</c>, <c>logs</c>, <c>packed-refs</c> and <c>refs/heads/&lt;branch&gt;</c>
-    /// of the branch HEAD names. <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>commondir</c>,
+    /// folder or a regular file: in the git dir <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>, <c>logs</c>; in the common dir
+    /// <c>objects</c>, <c>logs</c>, <c>packed-refs</c> and <c>refs/heads/&lt;branch&gt;</c> of the branch HEAD names.
+    /// <c>HEAD</c>, <c>index</c> (N2), <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>commondir</c>,
     /// <c>gitdir</c>, <c>worktrees/</c>, <c>modules/</c> and every other ref stay read-only, and an absent one cannot be
-    /// created, as its folder is read-only.
+    /// created, as its folder is read-only. A <c>.git</c> deeper in the worktree is writable: no launcher git call
+    /// recurses into one (Git.NoRecursion), and a v2 run refuses a repository with submodules (V2WorkerChecks).
     /// </summary>
     private static void AddGitBinds(string worktree, bool writable, List<string> a, List<string> writableBinds)
     {

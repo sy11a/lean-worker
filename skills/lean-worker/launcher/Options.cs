@@ -259,7 +259,7 @@ internal sealed class Options
             accepted, ServerHandler, ServerListener, CancellationToken.None).ConfigureAwait(false);
         await ResolveOwnerTrackAsync(root, required: true).ConfigureAwait(false);
 
-        // P3-05 (spec P2, section 8a; plan section 9, D16): the guard pinned, no project plugin folder, the sandbox
+        // P3-05 (spec P2, section 8a; plan section 9, D16): the guard pinned, no project plugin folder, no submodule (N2), the sandbox
         // runnable, the server's plugin list only the pinned folders with the guard active; each refusal is exit 2.
         OpencodeVersion entry = accepted.Entry(server.Version)
             ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(server.Version)}");
@@ -267,6 +267,7 @@ internal sealed class Options
         foreach (string directory in new[] { root, Environment.CurrentDirectory }.Where(d => d.Length > 0).Distinct(StringComparer.Ordinal))
         {
             V2WorkerChecks.RefuseProjectPlugins(directory);
+            await V2WorkerChecks.RefuseSubmodulesAsync(directory).ConfigureAwait(false);
         }
 
         if ((SandboxProbe ?? V2WorkerChecks.SandboxProblem)() is { } problem)

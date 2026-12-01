@@ -598,7 +598,9 @@ internal static class WorktreeSweep
     {
         for (int i = 0; i < files.Count; i += DiffChunk)
         {
-            List<string> args = ["--literal-pathspecs", "diff", "--quiet", head, defaultBranch, "--"];
+            // Two commits compared: no work tree is read, so nothing can recurse; a gitlink change must still count
+            // (Git.NoRecursion keeps an --ignore-submodules= the call names).
+            List<string> args = ["--literal-pathspecs", "diff", "--ignore-submodules=none", "--quiet", head, defaultBranch, "--"];
             args.AddRange(files.GetRange(i, Math.Min(DiffChunk, files.Count - i)));
             Git.Result? same = await Git.RunResultAsync(repo, [.. args]).ConfigureAwait(false);
             if (same?.ExitCode is not 0)
@@ -615,7 +617,8 @@ internal static class WorktreeSweep
     /// </summary>
     private static async Task<List<string>> ChangedFilesAsync(string repo, string mergeBase, string head)
     {
-        Git.Result? changed = await Git.RunResultAsync(repo, "diff", "--no-renames", "--name-only", "-z", mergeBase, head).ConfigureAwait(false);
+        // Two commits compared (no work tree read): a gitlink change is a changed file too.
+        Git.Result? changed = await Git.RunResultAsync(repo, "diff", "--ignore-submodules=none", "--no-renames", "--name-only", "-z", mergeBase, head).ConfigureAwait(false);
         if (changed is null)
         {
             return [];

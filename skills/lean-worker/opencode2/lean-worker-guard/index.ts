@@ -5,23 +5,33 @@
 // permission and session hooks accept any name silently, HX-M7-plugin-api).
 //
 // What it reads, on every call: the session (ctx.session.get): its location.directory (the worktree), its metadata
-// (runDir, blocked) and its permissions (the floor FloorV2 built). Nothing comes from the environment. A session that
-// cannot be read, or lacks any of these, refuses every tool (fail closed).
+// (runDir, blocked) and its permissions (the floor FloorV2 built). From the environment it reads only SHELL (the shell
+// 2.4.2 runs a tool shell's command with): a shell call is refused unless it is bash or sh, as the guard's '\'' quoting
+// is POSIX (the unit pins SHELL=/bin/bash). A session that cannot be read, or lacks any of these, refuses every tool
+// (fail closed).
 //
 // What it does:
 // 1. tool.hook("execute.before"), every tool. First the session's lock (M3): one tool call at a time per session, held
 //    until execute.after (or the call's failure: a throw here, a deny in evaluate, its session.tool.failed event); a
 //    call that waits longer than LOCK_WAIT_MS is refused. So no tool shell runs while a server-side file tool checks
-//    and then uses its paths. Then:
+//    and then uses its paths. N1: each acquire gets its own token, mapped to the call's (session, id); only that
+//    mapping releases the lock, and the first release deletes it, so a late or second end event for the same id does
+//    nothing. A call id this session used before is refused (the set is never cleared; past MAX_CALL_IDS every call is
+//    refused), so no two calls ever share a mapping. Then:
 //    - while metadata.blocked is set: every tool but a write of <runDir>/report.md is refused (W2);
 //    - a tool name outside KNOWN_TOOLS is refused (m5); list, glob and grep are not in it (M2);
 //    - shell: only the input fields command, description and timeout pass (m1); the model's command must hold no
 //      control character but tab and newline (m1), pass the redirect scanner shared with v1, and every simple command
 //      of it must be asked by the session's own shell rules (see below); then it is rewritten into the session's
 //      sandbox, `<prefix> '<command>'`, where <prefix> is the bwrap invocation the floor's shell rules carry
-//      (FloorV2.SandboxPrefix, checked against its expected shape, m9), and that exact text is recorded for the call
-//      id. If bwrap does not run here, the floor holds no sandbox prefix, or evaluate is not registered, every shell
-//      call is refused;
+//      (FloorV2.SandboxPrefix, rebuilt here from the session and compared token by token, m9), and that exact text is
+//      recorded for the call id. If bwrap does not run here, the floor holds no sandbox prefix, or evaluate is not
+//      registered, every shell call is refused. Every find, rg and grep piece is also parsed into argv as bash does
+//      (quote removal, escapes): a piece with an expansion the parser does not model (`$`, a backtick, a substitution,
+//      brace expansion, a glob that could expand to a flag) is refused, as is any argument that is, or is a prefix of, a
+//      flag that runs or writes (find -exec, -execdir, -ok, -okdir, -delete, -fprint, -fprint0, -fprintf, -fls; rg --pre,
+//      --pre-glob, -z, --search-zip), and a grep or rg -f/--file outside the worktree (auto-review 3; the floor's globs
+//      stay as the second belt);
 //    - read and the writing tools (edit, write, apply_patch, patch, multiedit): each path's real path (the deepest
 //      existing ancestor resolved, so a symlink in the worktree does not lead out) must lie in the worktree, and for a
 //      writing tool not under a .git or .opencode folder; a writing tool whose paths cannot be read is refused. These
@@ -30,7 +40,7 @@
 //    (no rule but `*` matches it) and `evaluate` below denies with the reason: it reads as permission.rejected (P5's
 //    deny path). Any other refusal is a throw: it reads as session.tool.failed {type: "unknown", message:
 //    "lean-worker-guard: ..."} (counted by Refusals too).
-// 2. tool.hook("execute.after"): releases the call's lock and forgets its recorded text.
+// 2. tool.hook("execute.after"): releases the call's lock (its own token) and forgets its recorded text.
 // 3. permission.hook("evaluate"): the floor holds no shell allow, only asks (M1). evaluate raises a shell ask to allow
 //    only when the request's resources are exactly the text execute.before recorded for that call id in this process
 //    (used once); every other shell resource is denied, a sandbox prefix the model typed itself included. Without the
@@ -46,7 +56,7 @@
 // in its wrapped form. Shell keywords and groups (`if`, `{`) are pieces of their own and so need an allow of their own.
 
 import { spawnSync } from "node:child_process"
-import { existsSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -488,6 +498,13 @@ const PROTECTED_DIRS = new Set([".git", ".opencode"])
 const MAX_PENDING = 1000
 // How long a tool call waits for the session's lock before it is refused (M3).
 const LOCK_WAIT_MS = 300000
+// N1: the most call ids a session may use; past it every call of the session is refused (the set is never cleared).
+const MAX_CALL_IDS = 100000
+// The shells whose quoting the guard's '\'' form holds in (the server's SHELL).
+const POSIX_SHELLS = new Set(["bash", "sh"])
+// FloorV2's git allow-list (spec 8a, N2): the own git dir's entries, then the common dir's.
+const GIT_WRITABLE_OWN = ["ORIG_HEAD", "COMMIT_EDITMSG", "logs"]
+const GIT_WRITABLE_COMMON = ["objects", "logs", "packed-refs"]
 // The v2 home: this file lives in <v2 home>/plugins/lean-worker-guard/ (opencode2 install).
 const V2_HOME = ((): string | null => {
   try { return dirname(dirname(dirname(fileURLToPath(import.meta.url)))) } catch { return null }
@@ -516,7 +533,7 @@ const effectOf = (rules: Rule[], action: string, resource: string): string => {
 
 // The sandbox prefix the floor's shell rules carry: one `<prefix> '...'` form for all of them, of the expected shape
 // (checkShape); null when the floor has no shell rule in that form (no shell for this session).
-const sandboxPrefix = (rules: Rule[], directory: string): string | null => {
+const sandboxPrefix = (rules: Rule[], directory: string, runDir: string): string | null => {
   const prefixes = new Set<string>()
   for (const r of rules) {
     if (r.action !== "shell" || !r.resource.startsWith(BWRAP + " ")) continue
@@ -527,87 +544,165 @@ const sandboxPrefix = (rules: Rule[], directory: string): string | null => {
   if (prefixes.size === 0) return null
   if (prefixes.size > 1) throw new Error("the floor's shell rules name more than one sandbox")
   const prefix = [...prefixes][0]
-  checkShape(prefix, directory, rules)
+  checkShape(prefix, directory, runDir, rules)
   return prefix
 }
 
 const realOrSelf = (p: string): string => { try { return realpathSync(p) } catch { return p } }
 
-// m9: the prefix must have FloorV2.SandboxPrefix's shape, not merely hold some flags: the fixed head; then only
-// `--bind S S` (or `--bind S /tmp`), `--ro-bind S D`, `--tmpfs D`, `--remount-ro D`; then exactly the environment part
-// and `-- /bin/bash -c`. Every writable bind comes before the first hiding mount, and none is `/` or holds the v2 home,
-// /run/user/<uid> or the password file's folder (the floor's absolute read denies outside the v2 home). Required: the
-// session's directory bound writable, its .opencode and .git masked or read-only, the v2 home hidden under a read-only
-// tmpfs, /run/user/<uid> hidden when it exists, the password file's folder hidden when it exists.
-const checkShape = (prefix: string, directory: string, rules: Rule[]): void => {
+const trimSlash = (p: string): string => p.length > 1 ? p.replace(/\/+$/, "") : p
+const isDirectory = (p: string): boolean => { try { return statSync(p).isDirectory() } catch { return false } }
+const isFile = (p: string): boolean => { try { return lstatSync(p).isFile() } catch { return false } }
+const unique = (items: string[]): string[] => [...new Set(items)]
+
+// The git binds FloorV2.AddGitBinds writes for the worktree `wt` (the same rules, read from the same files; HEAD, the
+// gitdir file and commondir are read-only in the sandbox, so a tool shell cannot change what is read here): `fixed`
+// the masking or read-only binds, `writable` the allow-list entries in order (only those that existed at launch are in
+// the prefix, so the prefix's writable binds must be a subsequence of it).
+const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; writable: string[] } => {
+  const dotGit = wt + "/.git"
+  let entry: { isDirectory(): boolean; isFile(): boolean } | null = null
+  try { entry = lstatSync(dotGit) } catch (e) {
+    if ((e as { code?: unknown })?.code !== "ENOENT") bad(dotGit + " cannot be examined")
+  }
+  if (entry === null) return { fixed: ["--tmpfs", dotGit, "--remount-ro", dotGit], writable: [] }
+  if (!entry.isDirectory() && !entry.isFile()) bad(dotGit + " is neither a folder nor a gitdir file")
+  const fixed = ["--ro-bind", dotGit, dotGit]
+  let gitDir = dotGit
+  if (entry.isFile()) {
+    const text = readFileSync(dotGit, "utf8").trim()
+    if (!text.startsWith("gitdir:")) bad(dotGit + " is not a gitdir file")
+    gitDir = trimSlash(resolve(wt, text.slice("gitdir:".length).trim()))
+  }
+  let common = gitDir
+  if (isFile(gitDir + "/commondir")) common = trimSlash(resolve(gitDir, readFileSync(gitDir + "/commondir", "utf8").trim()))
+  for (const d of unique([gitDir, common])) if (d !== dotGit) fixed.push("--ro-bind", d, d)
+  const writable = [...GIT_WRITABLE_OWN.map((n) => gitDir + "/" + n), ...GIT_WRITABLE_COMMON.map((n) => common + "/" + n)]
+  try {
+    const head = readFileSync(gitDir + "/HEAD", "utf8").trim()
+    const branch = head.startsWith("ref: refs/heads/") ? head.slice("ref: refs/heads/".length) : ""
+    if (/^[A-Za-z0-9._/+@=,-]+$/.test(branch) && branch.split("/").every((p) => p !== "" && p !== "." && p !== "..")) {
+      writable.push(common + "/refs/heads/" + branch)
+    }
+  } catch { /* no branch entry, as FloorV2.HeadBranch */ }
+  return { fixed, writable: unique(writable) }
+}
+
+// m9: the prefix is rebuilt from the session (its directory and runDir), the v2 home this file lives in, the password
+// file the floor names, the uid and the HOME under runDir, and compared token by token with FloorV2.SandboxPrefix's
+// order: the fixed head; `--bind W W` for the session's directory; the git binds (gitShape); W/.opencode masked;
+// `--bind <runDir>/sandbox/tmp /tmp`, `--bind H H`; /run/user/<uid> masked (required when it exists now); the v2 home
+// (as written and real) under a read-only tmpfs with only its .gitconfig shown; the password file's folder (as written
+// and real) masked (required when it exists now); then the parts FloorV2 takes from the operator's machine, which the
+// guard cannot list itself, each held to a form that cannot uncover anything: protected folders (`--ro-bind P P` or a
+// masked P, P under a writable bind and neither at, under nor over a hidden path) and masked sockets
+// (`--ro-bind /dev/null S`); last, exactly the environment part and `-- /bin/bash -c`.
+const checkShape = (prefix: string, directory: string, runDir: string, rules: Rule[]): void => {
   const bad = (why: string): never => { throw new Error("the floor's sandbox prefix is not of the expected shape: " + why) }
   const t = prefix.split(" ")
-  for (let k = 0; k < SANDBOX_HEAD.length; k++) if (t[k] !== SANDBOX_HEAD[k]) bad("its head differs at " + JSON.stringify(t[k] ?? ""))
-  const envAt = t.indexOf("--unsetenv")
-  if (envAt < 0) bad("no environment part")
-  const home = t[t.indexOf("--setenv", envAt) + 2] ?? ""
-  if (!isAbsolute(home)) bad("no absolute HOME")
+  let k = 0
+  const peek = (offset = 0): string => t[k + offset] ?? ""
+  const take = (expected: string, what: string): void => {
+    if (t[k] !== expected) bad(`${what}: token ${k} is ${JSON.stringify(t[k] ?? "")}, not ${JSON.stringify(expected)}`)
+    k++
+  }
+  const sameDir = (a: string, b: string): boolean => a === b || realOrSelf(a) === realOrSelf(b)
+  for (const h of SANDBOX_HEAD) take(h, "the head")
+
+  // The writable binds: the session's directory, its git binds, its .opencode masked, the run's tmp and HOME.
+  take("--bind", "the worktree's bind")
+  const wt = peek()
+  if (!isAbsolute(wt) || wt !== trimSlash(wt) || !sameDir(wt, trimSlash(resolve(directory)))) bad("the first writable bind is not the session's directory")
+  take(wt, "the worktree's bind")
+  take(wt, "the worktree's bind")
+  const git = gitShape(wt, bad)
+  for (const tok of git.fixed) take(tok, "the worktree's git binds")
+  const gitWritable: string[] = []
+  let next = 0
+  while (peek() === "--bind" && peek(2) !== "/tmp") {
+    const e = peek(1)
+    const at = git.writable.indexOf(e, next)
+    if (at < 0 || peek(2) !== e) bad("a writable bind that is not on the git allow-list: " + JSON.stringify(e))
+    gitWritable.push(e)
+    next = at + 1
+    k += 3
+  }
+  const opencode = wt + "/.opencode"
+  for (const tok of ["--tmpfs", opencode, "--remount-ro", opencode]) take(tok, "the worktree's .opencode mask")
+  const sandboxRoot = join(resolve(runDir), "sandbox")
+  const tmp = join(sandboxRoot, "tmp")
+  const home = join(sandboxRoot, "home")
+  for (const tok of ["--bind", tmp, "/tmp", "--bind", home, home]) take(tok, "the run's tmp and HOME")
+  const writable = [wt, ...gitWritable, tmp, home]
+
+  // The hiding mounts.
+  if (V2_HOME === null) bad("the guard does not know the v2 home")
+  const v2Home = V2_HOME as string
+  const realHome = realOrSelf(v2Home)
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1
+  const runtimeDir = "/run/user/" + uid
+  if (peek() === "--tmpfs" && peek(1) === runtimeDir) {
+    for (const tok of ["--tmpfs", runtimeDir, "--remount-ro", runtimeDir]) take(tok, "the runtime dir's mask")
+  } else if (isDirectory(runtimeDir)) {
+    bad(runtimeDir + " is not hidden")
+  }
+  const homes: string[] = []
+  while (homes.length < 2 && peek() === "--tmpfs" && realOrSelf(peek(1)) === realHome && !homes.includes(peek(1))) {
+    const h = peek(1)
+    k += 2
+    const gitConfig = h + "/.gitconfig"
+    if (peek() === "--ro-bind" && peek(1) === gitConfig && peek(2) === gitConfig) k += 3
+    take("--remount-ro", "the v2 home's mask")
+    take(h, "the v2 home's mask")
+    homes.push(h)
+  }
+  if (!homes.includes(realHome)) bad("the v2 home is not hidden")
+  const passwordDirs = new Set<string>()
+  for (const r of rules) {
+    if (r.action !== "read" || r.effect !== "deny" || !isAbsolute(r.resource) || /[*?]/.test(r.resource)) continue
+    if (inside(r.resource, v2Home) || inside(r.resource, realHome) || inside(realOrSelf(dirname(r.resource)), realHome)) continue
+    passwordDirs.add(dirname(r.resource))
+  }
+  if (passwordDirs.size === 0) bad("the floor names no password file")
+  const passwordForms = new Set([...passwordDirs].flatMap((d) => [d, realOrSelf(d)]))
+  const passwordHidden: string[] = []
+  while (peek() === "--tmpfs" && passwordForms.has(peek(1)) && peek(2) === "--remount-ro" && peek(3) === peek(1) && !passwordHidden.includes(peek(1))) {
+    passwordHidden.push(peek(1))
+    k += 4
+  }
+  for (const d of passwordDirs) {
+    if (isDirectory(d) && !passwordHidden.some((h) => realOrSelf(h) === realOrSelf(d))) bad("the password file's folder " + d + " is not hidden")
+  }
+  const hidden = [v2Home, realHome, runtimeDir, ...passwordForms]
+  const touchesHidden = (p: string): boolean => hidden.some((h) => {
+    const rp = realOrSelf(p)
+    const rh = realOrSelf(h)
+    return inside(p, h) || inside(h, p) || inside(rp, rh) || inside(rh, rp)
+  })
+  const protectable = (p: string): boolean => isAbsolute(p) && p !== "/" && !touchesHidden(p) &&
+    writable.some((w) => inside(p, w) || inside(realOrSelf(p), realOrSelf(w)))
+  for (;;) {
+    if (peek() === "--ro-bind" && peek(1) !== "/dev/null") {
+      if (peek(2) !== peek(1) || !protectable(peek(1))) bad("a read-only bind that is not a protected folder over itself: " + JSON.stringify(peek(1)))
+      k += 3
+    } else if (peek() === "--tmpfs") {
+      if (peek(2) !== "--remount-ro" || peek(3) !== peek(1) || !protectable(peek(1))) bad("a mask that is not of a protected folder: " + JSON.stringify(peek(1)))
+      k += 4
+    } else {
+      break
+    }
+  }
+  while (peek() === "--ro-bind" && peek(1) === "/dev/null") {
+    if (!isAbsolute(peek(2)) || peek(2) === "/") bad("a masked socket at " + JSON.stringify(peek(2)))
+    k += 3
+  }
+
   const env = ["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR",
     "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
     "--setenv", "XDG_CONFIG_HOME", home + "/.config", "--setenv", "XDG_DATA_HOME", home + "/.local/share",
     "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache", "--", "/bin/bash", "-c"]
-  if (t.length - envAt !== env.length || env.some((e, k) => t[envAt + k] !== e)) bad("its environment part differs")
-  if (V2_HOME === null) bad("the guard does not know the v2 home")
-  const v2Homes = new Set([V2_HOME as string, realOrSelf(V2_HOME as string)])
-  const uid = typeof process.getuid === "function" ? process.getuid() : -1
-  const runtimeDir = "/run/user/" + uid
-  const passwordDirs = new Set<string>()
-  for (const r of rules) {
-    if (r.action !== "read" || r.effect !== "deny" || !isAbsolute(r.resource) || /[*?]/.test(r.resource)) continue
-    if ([...v2Homes].some((h) => inside(r.resource, h) || inside(realOrSelf(dirname(r.resource)), h))) continue
-    passwordDirs.add(dirname(r.resource))
-  }
-  if (passwordDirs.size === 0) bad("the floor names no password file")
-  const hidden = [...v2Homes, runtimeDir, ...passwordDirs]
-  const tmpfs = new Set<string>()
-  const remounted = new Set<string>()
-  const roBound = new Set<string>()
-  const writable = new Set<string>()
-  let hiding = false
-  for (let k = SANDBOX_HEAD.length; k < envAt;) {
-    const op = t[k]
-    if (op === "--bind" || op === "--ro-bind") {
-      const src = t[k + 1] ?? ""
-      const dst = t[k + 2] ?? ""
-      if (!isAbsolute(src) || !isAbsolute(dst)) bad("a bind of a relative path")
-      if (op === "--bind") {
-        if (hiding) bad("a writable bind after a hiding mount")
-        if (src !== dst && dst !== "/tmp") bad("a writable bind to another place")
-        if (dst === "/" || hidden.some((h) => inside(h, dst) || inside(h, realOrSelf(dst)))) bad("a writable bind holds a hidden path: " + dst)
-        writable.add(dst)
-      } else {
-        roBound.add(dst)
-      }
-      k += 3
-    } else if (op === "--tmpfs" || op === "--remount-ro") {
-      const dst = t[k + 1] ?? ""
-      if (!isAbsolute(dst) || dst === "/") bad("a mount of " + JSON.stringify(dst))
-      if (op === "--tmpfs") {
-        tmpfs.add(dst)
-        if (hidden.includes(dst)) hiding = true
-      } else {
-        remounted.add(dst)
-      }
-      k += 2
-    } else {
-      bad("an unexpected argument " + JSON.stringify(op))
-    }
-  }
-  const masked = (p: string): boolean => tmpfs.has(p) && remounted.has(p)
-  const dirs = new Set([directory, realOrSelf(directory)])
-  const worktree = [...writable].find((w) => dirs.has(w) || dirs.has(realOrSelf(w)))
-  if (worktree === undefined) bad("the session's directory is not bound writable")
-  const wt = worktree as string
-  if (!masked(join(wt, ".opencode"))) bad("the worktree's .opencode is not masked")
-  if (!masked(join(wt, ".git")) && !roBound.has(join(wt, ".git"))) bad("the worktree's .git is neither read-only nor masked")
-  if (![...v2Homes].some((h) => masked(h))) bad("the v2 home is not hidden")
-  if (existsSync(runtimeDir) && !masked(runtimeDir)) bad(runtimeDir + " is not hidden")
-  for (const d of passwordDirs) if (existsSync(d) && !masked(d) && !masked(realOrSelf(d))) bad("the password file's folder " + d + " is not hidden")
+  for (const tok of env) take(tok, "the environment part")
+  if (k !== t.length) bad("tokens after `-- /bin/bash -c`")
 }
 
 const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
@@ -629,7 +724,7 @@ const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
     if (typeof r?.action !== "string" || typeof r?.resource !== "string" || typeof r?.effect !== "string") throw new Error("a floor rule is not {action, resource, effect}")
     return { action: r.action, resource: r.resource, effect: r.effect }
   })
-  return { directory, runDir: meta.runDir, blocked, rules, wrap: sandboxPrefix(rules, directory) }
+  return { directory, runDir: meta.runDir, blocked, rules, wrap: sandboxPrefix(rules, directory, meta.runDir) }
 }
 
 // The real path of `p`: its deepest existing ancestor resolved (links followed), the rest appended.
@@ -647,18 +742,29 @@ const realOf = (p: string): string => {
 
 const inside = (p: string, dir: string): boolean => p === dir || p.startsWith(dir.endsWith(sep) ? dir : dir + sep)
 
+// A simple command of the model's command; `nested` when a substitution or subshell was taken out of it (its text no
+// longer shows what bash puts there).
+type Piece = { text: string; nested: boolean }
+
 // Splits a command into its simple commands (see the header); null when a quote or bracket does not close.
-const splitCommands = (cmd: string): string[] | null => {
-  const pieces: string[] = []
+const splitCommands = (cmd: string): Piece[] | null => {
+  const pieces: Piece[] = []
   const frames: { kind: "cmd" | "dq"; close: string }[] = [{ kind: "cmd", close: "" }]
   const bufs: string[] = [""]
+  const nested: boolean[] = [false]
   const flush = (): void => {
     const t = bufs[bufs.length - 1].trim()
-    if (t !== "") pieces.push(t)
+    if (t !== "") pieces.push({ text: t, nested: nested[nested.length - 1] })
     bufs[bufs.length - 1] = ""
+    nested[nested.length - 1] = false
   }
   const add = (s: string): void => { bufs[bufs.length - 1] += s }
-  const open = (close: string): void => { frames.push({ kind: "cmd", close }); bufs.push("") }
+  const open = (close: string): void => {
+    nested[nested.length - 1] = true
+    frames.push({ kind: "cmd", close })
+    bufs.push("")
+    nested.push(false)
+  }
   const n = cmd.length
   let i = 0
   // Auto-review 1: whether the token just consumed is an unquoted, unescaped `>` or `<` operator character, kept as
@@ -677,7 +783,7 @@ const splitCommands = (cmd: string): string[] | null => {
       if (c === "`") { open("`"); i++; continue }
       add(c); i++; continue
     }
-    if (top.close !== "" && c === top.close) { flush(); bufs.pop(); frames.pop(); i++; continue }
+    if (top.close !== "" && c === top.close) { flush(); bufs.pop(); nested.pop(); frames.pop(); i++; continue }
     if (c === "\\") {
       if (i + 1 >= n) return null
       if (cmd[i + 1] !== "\n") add(cmd.slice(i, i + 2))
@@ -727,10 +833,186 @@ const checkBwrap = (): boolean => {
   }
 }
 
+// Auto-review 3: the search commands a profile's Glob and Grep allow, by the name bash runs, and the flags of each that
+// run a program or write a file. An argument that is one of them, or a prefix of one (3 characters at least, so find's
+// `-o` and `-d` stay usable; neither tool takes a shorter one), is refused, however it was quoted or escaped.
+const SEARCH_TOOLS: Record<string, string> = { find: "find", rg: "rg", grep: "grep", egrep: "grep", fgrep: "grep" }
+const SEARCH_RUNNERS: Record<string, string[]> = {
+  find: ["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"],
+  rg: ["--pre", "--pre-glob", "--search-zip"],
+  grep: [],
+}
+// The short options that take a value (the rest of a cluster, or the next argument), by tool; -f reads a pattern file.
+const SEARCH_VALUE_SHORTS: Record<string, string> = { find: "", rg: "ABCEefgjMmrTtd", grep: "ABCDdefm" }
+const GLOB_CHARS = new Set(["*", "?", "["])
+
+// `piece` as bash splits it into words (quote removal, escapes, a redirection and its target dropped, a comment ended),
+// with the first construct the parser does not model: `$` (any expansion, $'..' and $".." included) or a backtick
+// outside single quotes, an unquoted `{` in a word (brace expansion), a word whose unquoted glob could expand to a flag
+// (its text before the glob is empty or starts with `-`: write ./*.c, not *.c), a heredoc or here-string, an unquoted
+// operator character the splitter should have taken, an unterminated quote.
+const argvOf = (piece: string): { words: string[]; problem: string | null } => {
+  const words: string[] = []
+  let problem: string | null = null
+  const note = (why: string): void => { if (problem === null) problem = why }
+  let cur = ""
+  let inWord = false
+  let allDigits = true
+  let brace = false
+  let globPrefix: string | null = null
+  let dropNext = false
+  const end = (): void => {
+    if (!inWord) return
+    if (brace && cur !== "{") note("brace expansion")
+    if (globPrefix !== null && (globPrefix === "" || globPrefix.startsWith("-"))) {
+      note(`the glob ${JSON.stringify(cur)} could expand to a flag (start it with ./)`)
+    }
+    if (dropNext) dropNext = false
+    else words.push(cur)
+    cur = ""
+    inWord = false
+    allDigits = true
+    brace = false
+    globPrefix = null
+  }
+  const literal = (s: string, quoted: boolean): void => {
+    inWord = true
+    if (quoted || !/^[0-9]$/.test(s)) allDigits = false
+    cur += s
+  }
+  const n = piece.length
+  let i = 0
+  while (i < n) {
+    const c = piece[i]
+    if (c === " " || c === "\t" || c === "\n") { end(); i++; continue }
+    if (c === "#" && !inWord) break
+    if (c === "'") {
+      const j = piece.indexOf("'", i + 1)
+      if (j < 0) { note("an unterminated quote"); break }
+      literal(piece.slice(i + 1, j), true)
+      if (j === i + 1) inWord = true
+      i = j + 1
+      continue
+    }
+    if (c === '"') {
+      let j = i + 1
+      let text = ""
+      while (j < n && piece[j] !== '"') {
+        if (piece[j] === "\\" && j + 1 < n) {
+          const e = piece[j + 1]
+          if (e === "$" || e === "`" || e === '"' || e === "\\") text += e
+          else if (e !== "\n") text += "\\" + e
+          j += 2
+          continue
+        }
+        if (piece[j] === "$" || piece[j] === "`") note("an expansion in double quotes")
+        text += piece[j]
+        j++
+      }
+      if (j >= n) { note("an unterminated quote"); break }
+      literal(text, true)
+      inWord = true
+      i = j + 1
+      continue
+    }
+    if (c === "\\") {
+      if (i + 1 >= n) { note("a trailing backslash"); break }
+      if (piece[i + 1] !== "\n") literal(piece[i + 1], true)
+      i += 2
+      continue
+    }
+    if (c === "$" || c === "`") { note(c === "$" ? "`$` (an expansion)" : "a backtick"); literal(c, false); i++; continue }
+    if (c === "<" || c === ">" || (c === "&" && piece[i + 1] === ">")) {
+      // A redirection: a word of digits right before it is its fd; the operator, then its target word, are dropped.
+      if (inWord && allDigits) { cur = ""; inWord = false; allDigits = true; brace = false; globPrefix = null } else end()
+      let j = i
+      while (j < n && (piece[j] === "<" || piece[j] === ">" || piece[j] === "&" || piece[j] === "|")) j++
+      const op = piece.slice(i, j)
+      if (op.includes("<<")) note("a heredoc or here-string")
+      if (op.includes("|") && op !== ">|") note("an operator " + JSON.stringify(op))
+      dropNext = true
+      i = j
+      while (i < n && (piece[i] === " " || piece[i] === "\t")) i++
+      if (i >= n) note("a redirection without a target")
+      continue
+    }
+    if (c === "&" || c === "|" || c === ";" || c === "(" || c === ")") { note("an operator " + JSON.stringify(c)); literal(c, false); i++; continue }
+    if (c === "{") brace = true
+    if (GLOB_CHARS.has(c) && globPrefix === null) globPrefix = cur
+    literal(c, false)
+    i++
+  }
+  end()
+  return { words, problem }
+}
+
+// Auto-review 3: why a find, rg or grep in `piece` is refused (see SEARCH_RUNNERS and argvOf), or null. Every word whose
+// name is a search tool's is checked, with the words after it, so a wrapper before it (`time`, `nice`, `xargs`) does
+// not hide it. A -f/--file pattern file of grep or rg must lie in the worktree; a relative one only when no piece of
+// the command changes the directory.
+const searchRefusal = (piece: Piece, session: Session, changesDir: boolean): string | null => {
+  const { words, problem } = argvOf(piece.text)
+  const at: Array<[number, string]> = []
+  words.forEach((w, k) => { const tool = SEARCH_TOOLS[basename(w)]; if (tool !== undefined) at.push([k, tool]) })
+  if (at.length === 0) return null
+  const name = words[at[0][0]]
+  if (piece.nested) return `${name} with a command or process substitution in it is refused (the guard cannot see the arguments it would get)`
+  if (problem !== null) return `${name} with ${problem} is refused (the guard parses search commands as bash does and does not model that)`
+  const patternFile = (p: string): string | null => {
+    if (p === "-") return null
+    if (changesDir && !isAbsolute(p)) return `a relative ${name} -f pattern file in a command that changes the directory is refused`
+    const outside = pathsRefusal(false, [p], session)
+    return outside === null ? null : `${name} -f ${outside}`
+  }
+  for (const [k, tool] of at) {
+    const shorts = SEARCH_VALUE_SHORTS[tool]
+    const args = words.slice(k + 1)
+    for (let j = 0; j < args.length; j++) {
+      const a = args[j]
+      const flag = a.startsWith("--") ? a.split("=")[0] : a
+      for (const runner of SEARCH_RUNNERS[tool]) {
+        if (a === runner || flag === runner || (flag.length >= 3 && runner.startsWith(flag))) {
+          return `${JSON.stringify(a)} runs a program or writes a file (${tool} ${runner}), which a search command may not`
+        }
+      }
+      if (tool === "find") continue
+      if (flag === "--file") {
+        const file = a.includes("=") ? a.slice(a.indexOf("=") + 1) : args[j + 1] ?? ""
+        const why = patternFile(file)
+        if (why !== null) return why
+        continue
+      }
+      if (flag.length >= 3 && "--file".startsWith(flag)) return `${JSON.stringify(a)} is an ambiguous prefix of --file`
+      if (!/^-[^-]/.test(a)) continue
+      for (let m = 1; m < a.length; m++) {
+        const ch = a[m]
+        if (tool === "rg" && ch === "z") return `${JSON.stringify(a)} holds rg -z (--search-zip), which runs decompression programs`
+        if (ch === "f") {
+          const why = patternFile(m + 1 < a.length ? a.slice(m + 1) : args[j + 1] ?? "")
+          if (why !== null) return why
+          break
+        }
+        if (shorts.includes(ch)) break
+      }
+    }
+  }
+  return null
+}
+
+// The server's SHELL must be bash or sh (the guard's '\'' quoting is POSIX); null when it is.
+const shellEnvRefusal = (): string | null => {
+  const shell = process.env.SHELL
+  if (typeof shell !== "string" || !isAbsolute(shell)) return "the server's SHELL is not an absolute path, so the guard's quoting cannot be relied on (the unit sets SHELL=/bin/bash)"
+  if (!POSIX_SHELLS.has(basename(shell))) return `the server's SHELL is ${shell}, not bash or sh, so the guard's quoting cannot be relied on (the unit sets SHELL=/bin/bash)`
+  return null
+}
+
 // Why the model's shell command is refused, or null.
 const shellRefusal = (command: string, session: Session): string | null => {
   if (!bwrapRuns) return "the tool-shell sandbox (" + BWRAP + ") does not run on this machine, so no shell command runs"
   if (session.wrap === null) return "this run's floor allows no shell command"
+  const shellEnv = shellEnvRefusal()
+  if (shellEnv !== null) return shellEnv
   // m1: no C0 control character but tab and newline, no DEL, no C1 (a terminal in line mode could edit the prefix).
   if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(command)) return "the command holds a control character"
   const redirect = scanCommand(command, session.directory)
@@ -743,13 +1025,19 @@ const shellRefusal = (command: string, session: Session): string | null => {
   if (pieces === null) return "the command could not be split into simple commands (a quote or bracket does not close)"
   if (pieces.length === 0) return "the command is empty"
   for (const piece of pieces) {
-    for (const form of new Set([piece, piece.replace(ASSIGNMENTS, "")])) {
+    for (const form of new Set([piece.text, piece.text.replace(ASSIGNMENTS, "")])) {
       if (form === "") continue
       // The floor gives every allowed pattern as an ask (M1): only an ask here is allowed, a deny or no match is not.
       if (effectOf(session.rules, "shell", session.wrap + " " + quote(form)) !== "ask") {
         return `${JSON.stringify(form)} is not allowed by this run's profile`
       }
     }
+  }
+  // Auto-review 3: the search commands' runner flags, parsed as bash parses them (the floor's globs read only the text).
+  const changesDir = pieces.some((p) => argvOf(p.text).words.some((w) => w === "cd" || w === "pushd" || w === "popd"))
+  for (const piece of pieces) {
+    const why = searchRefusal(piece, session, changesDir)
+    if (why !== null) return why
   }
   return null
 }
@@ -799,41 +1087,47 @@ const isReportWrite = (tool: string, input: any, session: Session): boolean => {
 // does every failure path the guard sees (a throw in before, a deny in evaluate for a call it knows, the call's
 // session.tool.failed/success event); a call that cannot take the lock within LOCK_WAIT_MS is refused. So no tool shell
 // runs while a server-side file tool checks and uses its paths (bwrap's pid 1 exit ends whatever a shell left running).
-type Lock = { holder: string | null; waiters: Array<() => boolean> }
+// N1: the lock is held by a token (a guard-wide counter), never by a call id, so only the release of that token frees it.
+type Lock = { holder: number | null; waiters: Array<() => boolean> }
 
 const makeLocks = () => {
   const locks = new Map<string, Lock>()
-  const acquire = (sessionID: string, callID: string): Promise<boolean> => new Promise<boolean>((done) => {
+  let counter = 0
+  // The token the lock was taken with, or null when the wait timed out.
+  const acquire = (sessionID: string): Promise<number | null> => new Promise<number | null>((done) => {
+    const token = ++counter
     let lock = locks.get(sessionID)
     if (lock === undefined) { lock = { holder: null, waiters: [] }; locks.set(sessionID, lock) }
     const l = lock
-    if (l.holder === null) { l.holder = callID; return done(true) }
+    if (l.holder === null) { l.holder = token; return done(token) }
     let settled = false
     const wake = (): boolean => {
       if (settled || l.holder !== null) return false
       settled = true
-      l.holder = callID
+      l.holder = token
       clearTimeout(timer)
-      done(true)
+      done(token)
       return true
     }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
       l.waiters = l.waiters.filter((w) => w !== wake)
-      done(false)
+      done(null)
     }, LOCK_WAIT_MS)
     l.waiters.push(wake)
   })
-  const release = (sessionID: string, callID: string): void => {
+  const release = (sessionID: string, token: number): void => {
     const l = locks.get(sessionID)
-    if (l === undefined || l.holder !== callID) return
+    if (l === undefined || l.holder !== token) return
     l.holder = null
     while (l.waiters.length > 0) { const w = l.waiters.shift() as () => boolean; if (w()) break }
   }
-  const holderOf = (sessionID: string): string | null => locks.get(sessionID)?.holder ?? null
-  return { acquire, release, holderOf }
+  return { acquire, release }
 }
+
+// The key of a call in the guard's maps: its session and its id.
+const callKey = (sessionID: string, callID: string): string => sessionID + "\u0000" + callID
 
 // The call id of a hook's argument: execute.before's `id` (HX-M7-plugin-api a); null when there is none.
 const callIdOf = (call: any): string | null => {
@@ -856,23 +1150,51 @@ const setup = async (ctx: any) => {
   bwrapRuns = checkBwrap()
   let evaluateActive = false
   const pending = new Map<string, string>()
-  // M1: the exact wrapped text execute.before produced for a call (by call id, with its session), used once by evaluate.
-  const issued = new Map<string, { sessionID: string; text: string }>()
+  // M1: the exact wrapped text execute.before produced for a call (by callKey), used once by evaluate, and deleted on
+  // the call's first release as well (N1).
+  const issued = new Map<string, string>()
   const locks = makeLocks()
+  // N1: the lock token each call holds (by callKey), deleted on its first release; and every call id each session used.
+  const held = new Map<string, number>()
+  const used = new Map<string, Set<string>>()
+
+  // The call's end (execute.after, its end event, a deny in evaluate, a throw in before): its own token is released and
+  // its mapping and recorded text deleted, once; a second release of the same call finds nothing.
+  const releaseCall = (sessionID: string, callID: string): void => {
+    const key = callKey(sessionID, callID)
+    issued.delete(key)
+    const token = held.get(key)
+    if (token === undefined) return
+    held.delete(key)
+    locks.release(sessionID, token)
+  }
 
   const before = async (call: any): Promise<void> => {
     const tool = String(call?.tool ?? "")
     const sessionID = String(call?.sessionID ?? "")
     const callID = callIdOf(call)
     if (callID === null) throw new Error(PREFIX + "the call carries no id, so the guard cannot follow it")
-    if (!(await locks.acquire(sessionID, callID))) {
+    const token = await locks.acquire(sessionID)
+    if (token === null) {
       throw new Error(PREFIX + `another tool call of this session held it for ${LOCK_WAIT_MS / 1000} s; tool calls run one at a time`)
     }
+    // N1: checked with the lock held, so the earlier call with this id has released (and its mapping is gone): this
+    // refusal's own end event finds no mapping and frees nothing.
+    let ids = used.get(sessionID)
+    if (ids === undefined) { ids = new Set<string>(); used.set(sessionID, ids) }
+    const refusal = ids.has(callID)
+      ? `the call id ${JSON.stringify(callID)} was used before in this session; the guard follows calls by id, so a reused one is refused`
+      : ids.size >= MAX_CALL_IDS ? `this session has made ${MAX_CALL_IDS} tool calls, the most the guard follows; every further call is refused` : null
+    if (refusal !== null) {
+      locks.release(sessionID, token)
+      throw new Error(PREFIX + refusal)
+    }
+    ids.add(callID)
+    held.set(callKey(sessionID, callID), token)
     try {
       await checkCall(tool, sessionID, callID, call)
     } catch (e) {
-      locks.release(sessionID, callID)
-      issued.delete(callID)
+      releaseCall(sessionID, callID)
       throw e
     }
   }
@@ -899,7 +1221,7 @@ const setup = async (ctx: any) => {
       if (refusal === null) {
         const text = session.wrap + " " + quote(input.command)
         if (issued.size >= MAX_PENDING) throw new Error(PREFIX + "too many shell calls are waiting for their evaluation")
-        issued.set(callID, { sessionID, text })
+        issued.set(callKey(sessionID, callID), text)
         call.input = { ...kept, command: text }
         return
       }
@@ -918,8 +1240,7 @@ const setup = async (ctx: any) => {
   const after = async (call: any): Promise<void> => {
     const callID = callIdOf(call)
     if (callID === null) return
-    issued.delete(callID)
-    locks.release(String(call?.sessionID ?? ""), callID)
+    releaseCall(String(call?.sessionID ?? ""), callID)
   }
 
   const evaluate = async (request: any): Promise<void> => {
@@ -928,9 +1249,8 @@ const setup = async (ctx: any) => {
     const deny = (why: string): void => {
       request.effect = "deny"
       request.message = PREFIX + why
-      // The call will fail: release the lock if this request names the call holding it.
-      const holder = locks.holderOf(sessionID)
-      if (holder !== null && ids.includes(holder)) { issued.delete(holder); locks.release(sessionID, holder) }
+      // The call will fail: release the lock taken by the call this request names (its own token only, once).
+      for (const id of ids) if (held.has(callKey(sessionID, id))) releaseCall(sessionID, id)
     }
     let session: Session
     try { session = await readSession(ctx, sessionID) } catch (e) {
@@ -959,13 +1279,13 @@ const setup = async (ctx: any) => {
     }
     if (action === "shell") {
       // M1: raise the floor's ask to allow only for the exact text this process issued for this call, once.
-      const id = ids.find((k) => issued.get(k)?.sessionID === sessionID)
-      const entry = id === undefined ? undefined : issued.get(id)
-      if (id !== undefined) issued.delete(id)
-      if (entry === undefined || resources.length === 0 || resources.some((r) => r !== entry.text)) {
+      const id = ids.find((k) => issued.has(callKey(sessionID, k)))
+      const text = id === undefined ? undefined : issued.get(callKey(sessionID, id))
+      if (id !== undefined) issued.delete(callKey(sessionID, id))
+      if (text === undefined || resources.length === 0 || resources.some((r) => r !== text)) {
         return deny("a shell command the guard did not issue for this call is refused (only the guard's own sandboxed text runs)")
       }
-      if (effectOf(session.rules, "shell", entry.text) !== "ask") return deny("the floor does not allow this command")
+      if (effectOf(session.rules, "shell", text) !== "ask") return deny("the floor does not allow this command")
       request.effect = "allow"
       return
     }
@@ -988,8 +1308,7 @@ const setup = async (ctx: any) => {
         const id = typeof data?.id === "string" ? data.id : null
         const sessionID = typeof data?.sessionID === "string" ? data.sessionID : null
         if (id === null || sessionID === null) continue
-        issued.delete(id)
-        locks.release(sessionID, id)
+        releaseCall(sessionID, id)
       }
     } catch {
       // The stream ended: execute.after and the lock's timeout remain.
