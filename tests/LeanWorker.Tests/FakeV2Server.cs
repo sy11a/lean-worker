@@ -26,6 +26,24 @@ internal sealed class FakeV2Server : HttpMessageHandler
     public string Version { get; set; } = "2.4.2";
 
     /// <summary>
+    /// The <c>pid</c> <c>GET /api/info</c> gives (P3-04's server identity); null: none.
+    /// </summary>
+    public long? Pid { get; set; }
+
+    /// <summary>
+    /// The instruction entries put (P3-04: <c>PUT /api/experimental/session/&lt;id&gt;/instructions/entries/&lt;key&gt;</c>
+    /// answers 204 and records the path and value); null: that route answers 404, as before P3-04.
+    /// </summary>
+    public Dictionary<string, string>? Instructions { get; set; }
+
+    /// <summary>
+    /// The events of <c>GET /api/event</c>, framed as SSE and read as the client reads them (the stream ends when the
+    /// enumeration does); with it, <c>GET /api/session/active</c> answers none active and the interrupt
+    /// <c>{interrupted: false}</c>. Null: those routes answer 404.
+    /// </summary>
+    public Func<CancellationToken, IAsyncEnumerable<JsonObject>>? Events { get; set; }
+
+    /// <summary>
     /// The sessions, in the order the list route gives them.
     /// </summary>
     public List<JsonObject> Sessions { get; } = [];
@@ -95,7 +113,11 @@ internal sealed class FakeV2Server : HttpMessageHandler
     {
         string? body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
         Uri uri = request.RequestUri!;
-        Requests.Add(new Seen(request.Method.Method, uri.PathAndQuery, body, request.Headers.Contains("x-opencode-directory"), request.Headers.Authorization?.ToString()));
+        lock (Requests)
+        {
+            Requests.Add(new Seen(request.Method.Method, uri.PathAndQuery, body, request.Headers.Contains("x-opencode-directory"), request.Headers.Authorization?.ToString()));
+        }
+
         if (Before is not null && await Before(request, cancellationToken) is { } early)
         {
             return early;
@@ -104,12 +126,102 @@ internal sealed class FakeV2Server : HttpMessageHandler
         string path = uri.AbsolutePath;
         return (request.Method.Method, path) switch
         {
-            ("GET", "/api/info") => Answer(HttpStatusCode.OK, new JsonObject { ["version"] = Version }.ToJsonString()),
+            ("GET", "/api/info") => Answer(HttpStatusCode.OK, Info().ToJsonString()),
+            ("PUT", _) when Instructions is not null && path.StartsWith("/api/experimental/session/", StringComparison.Ordinal) => Put(path, body),
+            ("GET", "/api/event") when Events is not null => new HttpResponseMessage(HttpStatusCode.OK) { Content = new EventContent(Events) },
+            ("GET", "/api/session/active") when Events is not null => Answer(HttpStatusCode.OK, "{\"data\":{}}"),
+            ("POST", _) when Events is not null && path.EndsWith("/interrupt", StringComparison.Ordinal) => Answer(HttpStatusCode.OK, "{\"interrupted\":false}"),
             ("POST", "/api/session") => Create(body),
             ("GET", "/api/session") => List(Query(uri.Query)),
             ("GET", _) when path.StartsWith("/api/session/", StringComparison.Ordinal) => Get(Uri.UnescapeDataString(path["/api/session/".Length..])),
             _ => Answer(HttpStatusCode.NotFound, "{}"),
         };
+    }
+
+    private JsonObject Info()
+    {
+        JsonObject info = new() { ["version"] = Version };
+        if (Pid is { } pid)
+        {
+            info["pid"] = pid;
+        }
+
+        return info;
+    }
+
+    private HttpResponseMessage Put(string path, string? body)
+    {
+        lock (Requests)
+        {
+            Instructions![Uri.UnescapeDataString(path)] = JsonNode.Parse(body!)!["value"]!.GetValue<string>();
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.NoContent);
+    }
+
+    /// <summary>
+    /// <c>GET /api/event</c>'s body: each event as an SSE frame, pulled from the events as the client reads.
+    /// </summary>
+    private sealed class EventContent(Func<CancellationToken, IAsyncEnumerable<JsonObject>> events) : HttpContent
+    {
+        protected override Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context) => throw new NotSupportedException();
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new EventStream(events));
+
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken) => Task.FromResult<Stream>(new EventStream(events));
+    }
+
+    private sealed class EventStream(Func<CancellationToken, IAsyncEnumerable<JsonObject>> events) : Stream
+    {
+        private IAsyncEnumerator<JsonObject>? _events;
+        private byte[] _pending = [];
+        private int _at;
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush() { }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_at == _pending.Length)
+            {
+                // The events run on their own; a read the client gives up on is cancelled, the events are not.
+                _events ??= events(CancellationToken.None).GetAsyncEnumerator(CancellationToken.None);
+                if (!await _events.MoveNextAsync().AsTask().WaitAsync(cancellationToken))
+                {
+                    return 0;
+                }
+
+                (_pending, _at) = (Encoding.UTF8.GetBytes("data: " + _events.Current.ToJsonString() + "\n\n"), 0);
+            }
+
+            int n = Math.Min(buffer.Length, _pending.Length - _at);
+            _pending.AsMemory(_at, n).CopyTo(buffer);
+            _at += n;
+            return n;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private HttpResponseMessage Create(string? body)

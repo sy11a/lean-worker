@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -5,18 +6,26 @@ using Xunit;
 namespace LeanWorker.Tests;
 
 /// <summary>
-/// P3-03 (spec I4, L1): a v2 launch with an owner track that passes the checks creates its worker session after
-/// status.json exists (the create body holds id, metadata and location only; no directory header), confirms it with a
-/// get, records its id as <c>session_id</c> in status.json, and then stops at the "not built yet" stub (exit 2) without
-/// starting the worker. The server is <see cref="FakeV2Server"/> through Options.ServerHandler; the folders are those
-/// of <see cref="RunHardeningOpencode2Tests"/>. (Its own class: RunHardeningOpencode2Tests is at its coupling limit.)
+/// P3-03 and P3-04 (spec I4, L1, L2): a v2 launch with an owner track that passes the checks creates its worker session
+/// after status.json exists (the create body holds id, metadata, location, and the worker's agent and model; no
+/// directory header), confirms it with a get, puts the system notes as the session's instruction entry, records its id
+/// as <c>session_id</c> in status.json, subscribes to <c>GET /api/event</c> and only then starts the run client
+/// (<c>&lt;home&gt;/bin/opencode run --server ...</c>). The run's verdict, usage and turns come from the session's
+/// events; the client's stdout is kept as <c>run.log</c> and never metered (a v1-style step there with a huge usage
+/// changes nothing). The server is <see cref="FakeV2Server"/> through Options.ServerHandler; the folders are those of
+/// <see cref="RunHardeningOpencode2Tests"/>. (Its own class: RunHardeningOpencode2Tests is at its coupling limit.)
 /// </summary>
 [Collection("launcher-process-state")]
 [UnsupportedOSPlatform("windows")]
 public sealed class Opencode2WorkerSessionTests : IDisposable
 {
-    private const string NotBuiltYet = "the opencode 2 runtime is not built yet (phase 3)";
     private const string Track = "repo/oc2";
+    private const string ModelId = "claude-haiku-4-5";
+
+    /// <summary>
+    /// A v1 step on the client's stdout with a usage that would blow any budget if it were metered.
+    /// </summary>
+    private const string HugeV1Step = """{"type":"step_finish","sessionID":"s1","part":{"id":"p1","reason":"stop","tokens":{"input":999999999999,"output":999999999,"reasoning":0,"cache":{"write":0,"read":0}}}}""";
 
     private readonly TempDirs _dirs = new();
 
@@ -33,24 +42,38 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     }
 
     /// <summary>
-    /// The worktree the run made (the one of <paramref name="repo"/> that is not the repository itself).
+    /// The run client of the v2 home: <c>&lt;home&gt;/bin/opencode</c>, a link (as install writes it) to a script that
+    /// reads its prompt, touches <paramref name="marker"/>, prints a v1 step with a huge usage and exits.
     /// </summary>
-    private static async Task<string> RunWorktreeAsync(string repo)
+    private void WriteClient(string home, string marker)
     {
-        Git.Result list = await Git.RunResultAsync(repo, "worktree", "list", "--porcelain") ?? throw new InvalidOperationException("git did not run");
-        return Assert.Single(list.Stdout.Split('\n').Where(l => l.StartsWith("worktree ", StringComparison.Ordinal)).Select(l => l["worktree ".Length..]),
-            p => !string.Equals(ResolvedPath.Of(p), ResolvedPath.Of(repo), StringComparison.Ordinal));
+        string script = Path.Combine(_dirs.Create("lw-oc2-client"), "opencode");
+        File.WriteAllText(script, "#!/bin/sh\ncat >/dev/null\ntouch '" + marker + "'\nprintf '%s\\n' '" + HugeV1Step + "'\n");
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        _ = Directory.CreateDirectory(Path.Combine(home, "bin"));
+        _ = File.CreateSymbolicLink(Path.Combine(home, "bin", "opencode"), script);
     }
 
     /// <summary>
-    /// The create body: exactly id, metadata and location.directory; the worker's metadata keys in order.
+    /// The folder the run's worktrees go in (beside <paramref name="repo"/>, Workspace); the run removes its clean
+    /// worktree when it ends, so the create body's directory is checked against this folder.
     /// </summary>
-    private static void AssertCreateBody(JsonObject body, string id, string run, string runDir, string worktree)
+    private static string WorktreesOf(string repo) => Path.Combine(Path.GetDirectoryName(repo)!, ".worktrees", Path.GetFileName(repo));
+
+    /// <summary>
+    /// The create body: id, metadata and location.directory (a worktree of the run), then the worker's agent and
+    /// model by id; the worker's metadata keys in order.
+    /// </summary>
+    private static void AssertCreateBody(JsonObject body, string id, string run, string runDir, string worktrees)
     {
-        Assert.Equal(["id", "metadata", "location"], body.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal(["id", "metadata", "location", "agent", "model"], body.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(["directory"], body["location"]!.AsObject().Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(id, body["id"]!.GetValue<string>());
-        Assert.Equal(ResolvedPath.Of(worktree), ResolvedPath.Of(body["location"]!["directory"]!.GetValue<string>()));
+        Assert.Equal(WorkerSessionBody.WorkerAgent, body["agent"]!.GetValue<string>());
+        Assert.Equal(ModelId, body["model"]!["id"]!.GetValue<string>());
+        Assert.Equal("anthropic", body["model"]!["providerID"]!.GetValue<string>());
+        string directory = body["location"]!["directory"]!.GetValue<string>();
+        Assert.StartsWith(Path.GetFullPath(worktrees) + Path.DirectorySeparatorChar, Path.GetFullPath(directory), StringComparison.Ordinal);
         JsonObject meta = body["metadata"]!.AsObject();
         Assert.Equal(["track", "role", "run", "owner", "generation", "runDir"], meta.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(Track, meta["track"]!.GetValue<string>());
@@ -61,42 +84,124 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         Assert.Equal(ResolvedPath.Of(runDir), ResolvedPath.Of(meta["runDir"]!.GetValue<string>()));
     }
 
-    [Fact]
-    public async Task A_v2_launch_that_passes_the_checks_creates_its_worker_session_records_it_and_stops_at_the_stubAsync()
+    /// <summary>
+    /// What the event stream saw when the follower subscribed.
+    /// </summary>
+    private sealed class AtSubscribe
+    {
+        public bool ClientHadRun { get; set; }
+
+        public string? StatusSessionId { get; set; }
+    }
+
+    /// <summary>
+    /// The session's events: connected; then, once the client ran, one step of 1000 input tokens with the text DONE and
+    /// the session's success (the session shows busy from the subscription and idle before its end, as 2.4.2 does).
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> SessionEventsAsync(FakeV2Server server, string root, string marker, AtSubscribe seen,
+                                                                         [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        JsonObject session = server.Sessions[0];
+        string id = session["id"]!.GetValue<string>();
+        session["time"]!["busy"] = 1;
+        seen.ClientHadRun = File.Exists(marker);
+        string status = Assert.Single(Directory.GetFiles(root, "status.json", SearchOption.AllDirectories));
+        seen.StatusSessionId = JsonNode.Parse(await File.ReadAllTextAsync(status, cancellationToken))?["session_id"]?.GetValue<string>();
+        yield return V2Events.Connected();
+        for (int i = 0; i < 1500 && !File.Exists(marker); i++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), TimeProvider.System, cancellationToken);
+        }
+
+        yield return V2Events.Started(id);
+        yield return V2Events.StepStarted(id, "msg_1", ModelId);
+        yield return V2Events.StepEnded(id, "msg_1", 1000);
+        yield return V2Events.TextEnded(id, "msg_1", "DONE");
+        session["time"]!["idle"] = 2;
+        yield return V2Events.Succeeded(id);
+        await Task.Delay(TimeSpan.FromMinutes(2), TimeProvider.System, cancellationToken);
+    }
+
+    /// <summary>
+    /// One launch: the repository, the run dir, the session id and the exit code.
+    /// </summary>
+    private sealed record Launched(string Repo, string RunDir, string Id, int Code);
+
+    /// <summary>
+    /// A v2 launch against <paramref name="server"/> with the client of <see cref="WriteClient"/> touching
+    /// <paramref name="clientRan"/> and the v1 opencode on PATH touching <paramref name="stubRan"/>.
+    /// </summary>
+    private async Task<Launched> LaunchAsync(FakeV2Server server, string clientRan, string stubRan, AtSubscribe seen)
     {
         (string repo, string root) = await RunHardeningOpencode2Tests.NewRepoAsync(_dirs);
         (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
         WriteValidGlobalConfig(home);
         // The run's worktree goes beside the repository (Workspace); removed with the temp folders.
-        _dirs.Track(Path.Combine(Path.GetDirectoryName(repo)!, ".worktrees", Path.GetFileName(repo)));
-        string marker = Path.Combine(_dirs.Create("lw-oc2-mark"), "worker-ran");
-        using FakeV2Server server = new();
+        _dirs.Track(WorktreesOf(repo));
+        WriteClient(home, clientRan);
+        server.Events = token => SessionEventsAsync(server, root, clientRan, seen, token);
+        (int code, string stdout) = await RunHardeningOpencode2Tests.LaunchAsync(root, "touch '" + stubRan + "'\n" + RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o =>
+        {
+            o.Name = "job";
+            o.Worktree = "oc2-wt";
+            o.WorktreeBase = "HEAD";
+            o.Opencode = "v2";
+            o.OwnerTrack = Track;
+            o.ServerHandler = server;
+            o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
+        });
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+        return new Launched(repo, runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code);
+    }
 
-        // A LaunchException that is not a refusal: exit 2 (Program).
-        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunHardeningOpencode2Tests.LaunchAsync(root,
-            "touch '" + marker + "'\n" + RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o =>
-            {
-                o.Name = "job";
-                o.Worktree = "oc2-wt";
-                o.WorktreeBase = "HEAD";
-                o.Opencode = "v2";
-                o.OwnerTrack = Track;
-                o.ServerHandler = server;
-                o.AcceptedVersions = OpencodeVersions.ForTest(["2.4.2"]);
-            }));
-
-        Assert.StartsWith(NotBuiltYet, ex.Message, StringComparison.Ordinal);
-        Assert.Contains("2.4.2", ex.Message, StringComparison.Ordinal);
-        Assert.False(File.Exists(marker), "the worker ran");
-        string runDir = Path.GetDirectoryName(Assert.Single(Directory.GetFiles(root, "status.json", SearchOption.AllDirectories)))!;
-        string run = Path.GetFileName(runDir);
-        string id = SessionMeta.SessionId(Track, run);
-        Assert.Equal(["GET /api/info", "POST /api/session", "GET /api/session/" + id], server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
+    /// <summary>
+    /// The server's calls in order: the check's info, create, confirm, the instruction entry, the identity read and
+    /// the event stream; the create body and the instructions.
+    /// </summary>
+    private static void AssertCalls(FakeV2Server server, Launched run)
+    {
+        string[] calls = [.. server.Requests.Select(r => r.Method + " " + r.PathAndQuery)];
+        string put = "PUT /api/experimental/session/" + run.Id + "/instructions/entries/" + Opencode2Runtime.InstructionKey;
+        Assert.Equal(["GET /api/info", "POST /api/session", "GET /api/session/" + run.Id, put, "GET /api/info", "GET /api/event"], calls.Take(6), StringComparer.Ordinal);
         Assert.False(server.Creates[0].DirectoryHeader, "the x-opencode-directory header was sent");
-        AssertCreateBody(JsonNode.Parse(server.Creates[0].Body!)!.AsObject(), id, run, runDir, await RunWorktreeAsync(repo));
+        AssertCreateBody(JsonNode.Parse(server.Creates[0].Body!)!.AsObject(), run.Id, Path.GetFileName(run.RunDir), run.RunDir, WorktreesOf(run.Repo));
+        Assert.Contains(RunAsyncGolden.Notes, Assert.Single(server.Instructions!).Value, StringComparison.Ordinal);
+        Assert.Equal(run.Id, Assert.Single(server.Sessions)["id"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task A_v2_launch_creates_and_confirms_its_session_puts_the_instructions_records_the_id_follows_then_starts_the_client_and_ends_with_the_sessionAsync()
+    {
+        string marks = _dirs.Create("lw-oc2-mark");
+        string clientRan = Path.Combine(marks, "client-ran");
+        string stubRan = Path.Combine(marks, "v1-stub-ran");
+        AtSubscribe seen = new();
+        using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
+
+        Launched launched = await LaunchAsync(server, clientRan, stubRan, seen);
+
+        AssertCalls(server, launched);
+        (string runDir, string id) = (launched.RunDir, launched.Id);
+
+        // session_id was in status.json and the client had not run when the follower subscribed; the client ran then.
+        Assert.Equal(id, seen.StatusSessionId);
+        Assert.False(seen.ClientHadRun, "the run client started before the event stream was open");
+        Assert.True(File.Exists(clientRan), "the run client did not run");
+        Assert.False(File.Exists(stubRan), "the v1 opencode on PATH ran");
+
+        // The end, the usage and the turns are the session's; run.log is kept and never metered (L2).
+        JsonObject summary = RunAsyncGolden.Summary(runDir);
+        string launcherLog = Path.Combine(runDir, "stderr.txt.launcher");
+        string why = "status " + summary["status"]!.ToJsonString() + ", reason " + summary["terminal_reason"]?.ToJsonString() + ", notes " + summary["notes"]?.ToJsonString()
+                     + "\n" + (File.Exists(launcherLog) ? await File.ReadAllTextAsync(launcherLog, TestContext.Current.CancellationToken) : "(no launcher log)");
+        Assert.True(launched.Code is 0, why);
+        Assert.Equal("success", summary["status"]!.GetValue<string>());
+        Assert.Equal(1, summary["num_turns"]!.GetValue<int>());
+        Assert.Equal(id, summary["session_id"]!.GetValue<string>());
+        Assert.True(summary["total_cost_usd"]!.GetValue<decimal>() < 1m, summary["total_cost_usd"]!.ToJsonString());
+        Assert.Contains("step_finish", await File.ReadAllTextAsync(Path.Combine(runDir, "run.log"), TestContext.Current.CancellationToken), StringComparison.Ordinal);
         JsonObject status = StatusFileAssert.Read(runDir);
         Assert.Equal(id, status["session_id"]!.GetValue<string>());
         Assert.Equal(Track, status["owner_track"]!.GetValue<string>());
-        Assert.Equal(id, Assert.Single(server.Sessions)["id"]!.GetValue<string>());
     }
 }

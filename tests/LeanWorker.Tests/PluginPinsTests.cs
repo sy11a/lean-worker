@@ -196,7 +196,6 @@ public sealed class PluginPinsTests : IDisposable
 
     [Theory]
     [InlineData("mcp")]
-    [InlineData("provider")]
     [InlineData("formatter")]
     [InlineData("lsp")]
     [InlineData("experimental")]
@@ -210,6 +209,17 @@ public sealed class PluginPinsTests : IDisposable
         LaunchException ex = await RefusedAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"" + key + "\":{}}"));
 
         Assert.Contains("the key \"" + key + "\" is not allowed", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// P3-04 (V3): <c>provider</c> is allowed now, under <see cref="ProviderPins"/>' rules (ProviderPinsTests).
+    /// </summary>
+    [Fact]
+    public async Task The_provider_key_is_allowed_under_the_provider_rulesAsync()
+    {
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"provider\":{}}")));
+        LaunchException ex = await RefusedAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"provider\":{\"x\":{\"npm\":\"@ai-sdk/x\"}}}"));
+        Assert.Contains("provider.x.npm", ex.Message, StringComparison.Ordinal);
     }
 
     [Theory]

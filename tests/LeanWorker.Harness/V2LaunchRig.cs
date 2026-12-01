@@ -15,7 +15,11 @@ namespace LeanWorker.Harness;
 internal sealed class V2LaunchRig : IAsyncDisposable
 {
     public const string Unit = "lean-worker-opencode2.service";
-    public const string NotBuiltYet = "the opencode 2 runtime is not built yet (phase 3)";
+
+    /// <summary>
+    /// The owner track of the rig's passing launches.
+    /// </summary>
+    public const string Track = "hx-track";
 
     /// <summary>
     /// The variables that give a launch an owner track (the track variable, and a calling session whose repository
@@ -83,7 +87,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// The server started, runtime.json and the right password written, and the global config V3 accepts.
+    /// The server started, runtime.json and the right password written, the global config V3 accepts, and the v2 home
+    /// as P3-04's run client needs it (<see cref="WriteClientHome"/>).
     /// </summary>
     public async Task<OpencodeServer> StartPassingServerAsync()
     {
@@ -91,7 +96,41 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         WriteRuntime(server.Url.ToString());
         WritePassword(Home.Password);
         WriteV3Config();
+        WriteClientHome(server.Url.Port);
         return server;
+    }
+
+    /// <summary>
+    /// P3-04 (spec L1, section 9): the run client is <c>&lt;v2 home&gt;/bin/opencode</c>, the link install writes (here to
+    /// the 2.4.2 binary), and finds the server's password the way the v2 home gives it to every client:
+    /// <c>.config/opencode/service.json</c> = <c>{port, password}</c>, mode 600 (spec section 2), never a password variable.
+    /// </summary>
+    public void WriteClientHome(int port)
+    {
+        string link = Path.Combine(Home.Home, "bin", "opencode");
+        if (!File.Exists(link))
+        {
+            _ = Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+            _ = File.CreateSymbolicLink(link, OpencodeBinary.Require(OpencodeBinary.Version));
+        }
+
+        string settings = Path.Combine(Path.GetDirectoryName(Home.ConfigFile)!, "service.json");
+        File.WriteAllText(settings, new JsonObject { ["port"] = port, ["password"] = Home.Password }.ToJsonString());
+        File.SetUnixFileMode(settings, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    /// <summary>
+    /// S6: the server stopped and a new <c>serve</c> started on the same port in the same home (another process);
+    /// returns it once it answers. The rig disposes the new one.
+    /// </summary>
+    public async Task<OpencodeServer> RestartServerAsync()
+    {
+        OpencodeServer old = Server ?? throw new InvalidOperationException("no server to restart");
+        await old.StopAsync(Cancel);
+        await old.DisposeAsync();
+        Server = OpencodeServer.StartOnPort(Home, OpencodeBinary.Require(OpencodeBinary.Version), old.Url.Port);
+        await Server.WaitUntilAnsweringAsync(Cancel);
+        return Server;
     }
 
     public void WriteRuntime(string url)
@@ -138,17 +177,15 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
-    /// A launch that passes the checks with <paramref name="ownerTrack"/>: it stops at the stub (exit 2) after its worker
-    /// session exists, opencode never started, and status.json records the session's id, which is returned.
+    /// A launch that passes the checks with <paramref name="ownerTrack"/> (P3-04: past the old stub, the run client of
+    /// the v2 home drives its worker session to its end; the v1 opencode on PATH never starts): status.json records the
+    /// session's id, which is returned. The run's own verdict is HX-L1-client's to check.
     /// </summary>
     public async Task<string> PassingLaunchAsync(string ownerTrack)
     {
-        LaunchException passed = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(OpencodeVersions.ForTest([OpencodeBinary.Version]), ownerTrack));
+        _ = await LaunchAsync(OpencodeVersions.ForTest([OpencodeBinary.Version]), ownerTrack);
 
-        Assert.StartsWith(NotBuiltYet, passed.Message, StringComparison.Ordinal);
-        Assert.Contains(OpencodeBinary.Version, passed.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain(Home.Password, passed.Message, StringComparison.Ordinal);
-        Assert.False(File.Exists(Marker), "the launcher started opencode");
+        Assert.False(File.Exists(Marker), "the launcher started the v1 opencode on PATH");
         string status = Assert.Single(Directory.GetFiles(RunsRoot, "status.json", SearchOption.AllDirectories));
         string? id = JsonNode.Parse(await File.ReadAllTextAsync(status, Cancel))?["session_id"]?.GetValue<string>();
         Assert.NotNull(id);
@@ -157,12 +194,51 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
+    /// One full v2 run of <paramref name="task"/> with the owner track <see cref="Track"/>, 2.4.2 accepted, the options
+    /// changed by <paramref name="configure"/> and the launcher's environment by <paramref name="extra"/> (a null value
+    /// removes a variable); returns the exit code and the run dir.
+    /// </summary>
+    public async Task<(int Code, string RunDir)> RunAsync(string task, Action<Options>? configure = null, params (string Name, string? Value)[] extra)
+    {
+        await File.WriteAllTextAsync(Path.Combine(RunsRoot, "task.md"), task, Cancel);
+        Options o = Options.Parse(["--task", Path.Combine(RunsRoot, "task.md"), "--runs-root", RunsRoot, "--runtime", "opencode",
+            "--model", "anthropic/claude-haiku-4-5", "--name", "hx-run", "--opencode", "v2",
+        ]);
+        o.AcceptedVersions = OpencodeVersions.ForTest([OpencodeBinary.Version]);
+        o.OwnerTrack = Track;
+        o.ServerListener = Server is null ? null : ListenerIdentity.Process(Server.ProcessId);
+        configure?.Invoke(o);
+        int code;
+        using (LaunchEnvironment(Home.Work, extra))
+        {
+            code = await Launcher.RunAsync(o);
+        }
+
+        string status = Directory.GetFiles(RunsRoot, "status.json", SearchOption.AllDirectories).OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
+        return (code, Path.GetDirectoryName(status)!);
+    }
+
+    /// <summary>
+    /// The run's summary.json.
+    /// </summary>
+    public static JsonObject Summary(string runDir) => JsonNode.Parse(File.ReadAllText(Path.Combine(runDir, "summary.json")))!.AsObject();
+
+    /// <summary>
+    /// The launcher's own log of the run (the follower's and the stop's steps).
+    /// </summary>
+    public static string LauncherLog(string runDir)
+    {
+        string path = Path.Combine(runDir, "stderr.txt.launcher");
+        return File.Exists(path) ? File.ReadAllText(path) : string.Empty;
+    }
+
+    /// <summary>
     /// The launch environment in <paramref name="cwd"/> until the scope is disposed: the config and state directories,
     /// HOME and the cache in the case's root (review m7: beside the v2 home, never containing it; the other XDG folders
     /// falling back into that HOME, so nothing reads the real runtime.json or the real home's v1 folders), PATH with the
     /// stub first, and no variable that gives an owner track. Dispose puts everything back.
     /// </summary>
-    public IDisposable LaunchEnvironment(string cwd)
+    public IDisposable LaunchEnvironment(string cwd, params (string Name, string? Value)[] extra)
     {
         Dictionary<string, string?> old = new(StringComparer.Ordinal);
         (string Name, string? Value)[] vars =
@@ -177,6 +253,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             ("PATH", _stubBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")),
             ("ANTHROPIC_API_KEY", "dummy-test-key"),
             .. _trackVariables.Select(v => (v, (string?)null)),
+            .. extra,
         ];
         Restore restore = new(Directory.GetCurrentDirectory(), old);
         try
