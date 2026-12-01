@@ -16,9 +16,10 @@
 //
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
-// shell rules (`find`, `rg --files`; `rg`, `grep`) with the search tools' command runners denied (`find -exec`,
-// `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`, `--hostname-bin`, `--search-zip`, and a
-// `RIPGREP_CONFIG_PATH=` assignment). These globs read the text as written, so a quoted or escaped flag passes them:
+// shell rules (`find`, `rg --no-config --files`; `rg --no-config`, `grep`: rg only with `--no-config` as its first
+// option, so it reads no config file whatever the environment holds, auto-review 6) with the search tools' command
+// runners denied (`find -exec`, `-execdir`, `-ok`, `-okdir`, `-delete`, `-fprint*`, `-fls`; `rg --pre`,
+// `--hostname-bin`, `--search-zip`, and a `RIPGREP_CONFIG_PATH=` assignment). These globs read the text as written, so a quoted or escaped flag passes them:
 // they are the second belt. The first is the guard, which parses every find, rg and grep piece into argv as bash does
 // and allows only the options on its allow-list (auto-review 4), however they are quoted.
 //
@@ -108,8 +109,8 @@ internal static class FloorV2
     // denied after every allow.
     private static readonly Dictionary<string, string[]> _searchCommands = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["Glob"] = ["find", "find *", "rg --files", "rg --files *"],
-        ["Grep"] = ["rg", "rg *", "grep", "grep *"],
+        ["Glob"] = ["find", "find *", "rg --no-config --files", "rg --no-config --files *"],
+        ["Grep"] = ["rg --no-config", "rg --no-config *", "grep", "grep *"],
     };
 
     // Auto-review 4: the guard holds a positive allow-list of each search tool's options; a glob cannot say "only these

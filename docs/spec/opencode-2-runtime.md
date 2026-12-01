@@ -377,8 +377,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   simple commands and checks each against these same rules (P2). **No server-side search tool**: 2.4.2's `list`,
   `glob` and `grep` walk the file system inside the server, unsandboxed, and may follow a link a tool shell made
   (`ln -s /proc w/p`, then a grep of every `/proc/*/environ`; v1's ripgrep calls pass `--follow`), so they are denied
-  outright, and a profile's `Glob` and `Grep` become sandboxed shell asks: `find`, `find *`, `rg --files`,
-  `rg --files *` and `rg`, `rg *`, `grep`, `grep *`, with the command runners of those tools denied (`find *-exec*`,
+  outright, and a profile's `Glob` and `Grep` become sandboxed shell asks: `find`, `find *`,
+  `rg --no-config --files`, `rg --no-config --files *` and `rg --no-config`, `rg --no-config *`, `grep`, `grep *`
+  (rg only with `--no-config` first, as the guard requires, P2), with the command runners of those tools denied (`find *-exec*`,
   `*-ok*`, `*-delete*`, `*-fprint*`, `*-fls*`; `rg *--pre*`, `rg *--hostname-bin*`, `rg *--search-zip*`; a
   `RIPGREP_CONFIG_PATH=` assignment). These globs read the text as written, so a quoted or
   escaped flag (`'-exec'`, `-e\xec`, `--pr""e`) passes them: they are the second belt, the guard's argv parse (P2)
@@ -437,7 +438,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   substitution, an unquoted `{` in a word, an unquoted glob whose text before it is empty or starts with `-`, so it
   could expand to a flag: `./*.c` passes, `*.c` does not; a heredoc or here-string), when a `NAME=value` word stands
   before the tool in the same simple command (`RIPGREP_CONFIG_PATH=f rg …` would give rg options the guard never
-  sees), and when **any option is outside the tool's allow-list** (auto-review 4; a positive list, not a deny-list of
+  sees), when an `rg` does not carry **`--no-config` as its first option** (auto-review 6: rg then reads no config
+  file, whatever `RIPGREP_CONFIG_PATH` an earlier piece, an `export` or the server's environment set; the model's
+  text must carry it, and the floor's rg rules start `rg --no-config` (P1), so the floor and the guard agree), and
+  when **any option is outside the tool's allow-list** (auto-review 4; a positive list, not a deny-list of
   runners). The lists (`SEARCH_OPTIONS`, `FIND_PRIMARIES` in the guard): `find`: the primaries `-name -iname -path
   -ipath -wholename -iwholename -regex -iregex -regextype -lname -ilname -type -xtype -size -mtime -mmin -atime -amin
   -ctime -cmin -used -newer -anewer -cnewer -maxdepth -mindepth -perm -user -group -uid -gid -links -inum -samefile
@@ -459,7 +463,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   rg's `--pre`, `--pre-glob`, `-z`/`--search-zip`, `--hostname-bin`, `--ignore-file`, `--type-add`/`--type-clear`,
   `-p`/`--pretty`, `--passthru`, `--binary`, `--debug`/`--trace` and every abbreviation; grep's `--exclude-from`
   and every abbreviation (`--ign` for `--ignore-case`); a pattern starting with `-`
-  needs `-e` or `--`; and a `NAME=value` prefix on a search command. A `grep` or `rg` `-f`/`--file` pattern file must
+  needs `-e` or `--`; a `NAME=value` prefix on a search command; an `rg` without a leading `--no-config`; and
+  `RIPGREP_CONFIG_PATH` named as a variable anywhere in the command: as the second belt to `--no-config`, a command
+  is refused when its raw text assigns it (`RIPGREP_CONFIG_PATH=`, `+=`) or when any piece, after quote removal,
+  holds a word that is it or assigns it (a plain assignment, `export`, `declare`, `typeset`, `readonly`, `local`,
+  `env NAME=…`, `unset`, `read`). A `grep` or `rg` `-f`/`--file` pattern file must
   also lie in the worktree (a relative one is refused when the command holds a `cd`, `pushd` or `popd`). The floor's
   second belt mirrors what a glob can express (`rg *--hostname-bin*`, `rg *--search-zip*`, `RIPGREP_CONFIG_PATH=*`
   besides the runners; no short cluster, no quoted spelling). The sandbox prefix is **rebuilt by the
@@ -609,6 +617,13 @@ call in a worktree that holds a planted `sub/.git` with `core.fsmonitor=<a marke
 `location.directory` (or a folder under it) as its work tree during the run, and the marker never appears.
 `HX-P3-server-git-pinned`: under the unit's environment (the pins set), a git status the server runs in that worktree
 (the vcs member) does not run the planted `core.fsmonitor` of `sub/.git` nor the worktree's own `core.fsmonitor`.
+
+**Search tool config.** The tool shell inherits the server's environment, and a piece of the same command could set
+more; rg reads options from the file `RIPGREP_CONFIG_PATH` names (a `--pre` there would run a program the guard's
+allow-list never saw). So every `rg` runs with `--no-config` as its first option, which the guard requires and the
+floor's rg rules carry (P1, P2; auto-review 6): rg reads no config file whatever the environment holds. A command
+naming `RIPGREP_CONFIG_PATH` as a variable in any piece is refused as the second belt. find reads no options from the
+environment; GNU grep has ignored `GREP_OPTIONS` since 3.6 (an older grep is a stated limit).
 
 The server-side file tools are not in the sandbox: the floor (P1), the guard's real-path check and its one-call-at-a-
 time lock (P2) hold them. **Formatters and LSP servers** that the server starts on files a worker wrote (outside the

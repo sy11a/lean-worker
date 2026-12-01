@@ -33,9 +33,12 @@
 //      registered, every shell call is refused. Every find, rg and grep piece is also parsed into argv as bash does
 //      (quote removal, escapes): a piece with an expansion the parser does not model (`$`, a backtick, a substitution,
 //      brace expansion, a glob that could expand to a flag) is refused, as is a NAME=value word before the tool (rg
-//      reads RIPGREP_CONFIG_PATH), any option outside the tool's allow-list (SEARCH_OPTIONS, auto-review 4: a long
-//      option only by its full name, a short cluster letter by letter), and a grep or rg -f/--file outside the worktree
-//      (auto-review 3; the floor's globs stay as the second belt);
+//      reads RIPGREP_CONFIG_PATH), an rg without `--no-config` as its first option (auto-review 6: rg then reads no
+//      config file whatever the environment holds; the floor's rg rules start `rg --no-config` too), any option outside
+//      the tool's allow-list (SEARCH_OPTIONS, auto-review 4: a long option only by its full name, a short cluster letter
+//      by letter), and a grep or rg -f/--file outside the worktree (auto-review 3; the floor's globs stay as the second
+//      belt). As a second belt to --no-config, a command that names RIPGREP_CONFIG_PATH as a variable in any piece
+//      (an assignment, export, declare, typeset, readonly, local, env NAME=..., unset, read) is refused;
 //    - read and the writing tools (edit, write, apply_patch, patch, multiedit): each path's real path (the deepest
 //      existing ancestor resolved, so a symlink in the worktree does not lead out) must lie in the worktree, and for a
 //      writing tool not under a .git or .opencode folder; a writing tool whose paths cannot be read is refused. These
@@ -892,6 +895,11 @@ const SEARCH_OPTIONS: Record<string, OptionSet> = {
   },
 }
 const ASSIGNMENT_WORD = /^[A-Za-z_][A-Za-z0-9_]*=/
+// Auto-review 6: RIPGREP_CONFIG_PATH as a word (export, unset, read, declare -x NAME, a `-v NAME` value) or an
+// assignment (`NAME=`, `NAME+=`, also as an argument of export/declare/typeset/readonly/local/env), and in the raw text
+// any assignment of it.
+const RIPGREP_ENV_WORD = /^RIPGREP_CONFIG_PATH(?:\+?=|$)/
+const RIPGREP_ENV_TEXT = /RIPGREP_CONFIG_PATH\s*\+?=/
 const GLOB_CHARS = new Set(["*", "?", "["])
 
 // `piece` as bash splits it into words (quote removal, escapes, a redirection and its target dropped, a comment ended),
@@ -1019,6 +1027,12 @@ const searchRefusal = (piece: Piece, session: Session, changesDir: boolean): str
     const assignment = words.slice(0, k).find((w) => ASSIGNMENT_WORD.test(w))
     if (assignment !== undefined) return `${JSON.stringify(assignment)} before ${tool} is refused (an environment variable can give a search command options the guard does not see)`
     const args = words.slice(k + 1)
+    // Auto-review 6: rg reads a config file named by RIPGREP_CONFIG_PATH, which an earlier piece, `export`, `declare`
+    // or the server's own environment may set; `--no-config` as its first option makes it read none, whatever the
+    // environment holds. The model's text must carry it (the floor's rg rules start `rg --no-config`, so both agree).
+    if (tool === "rg" && args[0] !== "--no-config") {
+      return `${words[k]} without --no-config as its first option is refused (write \`rg --no-config …\`: rg would otherwise read options from RIPGREP_CONFIG_PATH)`
+    }
     if (tool === "find") {
       // find's expression: every word starting with `-` is a primary (or a leading option), matched exactly; the
       // values a primary takes are skipped; paths and ( ) ! , pass.
@@ -1102,6 +1116,15 @@ const shellRefusal = (command: string, session: Session): string | null => {
         return `${JSON.stringify(form)} is not allowed by this run's profile`
       }
     }
+  }
+  // Auto-review 6, the second belt (the first is rg's required --no-config): RIPGREP_CONFIG_PATH may not be named as a
+  // variable anywhere in the command, in any piece: a plain or `+=` assignment, `export`, `declare`, `typeset`,
+  // `readonly`, `local`, `env NAME=...`, `unset`, `read`. Checked on the raw text and on every piece's words after
+  // quote removal (`RIPGREP_"CONFIG"_PATH=x`).
+  if (RIPGREP_ENV_TEXT.test(command)) return "naming RIPGREP_CONFIG_PATH as a variable is refused (it would give rg options the guard does not see)"
+  for (const piece of pieces) {
+    const named = argvOf(piece.text).words.find((w) => RIPGREP_ENV_WORD.test(w))
+    if (named !== undefined) return `${JSON.stringify(named)} is refused (RIPGREP_CONFIG_PATH would give rg options the guard does not see)`
   }
   // Auto-review 3: the search commands' runner flags, parsed as bash parses them (the floor's globs read only the text).
   const changesDir = pieces.some((p) => argvOf(p.text).words.some((w) => w === "cd" || w === "pushd" || w === "popd"))
