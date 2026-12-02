@@ -63,7 +63,7 @@ ledgers, one per repository that uses the skill.
   - work: `num_turns`, `api_calls`, `duration_ms`;
   - money: `total_cost_usd`, `reported_cost_usd`, `budget_usd`, `wrap_up_usd`, `wrapped_up`, `hook_checks`;
   - continuation: `continued_from`, `escalate_to`, `worktree{path,branch,action,reason}`,
-    `gate{chain_id,round,outcome,exit_code,count,decision,error,report_path,duration_ms,commands?}`
+    `gate{chain_id,round,outcome,exit_code,count,decision,continues,error,report_path,duration_ms,commands?}`
     (`:2487-2517`);
   - tokens and context: `model_traits`, `tokens{input,cache_write,cache_read,output,thinking}`,
     `context_first_call`, `first_call_cache_read`, `first_call_cache_read_share`, `context_peak`;

@@ -2757,6 +2757,10 @@ internal sealed class LaunchRun
             ["exit_code"] = result.ExitCode,
             ["count"] = result.Count,
             ["decision"] = outcome.Decision,
+            // Whether the chain goes on to another round (ContinuesChain): false on a continue-decision round that
+            // did not end success, so a ledger reader does not take "continue" for "the chain goes on". Additive,
+            // so the run schema version stays (review P3-08r2 finding 2).
+            ["continues"] = ContinuesChain,
             ["error"] = result.Error,
             ["report_path"] = result.ReportPath,
             ["duration_ms"] = (long)result.Duration.TotalMilliseconds,
@@ -2915,9 +2919,12 @@ internal sealed class LaunchRun
             return string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s){ended}; chain ended: round {_status}");
         }
 
+        // A clean gate on a round that did not end success (W3 made it permission-denied) names the round's
+        // status, so the line does not read as an all-clear (review P3-08r2 finding 3).
+        string roundStatus = outcome.Decision is GateChain.Clean && _status is not "success" ? $"; round {_status}" : string.Empty;
         return outcome.Decision switch
         {
-            GateChain.Clean => string.Create(ic, $"gate:     clean after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)}"),
+            GateChain.Clean => string.Create(ic, $"gate:     clean after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)}{roundStatus}"),
             GateChain.Continue when breakdown is not null => string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s) ({breakdown}); starting round {(Round + 1).ToString(ic)}"),
             GateChain.Continue => string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s); starting round {(Round + 1).ToString(ic)}"),
             GateChain.Stuck when breakdown is not null => string.Create(ic, $"gate:     STUCK after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)} ({outcome.StuckReason ?? "stuck"}; last: {breakdown})"),

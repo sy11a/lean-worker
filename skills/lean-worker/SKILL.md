@@ -387,7 +387,10 @@ and the chain reports `error`. The chain decision uses the round's total finding
 totals that shift between tools count as no progress. The caps are chain-wide: one round counter and one cost budget
 for all commands. Each command's `outputs` are excluded only from its own after-check; an output declared by two
 commands is refused (exit 2). `summary.json`'s `gate` section holds the aggregate plus a `commands` list with each
-command's outcome.
+command's outcome. Its `continues` field (also in the `runs.jsonl` row) is true only when the chain goes on to another
+round: a round whose gate decided `continue` but which did not itself end `success` ends the chain (`continues: false`,
+gate line `chain ended: round <status>`). A clean gate on such a round reads `…; round <status>`, and `stats` counts a
+gated run as a success only when the gate was clean and the run's status is `success`.
 
 What the gate may trust is fixed in round 1 for the whole chain. That covers:
 

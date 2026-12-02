@@ -355,7 +355,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   round that ends anything but `success` ends the gate chain, whatever its gate decided: the chain goes on only while
   the gate says `continue` and the round ended `success` (`LaunchRun.ContinuesChain`), and the launcher exits with the
   non-success round's own code (`Launcher.ChainExitCode`), so a later clean round can never turn an earlier round's
-  refusals green (fix 1, M1); the result block's gate line then reads `chain ended: round <status>`. The
+  refusals green (fix 1, M1); the result block's gate line then reads `chain ended: round <status>`. The `gate`
+  section of `summary.json` and the `runs.jsonl` row carries `continues` (`ContinuesChain`: true only when the chain
+  goes on to another round), so a `continue` decision on a round that ended the chain is not read as "the chain goes
+  on" (additive, the schema version stays); a clean gate on a round that did not end `success` reads
+  `clean after N round(s), findings …; round <status>`, and `stats` counts a gated row as a success only when its
+  decision is clean and its status is `success` (fix 2). The
   report is the body the launcher writes to `report.md` (the worker's final message, or its own `report.md`, W2).
   `ReportSections` checks it, closed: the heading is the line `## Refused actions`, exactly, at line start, outside
   fenced code (a fence opens at up to three spaces and three or more backticks or tildes and closes at a line of the
