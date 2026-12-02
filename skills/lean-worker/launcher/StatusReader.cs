@@ -27,6 +27,11 @@ internal sealed class StatusReader(ProcFs proc, TimeProvider clock, string? boot
     public ProcFs Proc { get; } = proc;
 
     /// <summary>
+    /// The current boot id the reader compares recorded ones with (null: it could not be read).
+    /// </summary>
+    public string? BootId { get; } = bootId;
+
+    /// <summary>
     /// The reader of this machine: the real /proc, the system clock and the current boot id.
     /// </summary>
     public static StatusReader Host() => new(ProcFs.Host, TimeProvider.System, ProcFs.Host.BootId());

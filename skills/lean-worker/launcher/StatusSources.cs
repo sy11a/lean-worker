@@ -41,6 +41,24 @@ internal sealed class StatusSources
     public ServerSource.Limits Limits { get; init; } = ServerSource.Limits.Default;
 
     /// <summary>
+    /// The context line of a Claude record's fill (C4): this user's <c>context-line.json</c> over the shipped one; null
+    /// (no fill) when it is invalid or cannot be read. A test gives its own.
+    /// </summary>
+    public Func<ContextLine?> ContextLines { get; init; } = () => HostContextLine();
+
+    private static ContextLine? HostContextLine()
+    {
+        try
+        {
+            return ContextLine.Load(ConfigDir.FromEnvironment());
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// This process's sources: runtime.json from the environment and the state directory <paramref name="variable"/> names.
     /// </summary>
     public static StatusSources Host(Func<string, string?> variable)
@@ -65,8 +83,16 @@ internal sealed class StatusSources
         return new StatusSources(async token => await ConnectAsync(server, token).ConfigureAwait(false), state, configProblem: null);
     }
 
-    private static async Task<IStatusServer> ConnectAsync(Opencode2Config server, CancellationToken token)
+    private static async Task<IStatusServer> ConnectAsync(Opencode2Config server, CancellationToken token) =>
+        await ConnectApiAsync(server, token).ConfigureAwait(false);
+
+    /// <summary>
+    /// The read-only client of <paramref name="server"/> as `status` reaches it (also the session-start hook's I3 check):
+    /// the password file, the verified listener, V1's accepted versions.
+    /// </summary>
+    internal static async Task<Opencode2Api> ConnectApiAsync(Opencode2Config server, CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(server);
         string password = ServerPassword.Read(server.PasswordFile);
         V2Connection connection = await new ServerProbe().ConnectAsync(server.Url, password, server.Unit, token).ConfigureAwait(false);
         ServerProbe.CheckVersion(connection.Version, OpencodeVersions.Shipped(), server.Url);
@@ -117,7 +143,7 @@ internal sealed class StatusSources
     {
         ArgumentNullException.ThrowIfNull(reader);
         UndeliveredWakes wakes = UndeliveredWakes.Read(StateRoot, reader.NewBudget());
-        (List<ClaudeRecordSource.Record> records, _) = ClaudeRecordSource.Read(StateRoot, reader, reader.NewBudget());
+        (List<ClaudeRecordSource.Record> records, _) = ClaudeRecordSource.Read(StateRoot, reader, reader.NewBudget(), ContextLines);
         return (wakes, records);
     }
 

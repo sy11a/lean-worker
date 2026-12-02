@@ -50,6 +50,27 @@ internal sealed class ProcFs(string root)
     }
 
     /// <summary>
+    /// The parent pid and command name of a process (<see cref="ProcStat.Parent"/>); null when its stat line cannot be
+    /// read or used.
+    /// </summary>
+    public (int Ppid, string Command)? ParentOf(int pid)
+    {
+        if (pid <= 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return ProcStat.Parent(File.ReadAllText(Path.Combine(Root, pid.ToString(CultureInfo.InvariantCulture), "stat")));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// The boot id (/proc/sys/kernel/random/boot_id), trimmed; null when it cannot be read.
     /// </summary>
     public string? BootId()

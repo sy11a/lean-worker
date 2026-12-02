@@ -16,15 +16,17 @@
 #        - with --add-rule, the delegation rule (templates/orchestrator-rule.md) appended to the instruction
 #          file each orchestrator reads: CLAUDE.md (Claude Code), AGENTS.md (opencode); once per file
 #   5. With --smoke-test, runs one tiny read-only worker (Haiku, budget $0.10) and prints its result block.
+#   6. Claude Code: prints the SessionStart hook entry (lw status rows for orchestrator sessions, the track check);
+#      --add-session-hook adds it to ~/.claude/settings.json (backed up first; needs jq; once).
 # Safe to re-run: it updates the skill and leaves your project files alone, including
 # .lean-worker/prices.json and ~/.config/lean-worker/prices.json.
 #
 # Usage: ./install.sh [--project <path>] [--scope user|project] [--orchestrator claude|opencode|both]
-#                     [--skip-permission] [--add-rule] [--smoke-test]
+#                     [--skip-permission] [--add-rule] [--smoke-test] [--add-session-hook]
 # --orchestrator defaults to both when opencode is on PATH, else claude.
 set -euo pipefail
 
-project="" scope="user" skip_permission=0 smoke=0 orchestrator="" add_rule=0
+project="" scope="user" skip_permission=0 smoke=0 orchestrator="" add_rule=0 add_session_hook=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --project) project="${2:?--project needs a path}"; shift 2 ;;
@@ -33,7 +35,8 @@ while [ $# -gt 0 ]; do
         --skip-permission) skip_permission=1; shift ;;
         --add-rule) add_rule=1; shift ;;
         --smoke-test) smoke=1; shift ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        --add-session-hook) add_session_hook=1; shift ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "unknown option: $1 (see --help)" >&2; exit 1 ;;
     esac
 done
@@ -224,6 +227,43 @@ if [ "$smoke" = 1 ]; then
     smoke_exit=$?
     set -e
     if [ "$smoke_exit" = 0 ]; then ok "smoke test passed"; else warn "smoke test did not succeed (exit $smoke_exit); read the block above"; fi
+fi
+
+# ---------- 6. Claude Code SessionStart hook ----------
+# The launcher's `hook session-start` records a Claude Code session as its track's orchestrator (spec T5): a row in
+# `lw status`, the track check (I3) and LEAN_WORKER_TRACK for its workers. Printed always; written to
+# ~/.claude/settings.json only with --add-session-hook (backup first, jq, once; a symlinked file is left alone).
+if uses claude; then
+    step 'Claude Code SessionStart hook'
+    hook_cmd="\"$launcher/bin/Release/net8.0/LeanWorker\" hook session-start"
+    hook_entry="{\"hooks\": [{\"type\": \"command\", \"command\": \"${hook_cmd//\"/\\\"}\"}]}"
+    echo "   Entry for hooks.SessionStart in ~/.claude/settings.json:"
+    echo "     $hook_entry"
+    if [ "$add_session_hook" = 1 ]; then
+        user_settings="$HOME/.claude/settings.json"
+        if ! command -v jq >/dev/null; then warn "jq not found: add the entry above to $user_settings yourself"
+        elif [ -L "$user_settings" ]; then warn "$user_settings is a symlink: add the entry above to it yourself"
+        else
+            mkdir -p "$HOME/.claude"
+            hook_existed=1
+            [ -f "$user_settings" ] || { echo '{}' > "$user_settings"; hook_existed=0; }
+            jq empty "$user_settings" 2>/dev/null || die "$user_settings is not valid JSON; fix it or leave out --add-session-hook"
+            if jq -e --arg c "$hook_cmd" '[.hooks.SessionStart[]?.hooks[]?.command] | index($c)' "$user_settings" >/dev/null; then
+                ok "SessionStart hook already present"
+            else
+                if [ "$hook_existed" = 1 ]; then
+                    backup="$user_settings.bak-$(date +%Y%m%d-%H%M%S)"
+                    cp "$user_settings" "$backup" && ok "backed up settings to $backup"
+                fi
+                tmp="$(mktemp)"
+                jq --arg c "$hook_cmd" '.hooks.SessionStart = ((.hooks.SessionStart // []) + [{"hooks": [{"type": "command", "command": $c}]}])' "$user_settings" > "$tmp" && mv "$tmp" "$user_settings"
+                ok "added the SessionStart hook to $user_settings"
+            fi
+        fi
+    else
+        ok "not added (re-run with --add-session-hook to add it)"
+    fi
+elif [ "$add_session_hook" = 1 ]; then warn "--add-session-hook skipped: Claude Code does not orchestrate here (--orchestrator)"
 fi
 
 # ---------- next steps ----------

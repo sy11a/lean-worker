@@ -27,10 +27,13 @@ public sealed class OrchestratorCommandTests : IDisposable
     private readonly string _realHome;
     private readonly string _home;
     private readonly string _passwordFile;
+    private readonly string _state;
+    private readonly FakeProcRoot _proc = new();
 
     public OrchestratorCommandTests()
     {
         _base = ResolvedPath.Of(_dirs.Create("lw-orch"));
+        _state = Path.Combine(_base, "lw-state");
         _realHome = Directory.CreateDirectory(Path.Combine(_base, "realhome")).FullName;
         _home = Path.Combine(_base, "v2");
         string configFolder = Directory.CreateDirectory(Path.Combine(_home, ".config", "opencode")).FullName;
@@ -44,6 +47,7 @@ public sealed class OrchestratorCommandTests : IDisposable
     public void Dispose()
     {
         _server.Dispose();
+        _proc.Dispose();
         _dirs.Dispose();
     }
 
@@ -60,12 +64,16 @@ public sealed class OrchestratorCommandTests : IDisposable
 
     /// <summary>
     /// The host of a run in <paramref name="cwd"/>: the real checks of a v2 launch against the fake server, 2.4.2
-    /// accepted, and the fixed clock.
+    /// accepted, the fixed clock, a temp state directory for the Claude records (T5) and a fake /proc.
     /// </summary>
     private OrchestratorCommand.Host Host(string cwd)
     {
         return new(cwd, async token => await Opencode2Runtime.ConnectAsync(Config, V1Folders, OpencodeVersions.ForTest(["2.4.2"]), _server, listener: null, token),
-            new FakeClock(_now));
+            new FakeClock(_now))
+        {
+            StateRoot = _state,
+            Proc = _proc.Fs,
+        };
     }
 
     private async Task<(int Code, string Stdout, string Stderr)> RunAsync(string cwd, params string[] args)
@@ -386,6 +394,91 @@ public sealed class OrchestratorCommandTests : IDisposable
         Assert.Equal(2, code);
         Assert.Contains("the metadata of session ses_foreign", stderr, StringComparison.Ordinal);
         Assert.Empty(_server.Creates);
+    }
+
+    // ---- I3, a Claude orchestrator record (T5, plan G8)
+
+    private const int ClaudePid = 4242;
+    private const long ClaudeTicks = 5_000;
+
+    /// <summary>
+    /// The Claude record of <paramref name="track"/> in the temp state directory, as the session-start hook writes it.
+    /// </summary>
+    private string WriteClaudeRecord(string track = RepoName, long ticks = ClaudeTicks, string boot = FakeProcRoot.DefaultBoot)
+    {
+        string file = ClaudeRecordSource.RecordPath(_state, track)!;
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        File.WriteAllText(file, new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = track,
+            ["sessionId"] = "c0ffee",
+            ["pid"] = ClaudePid,
+            ["transcriptPath"] = null,
+            ["startedAt"] = StatusDocs.Stamp(_now - TimeSpan.FromHours(1)),
+            ["startTicks"] = ticks,
+            ["bootId"] = boot,
+        }.ToJsonString());
+        return file;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_running_claude_record_of_the_track_refuses_with_exit_2_before_any_server_callAsync(bool trackOption)
+    {
+        (string main, _) = await NewRepoAsync();
+        string track = trackOption ? RepoName + "/feature" : RepoName;
+        _proc.Add(ClaudePid, ClaudeTicks, comm: "claude");
+        string file = WriteClaudeRecord(track);
+
+        (int code, string stdout, string stderr) = await (trackOption ? RunAsync(main, "--track", track) : RunAsync(main));
+
+        Assert.Equal(2, code);
+        Assert.Empty(stdout);
+        Assert.Contains($"track {track} already has a live orchestrator: Claude session c0ffee, pid {ClaudePid} (I3, {file}); end that session first", stderr, StringComparison.Ordinal);
+        Assert.Empty(_server.Requests);
+    }
+
+    [Theory]
+    [InlineData("pid gone")]
+    [InlineData("pid reused")]
+    [InlineData("another boot")]
+    [InlineData("another track")]
+    public async Task A_claude_record_that_is_not_running_or_of_another_track_does_not_hold_itAsync(string how)
+    {
+        (string main, _) = await NewRepoAsync();
+        if (how is not "pid gone")
+        {
+            _proc.Add(ClaudePid, how is "pid reused" ? ClaudeTicks + 1 : ClaudeTicks, comm: "claude");
+        }
+
+        _ = how switch
+        {
+            "another boot" => WriteClaudeRecord(boot: "boot-B"),
+            "another track" => WriteClaudeRecord(RepoName + "/other"),
+            _ => WriteClaudeRecord(),
+        };
+
+        (int code, _, string stderr) = await RunAsync(main);
+
+        Assert.True(code is 0, stderr);
+        _ = Assert.Single(_server.Creates);
+    }
+
+    [Fact]
+    public async Task Without_a_state_directory_no_claude_record_is_checkedAsync()
+    {
+        (string main, _) = await NewRepoAsync();
+        _proc.Add(ClaudePid, ClaudeTicks, comm: "claude");
+        _ = WriteClaudeRecord();
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+
+        int code = await OrchestratorCommand.RunAsync([], output, error, Host(main) with { StateRoot = null });
+
+        Assert.True(code is 0, error.ToString());
+        _ = Assert.Single(_server.Creates);
     }
 
     // ---- the parts

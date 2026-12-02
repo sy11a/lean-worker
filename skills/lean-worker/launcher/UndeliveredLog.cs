@@ -6,7 +6,7 @@
 //
 // Concurrency: two launchers may end at once. Every append opens the file with FileShare.None, which .NET on Unix takes
 // as an exclusive flock(2) (non-blocking), so one append holds the file at a time; a held file is retried every
-// LockPoll up to the lock wait, then the append fails. The line goes through the sweep's own append
+// LockPoll up to the lock wait, then the append fails (HeldFile, shared with the orchestrator records' lock). The line goes through the sweep's own append
 // (SweepRunsCommand.Append): a torn last line (no newline, a writer that died mid-line) is closed first, so a new line
 // is never glued to it, and the write is flushed to disk before the lock is let go.
 //
@@ -33,7 +33,10 @@ internal sealed class UndeliveredLog
     /// <summary>
     /// How often a held file is tried again.
     /// </summary>
-    public static readonly TimeSpan LockPoll = TimeSpan.FromMilliseconds(25);
+    public static readonly TimeSpan LockPoll = HeldFile.Poll;
+
+    private const string What = "a wake line";
+    private const string Rule = " (K4)";
 
     /// <summary>
     /// The longest error text kept in a line.
@@ -129,7 +132,11 @@ internal sealed class UndeliveredLog
     private async Task<string> AppendAsync(JsonObject line, CancellationToken cancellationToken)
     {
         line["at"] = RunStatus.Stamp(_clock.GetUtcNow());
-        FileStream log = await OpenAsync(cancellationToken).ConfigureAwait(false);
+        // The folder made, then the file opened readable and writable (made 0600 when missing) and held exclusively;
+        // tried again every LockPoll while another append holds it, up to the lock wait. An IOException (or
+        // UnauthorizedAccessException) when the folder or the file is refused or the lock stays held past the wait.
+        EnsureFolder();
+        FileStream log = await HeldFile.OpenAsync(LogPath, _clock, _lockWait, What, Rule, cancellationToken).ConfigureAwait(false);
         await using (log.ConfigureAwait(false))
         {
             Write(log, line);
@@ -144,7 +151,7 @@ internal sealed class UndeliveredLog
     /// </summary>
     private void Write(FileStream log, JsonObject line)
     {
-        RefuseOther(LogPath);
+        HeldFile.RefuseOther(LogPath, What, Rule);
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(log.SafeFileHandle, V2HomeFiles.Mode600);
@@ -159,73 +166,17 @@ internal sealed class UndeliveredLog
     private void EnsureFolder()
     {
         string folder = Path.GetDirectoryName(LogPath)!;
-        RefuseLink(folder);
+        HeldFile.RefuseLink(folder, What, Rule);
         if (OperatingSystem.IsWindows())
         {
             _ = Directory.CreateDirectory(folder);
-            RefuseLink(folder);
+            HeldFile.RefuseLink(folder, What, Rule);
             return;
         }
 
         _ = Directory.CreateDirectory(folder, V2HomeFiles.Mode700);
-        RefuseLink(folder);
+        HeldFile.RefuseLink(folder, What, Rule);
         File.SetUnixFileMode(folder, V2HomeFiles.Mode700);
     }
 
-    /// <summary>
-    /// The folder made (<see cref="EnsureFolder"/>), then the file opened readable and writable (made 0600 when missing)
-    /// and held exclusively; tried again every <see cref="LockPoll"/> while another append holds it, up to the lock
-    /// wait. Throws <see cref="IOException"/> (or <see cref="UnauthorizedAccessException"/>) when the folder or the file
-    /// is refused or the lock stays held past the wait.
-    /// </summary>
-    private async Task<FileStream> OpenAsync(CancellationToken cancellationToken)
-    {
-        EnsureFolder();
-        FileStreamOptions options = new() { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
-        if (!OperatingSystem.IsWindows())
-        {
-            options.UnixCreateMode = V2HomeFiles.Mode600;
-        }
-
-        long started = _clock.GetTimestamp();
-        while (true)
-        {
-            RefuseOther(LogPath);
-            try
-            {
-                return new FileStream(LogPath, options);
-            }
-            catch (IOException) when (_clock.GetElapsedTime(started) < _lockWait)
-            {
-                // Held by another launcher's append (or a passing failure): tried again.
-            }
-
-            await Task.Delay(LockPoll, _clock, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private static void RefuseLink(string path)
-    {
-        if (!StatusFile.IsLink(path))
-        {
-            return;
-        }
-
-        throw new IOException($"{ContextLine.Escape(path)} is a symbolic link; a wake line is not written through one (K4)");
-    }
-
-    /// <summary>
-    /// Refuses a link at <paramref name="path"/>, and on Linux anything there but a regular file with one link (nothing
-    /// there is fine).
-    /// </summary>
-    private static void RefuseOther(string path)
-    {
-        RefuseLink(path);
-        if (!OperatingSystem.IsLinux() || NativeMethods.EntryOf(path) is not { } entry || (entry.Type is EntryType.Regular && entry.Links <= 1))
-        {
-            return;
-        }
-
-        throw new IOException($"{ContextLine.Escape(path)} is not a regular file with one link; a wake line is not written to it (K4)");
-    }
 }
