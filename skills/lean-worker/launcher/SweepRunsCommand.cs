@@ -484,9 +484,10 @@ internal static class SweepRunsCommand
 
     /// <summary>
     /// Appends one line to the held verdict file and flushes it to disk; a torn last line (no newline) is closed first,
-    /// so the new line is never glued to it.
+    /// so the new line is never glued to it. The caller holds the file exclusively (opened readable and writable with
+    /// <see cref="FileShare.None"/>); the wakes' undelivered.jsonl (<see cref="UndeliveredLog"/>) appends through it too.
     /// </summary>
-    private static void Append(FileStream ledger, JsonObject line)
+    internal static void Append(FileStream ledger, JsonObject line)
     {
         byte[] bytes = Json.Utf8.GetBytes(line.ToJsonString() + "\n");
         if (ledger.Length > 0)

@@ -23,6 +23,11 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     private const string ModelId = "claude-haiku-4-5";
 
     /// <summary>
+    /// The wake's I7 lookup of the owner's orchestrator session (P3-09): the first page of the root sessions not archived.
+    /// </summary>
+    internal static readonly string WakeList = "GET /api/session?parentID=null&archived=false&limit=" + Opencode2Api.PageSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
     /// A v1 step on the client's stdout with a usage that would blow any budget if it were metered.
     /// </summary>
     private const string HugeV1Step = """{"type":"step_finish","sessionID":"s1","part":{"id":"p1","reason":"stop","tokens":{"input":999999999999,"output":999999999,"reasoning":0,"cache":{"write":0,"read":0}}}}""";
@@ -46,9 +51,9 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// reads its prompt, writes its <c>OPENCODE_PASSWORD</c> into <paramref name="marker"/> (outside the run dir), prints
     /// a v1 step with a huge usage and exits.
     /// </summary>
-    private void WriteClient(string home, string marker)
+    private static void WriteClient(TempDirs dirs, string home, string marker)
     {
-        string script = Path.Combine(_dirs.Create("lw-oc2-client"), "opencode");
+        string script = Path.Combine(dirs.Create("lw-oc2-client"), "opencode");
         File.WriteAllText(script, "#!/bin/sh\ncat >/dev/null\nprintf '%s' \"${OPENCODE_PASSWORD-}\" > '" + marker + "'\nprintf '%s\\n' '" + HugeV1Step + "'\n");
         File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         _ = Directory.CreateDirectory(Path.Combine(home, "bin"));
@@ -88,7 +93,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// <summary>
     /// What the event stream saw when the follower subscribed.
     /// </summary>
-    private sealed class AtSubscribe
+    internal sealed class AtSubscribe
     {
         public bool ClientHadRun { get; set; }
 
@@ -97,12 +102,13 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
 
     /// <summary>
     /// The session's events: connected; then, once the client ran, one step of 1000 input tokens with the text DONE and
-    /// the session's success (the session shows busy from the subscription and idle before its end, as 2.4.2 does).
+    /// the session's success (the session shows busy from the subscription and idle before its end, as 2.4.2 does). The
+    /// worker's session is the one with role worker (a wake test lists an orchestrator session before it).
     /// </summary>
     private static async IAsyncEnumerable<JsonObject> SessionEventsAsync(FakeV2Server server, string records, string marker, AtSubscribe seen,
                                                                          [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        JsonObject session = server.Sessions[0];
+        JsonObject session = server.Sessions.First(s => s["metadata"]?["role"]?.GetValue<string>() is SessionMeta.Worker);
         string id = session["id"]!.GetValue<string>();
         session["time"]!["busy"] = 1;
         seen.ClientHadRun = File.Exists(marker);
@@ -127,7 +133,12 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     /// <summary>
     /// One launch: the repository, the run dir, the session id and the exit code.
     /// </summary>
-    private sealed record Launched(string Repo, string RunDir, string Id, int Code, string State);
+    internal sealed record Launched(string Repo, string RunDir, string Id, int Code, string State);
+
+    /// <summary>
+    /// The owner track of every launch here.
+    /// </summary>
+    internal const string LaunchTrack = Track;
 
     /// <summary>
     /// The folder a v2 run of <see cref="Track"/> keeps its record in: <c>&lt;state&gt;/runs/repo@oc2</c> (T6).
@@ -135,17 +146,21 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
     private static string TrackRecords(string state) => Path.Combine(state, "runs", "repo@oc2");
 
     /// <summary>
-    /// A v2 launch against <paramref name="server"/> with the client of <see cref="WriteClient"/> touching
-    /// <paramref name="clientRan"/> and the v1 opencode on PATH touching <paramref name="stubRan"/>.
+    /// A v2 launch against <paramref name="server"/> in folders of <paramref name="dirs"/> with the client of
+    /// <see cref="WriteClient"/> touching <paramref name="clientRan"/> and the v1 opencode on PATH touching
+    /// <paramref name="stubRan"/>, then <paramref name="configure"/> on the options (after the fixture's seams; a wake
+    /// test sets its own there).
     /// </summary>
-    private async Task<Launched> LaunchAsync(FakeV2Server server, string clientRan, string stubRan, AtSubscribe seen)
+    internal static async Task<Launched> LaunchAsync(TempDirs dirs, FakeV2Server server, string clientRan, string stubRan, AtSubscribe seen, Action<Options>? configure = null)
     {
-        (string repo, string root) = await RunHardeningOpencode2Tests.NewRepoAsync(_dirs);
-        (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
+        ArgumentNullException.ThrowIfNull(dirs);
+        ArgumentNullException.ThrowIfNull(server);
+        (string repo, string root) = await RunHardeningOpencode2Tests.NewRepoAsync(dirs);
+        (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(dirs, RunHardeningOpencode2Tests.RuntimeJson());
         WriteValidGlobalConfig(home);
         // The run's worktree goes beside the repository (Workspace); removed with the temp folders.
-        _dirs.Track(WorktreesOf(repo));
-        WriteClient(home, clientRan);
+        dirs.Track(WorktreesOf(repo));
+        WriteClient(dirs, home, clientRan);
         server.Events = token => SessionEventsAsync(server, TrackRecords(state), clientRan, seen, token);
         (int code, string stdout) = await RunHardeningOpencode2Tests.LaunchAsync(root, "touch '" + stubRan + "'\n" + RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o =>
         {
@@ -155,6 +170,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
             o.Opencode = "v2";
             o.OwnerTrack = Track;
             V2Fixture.Launch(o, server, home);
+            configure?.Invoke(o);
         });
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         return new Launched(repo, runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code, state);
@@ -172,7 +188,9 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         string directory = JsonNode.Parse(server.Creates[0].Body!)!["location"]!["directory"]!.GetValue<string>();
         string at = "GET /api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(directory);
         Assert.Equal(["GET /api/info", "GET /api/plugin", "POST /api/session", "GET /api/session/" + run.Id, put, at, "GET /api/info", "GET /api/event"], calls.Take(8), StringComparer.Ordinal);
-        Assert.Equal(at, calls[^1]);
+        // The plugin check for the session's location is the last call of the run; the wake's one send (P3-09, no
+        // orchestrator session on the track: the I7 listing only, no retry) follows it and is the very last.
+        Assert.Equal([at, WakeList], calls[^2..], StringComparer.Ordinal);
         Assert.NotNull(JsonNode.Parse(server.Creates[0].Body!)!["permissions"]);
         Assert.False(server.Creates[0].DirectoryHeader, "the x-opencode-directory header was sent");
         AssertCreateBody(JsonNode.Parse(server.Creates[0].Body!)!.AsObject(), run.Id, Path.GetFileName(run.RunDir), run.RunDir, WorktreesOf(run.Repo));
@@ -189,7 +207,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         AtSubscribe seen = new();
         using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
 
-        Launched launched = await LaunchAsync(server, clientRan, stubRan, seen);
+        Launched launched = await LaunchAsync(_dirs, server, clientRan, stubRan, seen);
 
         AssertCalls(server, launched);
         (string runDir, string id) = (launched.RunDir, launched.Id);
@@ -232,7 +250,7 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         string stubRan = Path.Combine(marks, "v1-stub-ran");
         using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
 
-        Launched launched = await LaunchAsync(server, clientRan, stubRan, new AtSubscribe());
+        Launched launched = await LaunchAsync(_dirs, server, clientRan, stubRan, new AtSubscribe());
 
         Assert.True(launched.Code is 0, "status " + RunAsyncGolden.Summary(launched.RunDir)["status"]?.ToJsonString());
         Assert.Equal(RunHardeningOpencode2Tests.PasswordText, await File.ReadAllTextAsync(clientRan, TestContext.Current.CancellationToken));

@@ -64,6 +64,7 @@ public class SystemPathAndFirstCallCacheTests
             Console.SetOut(outWriter);
             // A fresh name per run: runs.jsonl/run-dir names are keyed by name + second-resolution timestamp.
             Options o = new() { TaskFile = taskFile, RunsRoot = runsRoot, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = Guid.NewGuid().ToString("N") };
+            WakeSeams.NoWait(o);
             configure?.Invoke(o);
             int code = await Launcher.RunAsync(o);
             Assert.Equal(0, code);

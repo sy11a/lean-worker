@@ -31,6 +31,28 @@ internal sealed class StatusSignals : IDisposable
     /// </summary>
     public static StatusSignals Register(Action<PosixSignal> record, ulong? ignored)
     {
+        ArgumentNullException.ThrowIfNull(record);
+        return RegisterEach(context => record(context.Signal), ignored);
+    }
+
+    /// <summary>
+    /// For the wake's retries after the run's end (spec K4): <paramref name="stop"/> runs on each of SIGTERM, SIGINT and
+    /// SIGHUP that <paramref name="ignored"/> does not hold (none when the mask is null), and its answer is the
+    /// context's Cancel: true holds the default action back (the launcher ends the wake itself), false lets it follow.
+    /// </summary>
+    public static StatusSignals RegisterStop(Func<bool> stop, ulong? ignored)
+    {
+        ArgumentNullException.ThrowIfNull(stop);
+        return RegisterEach(context => context.Cancel = stop(), ignored);
+    }
+
+    /// <summary>
+    /// Registers <paramref name="handler"/> for each of SIGTERM, SIGINT and SIGHUP that <paramref name="ignored"/> does
+    /// not hold; for none when the mask is null. A signal the platform does not let the launcher watch keeps its
+    /// default action and is not recorded.
+    /// </summary>
+    private static StatusSignals RegisterEach(Action<PosixSignalContext> handler, ulong? ignored)
+    {
         List<PosixSignalRegistration> registrations = [];
         if (ignored is not { } mask)
         {
@@ -41,12 +63,12 @@ internal sealed class StatusSignals : IDisposable
         {
             foreach (PosixSignal signal in _signals.Where(s => !Ignored(mask, s)))
             {
-                registrations.Add(PosixSignalRegistration.Create(signal, context => record(context.Signal)));
+                registrations.Add(PosixSignalRegistration.Create(signal, handler));
             }
         }
         catch (Exception ex) when (ex is PlatformNotSupportedException or IOException or UnauthorizedAccessException)
         {
-            // A signal the platform does not let the launcher watch is simply not recorded.
+            // Not watched: its default action follows.
         }
 
         return new StatusSignals(registrations);

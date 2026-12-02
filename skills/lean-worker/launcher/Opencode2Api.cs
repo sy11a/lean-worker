@@ -17,7 +17,7 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl, IDisposable
+internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl, IWakeSessions, IDisposable
 {
     /// <summary>
     /// The longest one call may take, a new connection's listener check included (up to

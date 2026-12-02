@@ -480,6 +480,34 @@ internal sealed class RunStatus
 
     private string? _sessionState;
     private readonly List<string> _sessionNotes = [];
+    private string? _wake;
+
+    /// <summary>
+    /// The wake of a v2 run (spec K1, K4): <c>wake</c>, an added top-level key (<c>pending</c> before the first send,
+    /// then <c>delivered</c> or <c>undelivered</c>); written after the run's end too, which it never changes. A run
+    /// without a wake has no such key. Written even while a signal record is held (review P3-09 m7): the wake comes
+    /// after the run's end (or its failure), whose record already replaced any held one, so nothing is erased, and a
+    /// skipped write would leave <c>pending</c> behind.
+    /// </summary>
+    public void Wake(string state)
+    {
+        BestEffort(() =>
+        {
+            lock (_lock)
+            {
+                _wake = state;
+                WriteLocked();
+            }
+        });
+    }
+
+    /// <summary>
+    /// The owner the file records (null before it was resolved).
+    /// </summary>
+    public RunOwner? Owner
+    {
+        get { lock (_lock) { return _owner; } }
+    }
 
     /// <summary>
     /// The worker runs: its pid, and its group as the launcher read it.
@@ -927,6 +955,11 @@ internal sealed class RunStatus
         if (_sessionNotes.Count > 0)
         {
             status["session_notes"] = new JsonArray([.. _sessionNotes.Select(n => (JsonNode?)JsonValue.Create(n))]);
+        }
+
+        if (_wake is not null)
+        {
+            status["wake"] = _wake;
         }
 
         return status;

@@ -98,6 +98,68 @@ internal sealed class V2Client
     }
 
     /// <summary>
+    /// A round's arming of the launch's wake stop handler (<see cref="RoundWake.Arm"/>, review P3-09 m1).
+    /// </summary>
+    public static void ArmWake(Options o, string runDir) => RoundWake.Arm(o, runDir);
+
+    /// <summary>
+    /// The wake of the chain a round ends (<see cref="RoundWake.SendAsync"/>, review P3-09 M3); never throws.
+    /// </summary>
+    public static async Task<string?> WakeChainEndAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
+        string stderrPath, params string?[] excluded)
+    {
+        string? state = await RoundWake.SendAsync(o, live, runDir, end, outcome, stderrPath, excluded).ConfigureAwait(false);
+        return state;
+    }
+
+    /// <summary>
+    /// At the chain's end (spec K1-K5, plan G13: v1 and Claude-worker runs keep the unit's completion notice, so they get
+    /// none; review P3-09 M3: Launcher.RunAsync calls it through LaunchRun.WakeAsync, after the result block or after an
+    /// exception): the wake of the v2 run in <paramref name="runDir"/> that ended with <paramref name="end"/> (its status
+    /// and the launcher's exit code), with its refused actions from <paramref name="outcome"/>, its sends noted next to
+    /// the run's stderr path (<paramref name="round"/>), unless the round's gate goes on to another round (the chain's
+    /// last round wakes). A msg-relay found on PATH may not lie in <paramref name="excluded"/> (null: the run dir only);
+    /// <paramref name="stop"/> is the stop handler the round armed (null: one is armed for the wake).
+    /// <see cref="RunWake"/> sends it; returns the wake's end state (<c>delivered</c> or <c>undelivered</c>), null when
+    /// there was none. Never throws (m6), and changes neither the status nor the exit code.
+    /// </summary>
+    public static async Task<string?> WakeOwnerAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
+                                                     (string StderrPath, bool ChainGoesOn) round, IReadOnlyList<string>? excluded = null,
+                                                     RunWake.WakeStop? stop = null)
+    {
+        // Decided by the chain, not by the shared options' current server: a later round whose server check failed
+        // cleared Opencode2Server, and the wake then goes through the server the last verified round used (M3).
+        if (o?.WakeServer is null || o.OwnerTrack is null || round.ChainGoesOn || string.IsNullOrEmpty(runDir))
+        {
+            return null;
+        }
+
+        try
+        {
+            IReadOnlyList<string> refused;
+            try
+            {
+                refused = outcome?.RefusedLines() ?? [];
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                // The wake still goes; summary.json and the result block list what was refused.
+                refused = [];
+            }
+
+            string notePath = (string.IsNullOrEmpty(round.StderrPath) ? Path.Combine(runDir, "stderr.txt") : round.StderrPath) + ".launcher";
+            RunWake.Ended ended = new(runDir, end.Status, end.ExitCode, refused, notePath, excluded ?? [runDir]);
+            return await RunWake.SendAsync(o, live, ended, stop).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // RunWake.SendAsync throws nothing itself; this keeps anything around it from reaching the launch's catch.
+            live?.Wake(UndeliveredLog.Undelivered);
+            return UndeliveredLog.Undelivered;
+        }
+    }
+
+    /// <summary>
     /// The note naming the worker session: its id, track and generation (W4).
     /// </summary>
     private string SessionNote() => string.Create(CultureInfo.InvariantCulture, $"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation {_spec.Generation})");

@@ -38,6 +38,41 @@ internal static class Launcher
         }
 
         LaunchRun run = new(o, gateContext: null);
+        LaunchRun? previous = null;
+        int exit;
+        try
+        {
+            exit = await RunChainAsync(o, run, next => (previous, run) = (run, next)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // The chain died (spec K1-K5, review P3-09 M3): the owner is woken with status error and the exit code Program
+            // gives this exception, from the round that has a run dir (a round that failed before it claimed one leaves
+            // it to the round before), then the exception goes on as before. The wake never throws (m6).
+            LaunchRun ended = run.RunDir.Length > 0 || previous is null ? run : previous;
+            _ = await ended.WakeAsync(RunWake.ErrorStatus, Program.ExitCodeOf(ex)).ConfigureAwait(false);
+            throw;
+        }
+
+        // The chain's end (its last round does not continue it): the wake, after the result block; it never changes
+        // the exit code (m6). A later round that returned before it claimed a run dir (a continue refusal) leaves the
+        // wake to the round before, with status error: the chain ended without that round's run (M3).
+        if (run.RunDir.Length is 0 && previous is not null)
+        {
+            _ = await previous.WakeAsync(RunWake.ErrorStatus, exit).ConfigureAwait(false);
+            return exit;
+        }
+
+        _ = await run.WakeAsync(status: null, exit).ConfigureAwait(false);
+        return exit;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="run"/> and the rounds its gate chain goes on to; <paramref name="started"/> is told of each
+    /// later round before it runs. Returns the launcher's exit code (<see cref="ChainExitCode"/>).
+    /// </summary>
+    private static async Task<int> RunChainAsync(Options o, LaunchRun run, Action<LaunchRun> started)
+    {
         int code = await run.RunAsync().ConfigureAwait(false);
         // A round continues the chain only when its gate said so AND the round itself ended success: a round W3 made
         // permission-denied (or any other non-success) ends the chain with its own code, so a later clean round can
@@ -65,6 +100,7 @@ internal static class Launcher
                 GatePathNames: run.GatePathNames ?? throw new LaunchException("gate chain has no gate PATH name sets"),
                 PostGateOutputs: run.PostGateOutputs);
             run = new LaunchRun(o, gateContext: nextContext);
+            started(run);
             code = await run.RunAsync().ConfigureAwait(false);
         }
 

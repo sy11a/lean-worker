@@ -112,6 +112,7 @@ public class WorkerPwdTests
                     Directory.SetCurrentDirectory(workDir);
                     Console.SetOut(outWriter);
                     Options o = new() { TaskFile = task, RunsRoot = runsRoot, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = Guid.NewGuid().ToString("N") };
+                    WakeSeams.NoWait(o);
                     int code = await Launcher.RunAsync(o);
                     Assert.Equal(0, code);
                 }

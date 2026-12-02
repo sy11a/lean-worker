@@ -310,6 +310,19 @@ internal sealed class Options
     internal V2Connection? Opencode2Server;
 
     /// <summary>
+    /// The server the launch's wake goes through (spec K1-K5, review P3-09 M3): the current round's
+    /// <see cref="Opencode2Server"/>, else the one the last round that passed its checks used. Unlike
+    /// <see cref="Opencode2Server"/> a later round's failed (re-)resolution does not clear it, so whether the chain's end
+    /// wakes its owner is decided by the chain (a v2 round with an owner track started), not by the shared options'
+    /// current server. A server that no longer answers leaves the wake <c>undelivered</c> with its log lines
+    /// (<see cref="WakeSender"/>). Null only for a launch none of whose rounds was a v2 run.
+    /// </summary>
+    internal V2Connection? WakeServer => Opencode2Server ?? _lastVerifiedServer;
+
+    // The server the last round that passed ResolveOpencodeAsync's checks used; never cleared for the launch.
+    private V2Connection? _lastVerifiedServer;
+
+    /// <summary>
     /// --opencode v1|v2 (spec 0.4), checked here, so another value is a usage error before anything starts.
     /// </summary>
     private bool TrySetOpencode(string arg, Func<string> next)
@@ -390,10 +403,41 @@ internal sealed class Options
 
         await V2WorkerChecks.CheckPluginsAsync(server, home, entry, CancellationToken.None).ConfigureAwait(false);
         Opencode2Server = server;
+        _lastVerifiedServer = server;
         Opencode2Home = home;
         Opencode2Entry = entry;
         Opencode2PasswordFile = config.Opencode2!.PasswordFile;
+        WakeRelay = config.WakeRelay;
     }
+
+    /// <summary>
+    /// <c>runtime.json</c>'s <c>wake.relay</c> of a v2 run (the msg-relay command its wake to a Claude owner runs, spec
+    /// K3); null: msg-relay on PATH, searched by the launcher itself outside the run's own trees
+    /// (<see cref="WakeRelayPath"/>), and for every other run.
+    /// </summary>
+    internal string? WakeRelay;
+
+    /// <summary>
+    /// In-process seams for tests and the harness only (plan section 4: the rig shortens the wake's waits through these,
+    /// never through the environment): the wake's retry count and wait (null: <see cref="WakeSender.DefaultRetries"/>,
+    /// <see cref="WakeSender.DefaultRetryWait"/>), its clock, its msg-relay runner (null: <see cref="LeanWorker.WakeRelay"/>)
+    /// its log's path (null: <see cref="UndeliveredLog.ForHost"/>), and its msg-relay lookup without <c>wake.relay</c>
+    /// (given the folders a hit may not lie in; null: <see cref="WakeRelayPath.Find"/> over this process's PATH). No
+    /// flag, environment variable or file sets them.
+    /// </summary>
+    internal int? WakeRetries;
+
+    internal TimeSpan? WakeRetryWait;
+    internal TimeProvider? WakeClock;
+    internal IWakeRelay? WakeRelayRunner;
+    internal string? WakeLogPath;
+    internal Func<IReadOnlyList<string>, string?>? WakeRelayLookup;
+
+    /// <summary>
+    /// The launch's wake stop handler while it is armed (<see cref="RoundWake"/>): from the record of the chain's end
+    /// (or a failure) to the end of the wake. Launch state, like the owner track; nothing sets it from outside.
+    /// </summary>
+    internal RunWake.WakeStop? WakeStop;
 
     /// <summary>
     /// The accepted version entry of a v2 run's server (its pinned plugins, which the worker step checks the plugin

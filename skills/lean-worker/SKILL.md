@@ -200,6 +200,17 @@ writes a status file the `status` command reads; read it instead of the run's fi
   linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>` with the key
   `track:<track>` lists the track's runs. A
   launch with none goes on with `WARNING: no owner track` on stderr; give a detached unit one.
+- **opencode 2 runs: launch, end the turn, be woken.** A run on the opencode 2 runtime wakes its
+  owner track itself when it ends: one message with the verdict, the exit code, the report path and
+  the refused actions; a launch or gate chain that dies with an error wakes it too (verdict `error`).
+  The track's opencode 2 orchestrator session gets it as a turn of its own (its successor, after a
+  reload); with no such session it goes through msg-relay to the relay name the launch recorded
+  (`runtime.json` `wake.relay`, else `msg-relay` on PATH outside the run's repository), but never
+  once an orchestrator session of the track was seen: then it waits for the handoff.
+  So launch the run with its owner track, end your turn, and act when the wake comes.
+  Do not wait inside a turn for an opencode 2 run: the waiter below is for scripts. A wake that is
+  still not delivered after its retries is kept in `<state>/wakes/undelivered.jsonl`, the run's
+  status file says `wake: undelivered`, and `lw status` still lists the run: read its report there.
 - **One wake for a batch** of launches that have no wake of their own (detached units, relays).
   One route per launch: a launch you already run with `run_in_background` wakes you itself, so
   leave it out of the waiter. Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after`

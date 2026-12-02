@@ -100,6 +100,7 @@ public sealed class RunHardeningTests : IDisposable
             Directory.SetCurrentDirectory(cwd);
             Console.SetOut(outWriter);
             Options o = new() { TaskFile = Path.Combine(root, "task.md"), RunsRoot = root, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = Guid.NewGuid().ToString("N") };
+            WakeSeams.NoWait(o);
             int code = await Launcher.RunAsync(o);
             return (code, RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(outWriter.ToString())));
         }
