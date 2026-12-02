@@ -30,6 +30,78 @@ internal static class V2Fixture
     public static string GuardHash { get; } = Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles(V2WorkerChecks.GuardName));
 
     /// <summary>
+    /// P3-12: the folder hash of the shipped reload plugin (<c>lean-worker-reload</c>), by the same definition.
+    /// </summary>
+    public static string ReloadHash { get; } = Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles(V2WorkerChecks.ReloadName));
+
+    /// <summary>
+    /// P3-12: writes the shipped files of the plugin <paramref name="name"/> into <c>&lt;home&gt;/plugins/&lt;name&gt;</c>;
+    /// returns that folder.
+    /// </summary>
+    public static string InstallPlugin(string home, string name)
+    {
+        string folder = Path.Combine(home, "plugins", name);
+        foreach (PluginFile file in Opencode2Install.EmbeddedPluginFiles(name))
+        {
+            string path = Path.Combine(folder, file.RelativePath);
+            _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, file.Content);
+        }
+
+        return folder;
+    }
+
+    /// <summary>
+    /// P3-12: the v2 home <paramref name="home"/> with exactly the shipped plugin folders <paramref name="names"/>
+    /// installed (any other plugin folder removed) and listed in its global config (<see cref="MinimalConfig"/>'s keys
+    /// plus <c>plugins</c>); returns the accepted list whose 2.4.2 entry pins them with their real hashes.
+    /// </summary>
+    public static OpencodeVersions PinnedHome(string home, params string[] names)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+        string plugins = Path.Combine(home, "plugins");
+        if (Directory.Exists(plugins))
+        {
+            Directory.Delete(plugins, recursive: true);
+        }
+
+        Dictionary<string, string> pins = new(StringComparer.Ordinal);
+        JsonArray listed = [];
+        foreach (string name in names)
+        {
+            listed.Add(InstallPlugin(home, name));
+            pins[name] = Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles(name));
+        }
+
+        JsonObject config = WithOffKeys(new JsonObject { ["update"] = "disable" });
+        config["plugins"] = listed;
+        string folder = Directory.CreateDirectory(Path.Combine(home, ".config", "opencode")).FullName;
+        File.WriteAllText(Path.Combine(folder, "opencode.json"), config.ToJsonString() + "\n");
+        return OpencodeVersions.ForTestEntries([new OpencodeVersion("2.4.2", string.Empty, string.Empty, string.Empty, pins)]);
+    }
+
+    /// <summary>
+    /// P3-12: a plugin list as 2.4.2 answers <c>GET /api/plugin</c>: each named folder of <paramref name="home"/> local,
+    /// with its status.
+    /// </summary>
+    public static JsonArray Listed(string home, params (string Name, string Status)[] plugins)
+    {
+        ArgumentNullException.ThrowIfNull(plugins);
+        JsonArray list = [];
+        foreach ((string name, string status) in plugins)
+        {
+            list.Add(new JsonObject
+            {
+                ["name"] = name,
+                ["source"] = new JsonObject { ["type"] = "local", ["path"] = Path.Combine(home, "plugins", name) },
+                ["state"] = new JsonObject { ["status"] = status },
+            });
+        }
+
+        return list;
+    }
+
+    /// <summary>
     /// <paramref name="json"/> with <see cref="OffMembers"/> as the first members of its first object (the text after
     /// its first <c>{</c>), so a test's config keeps its own keys, order and faults and only gains the off keys.
     /// </summary>

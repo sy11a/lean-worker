@@ -628,6 +628,31 @@ public sealed class Opencode2InstallTests : IDisposable
         Assert.Equal(Opencode2Rig.ExpectedHash(_rig.PluginSources[Opencode2Rig.ProbeName]), PluginPins.FolderHash(_rig.ProbeFolder));
     }
 
+    /// <summary>
+    /// P3-12: an entry pinning both shipped plugins (the guard and the reload plugin, their real embedded files) installs
+    /// both folders, hashes each to its pin, lists both in the config and passes V3.
+    /// </summary>
+    [Fact]
+    public async Task An_entry_pinning_the_guard_and_the_reload_plugin_installs_hashes_and_lists_bothAsync()
+    {
+        foreach (string name in (string[])[V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName])
+        {
+            _rig.PluginSources[name] = Opencode2Install.EmbeddedPluginFiles(name);
+        }
+
+        Opencode2InstallResult result = await _rig.RunAsync();
+
+        string guard = Path.Combine(_rig.Home, "plugins", V2WorkerChecks.GuardName);
+        string reload = Path.Combine(_rig.Home, "plugins", V2WorkerChecks.ReloadName);
+        Assert.Equal([(V2WorkerChecks.GuardName, guard, V2Fixture.GuardHash), (V2WorkerChecks.ReloadName, reload, V2Fixture.ReloadHash)],
+            result.Plugins.OrderBy(p => p.Name, StringComparer.Ordinal));
+        Assert.Equal(["index.ts", "package.json"], Opencode2Rig.Tree(reload), StringComparer.Ordinal);
+        Assert.Equal(V2Fixture.ReloadHash, PluginPins.FolderHash(reload));
+        Assert.Equal(V2Fixture.GuardHash, PluginPins.FolderHash(guard));
+        JsonObject config = JsonNode.Parse(await File.ReadAllTextAsync(_rig.ConfigFile, TestContext.Current.CancellationToken))!.AsObject();
+        Assert.Equal([guard, reload], config["plugins"]!.AsArray().Select(n => n!.GetValue<string>()).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+    }
+
     [Fact]
     public async Task A_plugin_whose_files_do_not_match_the_pinned_hash_is_refusedAsync()
     {

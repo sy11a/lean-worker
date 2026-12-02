@@ -30,19 +30,33 @@ public sealed class OrchestratorCommandTests : IDisposable
     private readonly string _state;
     private readonly FakeProcRoot _proc = new();
 
+    /// <summary>
+    /// The accepted list of every run (the launch checks' and <see cref="OrchestratorCommand.Host.Versions"/>): 2.4.2
+    /// pinning the plugins the home holds (<see cref="WriteHome"/>).
+    /// </summary>
+    private OpencodeVersions _versions = OpencodeVersions.ForTest(["2.4.2"]);
+
     public OrchestratorCommandTests()
     {
         _base = ResolvedPath.Of(_dirs.Create("lw-orch"));
         _state = Path.Combine(_base, "lw-state");
         _realHome = Directory.CreateDirectory(Path.Combine(_base, "realhome")).FullName;
         _home = Path.Combine(_base, "v2");
-        string configFolder = Directory.CreateDirectory(Path.Combine(_home, ".config", "opencode")).FullName;
-        File.WriteAllText(Path.Combine(configFolder, "opencode.json"), V2Fixture.MinimalConfig + "\n");
+        // P3-12 (spec R1): the 2.4.2 entry pins both plugins with their real folder hashes, both folders are installed and
+        // listed in the global config (V3 passes), and the fake server lists both active.
+        WriteHome(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName);
+        _server.Plugins = _ => V2Fixture.Listed(_home, (V2WorkerChecks.GuardName, "active"), (V2WorkerChecks.ReloadName, "active"));
         _passwordFile = Path.Combine(_base, "state", "opencode2", "server.password");
         _ = Directory.CreateDirectory(Path.GetDirectoryName(_passwordFile)!);
         File.WriteAllText(_passwordFile, PasswordText + "\n");
         File.SetUnixFileMode(_passwordFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
+
+    /// <summary>
+    /// The v2 home with exactly the shipped plugin folders <paramref name="names"/> installed, listed in its global config
+    /// and pinned by <see cref="_versions"/> with their real hashes (<see cref="V2Fixture.PinnedHome"/>).
+    /// </summary>
+    private void WriteHome(params string[] names) => _versions = V2Fixture.PinnedHome(_home, names);
 
     public void Dispose()
     {
@@ -64,15 +78,18 @@ public sealed class OrchestratorCommandTests : IDisposable
 
     /// <summary>
     /// The host of a run in <paramref name="cwd"/>: the real checks of a v2 launch against the fake server, 2.4.2
-    /// accepted, the fixed clock, a temp state directory for the Claude records (T5) and a fake /proc.
+    /// accepted (pinning the home's plugins, the same list as <see cref="OrchestratorCommand.Host.Versions"/>), the fixed
+    /// clock, a temp state directory for the Claude records (T5) and a fake /proc.
     /// </summary>
     private OrchestratorCommand.Host Host(string cwd)
     {
-        return new(cwd, async token => await Opencode2Runtime.ConnectAsync(Config, V1Folders, OpencodeVersions.ForTest(["2.4.2"]), _server, listener: null, token),
+        OpencodeVersions versions = _versions;
+        return new(cwd, async token => await Opencode2Runtime.ConnectAsync(Config, V1Folders, versions, _server, listener: null, token),
             new FakeClock(_now))
         {
             StateRoot = _state,
             Proc = _proc.Fs,
+            Versions = versions,
         };
     }
 
@@ -172,7 +189,7 @@ public sealed class OrchestratorCommandTests : IDisposable
         Assert.Equal(id, body["id"]!.GetValue<string>());
         Assert.Equal(root, body["location"]!["directory"]!.GetValue<string>());
         Assert.False(_server.Creates[0].DirectoryHeader);
-        Assert.Equal(["GET /api/info", "GET /api/session?parentID=null&archived=false&limit=50", "POST /api/session", "GET /api/session/" + id],
+        Assert.Equal(["GET /api/info", "GET /api/plugin", "GET /api/session?parentID=null&archived=false&limit=50", "POST /api/session", "GET /api/session/" + id],
             _server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
         string[] lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, lines.Length);
@@ -310,6 +327,90 @@ public sealed class OrchestratorCommandTests : IDisposable
 
         Assert.Equal(2, code);
         Assert.Contains("(V3)", stderr, StringComparison.Ordinal);
+        AssertNoSessionCall();
+    }
+
+    // ---- R1 (P3-12): the reload plugin pinned and active
+
+    [Fact]
+    public async Task A_version_entry_without_lean_worker_reload_is_exit_2_before_any_session_callAsync()
+    {
+        (string main, _) = await NewRepoAsync();
+        WriteHome(V2WorkerChecks.GuardName);
+        _server.Plugins = _ => V2Fixture.Listed(_home, (V2WorkerChecks.GuardName, "active"));
+
+        (int code, string stdout, string stderr) = await RunAsync(main);
+
+        Assert.Equal(2, code);
+        Assert.Empty(stdout);
+        Assert.Contains("opencode-versions.json does not pin lean-worker-reload for version 2.4.2: without it no orchestrator session would be checked against its context line", stderr, StringComparison.Ordinal);
+        Assert.Contains("so no opencode 2 orchestrator starts", stderr, StringComparison.Ordinal);
+        AssertNoSessionCall();
+        Assert.DoesNotContain(_server.Requests, r => r.PathAndQuery.StartsWith("/api/plugin", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_server_version_with_no_entry_in_the_host_list_is_exit_2Async()
+    {
+        (string main, _) = await NewRepoAsync();
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+        OpencodeVersions other = OpencodeVersions.ForTest(["2.4.1"]);
+
+        int code = await OrchestratorCommand.RunAsync([], output, error, Host(main) with { Versions = other });
+
+        Assert.Equal(2, code);
+        Assert.Contains("opencode-versions.json has no entry for the accepted version 2.4.2", error.ToString(), StringComparison.Ordinal);
+        AssertNoSessionCall();
+    }
+
+    [Theory]
+    [InlineData("failed", "the pinned plugin lean-worker-reload is listed by the opencode 2 server with state failed, not active")]
+    [InlineData("loading", "the pinned plugin lean-worker-reload is listed by the opencode 2 server with state loading, not active")]
+    [InlineData("absent", "the opencode 2 server does not list lean-worker-reload as an active plugin (GET /api/plugin), so no orchestrator session would be checked against its context line")]
+    public async Task A_pinned_reload_plugin_the_server_does_not_list_active_is_exit_2_before_any_session_callAsync(string state, string expected)
+    {
+        (string main, _) = await NewRepoAsync();
+        _server.Plugins = _ => state is "absent"
+            ? V2Fixture.Listed(_home, (V2WorkerChecks.GuardName, "active"))
+            : V2Fixture.Listed(_home, (V2WorkerChecks.GuardName, "active"), (V2WorkerChecks.ReloadName, state));
+
+        (int code, string stdout, string stderr) = await RunAsync(main);
+
+        Assert.Equal(2, code);
+        Assert.Empty(stdout);
+        Assert.Contains(expected, stderr, StringComparison.Ordinal);
+        AssertNoSessionCall();
+        _ = Assert.Single(_server.Requests, r => r.PathAndQuery is "/api/plugin");
+    }
+
+    [Fact]
+    public async Task The_reload_plugin_listed_active_alone_passes_its_checkAsync()
+    {
+        (string main, _) = await NewRepoAsync();
+        _server.Plugins = _ => V2Fixture.Listed(_home, (V2WorkerChecks.ReloadName, "active"));
+
+        (int code, _, string stderr) = await RunAsync(main);
+
+        Assert.True(code is 0, stderr);
+        _ = Assert.Single(_server.Creates);
+    }
+
+    [Fact]
+    public async Task An_unpinned_local_plugin_beside_the_reload_plugin_is_exit_2Async()
+    {
+        (string main, _) = await NewRepoAsync();
+        _server.Plugins = _ =>
+        {
+            JsonArray list = V2Fixture.Listed(_home, (V2WorkerChecks.GuardName, "active"), (V2WorkerChecks.ReloadName, "active"));
+            list.Add(new JsonObject { ["source"] = new JsonObject { ["type"] = "local", ["path"] = Path.Combine(_base, "elsewhere") }, ["state"] = new JsonObject { ["status"] = "active" } });
+            return list;
+        };
+
+        (int code, _, string stderr) = await RunAsync(main);
+
+        Assert.Equal(2, code);
+        Assert.Contains("which is not a pinned plugin folder of version 2.4.2 (D16)", stderr, StringComparison.Ordinal);
         AssertNoSessionCall();
     }
 

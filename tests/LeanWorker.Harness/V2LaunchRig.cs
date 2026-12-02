@@ -132,6 +132,12 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     public bool ServeAsUnit { get; set; }
 
     /// <summary>
+    /// P3-12: variables added to the server's environment besides the unit's (as the unit gives the server
+    /// <c>LEAN_WORKER_BIN</c> and <c>LEAN_WORKER_CONFIG_DIR</c>, plan G18); set before the server starts.
+    /// </summary>
+    public Dictionary<string, string?> ServerVariables { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
     /// Measurements of 2.4.2 itself only (no launch passes after it): the config lists no plugin, so the server runs
     /// without the guard (call before the server starts).
     /// </summary>
@@ -304,6 +310,11 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     {
         Dictionary<string, string?> env = V2GuardSetup.UnitVariables(Home.Home);
         env[KeyVariable] = "harness-stub";
+        foreach ((string name, string? value) in ServerVariables)
+        {
+            env[name] = value;
+        }
+
         if (ServeAsUnit)
         {
             // As the unit runs it (plan G5, G2): serve --service in the v2 home, port and password from service.json,

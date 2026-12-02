@@ -410,6 +410,33 @@ public sealed class PluginPinsTests : IDisposable
         Assert.Contains("not the " + Opencode2Rig.ExpectedHash(Opencode2Rig.ProbeFiles()), ex.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// P3-12: with the shipped guard and reload plugin pinned beside the probe, the installed home passes; one byte
+    /// changed in the reload plugin's index.ts refuses, naming that folder and its pin.
+    /// </summary>
+    [Fact]
+    public async Task A_reload_plugin_folder_changed_by_one_byte_is_refusedAsync()
+    {
+        foreach (string name in (string[])[V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName])
+        {
+            _rig.PluginSources[name] = Opencode2Install.EmbeddedPluginFiles(name);
+        }
+
+        (V2Home home, OpencodeVersion entry) = await InstalledAsync();
+        PluginPins.Check(home, entry);
+        string reload = Path.Combine(_rig.Home, "plugins", V2WorkerChecks.ReloadName);
+        string index = Path.Combine(reload, "index.ts");
+        byte[] bytes = await File.ReadAllBytesAsync(index, TestContext.Current.CancellationToken);
+        bytes[^2] ^= 1;
+        await File.WriteAllBytesAsync(index, bytes, TestContext.Current.CancellationToken);
+
+        LaunchException ex = Refused(home, entry);
+
+        Assert.Contains(reload, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("hashes to", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("not the " + V2Fixture.ReloadHash, ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_file_added_to_a_plugin_folder_is_refusedAsync() =>
         Assert.Contains("hashes to", (await RefusedAfterAsync(() => File.WriteAllText(Path.Combine(Probe, "extra.js"), string.Empty))).Message, StringComparison.Ordinal);
