@@ -462,15 +462,16 @@ and messages are compared with before; the stub model's requests are counted.
 
 | Route (no password) | Status |
 | --- | --- |
-| `POST /api/session` (orchestrator metadata) | not yet measured |
-| `PATCH /api/session/<id>` (orchestrator metadata) | not yet measured |
-| `POST /api/session/<id>/fork` | not yet measured |
-| `POST /api/experimental/session/import` | not yet measured |
-| `POST /api/session/<id>/prompt` | not yet measured |
+| `POST /api/session` (orchestrator metadata) | 401 `UnauthorizedError` |
+| `PATCH /api/session/<id>` (orchestrator metadata) | 401 `UnauthorizedError` |
+| `POST /api/session/<id>/fork` | 401 `UnauthorizedError` |
+| `POST /api/experimental/session/import` | 401 `UnauthorizedError` |
+| `POST /api/session/<id>/prompt` | 401 `UnauthorizedError` |
 
 The case expects 401 for each, no session created, imported or changed, and no model request; it writes every status
-to `measure/HX_277_no_password_routesAsync.txt`. The table is filled from that file on the first harness run (the case
-was written in the #277 test run, which did not run the harness).
+to `measure/HX_277_no_password_routesAsync.txt`. Run on `3d2f349` (opencode 2.4.2), passed: every route answered 401
+(`"Authentication required"`); afterwards the would-be created and imported ids are 404, the worker session's metadata
+and messages are unchanged, the session lists hold only the worker session, and the stub saw no agent call.
 
 ## HX-M7-attach (plan G7, A4)
 
