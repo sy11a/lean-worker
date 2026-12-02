@@ -127,7 +127,9 @@ internal sealed class V2Client
                                                      (string StderrPath, bool ChainGoesOn) round, IReadOnlyList<string>? excluded = null,
                                                      RunWake.WakeStop? stop = null)
     {
-        if (o?.Opencode2Server is null || o.OwnerTrack is null || round.ChainGoesOn || string.IsNullOrEmpty(runDir))
+        // Decided by the chain, not by the shared options' current server: a later round whose server check failed
+        // cleared Opencode2Server, and the wake then goes through the server the last verified round used (M3).
+        if (o?.WakeServer is null || o.OwnerTrack is null || round.ChainGoesOn || string.IsNullOrEmpty(runDir))
         {
             return null;
         }

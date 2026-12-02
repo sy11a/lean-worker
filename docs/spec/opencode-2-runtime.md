@@ -481,9 +481,16 @@ As built (P3-09):
   last round, after a round that does not continue the chain (after its result block) and after an exception (a
   launch that failed, a gate chain that died after a continuing round, a server that stopped answering): then the
   status is `error` and the exit code the one the launcher ends with for that exception (2, or 8/9 for a refused
-  server check), from the last round that has a run dir; then the exception goes on as before. A launch that fails
-  before the owner track is resolved, or before any run dir exists, has nothing to wake. The launcher stays up for
-  the retries, and the wake never throws and never changes the run's status or exit code.
+  server check), from the last round that has a run dir; then the exception goes on as before. A later round that
+  returns before it claims a run dir (a continue refusal) leaves the wake to the round before too, with status
+  `error` and the launcher's exit code. Whether the chain's end wakes is decided by the chain (a v2 round with an
+  owner track started), not by the current round's server: a later round whose server check fails (exit 8/9) clears
+  its own server, and the wake goes through the server the last verified round used (`Options.WakeServer`, its
+  address and listener identity, a new connection with its listener check); a server that no longer answers leaves
+  the wake `undelivered` with its `undelivered.jsonl` and launcher-log lines, and a wake step that fails outright
+  ends `undelivered` with a launcher-log line and a `wake: not delivered` line on stderr, never silently nothing. A
+  launch that fails before the owner track is resolved, or before any run dir exists, has nothing to wake. The
+  launcher stays up for the retries, and the wake never throws and never changes the run's status or exit code.
 - `status.json` gets a top-level `wake`: `pending` before the first send, then `delivered` or `undelivered`; the end
   state is written even while a signal record is held.
 - One send (K3, K5): the owner is resolved per I7 (`TrackSessions`); the session found is read again right before

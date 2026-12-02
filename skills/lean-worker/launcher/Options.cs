@@ -310,6 +310,19 @@ internal sealed class Options
     internal V2Connection? Opencode2Server;
 
     /// <summary>
+    /// The server the launch's wake goes through (spec K1-K5, review P3-09 M3): the current round's
+    /// <see cref="Opencode2Server"/>, else the one the last round that passed its checks used. Unlike
+    /// <see cref="Opencode2Server"/> a later round's failed (re-)resolution does not clear it, so whether the chain's end
+    /// wakes its owner is decided by the chain (a v2 round with an owner track started), not by the shared options'
+    /// current server. A server that no longer answers leaves the wake <c>undelivered</c> with its log lines
+    /// (<see cref="WakeSender"/>). Null only for a launch none of whose rounds was a v2 run.
+    /// </summary>
+    internal V2Connection? WakeServer => Opencode2Server ?? _lastVerifiedServer;
+
+    // The server the last round that passed ResolveOpencodeAsync's checks used; never cleared for the launch.
+    private V2Connection? _lastVerifiedServer;
+
+    /// <summary>
     /// --opencode v1|v2 (spec 0.4), checked here, so another value is a usage error before anything starts.
     /// </summary>
     private bool TrySetOpencode(string arg, Func<string> next)
@@ -390,6 +403,7 @@ internal sealed class Options
 
         await V2WorkerChecks.CheckPluginsAsync(server, home, entry, CancellationToken.None).ConfigureAwait(false);
         Opencode2Server = server;
+        _lastVerifiedServer = server;
         Opencode2Home = home;
         Opencode2Entry = entry;
         Opencode2PasswordFile = config.Opencode2!.PasswordFile;

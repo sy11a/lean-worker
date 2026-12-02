@@ -55,7 +55,14 @@ internal static class Launcher
         }
 
         // The chain's end (its last round does not continue it): the wake, after the result block; it never changes
-        // the exit code (m6).
+        // the exit code (m6). A later round that returned before it claimed a run dir (a continue refusal) leaves the
+        // wake to the round before, with status error: the chain ended without that round's run (M3).
+        if (run.RunDir.Length is 0 && previous is not null)
+        {
+            _ = await previous.WakeAsync(RunWake.ErrorStatus, exit).ConfigureAwait(false);
+            return exit;
+        }
+
         _ = await run.WakeAsync(status: null, exit).ConfigureAwait(false);
         return exit;
     }

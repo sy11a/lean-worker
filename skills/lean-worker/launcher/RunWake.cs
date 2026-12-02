@@ -105,7 +105,8 @@ internal static class RunWake
     {
         ArgumentNullException.ThrowIfNull(o);
         ArgumentNullException.ThrowIfNull(run);
-        if (o.Opencode2Server is not { } server || o.OwnerTrack is not { } track)
+        // The chain's server (Options.WakeServer): a later round's failed server check does not take it away (M3).
+        if (o.WakeServer is not { } server || o.OwnerTrack is not { } track)
         {
             return null;
         }
@@ -130,7 +131,16 @@ internal static class RunWake
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
+            // Never silently nothing (M3): the launcher log and the error stream both say the wake ended undelivered.
             Note(run.NotePath, "wake failed: " + ex.Message);
+            try
+            {
+                await Console.Error.WriteLineAsync($"wake: not delivered to track {ContextLine.Escape(track)}: {ContextLine.Escape(ex.Message)}; see {ContextLine.Escape(run.NotePath)} (K4)".AsMemory(), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception write) when (write is IOException or ObjectDisposedException)
+            {
+                // The launcher log line above still says it.
+            }
         }
         finally
         {

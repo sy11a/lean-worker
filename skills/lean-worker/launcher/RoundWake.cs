@@ -15,7 +15,7 @@ internal static class RoundWake
     public static void Arm(Options o, string runDir)
     {
         ArgumentNullException.ThrowIfNull(o);
-        if (o.WakeStop is not null || o.Opencode2Server is null || o.OwnerTrack is null || string.IsNullOrEmpty(runDir))
+        if (o.WakeStop is not null || o.WakeServer is null || o.OwnerTrack is null || string.IsNullOrEmpty(runDir))
         {
             return;
         }
