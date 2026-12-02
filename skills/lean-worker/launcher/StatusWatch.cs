@@ -3,7 +3,10 @@
 // signal, rows that ended while it was open in bold until `a`, the bell with --bell. With output
 // redirected: one line per change of a run's state, no escape at all. The scope is read again
 // every interval (new runs appear); only the first read reaps, as the one-shot call does. The
-// terminal is restored on every way out: q, a stop signal, the token, an exception.
+// terminal is restored on every way out: q, a stop signal, the token, an exception. When the
+// state directory is known, each interval also re-runs the cheap file check (open wakes, Claude
+// records): once one appears, the one table (StatusWatch.Unified) takes over from the latest
+// listing (N3), so a wake that fails during the watch is marked.
 
 using System.Globalization;
 using System.Text;
@@ -44,6 +47,9 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
     private int _signals;
     private volatile bool _resized;
 
+    // N1: a stop signal came with an action in flight; the one table's draw loop waits for its answer as after q.
+    private volatile bool _signalWait;
+
     /// <summary>
     /// The options of one watch: the refresh period, --started-after, --bell, and whether STATE is
     /// coloured (NO_COLOR unset); the header's error line for an invalid context-line.json, if any.
@@ -80,13 +86,34 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
             return await UnifiedAsync(first, read).ConfigureAwait(false);
         }
 
-        return host.Terminal.OutputRedirected
+        StatusScope.Listing? handOver = host.Terminal.OutputRedirected
             ? await LinesAsync(first, read).ConfigureAwait(false)
             : await TableAsync(first, read).ConfigureAwait(false);
+
+        // N3: an open wake or a Claude record appeared while the v1 watch ran: the one table takes over from the latest
+        // listing (not after a stop signal: that ended the watch). It starts afresh: what the v1 watch saw is not news.
+        if (handOver is null || Volatile.Read(ref _signals) > 0)
+        {
+            return 0;
+        }
+
+        _seen.Clear();
+        return await UnifiedAsync(handOver, read).ConfigureAwait(false);
     }
 
-    private async Task<int> TableAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
+    /// <summary>
+    /// N3: whether the v1 watch hands over to the one table: the cheap file check (<see cref="UnifiedWanted"/>, only the
+    /// state directory's files once no server is configured) run again every interval.
+    /// </summary>
+    private bool HandsOver() => settings.Sources.StateRoot is not null && UnifiedWanted();
+
+    /// <summary>
+    /// The v1 table until q, a stop signal or the token (null), or until the one table is wanted (the latest listing,
+    /// N3).
+    /// </summary>
+    private async Task<StatusScope.Listing?> TableAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
     {
+        StatusScope.Listing? handOver = null;
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(host.Cancel);
         using IDisposable signals = host.Terminal.OnSignals(() => Stop(stop), () => _resized = true);
         try
@@ -105,6 +132,11 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
                 }
 
                 listing = await read().ConfigureAwait(false) ?? listing with { Rows = [] };
+                if (!stop.IsCancellationRequested && HandsOver())
+                {
+                    handOver = listing;
+                    break;
+                }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -116,7 +148,7 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
             Restore();
         }
 
-        return 0;
+        return stop.IsCancellationRequested ? null : handOver;
     }
 
     /// <summary>
@@ -124,9 +156,12 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
     /// finally block restores the terminal); a second one restores the terminal at once and lets
     /// the default action end the process.
     /// </summary>
-    private bool Stop(CancellationTokenSource stop)
+    private bool Stop(CancellationTokenSource stop) => StopAt(stop, Interlocked.Increment(ref _signals));
+
+    // The stop signal numbered count (1: the first that counts).
+    private bool StopAt(CancellationTokenSource stop, int count)
     {
-        if (Interlocked.Increment(ref _signals) > 1)
+        if (count > 1)
         {
             Restore();
             return false;
@@ -288,9 +323,10 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
 
     /// <summary>
     /// The line mode: the runs as the first read lists them, then one line per change of a run's
-    /// state, until the token is cancelled (or the process is stopped) or the output is closed.
+    /// state, until the token is cancelled (or the process is stopped) or the output is closed (null),
+    /// or until the one table is wanted (the latest listing, N3).
     /// </summary>
-    private async Task<int> LinesAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
+    private async Task<StatusScope.Listing?> LinesAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
     {
         StatusScope.Listing listing = first;
         try
@@ -305,20 +341,24 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
                 await output.FlushAsync(host.Cancel).ConfigureAwait(false);
                 if (!await SleepAsync(settings.Interval, host.Cancel).ConfigureAwait(false))
                 {
-                    return 0;
+                    return null;
                 }
 
                 listing = await read().ConfigureAwait(false) ?? listing with { Rows = [] };
+                if (HandsOver())
+                {
+                    return listing;
+                }
             }
         }
         catch (IOException)
         {
             // The reader of the lines went away.
-            return 0;
+            return null;
         }
         catch (OperationCanceledException) when (host.Cancel.IsCancellationRequested)
         {
-            return 0;
+            return null;
         }
     }
 

@@ -7,11 +7,15 @@
 //     server shows as another run's, "session mismatch", is refused) and right before the call: GET /api/session/<id>,
 //     and the call is refused as "target changed" when the session is archived or gone, or (a run's row) its
 //     metadata.run is no longer the run id (K3: an archived session runs a synthetic message's turn and stays archived).
-//   - The message id is made when the send is confirmed and kept with its session and text: a retry of the same text to
-//     the same session after an unknown outcome reuses it (K2: the same id to the same session gives no second turn).
+//   - The message id is made when the send is confirmed and kept per (session, text): a retry of the same text to the
+//     same session after an unknown outcome reuses it (K2: the same id to the same session gives no second turn), also
+//     after sends to other sessions in between. A retry that ends before its POST (its re-check failed or refused)
+//     keeps the id; only a call with that id that answered drops it (N2).
 //     Once the POST was sent, a timeout or a failure is "outcome unknown (msg_... may have landed)", never "failed".
-//   - q with an action in flight waits for its answer up to CallWait ("q again to abandon"); the final answer, or
-//     "outcome unknown" when abandoned, is printed on the restored terminal (StatusWatch.Unified).
+//   - q, or a stop signal (Ctrl+C is SIGINT on Unix), with an action in flight waits for its answer up to CallWait
+//     ("q again to abandon"; a second signal abandons too); the final answer, or "outcome unknown" when abandoned, is
+//     printed on the restored terminal (StatusWatch.Unified). The call's deadline is CallWait only: the signal does not
+//     cut it (N1).
 //
 // Concurrency: keys are handled on the draw loop; the call itself runs on a task of its own (on a connection opened for
 // it and closed after, bounded by CallWait), so a slow server never holds up the table; its answer is shown in the
@@ -23,7 +27,12 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? Server, string? Problem)>> open, CancellationToken stop)
+/// <summary>
+/// The actions of one watch. <paramref name="over"/> ends a call still in flight once the watch is over: after its final
+/// line was fixed (the quitting wait ended or was abandoned), or when the host's token ended the watch. A stop signal
+/// does not cancel it (N1: the call's own deadline is CallWait; the watch waits for its answer as q does).
+/// </summary>
+internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? Server, string? Problem)>> open, CancellationToken over)
 {
     /// <summary>
     /// The longest message typed.
@@ -49,7 +58,8 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     private bool _quitting;
     private string? _inFlight;
     private string? _inFlightId;
-    private (string Session, string Text, string Id)? _unsettled;
+    // N2: per (session, text), the id of a send whose outcome is unknown; kept until a call with that id settles it.
+    private readonly Dictionary<(string Session, string Text), string> _unsettled = [];
     private long _version;
 
     /// <summary>
@@ -340,9 +350,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
             if (mode is Mode.ConfirmSend)
             {
                 // The id is made now and kept with its session and text: a retry of an unsettled send reuses it (K2).
-                messageId = _unsettled is { } u && string.Equals(u.Session, target.Session, StringComparison.Ordinal) && string.Equals(u.Text, text, StringComparison.Ordinal)
-                    ? u.Id
-                    : NewMessageId();
+                messageId = _unsettled.TryGetValue((target.Session, text), out string? kept) ? kept : NewMessageId();
             }
 
             _busy = true;
@@ -372,7 +380,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     {
         string answer;
         Call call = new();
-        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(over);
         deadline.CancelAfter(CallWait);
         try
         {
@@ -391,7 +399,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
-            string why = deadline.IsCancellationRequested && !stop.IsCancellationRequested ? "no answer in time" : ServerSource.Problem(ex);
+            string why = deadline.IsCancellationRequested && !over.IsCancellationRequested ? "no answer in time" : ServerSource.Problem(ex);
             answer = call.Posted
                 ? (mode is Mode.ConfirmSend ? "outcome unknown (" + messageId + " may have landed): " : "outcome unknown (the interrupt may have landed): ")
                   + why + "; " + target.Shown + (mode is Mode.ConfirmSend ? "; m with the same text retries with the same id" : string.Empty)
@@ -402,8 +410,17 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         {
             if (mode is Mode.ConfirmSend)
             {
-                // A send that did not provably land keeps its id for a retry of the same text to the same session.
-                _unsettled = call.Posted && !call.Done ? (target.Session, text, messageId!) : null;
+                // N2: a send that did not provably land keeps its id for a retry of the same text to the same session; a
+                // call that ended before its POST (the re-check failed or refused, no connection) leaves a kept id as it
+                // was, since the earlier POST may still have landed; only a call that answered settles it.
+                if (call.Posted && !call.Done)
+                {
+                    _unsettled[(target.Session, text)] = messageId!;
+                }
+                else if (call.Done)
+                {
+                    _ = _unsettled.Remove((target.Session, text));
+                }
             }
 
             _answer = answer;

@@ -9,7 +9,9 @@
 //     go first to the running sessions, then the launcher's (a track in their metadata) and the joined runs', then the
 //     other tools'; a session whose read was skipped by a bound or failed is recorded (PermissionsUnchecked,
 //     InboxUnchecked), so the table never calls it idle or running with confidence (StatusMerge: stale, "waiting not
-//     checked");
+//     checked"). A running session's inbox is not read, and it is recorded as unchecked too: when an event says it
+//     stopped, it is stale until the next snapshot reads its inbox (m-a). A permission read cut at MaxItems does not
+//     count its location as read (m-b);
 //   - the sessions a run of the index names but the listing does not hold (archived, or unknown: a 404 is lost),
 //     looked up one by one (GET /api/session/<id>, at most MaxProbes), before the waiting reads, which cover them too.
 // Every answer is untrusted input: bounded in size by Opencode2Api (MaxBody), parsed strictly (no duplicate key), then
@@ -212,8 +214,10 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         public HashSet<string> PermissionsUnchecked { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
-        /// The sessions whose inbox was not read (skipped by <see cref="Limits.MaxProbes"/>, or failed); a running
-        /// session's inbox is not read (an inbox item makes only a session that is not running wait).
+        /// The sessions whose inbox was not read (skipped by <see cref="Limits.MaxProbes"/>, or failed), the running ones
+        /// included: their inbox is not read (an inbox item makes only a session that is not running wait), and
+        /// <see cref="ServerSnapshot.WaitingUnchecked"/> looks at this set only once the session is not running (an
+        /// event ended its execution, m-a).
         /// </summary>
         public HashSet<string> InboxUnchecked { get; } = new(StringComparer.Ordinal);
 
@@ -256,7 +260,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
                         _ = PermissionsUnchecked.Add(s.Id);
                     }
 
-                    if (!active.Contains(s.Id) && !_inboxRead.Contains(s.Id))
+                    if (!_inboxRead.Contains(s.Id))
                     {
                         _ = InboxUnchecked.Add(s.Id);
                     }
@@ -324,6 +328,12 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
                 {
                     Add(session, id);
                 }
+            }
+
+            if (data.Count > MaxItems)
+            {
+                // m-b: the requests past the cut were not read; the sessions behind them are not checked.
+                return;
             }
 
             lock (_gate)

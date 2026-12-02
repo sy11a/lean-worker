@@ -27,7 +27,8 @@ internal sealed record ServerSnapshot(
     public IReadOnlySet<string> PermissionsUnchecked { get; init; } = _none;
 
     /// <summary>
-    /// The sessions not running whose inbox was not read (past the read's bound, or a failed read).
+    /// The sessions whose inbox was not read (past the read's bound, a failed read, or running at the read: a running
+    /// session's inbox is not read; it counts once an event says the session stopped, m-a).
     /// </summary>
     public IReadOnlySet<string> InboxUnchecked { get; init; } = _none;
 

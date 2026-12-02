@@ -4,7 +4,9 @@
 // keys: it redraws when any source or the footer changed (Version), when the window was resized, and once a second for
 // the TIME column, and it never awaits a source. The two actions (interrupt, message) are WatchActions'; q with one in
 // flight waits for its answer up to CallWait (q again abandons it) and prints the answer, or "outcome unknown", on the
-// restored terminal. With output
+// restored terminal; a stop signal (Ctrl+C is SIGINT on Unix) with one in flight does the same (N1: the first signal
+// does not end the process or cut the call, a second abandons the wait, a third ends the process). The v1 watch hands
+// over to this one when an open wake or a record appears (N3). With output
 // redirected: one line per change of a row's state, as the v1 line mode, from the same feed (no actions: no terminal).
 
 using System.Runtime.CompilerServices;
@@ -54,8 +56,11 @@ internal sealed partial class StatusWatch
     private async Task<int> UnifiedTableAsync(WatchFeed feed)
     {
         using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(host.Cancel);
-        using IDisposable signals = host.Terminal.OnSignals(() => Stop(stop), () => _resized = true);
-        WatchActions actions = new(async token => await settings.Sources.OpenAsync(token).ConfigureAwait(false), stop.Token);
+        // N1: an action's call ends on its own deadline, or once the watch is over (its final line fixed), never on a
+        // stop signal or the host's token by itself (so the final line does not race the call's cancellation).
+        using CancellationTokenSource over = new();
+        WatchActions actions = new(async token => await settings.Sources.OpenAsync(token).ConfigureAwait(false), over.Token);
+        using IDisposable signals = host.Terminal.OnSignals(() => StopUnified(stop, actions), () => _resized = true);
         feed.Start(stop.Token);
         try
         {
@@ -71,8 +76,17 @@ internal sealed partial class StatusWatch
             Restore();
         }
 
-        // M3: the answer of an action waited for at quit, or "outcome unknown" for one abandoned, on the restored terminal.
-        if (actions.FinalLine() is { } final)
+        // M3, N1: the answer of an action waited for at quit, or "outcome unknown" for one abandoned, on the restored
+        // terminal. An action still in flight however the loop ended (a second signal, the host's token) counts as
+        // abandoned at quit, so its line is printed too; then its call is ended.
+        if (actions.InFlight)
+        {
+            actions.Quitting();
+        }
+
+        string? final = actions.FinalLine();
+        await over.CancelAsync().ConfigureAwait(false);
+        if (final is not null)
         {
             try
             {
@@ -99,6 +113,7 @@ internal sealed partial class StatusWatch
         while (!stop.IsCancellationRequested)
         {
             DateTimeOffset now = reader.Clock.GetUtcNow();
+            quitBy ??= SignalQuit(actions, now);
             if (Waited(quitBy, actions, now))
             {
                 return;
@@ -132,6 +147,28 @@ internal sealed partial class StatusWatch
             }
         }
     }
+
+    /// <summary>
+    /// A stop signal of the one table (N1). With an action in flight the first one does not end the loop: it asks it
+    /// to wait for the answer as q does (and cancels the signal's default action, so the process lives on); the
+    /// second one abandons the wait (the loop ends, the terminal is restored, the final line printed); a third
+    /// restores the terminal and lets the default action end the process. Without an action in flight: as the v1
+    /// watch (<see cref="Stop(CancellationTokenSource)"/>).
+    /// </summary>
+    private bool StopUnified(CancellationTokenSource stop, WatchActions actions)
+    {
+        int count = Interlocked.Increment(ref _signals);
+        if (count is 1 && actions.InFlight)
+        {
+            _signalWait = true;
+            return true;
+        }
+
+        return StopAt(stop, _signalWait ? count - 1 : count);
+    }
+
+    // N1: a stop signal with an action in flight quits as q does (the wait for its answer, until when); null: none came.
+    private DateTimeOffset? SignalQuit(WatchActions actions, DateTimeOffset now) => _signalWait ? Quitting(actions, now) : null;
 
     // Quitting, and the action in flight answered or its wait is over.
     private static bool Waited(DateTimeOffset? quitBy, WatchActions actions, DateTimeOffset now) => quitBy is { } by && (!actions.InFlight || now >= by);

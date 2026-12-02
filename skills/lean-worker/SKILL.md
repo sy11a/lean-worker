@@ -445,8 +445,10 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
   `session mismatch`. In `status --watch` select a row with up/down, then `i` interrupts its session or `m` sends it
   a message; both ask for `y` first, and the session is checked again right before the call (archived, gone or
   another run's: refused, "target changed"). After a send whose answer was lost the footer says "outcome unknown
-  (msg_... may have landed)"; sending the same text again reuses that id, so it lands at most once. `q` while an
-  action runs waits up to 20 s for its answer (`q` again abandons) and prints it after the table closes.
+  (msg_... may have landed)"; sending the same text to the same session again reuses that id, so it lands at most
+  once. `q` or Ctrl+C while an action runs waits up to 20 s for its answer (`q` or Ctrl+C again abandons) and prints
+  it after the table closes. A `status --watch` started with the v1 table switches to this one when an open wake or
+  a Claude record appears.
 
 ## Records
 

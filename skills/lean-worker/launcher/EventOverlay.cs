@@ -12,7 +12,8 @@
 // (Mark) and, when its snapshot lands, drops the changes older than that (Settle), since the snapshot read after them
 // already holds their effect. A change that arrived while the poll ran stays on top of the snapshot until the next one.
 // The step is not in a snapshot at all, so it is kept until the session's execution ends. At most MaxSessions sessions
-// are tracked; events of more ask for a full read instead.
+// are tracked; events of more ask for a full read instead. An ended execution asks for a full read too (m-a): a session
+// running at the last snapshot had its inbox unread, so it shows stale ("waiting not checked") until the next one.
 
 using System.Text.Json.Nodes;
 
@@ -79,8 +80,8 @@ internal sealed class EventOverlay(TimeProvider clock)
     }
 
     /// <summary>
-    /// Applies one event; true when it asks for a full read of the server (a new session, or more than
-    /// <see cref="MaxSessions"/>).
+    /// Applies one event; true when it asks for a full read of the server (a new session, more than
+    /// <see cref="MaxSessions"/>, or an execution that ended: the session's inbox was not read while it ran, m-a).
     /// </summary>
     public bool Apply(JsonObject ev)
     {
@@ -117,7 +118,7 @@ internal sealed class EventOverlay(TimeProvider clock)
             }
         }
 
-        return false;
+        return type is "session.execution.succeeded" or "session.execution.failed" or "session.execution.interrupted";
     }
 
     /// <summary>
