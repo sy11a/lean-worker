@@ -7,7 +7,7 @@ namespace LeanWorker;
 internal interface IWakeRelay
 {
     /// <summary>
-    /// Runs <paramref name="command"/> (a path, or a name looked up on PATH) with <paramref name="arguments"/> and no
+    /// Runs <paramref name="command"/> (an absolute path; the real runner starts nothing else and returns null) with <paramref name="arguments"/> and no
     /// shell, for at most <paramref name="timeout"/>; returns its exit code (0: delivered), or null when it could not be
     /// started or did not end in time (it is killed then). <paramref name="cancellationToken"/> kills it too and throws.
     /// </summary>

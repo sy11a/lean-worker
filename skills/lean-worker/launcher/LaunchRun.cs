@@ -311,15 +311,15 @@ internal sealed class LaunchRun
             int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 }; // W6 (RunEnd.ExitCode)
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
-            _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), ContinuesChain ? GateChain.Continue : null);
+            RecordEnd(code);
             await PrintAsync().ConfigureAwait(false);
-            _ = await V2Client.WakeOwnerAsync(_o, _live, RunDir, (_status, Launcher.ChainExitCode(LastGate, code)), _outcome, (_stderrPath, ContinuesChain)).ConfigureAwait(false);
+            // The wake is Launcher.RunAsync's, at the chain's end whatever ends it (review P3-09 M3): WakeAsync.
             return code;
         }
         catch (Exception ex)
         {
             // The status file records the failure (with the summary's status when it was written).
-            _live?.Fail(ex.Message, _summaryWritten ? _status : null);
+            RecordFailure(ex);
             // A launch that dies leaves the worktree behind as well: the same decision as after a
             // finished run, reported on the error stream (the run's own report is never written).
             // A launch that died before the after-worker pass could say whether the run touched
@@ -327,6 +327,50 @@ internal sealed class LaunchRun
             await FinishWorktreeOnFailureAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The round's end in status.json, the gate's continue with it; the chain's last round first arms the wake's stop
+    /// handler, so it is there before Finish lets the run's own handlers go and no stop signal between the end and the
+    /// wake's first send finds none (review P3-09 m1).
+    /// </summary>
+    private void RecordEnd(int code)
+    {
+        if (!ContinuesChain)
+        {
+            ArmWake();
+        }
+
+        _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), ContinuesChain ? GateChain.Continue : null);
+    }
+
+    /// <summary>
+    /// The round's failure in status.json (with the summary's status when it was written); an exception ends the chain,
+    /// so the wake's stop handler is armed first, before Fail lets the run's own go (m1).
+    /// </summary>
+    private void RecordFailure(Exception ex)
+    {
+        ArmWake();
+        _live?.Fail(ex.Message, _summaryWritten ? _status : null);
+    }
+
+    /// <summary>
+    /// Arms the wake's stop handler once, for a v2 run with an owner track and a run dir. Never throws.
+    /// </summary>
+    private void ArmWake() => V2Client.ArmWake(_o, RunDir);
+
+    /// <summary>
+    /// The wake of the chain this round ends (spec K1-K5, review P3-09 M3), from <see cref="Launcher.RunAsync"/>:
+    /// <paramref name="status"/> (null: this round's status) and the launcher's <paramref name="exitCode"/>. Nothing for
+    /// a run that is not v2, has no owner track or no run dir. Never throws, and changes neither the status nor the exit
+    /// code; the stop handler armed for it is let go afterwards.
+    /// </summary>
+    internal async Task<string?> WakeAsync(string? status, int exitCode)
+    {
+        // The folders a msg-relay found on PATH may not lie in (M4): the repository, the worktree, the run dir.
+        string? state = await V2Client.WakeChainEndAsync(_o, _live, RunDir, (status ?? _status, exitCode), _outcome, _stderrPath,
+            _invokingRoot, _workspaceRoot, _worktree?.WorktreePath, RunDir).ConfigureAwait(false);
+        return state;
     }
 
     // Resolved before everything else: LoadProfileAsync reads a relative --continue-from and

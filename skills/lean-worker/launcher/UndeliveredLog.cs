@@ -1,7 +1,8 @@
-// The log of wakes that failed (spec K4, section 13): <state>/wakes/undelivered.jsonl, one JSON object per line. A
-// failed send appends {state: "undelivered"} for the wake's id before the first retry (fsynced, so a launcher that dies
-// during the retries leaves it); a delivery after that appends {state: "delivered"} for the same id. A wake with an
-// undelivered line and no delivered line is one `status` shows (T8, P3-10).
+// The log of wakes that failed (spec K4, section 13): <state>/wakes/undelivered.jsonl, one JSON object per line. Every
+// wake appends {state: "undelivered", route: "pending", error: "pending"} before its first send (write-ahead, fsynced,
+// so a launcher that dies during a send or the retries leaves it; review P3-09 m1); a failed send appends another
+// undelivered line, with why, before the first retry; a delivery appends {state: "delivered"} for the same id. A wake
+// with an undelivered line and no delivered line is one `status` shows (T8, P3-10).
 //
 // Concurrency: two launchers may end at once. Every append opens the file with FileShare.None, which .NET on Unix takes
 // as an exclusive flock(2) (non-blocking), so one append holds the file at a time; a held file is retried every
@@ -71,8 +72,8 @@ internal sealed class UndeliveredLog
         StatusIndex.StateRoot(name => Environment.GetEnvironmentVariable(name)) is { } state ? new UndeliveredLog(PathIn(state)) : null;
 
     /// <summary>
-    /// K4: the wake <paramref name="wake"/> failed on <paramref name="route"/> (<c>opencode</c>, <c>msg-relay</c>, or
-    /// <c>none</c> when no owner was found) to <paramref name="target"/> (a session id, a relay name, or null) with
+    /// K4: the wake <paramref name="wake"/> failed on <paramref name="route"/> (<c>opencode</c>, <c>msg-relay</c>,
+    /// <c>none</c> when no owner was found, or <c>pending</c> for the write-ahead line before the first send) to <paramref name="target"/> (a session id, a relay name, or null) with
     /// <paramref name="error"/>. The line holds id, state (undelivered), track, run, status, exit, report, route,
     /// target, error and at, and is on disk when this returns. Returns the line written.
     /// </summary>
@@ -93,7 +94,7 @@ internal sealed class UndeliveredLog
     }
 
     /// <summary>
-    /// K4: the wake <paramref name="wake"/>, failed before, was delivered on <paramref name="route"/> to
+    /// K4: the wake <paramref name="wake"/>, logged before, was delivered on <paramref name="route"/> to
     /// <paramref name="target"/> at send <paramref name="attempt"/> (1 is the first send). The line holds id, state
     /// (delivered), track, run, route, target, attempt and at. Returns the line written.
     /// </summary>

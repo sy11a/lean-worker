@@ -398,7 +398,8 @@ internal sealed class Options
 
     /// <summary>
     /// <c>runtime.json</c>'s <c>wake.relay</c> of a v2 run (the msg-relay command its wake to a Claude owner runs, spec
-    /// K3); null: msg-relay on PATH, and for every other run.
+    /// K3); null: msg-relay on PATH, searched by the launcher itself outside the run's own trees
+    /// (<see cref="WakeRelayPath"/>), and for every other run.
     /// </summary>
     internal string? WakeRelay;
 
@@ -406,7 +407,9 @@ internal sealed class Options
     /// In-process seams for tests and the harness only (plan section 4: the rig shortens the wake's waits through these,
     /// never through the environment): the wake's retry count and wait (null: <see cref="WakeSender.DefaultRetries"/>,
     /// <see cref="WakeSender.DefaultRetryWait"/>), its clock, its msg-relay runner (null: <see cref="LeanWorker.WakeRelay"/>)
-    /// and its log's path (null: <see cref="UndeliveredLog.ForHost"/>). No flag, environment variable or file sets them.
+    /// its log's path (null: <see cref="UndeliveredLog.ForHost"/>), and its msg-relay lookup without <c>wake.relay</c>
+    /// (given the folders a hit may not lie in; null: <see cref="WakeRelayPath.Find"/> over this process's PATH). No
+    /// flag, environment variable or file sets them.
     /// </summary>
     internal int? WakeRetries;
 
@@ -414,6 +417,13 @@ internal sealed class Options
     internal TimeProvider? WakeClock;
     internal IWakeRelay? WakeRelayRunner;
     internal string? WakeLogPath;
+    internal Func<IReadOnlyList<string>, string?>? WakeRelayLookup;
+
+    /// <summary>
+    /// The launch's wake stop handler while it is armed (<see cref="RoundWake"/>): from the record of the chain's end
+    /// (or a failure) to the end of the wake. Launch state, like the owner track; nothing sets it from outside.
+    /// </summary>
+    internal RunWake.WakeStop? WakeStop;
 
     /// <summary>
     /// The accepted version entry of a v2 run's server (its pinned plugins, which the worker step checks the plugin

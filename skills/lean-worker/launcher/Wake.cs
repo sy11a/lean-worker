@@ -53,8 +53,10 @@ internal sealed record Wake(string Id, string Track, string Run, string Status, 
     public string Text()
     {
         StringBuilder text = new();
-        _ = text.Append(CultureInfo.InvariantCulture, $"lean-worker run {Run} (track {Track}) ended: {Status}, exit {ExitCode}\n");
-        _ = text.Append(CultureInfo.InvariantCulture, $"report: {ReportPath}\n");
+        // The track and the report path (its runs root comes from the operator) are escaped like the refused lines, so
+        // neither can start a line of its own in the text (review P3-09 m8).
+        _ = text.Append(CultureInfo.InvariantCulture, $"lean-worker run {Run} (track {ContextLine.Escape(Track)}) ended: {Status}, exit {ExitCode}\n");
+        _ = text.Append(CultureInfo.InvariantCulture, $"report: {ContextLine.Escape(ReportPath)}\n");
         if (Refused.Count > 0)
         {
             _ = text.Append("refused actions:\n");

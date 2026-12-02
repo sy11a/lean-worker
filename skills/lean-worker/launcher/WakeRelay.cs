@@ -1,4 +1,5 @@
-// The real msg-relay runner of a wake (spec K3, plan A9): a child process started from argv (no shell), its stdin closed
+// The real msg-relay runner of a wake (spec K3, plan A9): a child process started from argv (no shell), only from an
+// absolute path (a bare name is never started: review P3-09 M4), its stdin closed
 // and its output read and dropped (never kept: it is not the launcher's to log), killed with its whole tree when it
 // outlives its time limit or the wake is cancelled. Its environment is the launcher's, as a command line run today has.
 
@@ -14,6 +15,13 @@ internal sealed class WakeRelay : IWakeRelay
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(arguments);
+        if (!Path.IsPathFullyQualified(command))
+        {
+            // Never a bare or relative name: Process would look it up in the current directory before PATH (review
+            // P3-09 M4). The launcher resolves msg-relay itself (WakeRelayPath); anything else is not started.
+            return null;
+        }
+
         ProcessStartInfo info = new(command)
         {
             UseShellExecute = false,

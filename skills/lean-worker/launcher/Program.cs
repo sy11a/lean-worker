@@ -53,12 +53,45 @@ internal static class Program
 
             return ex.ExitCode;
         }
-        catch (Exception ex) when (ex is LaunchException or System.Text.Json.JsonException or FormatException or OverflowException
-                                       or IOException or UnauthorizedAccessException or InvalidOperationException
-                                       or System.ComponentModel.Win32Exception)
+        catch (Exception ex) when (IsLaunchFailure(ex))
         {
             await Console.Out.WriteLineAsync($"LEAN-WORKER LAUNCH FAILED: {ex.Message}").ConfigureAwait(false);
-            return 2;
+            return LaunchFailedExitCode;
         }
+    }
+
+    /// <summary>
+    /// The exit code of a launch Main reports as failed (LEAN-WORKER LAUNCH FAILED).
+    /// </summary>
+    internal const int LaunchFailedExitCode = 2;
+
+    /// <summary>
+    /// The exit code of an exception Main does not catch: the runtime aborts the process (SIGABRT, 128 + 6).
+    /// </summary>
+    internal const int UnhandledExitCode = 134;
+
+    /// <summary>
+    /// The exceptions Main reports as a failed launch (exit <see cref="LaunchFailedExitCode"/>).
+    /// </summary>
+    internal static bool IsLaunchFailure(Exception ex)
+    {
+        return ex is LaunchException or System.Text.Json.JsonException or FormatException or OverflowException
+            or IOException or UnauthorizedAccessException or InvalidOperationException
+            or System.ComponentModel.Win32Exception;
+    }
+
+    /// <summary>
+    /// The exit code the launcher ends with when <paramref name="ex"/> leaves <see cref="Launcher.RunAsync"/>: a refused
+    /// server check's own (8, 9), <see cref="LaunchFailedExitCode"/> for a failed launch, else
+    /// <see cref="UnhandledExitCode"/>. The wake of a chain that died says it (review P3-09 M3).
+    /// </summary>
+    internal static int ExitCodeOf(Exception ex)
+    {
+        return ex switch
+        {
+            LaunchRefusedException refused => refused.ExitCode,
+            _ when IsLaunchFailure(ex) => LaunchFailedExitCode,
+            _ => UnhandledExitCode,
+        };
     }
 }
