@@ -2,8 +2,11 @@
 //   node --experimental-strip-types reload-runner.ts <fixture.json>
 // The plugin is loaded as opencode 2 loads it, `default.setup(ctx)`, from a copy installed in <home>/plugins/ (it takes
 // the v2 home from its own folder), with a fake ctx (session.get, session.synthetic, session.hook, tool.hook,
-// event.subscribe) and the plugin's in-process seams under Symbol.for("lean-worker-reload.seams") (env, now, log, run,
-// stamp, models, messages, steerWaitMs, ready). The step comes from the session's messages (R1: the read in the check):
+// event.subscribe) and the plugin's in-process seams under its exported, unregistered SEAMS symbol on a ctx without
+// `location` (review m9; env, now, log, run, stamp, models, messages, steerWaitMs, probeTimeoutMs, ready). Two instances
+// can share one session and message list (`share`), as a plugin reload or a server restart leaves them (review M2). The
+// "review" cases cover the P3-12 review's fixes (M2, M3, m1, m3, m5, m6, m9, m10). The step comes from the session's
+// messages (R1: the read in the check):
 // r.step adds a finished assistant message to the session's list that the `messages` seam answers, and sends its
 // session.step.ended (the cache) too; r.message adds a message without an event (the race HX-R2 showed). The
 // "message read:" cases leave `messages` out and answer the plugin's paged GET through the `server` seam
@@ -13,6 +16,7 @@
 // {name, ok, message}; the process exits 0 unless the runner itself broke.
 
 import { mock } from "node:test"
+import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -20,14 +24,22 @@ import { pathToFileURL } from "node:url"
 
 const fx: any = JSON.parse(readFileSync(process.argv[2], "utf8"))
 const PREFIX = "lean-worker-reload: "
-const SEAMS = Symbol.for("lean-worker-reload.seams")
+const pluginModule: any = await import(pathToFileURL(fx.plugin).href)
+// The registered key the plugin used before review m9; it is ignored now ("review minor: m9").
+const REGISTERED = Symbol.for("lean-worker-reload.seams")
+// The plugin's own seams key (m9). A plugin without the export (before the fix) gets the registered key, so the runner
+// still runs its cases against it (the red checks); "review minor: m9" fails there.
+const SEAMS: symbol = typeof pluginModule.SEAMS === "symbol" ? pluginModule.SEAMS : REGISTERED
 const SECRET = "pw-reload-secret-7f3c"
 const STEP = "session.step.ended"
 const HANDOFF = join(fx.worktree, ".lean-worker", "handoff.md")
 const MODEL = { providerID: "acme", id: "m" }
 const BIN = "/opt/lw/LeanWorker"
 const CONFIG = "/opt/lw-config"
-const plugin: any = (await import(pathToFileURL(fx.plugin).href)).default
+const plugin: any = pluginModule.default
+// The steer id of `key` for the session (review M2): msg_lw + the first 24 hex of SHA-256(sessionID + "\0" + key).
+const steerIdOf = (sessionID: string, key: string): string =>
+  "msg_lw" + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
 
 mkdirSync(join(fx.worktree, ".lean-worker"), { recursive: true })
 writeFileSync(join(fx.worktree, "a.cs"), "class A {}\n")
@@ -50,6 +62,7 @@ const settled = async (p: Promise<unknown>): Promise<boolean> => {
   await settle()
   return done
 }
+const sleep = (ms: number): Promise<void> => new Promise<void>((done) => { setTimeout(done, ms) })
 const deferred = <T>() => {
   let resolve: (v: T) => void = () => undefined
   let reject: (e: unknown) => void = () => undefined
@@ -100,7 +113,14 @@ type Opts = {
   realRun?: boolean
   realStamp?: boolean
   steerWaitMs?: number
+  // execute.before's wait for the check of a session without a state (review M2); 2000 unless given.
+  probeTimeoutMs?: number
   stream?: () => any
+  // Another instance whose sessions and message lists this one shares (a plugin reload or a server restart, M2).
+  share?: any
+  // The key the seams are put under (default SEAMS), and a `location` on the ctx (review m9: then they are ignored).
+  seamsKey?: symbol
+  ctxLocation?: any
 }
 
 let callNumber = 0
@@ -108,7 +128,7 @@ let messageNumber = 0
 
 const make = async (o: Opts = {}) => {
   const hooks = new Map<string, any>()
-  const sessions = new Map<string, any>()
+  const sessions: Map<string, any> = o.share?.sessions ?? new Map<string, any>()
   const events = channel()
   const r: any = {
     hooks, sessions, events, steers: [] as any[], delivered: [] as any[], logs: [] as string[], runs: [] as any[], modelCalls: [] as string[],
@@ -116,7 +136,9 @@ const make = async (o: Opts = {}) => {
     modelsAnswer: limits([["acme", "m", { context: 200000 }], ["acme", "n", { context: 100000 }]]), modelsFail: null as string | null,
     synthetic: null as ((m: any) => Promise<any>) | null, api: null as any, stampPaths: null as string[] | null,
     // Per session its messages, oldest first, as the `messages` seam answers them; the reads; a replacement answer.
-    msgs: new Map<string, any[]>(), reads: [] as string[], readMessages: null as ((id: string) => Promise<any>) | null,
+    msgs: (o.share?.msgs ?? new Map<string, any[]>()) as Map<string, any[]>, reads: [] as string[], readMessages: null as ((id: string) => Promise<any>) | null,
+    // A replacement answer of ctx.session.get (review M3: a wrong id, no metadata, {error}).
+    getAnswer: null as ((id: string) => any) | null,
     // The `server` seam: the paths asked and the answer per path.
     paths: [] as string[], serve: null as ((path: string, signal: AbortSignal) => Promise<Response>) | null,
   }
@@ -126,6 +148,7 @@ const make = async (o: Opts = {}) => {
     now: () => r.clock,
     log: (l: string) => { r.logs.push(l) },
     steerWaitMs: o.steerWaitMs ?? 5000,
+    probeTimeoutMs: o.probeTimeoutMs ?? 2000,
     ready: (api: any) => { r.api = api },
   }
   if (!o.realRun) seams.run = async (file: string, args: string[], env: Record<string, string>) => { r.runs.push({ file, args: [...args], env: { ...env } }); return await r.runAnswer(file, args, env) }
@@ -160,6 +183,7 @@ const make = async (o: Opts = {}) => {
         const id = typeof q === "string" ? q : q?.sessionID
         if (r.hangGet.has(id)) return await new Promise(() => undefined)
         if (r.getThrows) throw new Error("the server is gone")
+        if (r.getAnswer !== null) return r.getAnswer(id)
         const s = sessions.get(id)
         if (s === undefined) throw new Error("no such session")
         return { data: s }
@@ -175,8 +199,9 @@ const make = async (o: Opts = {}) => {
         return { data: { id: m.id, type: "synthetic" } }
       },
     },
-    [SEAMS]: seams,
+    [o.seamsKey ?? SEAMS]: seams,
   }
+  if (o.ctxLocation !== undefined) ctx.location = o.ctxLocation
   if (!o.noEvents) ctx.event = { subscribe: (_x: any) => { r.subscribes++; return o.stream !== undefined && r.subscribes === 1 ? o.stream() : events.iter() } }
   if (!o.noSessionHook) ctx.session.hook = (name: string, fn: any) => { hooks.set("session:" + name, fn); return { dispose: () => undefined } }
   if (!o.noToolHook) ctx.tool = { hook: (name: string, fn: any) => { hooks.set("tool:" + name, fn); return { dispose: () => undefined } } }
@@ -205,7 +230,9 @@ const make = async (o: Opts = {}) => {
     await r.event(messageID, tokens, id)
     return messageID
   }
-  r.check = (id = "s1", model: any = MODEL) => hooks.get("session:context")({ sessionID: id, model, agent: "build", system: [], messages: [] })
+  // The context hook itself; r.check also lets the steer call it started answer (the check no longer waits for it, m3).
+  r.rawCheck = (id = "s1", model: any = MODEL) => hooks.get("session:context")({ sessionID: id, model, agent: "build", system: [], messages: [] })
+  r.check = async (id = "s1", model: any = MODEL): Promise<void> => { await r.rawCheck(id, model); await settle() }
   r.call = (tool: string, input: any, id = "s1") => hooks.get("tool:execute.before")({ tool, sessionID: id, id: "call_" + ++callNumber, input })
   r.state = (id = "s1") => r.api.state(id)
   r.allowed = async (tool: string, input: any, id = "s1") => {
@@ -376,7 +403,7 @@ test("C1: without limit.input the divisor is limit.context; an input limit above
   }
 })
 
-test("C1: no finished assistant message yet = no check, even with step events whose message the read does not hold or tokens are not valid", async () => {
+test("C1: no finished assistant message yet = no check, even with invalid step events; a valid one the read does not hold is step-read (m1)", async () => {
   const r = await make()
   r.orchestrator()
   await r.check()
@@ -386,13 +413,18 @@ test("C1: no finished assistant message yet = no check, even with step events wh
   r.events.push({ type: STEP, data: { sessionID: "s1", tokens: tok(82000) } })
   r.events.push({ type: STEP, data: { sessionID: "s1", assistantMessageID: "msg_x", tokens: { input: 0, output: -5, cache: { read: 0 } } } })
   r.events.push({ type: STEP, data: { sessionID: "s1", assistantMessageID: "msg_y", tokens: "82000" } })
+  await settle()
+  await r.check()
+  eq([r.steers.length, r.state().fill, r.state().cause], [0, null, null], "steers, fill and cause after events that make no step")
+  await r.allowed("shell", { command: "echo x" })
+  // A valid step event whose message the read does not hold: the state had a step, the read shows none (review m1):
+  // step-read, never a fill from the event.
   await r.event("msg_z", tok(82000))
   await r.check()
-  eq([r.steers.length, r.state().fill, r.state().cause], [0, null, null], "steers, fill and cause after events only")
-  await r.allowed("shell", { command: "echo x" })
+  eq([r.steers.length, r.state().fill, r.state().cause], [1, null, "step-read"], "steers, fill and cause after a step event the read does not hold")
   await r.step(tok(78000))
   await r.check()
-  eq(r.state().fill, 0.39, "fill after a real step")
+  eq([r.state().fill, r.state().cause], [0.39, null], "fill and cause after a real step")
   // A later step without a positive field keeps the last fill (C6).
   await r.step(ZERO)
   await r.check()
@@ -521,7 +553,7 @@ test("R1 step-read: a failing read, a wrong shape or invalid tokens blocks (step
     await r.allowed("shell", { command: "echo x" })
     expect(r.logs.some((l: string) => l.includes("unblocked (step-read is gone)")), label + ": logs " + r.logs.join(" | "))
   }
-  // A later break is a new episode: steered again, with a new id.
+  // A later break is a new episode: blocked again, but not steered again (one steer per cause and session, review m6).
   const r = await make()
   r.orchestrator()
   r.message(assistant("msg_a1", tok(10000)))
@@ -531,8 +563,8 @@ test("R1 step-read: a failing read, a wrong shape or invalid tokens blocks (step
   await r.check()
   r.readMessages = async () => { throw new Error("down again") }
   await r.check()
-  eq([r.state().cause, r.steers.length], ["step-read", 2], "cause and steers after a second break")
-  expect(r.steers[1].id !== r.steers[0].id && r.steers[1].text.includes("down again"), "second steer " + JSON.stringify(r.steers[1]))
+  eq([r.state().cause, r.steers.length], ["step-read", 1], "cause and steers after a second break")
+  await r.refused("shell", { command: "echo x" }, "down again")
 })
 
 test("R1 step-read: no finished assistant message -> no check, an earlier step-read block lifted; a line-file failure is named first", async () => {
@@ -751,12 +783,12 @@ test("fail closed: an invalid line file (non-zero exit) blocks with one steer qu
   eq([r.state().cause, r.state().blockedSince], [null, null], "unblocked after the fix")
   await r.allowed("shell", { command: "echo x" })
   expect(r.logs.some((l: string) => l.includes("unblocked (line-file is gone)")), "logs: " + r.logs.join(" | "))
-  // A later break is a new episode: steered again (the file changed, so its stamp did).
+  // A later break (the file changed, so its stamp did) blocks again, without a second steer (review m6).
   r.stamp = "stamp-2"
   r.runAnswer = () => ({ code: 2, stdout: "", stderr: "lean-worker: context-line.json invalid: models.x: line must be a number\n", error: null })
   await r.check()
-  eq(r.steers.length, 2, "steers after a second break")
-  expect(r.steers[1].text.includes("models.x: line must be a number") && r.steers[1].id !== r.steers[0].id, "second steer " + JSON.stringify(r.steers[1]))
+  eq([r.state().cause, r.steers.length], ["line-file", 1], "cause and steers after a second break")
+  await r.refused("shell", { command: "echo x" }, "models.x: line must be a number")
 })
 
 test("fail closed: a command that did not run, or answered no line in (0, 1], blocks as an invalid line file", async () => {
@@ -909,8 +941,8 @@ test("concurrency: a failed steer is retried on the next check with the same id 
   eq([r.steers.length, r.delivered.length], [2, 1], "after a further check")
 })
 
-test("concurrency: a steer in flight past the wait lets the check return; no second steer is sent meanwhile", async () => {
-  const r = await make({ steerWaitMs: 30 })
+test("concurrency: a steer in flight within its wait: a later check sends no second one; its answer marks it steered", async () => {
+  const r = await make()
   r.orchestrator()
   const answer = deferred<any>()
   r.synthetic = () => answer.promise
@@ -1049,6 +1081,286 @@ test("password: no password in any log, steer, refusal, error or the command's e
   eq(r.steers.length, 3, "steers")
   const all = r.texts() + JSON.stringify(refusals) + JSON.stringify(r.runs) + JSON.stringify(r.state())
   expect(!all.includes(SECRET), "the password appears in: " + all)
+})
+
+// ---- the P3-12 review: M2, the steer's fixed id and the tool call after a reload ----
+
+test("review M2: the steer id is msg_lw + 24 hex of SHA-256(sessionID \\0 key), the key the cause; two instances send the same id", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(82000))
+  await r.check()
+  eq(r.steers.map((s: any) => s.id), [steerIdOf("s1", "line")], "the line steer's id")
+  // A second instance (a reload) over the same session and messages, which do not list the steer: the same id.
+  const q = await make({ share: r })
+  await q.check()
+  eq(q.steers.map((s: any) => s.id), [steerIdOf("s1", "line")], "the second instance's steer id")
+  // A fail-closed cause: its own key, per session.
+  const p = await make()
+  p.orchestrator()
+  p.orchestrator("s2")
+  p.modelsFail = "down"
+  await p.step(tok(10000))
+  await p.step(tok(10000), "s2")
+  await p.check()
+  await p.check("s2")
+  eq(p.steers.map((s: any) => s.id), [steerIdOf("s1", "unknown-limit"), steerIdOf("s2", "unknown-limit")], "the unknown-limit steers' ids")
+})
+
+test("review M2: a steer whose id is already among the session's messages is not sent and counts as sent", async () => {
+  const r = await make()
+  r.orchestrator()
+  r.message({ id: steerIdOf("s1", "line"), type: "user", text: PREFIX + "an earlier instance's steer" })
+  await r.step(tok(82000))
+  await r.check()
+  eq([r.steers.length, r.state().steered, r.state().cause], [0, true, "line"], "steers, steered and cause")
+  expect(r.logs.some((l: string) => l.includes("steer " + steerIdOf("s1", "line") + " (line) is already in the session's messages")), "logs: " + r.logs.join(" | "))
+  await r.refused("shell", { command: "echo x" }, "context line")
+  await r.check()
+  eq(r.steers.length, 0, "steers after a further check")
+  // A fail-closed cause's steer listed: not sent either; another cause's is.
+  const q = await make()
+  q.orchestrator()
+  q.message({ id: steerIdOf("s1", "unknown-limit"), type: "user", text: "x" })
+  q.modelsFail = "down"
+  await q.step(tok(10000))
+  await q.check()
+  eq([q.steers.length, q.state().cause], [0, "unknown-limit"], "steers and cause with the unknown-limit steer listed")
+  q.modelsFail = null
+  q.stamp = "stamp-2"
+  q.runAnswer = () => ({ code: 2, stdout: JSON.stringify({ error: "bad file" }), stderr: "", error: null })
+  await q.check()
+  eq(q.steers.map((s: any) => s.id), [steerIdOf("s1", "line-file")], "the line-file steer, not listed, is sent")
+})
+
+test("review M2: a second instance over the same messages past the line sends no second steer; the first sends none either", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(82000))
+  await r.check()
+  eq(r.steers.length, 1, "the first instance's steers")
+  // The server lists the delivered steer (HX-R2-steer-visible measures that it does).
+  r.message({ id: r.steers[0].id, type: "user", text: r.steers[0].text })
+  const q = await make({ share: r })
+  await q.check()
+  await q.check()
+  eq([q.steers.length, q.state().cause, q.state().steered], [0, "line", true], "the second instance's steers, cause and steered")
+  await q.refused("shell", { command: "echo x" }, "context line")
+  await r.check()
+  eq(r.steers.length, 1, "the first instance's steers after another check")
+})
+
+test("review M2: after a reload a tool call of a session past its line is refused before any context hook; workers and plain sessions pass", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(82000))
+  // No check of the old instance needed: a fresh one (the reload) gets a tool call first.
+  const q = await make({ share: r })
+  await q.refused("shell", { command: "echo x" }, "context line")
+  eq([q.reads, q.state().cause], [["s1"], "line"], "message reads and cause after the tool call's check")
+  await q.allowed("write", { filePath: HANDOFF, content: "x" })
+  eq(q.reads.length, 1, "message reads after a second tool call (the state is checked: no second wait)")
+  eq(q.steers.map((s: any) => s.id), [steerIdOf("s1", "line")], "the probe's check steers once")
+  // A worker and a plain root session (no metadata) pass, and are not kept as orchestrators.
+  q.sessions.set("w1", { id: "w1", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker", runDir: "/x/run", handoff: HANDOFF }, model: MODEL })
+  q.sessions.set("n1", { id: "n1", location: { directory: fx.worktree }, model: MODEL })
+  // Their steps in the message lists only (no step event): the "scope:" cases cover a step event of such a session.
+  q.message(assistant("msg_w1", tok(190000), { sessionID: "w1" }), "w1")
+  q.message(assistant("msg_n1", tok(190000), { sessionID: "n1" }), "n1")
+  await q.allowed("shell", { command: "echo x" }, "w1")
+  await q.allowed("shell", { command: "echo x" }, "n1")
+  eq([q.state("w1"), q.state("n1")], [null, null], "the worker's and the plain session's states")
+  // A session whose read never answers passes after probeTimeoutMs.
+  const p = await make({ share: r, probeTimeoutMs: 50 })
+  p.hangGet.add("h1")
+  const started = Date.now()
+  await p.allowed("shell", { command: "echo x" }, "h1")
+  expect(Date.now() - started < 1500, "the hung probe took " + String(Date.now() - started) + " ms")
+  // An orchestrator whose check fails (its message read never answers) is refused.
+  const o = await make({ share: r, probeTimeoutMs: 50 })
+  o.readMessages = () => new Promise<any>(() => undefined)
+  await o.refused("shell", { command: "echo x" }, "this orchestrator session could not be checked against its context line (its check took longer than 0.05 s)")
+})
+
+// ---- the P3-12 review: M3, a failed session read ----
+
+// The failed session reads: a wrong id, no metadata, {error}, a throw (r.getThrows).
+const badReads: Array<[string, (r: any) => void]> = [
+  ["wrong id", (r) => { r.getAnswer = (id: string) => ({ data: { ...r.sessions.get(id), id: "ses_other" } }) }],
+  ["no metadata", (r) => { r.getAnswer = (id: string) => { const s = { ...r.sessions.get(id) }; delete s.metadata; return { data: s } } }],
+  ["{error}", (r) => { r.getAnswer = () => ({ error: { name: "NotFound", data: { message: "no such session" } } }) }],
+  ["a throw", (r) => { r.getThrows = true }],
+]
+const fixRead = (r: any): void => { r.getAnswer = null; r.getThrows = false }
+
+test("review M3: a failed session read of a known orchestrator blocks it (session-read) with one steer; a good read lifts it", async () => {
+  for (const [label, breakIt] of badReads) {
+    const r = await make()
+    r.orchestrator()
+    await r.step(tok(10000))
+    await r.check()
+    eq([r.state().fill, r.state().cause], [0.05, null], label + ": fill and cause before")
+    breakIt(r)
+    r.clock = 3000
+    await r.check()
+    await r.check()
+    eq([r.state().cause, r.state().blockedSince, r.steers.length], ["session-read", 3000, 1], label + ": cause, blockedSince and steers")
+    eq(r.steers[0].id, steerIdOf("s1", "session-read"), label + ": the steer's id")
+    expect(r.steers[0].text.includes("this session cannot be read through the server") && r.steers[0].text.includes("cannot be checked against its line"), label + ": steer " + r.steers[0].text)
+    await r.refused("shell", { command: "echo x" }, "tools are blocked (session-read)")
+    await r.allowed("write", { filePath: HANDOFF, content: "x" })
+    fixRead(r)
+    await r.check()
+    eq([r.state().cause, r.state().blockedSince, r.steers.length], [null, null, 1], label + ": cause, blockedSince and steers after a good read")
+    await r.allowed("shell", { command: "echo x" })
+  }
+  // At the line a failed read changes nothing: the line steer is the only one.
+  const q = await make()
+  q.orchestrator()
+  await q.step(tok(82000))
+  await q.check()
+  q.getThrows = true
+  await q.check()
+  eq([q.state().cause, q.steers.length], ["line", 1], "cause and steers at the line")
+})
+
+test("review M3: a failed session read of an unknown session leaves it untouched and never caches it as \"other\"", async () => {
+  for (const [label, breakIt] of [...badReads, ["a hang", (r: any) => { r.hangGet.add("s1") }] as [string, (r: any) => void]]) {
+    const r = await make({ probeTimeoutMs: 50 })
+    r.orchestrator()
+    // The step in the message list only (no step event): the "scope:" cases cover a step event of an unreadable session.
+    r.message(assistant("msg_a1", tok(82000)))
+    breakIt(r)
+    if (label !== "a hang") {
+      await r.check()
+      eq([r.state(), r.steers.length, r.reads.length, r.runs.length], [null, 0, 0, 0], label + ": state, steers, message reads and runs")
+      expect(r.logs.some((l: string) => l.includes("session s1: its metadata cannot be read, so it is not checked")), label + ": logs " + r.logs.join(" | "))
+    }
+    await r.allowed("shell", { command: "echo x" })
+    eq([r.state(), r.steers.length], [null, 0], label + ": state and steers after a tool call")
+    // The read answers again: the session is an orchestrator past its line (it was not kept as "other").
+    fixRead(r)
+    r.hangGet.delete("s1")
+    await r.check()
+    eq([r.state().cause, r.steers.length], ["line", 1], label + ": cause and steers once the read answers")
+  }
+})
+
+// ---- the P3-12 review: the minor fixes ----
+
+test("review minor: m1: a read with no finished step after a step blocks (step-read); on a first call only a step-read block is lifted", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(10000))
+  await r.check()
+  r.readMessages = async () => [user("msg_u1")]
+  await r.check()
+  eq([r.state().cause, r.steers.length], ["step-read", 1], "cause and steers on a no-step read after a step")
+  expect(r.steers[0].text.includes("its message read found no finished step, but this session had one (msg_step"), "steer " + r.steers[0].text)
+  await r.refused("shell", { command: "echo x" }, "(step-read)")
+  r.readMessages = null
+  await r.check()
+  eq([r.state().cause, r.state().fill], [null, 0.05], "cause and fill once the step is read again")
+  // A first call (no step read yet) blocked by a line file: a no-step read does not lift that block.
+  const q = await make()
+  q.orchestrator()
+  q.readMessages = async () => { throw new Error("down") }
+  q.runAnswer = () => ({ code: 2, stdout: JSON.stringify({ error: "bad file" }), stderr: "", error: null })
+  await q.check()
+  eq(q.state().cause, "line-file", "cause with a failed read and a broken line file")
+  q.readMessages = async () => [user("msg_u1")]
+  await q.check()
+  eq(q.state().cause, "line-file", "cause after a no-step read on a first call")
+  await q.refused("shell", { command: "echo x" }, "(line-file)")
+  // A step-read block alone is lifted by it.
+  const p = await make()
+  p.orchestrator()
+  p.readMessages = async () => { throw new Error("down") }
+  await p.check()
+  eq(p.state().cause, "step-read", "cause on a failed first read")
+  p.readMessages = async () => [user("msg_u1")]
+  await p.check()
+  eq(p.state().cause, null, "cause after a no-step read on a first call")
+})
+
+test("review minor: m3: the check does not wait for its steer call", async () => {
+  const r = await make()
+  r.orchestrator()
+  r.synthetic = () => new Promise<any>(() => undefined)
+  await r.step(tok(82000))
+  expect(await settled(r.rawCheck()), "the check waited for its steer call")
+  eq([r.steers.length, r.delivered.length, r.state().cause], [1, 0, "line"], "steers, delivered and cause")
+  await r.refused("shell", { command: "echo x" }, "context line")
+})
+
+test("review minor: m5: a steer call unanswered after steerWaitMs is cleared and sent again with the same id and text", async () => {
+  const r = await make({ steerWaitMs: 30 })
+  r.orchestrator()
+  r.synthetic = () => new Promise<any>(() => undefined)
+  await r.step(tok(82000))
+  await r.check()
+  await r.check()
+  eq(r.steers.length, 1, "steers within the wait")
+  await sleep(80)
+  expect(r.logs.some((l: string) => l.includes("(line) has not answered in 0.03 s; it counts as unanswered")), "logs: " + r.logs.join(" | "))
+  r.synthetic = null
+  await r.check()
+  eq([r.steers.length, r.delivered.length, r.state().steered], [2, 1, true], "steers, delivered and steered after the resend")
+  eq([r.steers[1].id, r.steers[1].text], [r.steers[0].id, r.steers[0].text], "the resend's id and text")
+  await r.check()
+  eq(r.steers.length, 2, "steers after a further check")
+})
+
+test("review minor: m6: one steer per cause and session across episodes; another cause gets its own", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(10000))
+  const broken = () => ({ code: 2, stdout: JSON.stringify({ error: "bad file" }), stderr: "", error: null })
+  const fixed = (_f: string, args: string[]) => lineAnswer(args[2], 0.4)
+  for (let episode = 0; episode < 3; episode++) {
+    r.stamp = "stamp-b" + String(episode)
+    r.runAnswer = broken
+    await r.check()
+    eq(r.state().cause, "line-file", "cause in episode " + String(episode))
+    await r.refused("shell", { command: "echo x" }, "(line-file)")
+    r.stamp = "stamp-f" + String(episode)
+    r.runAnswer = fixed
+    await r.check()
+    eq(r.state().cause, null, "cause after the fix of episode " + String(episode))
+  }
+  eq(r.steers.map((s: any) => s.id), [steerIdOf("s1", "line-file")], "steers after three episodes")
+  expect(r.logs.some((l: string) => l.includes("tools blocked (line-file, episode 2)")), "logs: " + r.logs.join(" | "))
+  // Another cause: a model whose limit is not listed (acme/m's limit is cached for the plugin's life).
+  await r.check("s1", { providerID: "acme", id: "zz" })
+  eq(r.state().cause, "unknown-limit", "cause with an unlisted model")
+  eq(r.steers.map((s: any) => s.id), [steerIdOf("s1", "line-file"), steerIdOf("s1", "unknown-limit")], "steers after another cause")
+})
+
+test("review minor: m9: the seams are taken only from a ctx without `location`, only under the exported unregistered SEAMS", async () => {
+  expect(typeof pluginModule.SEAMS === "symbol" && Symbol.keyFor(pluginModule.SEAMS) === undefined, "SEAMS is not an unregistered exported symbol: " + String(pluginModule.SEAMS))
+  const r = await make()
+  expect(r.api !== null, "the seams under SEAMS on a ctx without location were not used")
+  const q = await make({ ctxLocation: { directory: fx.worktree } })
+  eq(q.api, null, "the ready seam on a ctx with location")
+  eq([...q.hooks.keys()].sort(), ["session:context", "tool:execute.before"], "hooks on a ctx with location")
+  const p = await make({ seamsKey: REGISTERED })
+  eq(p.api, null, "the ready seam under Symbol.for")
+})
+
+test("review minor: m10: a handoff of 4097 characters is unusable; of 4096 it is used", async () => {
+  const long = "/" + "a".repeat(4096)
+  const r = await make()
+  r.orchestrator("s1", { handoff: long })
+  await r.step(tok(82000))
+  await r.check()
+  eq(r.state().cause, "no-handoff", "cause with 4097 characters")
+  expect(r.steers[0].text.includes("the session's metadata \"handoff\" is longer than 4096 characters"), "steer " + r.steers[0].text.slice(0, 400))
+  await r.refused("write", { filePath: long, content: "x" }, "every tool is refused")
+  const q = await make()
+  q.orchestrator("s1", { handoff: long.slice(0, 4096) })
+  await q.step(tok(82000))
+  await q.check()
+  eq(q.state().cause, "line", "cause with 4096 characters")
 })
 
 // ---- the message read: the plugin's paged GET /api/session/<id>/message through the `server` seam ----

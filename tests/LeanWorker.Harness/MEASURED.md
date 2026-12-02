@@ -342,6 +342,25 @@ Measured with `lean-worker-reload` loaded under 2.4.2 (`ReloadCases`, the stub r
   shows, with its id, in `GET /api/session/<id>/message` before the call that carries it (the plugin skips a steer
   whose id its read finds); and what `ctx.session.synthetic` does with an id already sent to the same session while
   a turn runs. HX-K5 (b) measured only the HTTP route to an idle session (the same id: 200, no second call).
+  HX-R2-steer-visible and HX-R2-steer-repeat (below) measure both.
+
+## HX-R2-steer-visible (P3-12 review M2)
+
+`ReloadCases.HX_R2_steer_visibleAsync`: a 41 % orchestrator step, the stub holding each call 3 s (`SLOW=3`); while
+agent call 2 (the call after the crossing step) is held, `GET /api/session/<id>/message?order=asc&limit=200` is read
+until it lists the steer's fixed id (`msg_lw` + 24 hex of SHA-256 of `<session id>\0line`) or call 3 arrives.
+- **Listed before the next call:** _(to fill after the run: yes/no, after how many reads and ms)_
+- **How the steer is listed:** _(to fill: its message's type and role, and where in the list)_
+- **Calls seen during the reads:** _(to fill: call 2 held throughout, call 3 not yet arrived)_
+
+## HX-R2-steer-repeat (P3-12 review M2)
+
+`ReloadCases.HX_R2_steer_repeatAsync`: `POST /api/session/<id>/synthetic` twice with the same input id and text, to
+an idle worker session and to a worker session whose first agent call the stub holds 4 s (`SLOW=4`).
+- **Idle session:** _(to fill: the two statuses, the execution ends, the most deliveries in one request, the requests
+  it started or continued)_
+- **During a turn:** _(to fill: the same, and whether the first call was held through both posts)_
+- **What M2's resend relies on (at most one delivery):** _(to fill)_
 
 ## HX-M7-plugin-load (plan A2, V3, G2)
 

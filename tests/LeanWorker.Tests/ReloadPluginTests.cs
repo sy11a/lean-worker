@@ -12,13 +12,13 @@ namespace LeanWorker.Tests;
 /// failed or invalid read blocking as <c>step-read</c>), the paged message read and its bounds, the line from
 /// the launcher command and its cache, the one steer and the block at the line, fail closed per cause, the concurrency
 /// rules, the 1000-session bound, the password, and the plugin's own defaults (GET /api/model on a loopback server, the
-/// command as a real script, the line files' real stamps). The cases are grouped by their name's prefix, one fact per
-/// group.
+/// command as a real script, the line files' real stamps), and the P3-12 review's fixes ("review M2:", "review M3:",
+/// "review minor:"). The cases are grouped by their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 {
-    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:"];
+    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:", "review M2:", "review M3:", "review minor:"];
 
     /// <summary>
     /// Fails with every case of <paramref name="prefix"/> that did not pass; at least <paramref name="atLeast"/> such
@@ -69,9 +69,18 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     }
 
     [Fact]
+    public void A_steer_has_a_fixed_id_is_not_sent_when_listed_and_a_tool_call_after_a_reload_waits_for_one_check() => AssertGroup("review M2:", 4);
+
+    [Fact]
+    public void A_failed_session_read_blocks_a_known_orchestrator_and_leaves_an_unknown_session_unclassified() => AssertGroup("review M3:", 2);
+
+    [Fact]
+    public void A_no_step_read_after_a_step_the_unawaited_steer_its_expiry_one_steer_per_cause_the_seams_key_and_the_handoff_length_hold() => AssertGroup("review minor:", 6);
+
+    [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 51, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 63, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }

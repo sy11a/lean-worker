@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -14,7 +16,11 @@ namespace LeanWorker.Harness;
 /// <see cref="V2LaunchRig.Model"/>), the model's <c>limit.context</c> the V3 config's <see cref="V2LaunchRig.StubWindow"/>.
 /// An orchestrator session (metadata as <c>opencode2 orchestrator</c> writes it, permissions allowing every tool so no
 /// ask holds a call) is prompted through the API, the stub model reporting <c>PROMPT_TOKENS</c> per call and calling
-/// tools by <c>TOOL_SEQ</c>/<c>NEXT_SEQ</c>. Each case writes what it saw to <c>measure/&lt;case&gt;.txt</c>.
+/// tools by <c>TOOL_SEQ</c>/<c>NEXT_SEQ</c>. Each case writes what it saw to <c>measure/&lt;case&gt;.txt</c>. Every case
+/// first waits for the plugin listed active, so each also shows that 2.4.2 loads the plugin with its named
+/// <c>SEAMS</c> export beside the default one (P3-12 review m9). HX-R2-steer-visible and HX-R2-steer-repeat measure
+/// what the review's M2 fix relies on: the steer's fixed id listed by the message read before the next call, and a
+/// repeated id delivered at most once.
 /// </summary>
 [Collection(LauncherInProcessDefinition.Name)]
 [UnsupportedOSPlatform("windows")]
@@ -78,12 +84,15 @@ public sealed class ReloadCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// An orchestrator session of <see cref="Track"/> (run <paramref name="run"/>, generation 1, handoff
-    /// <see cref="Handoff"/>) in the work folder, the rig's model, every tool allowed; its id.
+    /// A session of <see cref="Track"/> (run <paramref name="run"/>, generation 1) in the work folder, the rig's model,
+    /// every tool allowed; its id. An orchestrator (handoff <see cref="Handoff"/>), or with <paramref name="worker"/> a
+    /// worker (one the reload plugin leaves untouched).
     /// </summary>
-    private async Task<string> OrchestratorAsync(OpencodeServer server, string run)
+    private async Task<string> SessionAsync(OpencodeServer server, string run, bool worker = false)
     {
-        SessionMeta meta = SessionMeta.ForOrchestrator(Track, run, 1, Handoff);
+        SessionMeta meta = worker
+            ? SessionMeta.ForWorker(Track, run, 1, Path.Combine(_rig.Home.Root, "runs", run))
+            : SessionMeta.ForOrchestrator(Track, run, 1, Handoff);
         using OpencodeApi api = server.Api(directory: null);
         OpencodeApi.Answer created = await api.SendAsync(HttpMethod.Post, "/api/session", new JsonObject
         {
@@ -133,10 +142,15 @@ public sealed class ReloadCases : IAsyncDisposable
     /// <summary>
     /// The number of <paramref name="body"/>'s messages of <paramref name="role"/> carrying the steer's mark.
     /// </summary>
-    private static int Marked(string body, string role)
+    private static int Marked(string body, string role) => Marked(body, role, SteerMark);
+
+    /// <summary>
+    /// The number of <paramref name="body"/>'s messages of <paramref name="role"/> carrying <paramref name="mark"/>.
+    /// </summary>
+    private static int Marked(string body, string role, string mark)
     {
         return (JsonNode.Parse(body)?["messages"] as JsonArray ?? []).Count(m => HookLog.Text(m?["role"]) == role
-            && m?.ToJsonString().Contains(SteerMark, StringComparison.Ordinal) is true);
+            && m?.ToJsonString().Contains(mark, StringComparison.Ordinal) is true);
     }
 
     /// <summary>
@@ -212,12 +226,12 @@ public sealed class ReloadCases : IAsyncDisposable
         await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
 
         int beforeLow = _rig.Stub.AgentBodies.Count;
-        string low = await OrchestratorAsync(server, "20261202-120000-orchestrator-0000000a");
+        string low = await SessionAsync(server, "20261202-120000-orchestrator-0000000a");
         GuardRun under = await TurnAsync(server, events, low, "PROMPT_TOKENS=" + Text(PromptTokens(0.39)) + " " + GuardRun.Seq(GuardRun.Shell("echo r1-low")), TimeSpan.FromSeconds(5));
         string lowNotes = Describe(under, beforeLow);
 
         int beforeHigh = _rig.Stub.AgentBodies.Count;
-        string high = await OrchestratorAsync(server, "20261202-120000-orchestrator-0000000b");
+        string high = await SessionAsync(server, "20261202-120000-orchestrator-0000000b");
         GuardRun over = await TurnAsync(server, events, high, "PROMPT_TOKENS=" + Text(PromptTokens(0.41)) + " " + GuardRun.Seq(GuardRun.Shell("echo r1-high"), GuardRun.Shell("echo r1-after")), TimeSpan.FromSeconds(20));
         string highNotes = Describe(over, beforeHigh);
         int reached = FirstSteered(beforeHigh);
@@ -288,7 +302,7 @@ public sealed class ReloadCases : IAsyncDisposable
         JsonArray next = [GuardRun.Shell("touch " + marker), GuardRun.Call("write", new JsonObject { ["path"] = Handoff, ["content"] = "# handoff\nr2 written\n" })];
 
         int before = _rig.Stub.AgentBodies.Count;
-        string id = await OrchestratorAsync(server, "20261202-120000-orchestrator-0000000c");
+        string id = await SessionAsync(server, "20261202-120000-orchestrator-0000000c");
         GuardRun run = await TurnAsync(server, events, id, "PROMPT_TOKENS=" + Text(PromptTokens(0.41)) + " " + GuardRun.Seq(GuardRun.Shell("echo r2-before")) + " NEXT_SEQ=" + next.ToJsonString(), TimeSpan.FromSeconds(30));
 
         string notes = Describe(run, before);
@@ -303,5 +317,192 @@ public sealed class ReloadCases : IAsyncDisposable
         Assert.StartsWith(SteerMark, HookLog.Text(refusal["message"]) ?? string.Empty, StringComparison.Ordinal);
         Assert.False(File.Exists(marker), "the refused shell call ran");
         Assert.Contains("r2 written", written, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The plugin's steer id for <paramref name="key"/> in session <paramref name="sessionId"/> (review M2):
+    /// <c>msg_lw</c> + the first 24 hex digits (lower case) of SHA-256 of <c>&lt;session id&gt;\0&lt;key&gt;</c>.
+    /// </summary>
+    private static string SteerId(string sessionId, string key) =>
+        "msg_lw" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sessionId + "\0" + key)))[..24].ToLowerInvariant();
+
+    /// <summary>
+    /// <c>GET /api/session/&lt;id&gt;/message</c> (the first page, oldest first, as the plugin reads it): its status and
+    /// its messages.
+    /// </summary>
+    private static async Task<(int Status, JsonArray Messages)> MessagesAsync(OpencodeServer server, string id)
+    {
+        (int status, string body) = await server.GetAsync("/api/session/" + Uri.EscapeDataString(id) + "/message?order=asc&limit=200", V2LaunchRig.Cancel);
+        JsonArray messages = status is 200 ? JsonNode.Parse(body)?["data"] as JsonArray ?? [] : [];
+        return (status, messages);
+    }
+
+    /// <summary>
+    /// Reads <paramref name="id"/>'s messages, at most 10 times 200 ms apart, until one lists <paramref name="steerId"/>
+    /// or the stub has seen more than <paramref name="calls"/> agent calls: whether it was listed, the last read's
+    /// messages, and a line per read (its time since <paramref name="start"/>).
+    /// </summary>
+    private async Task<(bool Listed, JsonArray Messages, List<string> Reads)> ReadWhileHeldAsync(OpencodeServer server, string id, string steerId, int calls, long start)
+    {
+        List<string> reads = [];
+        bool listed = false;
+        JsonArray messages = [];
+        for (int i = 0; i < 10 && !listed && _rig.Stub.AgentBodies.Count == calls; i++)
+        {
+            (int status, messages) = await MessagesAsync(server, id);
+            listed = messages.Any(m => HookLog.Text(m?["id"]) == steerId);
+            reads.Add("read " + Text(i + 1) + " at " + Text((int)TimeProvider.System.GetElapsedTime(start).TotalMilliseconds) + " ms: status " + Text(status) + ", " + Text(messages.Count) + " messages, steer id listed: " + (listed ? "yes" : "no"));
+            if (!listed)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(200), TimeProvider.System, V2LaunchRig.Cancel);
+            }
+        }
+
+        return (listed, messages, reads);
+    }
+
+    /// <summary>
+    /// One message of a message read: its id, type and role, and whether it carries the steer's mark.
+    /// </summary>
+    private static string Listed(JsonNode? message)
+    {
+        return HookLog.Text(message?["id"]) + " type " + (HookLog.Text(message?["type"]) ?? "?") + " role " + (HookLog.Text(message?["role"]) ?? "?")
+            + (message?.ToJsonString().Contains(SteerMark, StringComparison.Ordinal) is true ? " (carries the steer's mark)" : string.Empty);
+    }
+
+    /// <summary>
+    /// HX-R2-steer-visible (review M2 relies on it): the plugin's steer, queued by the check before the call after the
+    /// crossing step (agent call 2), is listed with its fixed id by <c>GET /api/session/&lt;id&gt;/message</c> before
+    /// the next agent call. The stub holds every call of the turn for 3 s (<c>SLOW=3</c>), so the message list is read
+    /// while call 2 is held (read again every 200 ms until the id shows or call 3 arrives). Written down: the ids, types
+    /// and roles listed, when the id showed, and the agent calls seen before and after the reads. Asserted: the reads ran
+    /// while call 2 was held and listed the steer's id.
+    /// </summary>
+    [Fact]
+    public async Task HX_R2_steer_visibleAsync()
+    {
+        OpencodeServer server = await StartAsync();
+        await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
+        int before = _rig.Stub.AgentBodies.Count;
+        string id = await SessionAsync(server, "20261202-120000-orchestrator-0000000d");
+        string steerId = SteerId(id, "line");
+        Task<GuardRun> turn = TurnAsync(server, events, id, "SLOW=3 PROMPT_TOKENS=" + Text(PromptTokens(0.41)) + " " + GuardRun.Seq(GuardRun.Shell("echo v1"), GuardRun.Shell("echo v2")), TimeSpan.FromSeconds(20));
+
+        long start = TimeProvider.System.GetTimestamp();
+        while (_rig.Stub.AgentBodies.Count < before + 2 && !turn.IsCompleted && TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(60))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, V2LaunchRig.Cancel);
+        }
+
+        int callsAtRead = _rig.Stub.AgentBodies.Count;
+        TimeSpan held = TimeProvider.System.GetElapsedTime(start);
+        (bool listed, JsonArray messages, List<string> reads) = await ReadWhileHeldAsync(server, id, steerId, callsAtRead, start);
+        int callsAfterRead = _rig.Stub.AgentBodies.Count;
+        GuardRun run = await turn;
+        string list = string.Join('\n', messages.Select(m => Listed(m)));
+        GuardRun.Note(nameof(HX_R2_steer_visibleAsync), "session " + id + ", steer id " + steerId
+            + "\nagent calls of the session when the reads began: " + Text(callsAtRead - before) + " (after " + Text((int)held.TotalMilliseconds) + " ms); when they ended: " + Text(callsAfterRead - before)
+            + "\n" + string.Join('\n', reads) + "\nthe last read's messages:\n" + list + "\n\n" + Describe(run, before));
+        Assert.True(callsAtRead == before + 2, "agent call 2 did not arrive (calls seen: " + Text(callsAtRead - before) + ")");
+        Assert.True(callsAfterRead == callsAtRead, "agent call 3 arrived before the steer's id was listed:\n" + string.Join('\n', reads));
+        Assert.True(listed, "GET /message did not list the steer's id " + steerId + " while call 2 was held:\n" + string.Join('\n', reads) + "\n" + list);
+    }
+
+    /// <summary>
+    /// <c>POST /api/session/&lt;id&gt;/synthetic</c> (a steer with input id <paramref name="input"/>); its status.
+    /// </summary>
+    private static async Task<int> SyntheticAsync(OpencodeServer server, string id, string input, string text)
+    {
+        using OpencodeApi api = server.Api(directory: null);
+        OpencodeApi.Answer answer = await api.SendAsync(HttpMethod.Post, "/api/session/" + id + "/synthetic", new JsonObject { ["id"] = input, ["text"] = text, ["delivery"] = "steer" }, V2LaunchRig.Cancel);
+        return answer.Status;
+    }
+
+    /// <summary>
+    /// What the stub saw of <paramref name="text"/> in the agent requests from <paramref name="from"/> on: the most user
+    /// messages carrying it in one request (the deliveries the conversation holds), and the requests whose last user
+    /// message carries it (the calls it started or continued).
+    /// </summary>
+    private (int Most, int Calls) Deliveries(int from, string text)
+    {
+        IReadOnlyList<string> bodies = [.. _rig.Stub.AgentBodies.Skip(from)];
+        int most = bodies.Select(b => Marked(b, "user", text)).DefaultIfEmpty(0).Max();
+        int calls = bodies.Count(b => (JsonNode.Parse(b)?["messages"] as JsonArray ?? []).LastOrDefault(m => HookLog.Text(m?["role"]) is "user")?.ToJsonString().Contains(text, StringComparison.Ordinal) is true);
+        return (most, calls);
+    }
+
+    /// <summary>
+    /// Waits up to <paramref name="limit"/> for <paramref name="id"/>'s executions to reach <paramref name="ends"/> ends.
+    /// </summary>
+    private static async Task WaitEndsAsync(EventStream events, string id, int ends, TimeSpan limit)
+    {
+        long start = TimeProvider.System.GetTimestamp();
+        while (M7Probe.Ends(events, id) < ends && TimeProvider.System.GetElapsedTime(start) < limit)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250), TimeProvider.System, V2LaunchRig.Cancel);
+        }
+    }
+
+    /// <summary>
+    /// HX-R2-steer-repeat (review M2's resend relies on it): <c>POST /api/session/&lt;id&gt;/synthetic</c> twice with the
+    /// same input id, to an idle session and to a session in a turn (its first agent call held 4 s by <c>SLOW=4</c>),
+    /// both worker sessions the reload plugin leaves alone. Written down: the two statuses each, the executions' ends,
+    /// and the deliveries the stub saw (the most user messages with the text in one request, and the requests the text
+    /// started or continued). Asserted: at most one delivery each.
+    /// </summary>
+    [Fact]
+    public async Task HX_R2_steer_repeatAsync()
+    {
+        OpencodeServer server = await StartAsync();
+        await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
+
+        // An idle session.
+        int beforeIdle = _rig.Stub.AgentBodies.Count;
+        string idle = await SessionAsync(server, "20261202-130000-repeat-idle", worker: true);
+        string idleText = "steer-repeat-idle " + Guid.NewGuid().ToString("N");
+        string idleInput = SteerId(idle, "repeat");
+        int idleFirst = await SyntheticAsync(server, idle, idleInput, idleText);
+        int idleSecond = await SyntheticAsync(server, idle, idleInput, idleText);
+        await WaitEndsAsync(events, idle, 1, TimeSpan.FromSeconds(30));
+        await WaitEndsAsync(events, idle, 2, TimeSpan.FromSeconds(5));
+        int idleEnds = M7Probe.Ends(events, idle);
+        (int idleMost, int idleCalls) = Deliveries(beforeIdle, idleText);
+
+        // A session in a turn: both posts while its first agent call is held.
+        int beforeTurn = _rig.Stub.AgentBodies.Count;
+        string busy = await SessionAsync(server, "20261202-130000-repeat-turn", worker: true);
+        string turnText = "steer-repeat-turn " + Guid.NewGuid().ToString("N");
+        string turnInput = SteerId(busy, "repeat");
+        using (OpencodeApi api = server.Api(directory: null))
+        {
+            OpencodeApi.Answer prompt = await api.SendAsync(HttpMethod.Post, "/api/session/" + busy + "/prompt", new JsonObject { ["text"] = "SLOW=4 steer-repeat turn" }, V2LaunchRig.Cancel);
+            Assert.True(prompt.Status is 200, "POST prompt: " + prompt);
+        }
+
+        long start = TimeProvider.System.GetTimestamp();
+        while (_rig.Stub.AgentBodies.Count == beforeTurn && TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(30))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, V2LaunchRig.Cancel);
+        }
+
+        bool heldAtPosts = _rig.Stub.AgentBodies.Count == beforeTurn + 1;
+        int turnFirst = await SyntheticAsync(server, busy, turnInput, turnText);
+        int turnSecond = await SyntheticAsync(server, busy, turnInput, turnText);
+        bool stillHeld = _rig.Stub.AgentBodies.Count == beforeTurn + 1;
+        await WaitEndsAsync(events, busy, 1, TimeSpan.FromSeconds(60));
+        await WaitEndsAsync(events, busy, 2, TimeSpan.FromSeconds(8));
+        int turnEnds = M7Probe.Ends(events, busy);
+        (int turnMost, int turnCalls) = Deliveries(beforeTurn, turnText);
+
+        GuardRun.Note(nameof(HX_R2_steer_repeatAsync), "idle session " + idle + ", input id " + idleInput
+            + "\nstatuses: " + Text(idleFirst) + ", " + Text(idleSecond) + "; execution ends: " + Text(idleEnds)
+            + "\ndeliveries: at most " + Text(idleMost) + " in one request; requests it started or continued: " + Text(idleCalls)
+            + "\n\nsession in a turn " + busy + ", input id " + turnInput
+            + "\nfirst agent call held when posting: " + (heldAtPosts ? "yes" : "no") + ", still held after both posts: " + (stillHeld ? "yes" : "no")
+            + "\nstatuses: " + Text(turnFirst) + ", " + Text(turnSecond) + "; execution ends: " + Text(turnEnds)
+            + "\ndeliveries: at most " + Text(turnMost) + " in one request; requests it started or continued: " + Text(turnCalls)
+            + "\n\nagent requests:\n" + string.Join('\n', _rig.Stub.AgentBodies.Skip(beforeIdle).Select(b => Request(b))));
+        Assert.True(idleMost <= 1, "the idle session's repeated steer was delivered " + Text(idleMost) + " times in one request");
+        Assert.True(turnMost <= 1, "the repeated steer during a turn was delivered " + Text(turnMost) + " times in one request");
     }
 }
