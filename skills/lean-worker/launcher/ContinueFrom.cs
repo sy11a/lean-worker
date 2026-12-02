@@ -251,8 +251,9 @@ internal static class ContinueFrom
     /// <summary>
     /// Elsewhere (.NET 8 has no <c>O_NOFOLLOW</c> or file-type check on a handle without P/Invoke): the layered checks
     /// of <see cref="StatusFile"/>, which also re-check the length on the handle and stop the read one byte past it.
+    /// Internal so tests call it directly on Linux to cover this fallback.
     /// </summary>
-    private static (byte[]? Bytes, string? Reason) ReadByPath(string path)
+    internal static (byte[]? Bytes, string? Reason) ReadByPath(string path)
     {
         if (StatusFile.Exists(path) is false)
         {
