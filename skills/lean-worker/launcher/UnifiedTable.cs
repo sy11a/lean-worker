@@ -1,10 +1,11 @@
-// The one table of `status` (spec T2; plan P3-10) when a v2 server is configured or a Claude record exists: the columns
-// TRACK, ROLE, STATE, NAME, STEP (the current step or tool), TIME (in it), FILL, COST, VERDICT and NOTE (the T8 marks,
-// then the detail). Without either source the v1 table (StatusTable, StatusText) is drawn unchanged. Every cell passes
+// The one table of `status` (spec T2; plan P3-10) when a v2 server is configured, a Claude record exists or a wake is
+// open: the columns TRACK, ROLE, STATE, NAME, STEP (the current step or tool), TIME (in it), FILL, COST, VERDICT and NOTE
+// (the T8 marks, then the detail). Without any of these the v1 table (StatusTable, StatusText) is drawn unchanged. Every cell passes
 // through TerminalText.Clean with its limit, so a server's answer or a run's file can put no escape on the terminal.
 // On a terminal the columns are dropped by width in the order FILL, COST, TIME, ROLE, STEP, TRACK, NOTE (FILL first, as
 // in the v1 table); STATE, NAME and VERDICT are never dropped, and VERDICT carries a trailing "!" for a marked row so a
-// mark stays visible however narrow the window.
+// mark stays visible however narrow the window (the verdict is fitted to the column less 2, then " !" appended: the
+// mark is never cut).
 
 using System.Globalization;
 using System.Text;
@@ -23,6 +24,9 @@ internal static class UnifiedTable
     private const int Gap = TableLayout.Gap;
     private const string Red = "\u001b[31m";
     private const string Yellow = "\u001b[33m";
+
+    // The VERDICT cell's attention mark (T8).
+    private const string Mark = " !";
 
     private static readonly CultureInfo _ic = CultureInfo.InvariantCulture;
 
@@ -52,10 +56,25 @@ internal static class UnifiedTable
         StatusMerge.Cells c = r.Unified ?? new StatusMerge.Cells(Track: "-", Role: "-", r.State, Step: "-", Since: null, Fill: "-", Cost: "-", Verdict: "-", r.Detail);
         string time = c.Since is { } since && now > since ? StatusTable.Short(now - since) : "-";
         string name = new string(' ', 2 * Math.Clamp(r.Depth, 0, StatusLayout.MaxDepth)) + TerminalText.Clean(r.Name, _limits[3]);
-        string verdict = c.Verdict + (r.Marks.Count > 0 ? " !" : string.Empty);
+        // m5: the verdict is cut to leave room for the mark, never the mark.
+        string verdict = r.Marks.Count > 0 ? TerminalText.Clean(c.Verdict, _limits[8] - Mark.Length) + Mark : TerminalText.Clean(c.Verdict, _limits[8]);
         string role = c.Role is SessionMeta.Orchestrator ? "orch" : c.Role;
         string[] raw = [c.Track, role, c.State, name, c.Step, time, c.Fill, c.Cost, verdict, c.Note];
-        return [.. raw.Select((cell, i) => i is 3 ? cell : TerminalText.Clean(cell, _limits[i]))];
+        return [.. raw.Select((cell, i) => i is 3 or 8 ? cell : TerminalText.Clean(cell, _limits[i]))];
+    }
+
+    /// <summary>
+    /// A cell fitted to its column; a marked row's verdict fitted to the column less the mark, then the mark appended.
+    /// </summary>
+    private static string FitCell(StatusRow r, string[] cells, Column c, int nameWidth)
+    {
+        if (c == _verdict && r.Marks.Count > 0 && cells[8].EndsWith(Mark, StringComparison.Ordinal) && c.Width > Mark.Length)
+        {
+            string verdict = StatusTable.Fit(cells[8][..^Mark.Length], c.Width - Mark.Length, right: false).TrimEnd();
+            return StatusTable.Fit(verdict + Mark, c.Width, right: false);
+        }
+
+        return StatusTable.Fit(cells[c.Index], c == _name ? nameWidth : c.Width, c.Right);
     }
 
     /// <summary>
@@ -179,7 +198,7 @@ internal static class UnifiedTable
     private static string RowLine(StatusRow r, List<Column> columns, int nameWidth, StatusTable.FrameData data, DateTimeOffset now, bool selected)
     {
         string[] cells = Cells(r, now);
-        List<string> fitted = [.. columns.Select(c => StatusTable.Fit(cells[c.Index], c == _name ? nameWidth : c.Width, c.Right))];
+        List<string> fitted = [.. columns.Select(c => FitCell(r, cells, c, nameWidth))];
         bool bold = data.Unacknowledged.Contains(r);
         string attribute = (bold ? StatusTable.Bold : string.Empty) + (selected ? Reverse : string.Empty);
         int state = columns.IndexOf(_state);

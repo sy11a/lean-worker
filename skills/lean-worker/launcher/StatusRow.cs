@@ -69,6 +69,18 @@ internal sealed record StatusRow(
     public ServerSession? Session { get; init; }
 
     /// <summary>
+    /// The opencode 2 session a run's row joins, as the server last showed it (set by <see cref="StatusMerge.Fill"/>);
+    /// null for other rows, a run without a session, or one the server does not show.
+    /// </summary>
+    public ServerSession? JoinedSession { get; init; }
+
+    /// <summary>
+    /// A run's recorded session is shown by the server as another run's (its <c>metadata.run</c> is not the run id): not
+    /// joined, and no action acts on it (set by <see cref="StatusMerge.Fill"/>).
+    /// </summary>
+    public bool SessionMismatch { get; init; }
+
+    /// <summary>
     /// The Claude orchestrator record of a record row (spec T5); null otherwise.
     /// </summary>
     public ClaudeRecordSource.Record? Record { get; init; }

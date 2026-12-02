@@ -36,10 +36,17 @@ internal static class StatusMerge
         public IReadOnlyDictionary<string, EventOverlay.SessionEvents>? Events { get; init; }
 
         /// <summary>
-        /// Whether the listing is drawn as the one table: a v2 server is configured, or a Claude record exists.
-        /// Without either the v1 table is unchanged.
+        /// Why the run index's latest read failed, with its time (watch only; null while reads succeed): the index's rows
+        /// are the last good read's, and the live ones read stale until a read succeeds (M6).
         /// </summary>
-        public bool Unified => Server is not null || Records.Count > 0;
+        public string? IndexProblem { get; init; }
+
+        /// <summary>
+        /// Whether the listing is drawn as the one table: a v2 server is configured, a Claude record exists, or a wake
+        /// is open (undelivered.jsonl; shown even when runtime.json's opencode2 block is broken or removed, the case in
+        /// which wakes are not delivered). Without any of these the v1 table is unchanged.
+        /// </summary>
+        public bool Unified => Server is not null || Records.Count > 0 || Wakes.Open.Count > 0;
 
         public EventOverlay.SessionEvents? EventsOf(string id) => Events is { } e && e.TryGetValue(id, out EventOverlay.SessionEvents? ev) ? ev : null;
     }
@@ -101,7 +108,7 @@ internal static class StatusMerge
     private static void AddExtraRows(List<StatusRow> rows, List<string> notes, StatusScope.Listing listing, Inputs inputs, string? track)
     {
         bool InScope(string? t) => track is null || string.Equals(t, track, StringComparison.Ordinal);
-        HashSet<string> joined = new(listing.Rows.Select(r => SessionId(r)).OfType<string>(), StringComparer.Ordinal);
+        HashSet<string> joined = new(listing.Rows.Select(r => JoinedId(r, inputs.Server)).OfType<string>(), StringComparer.Ordinal);
         (List<StatusRow> sessions, int hidden) = ServerRows(inputs, joined, track);
         rows.AddRange(sessions);
         rows.AddRange(inputs.Records.Where(r => InScope(r.Track)).Select(r => RecordRow(r)));
@@ -117,6 +124,11 @@ internal static class StatusMerge
 
     private static void AddSourceNotes(List<string> notes, Inputs inputs)
     {
+        if (inputs.IndexProblem is { } index)
+        {
+            notes.Add(index);
+        }
+
         if (inputs.Server is { Answered: false } stale)
         {
             notes.Add("opencode 2 server stale: " + (stale.Problem ?? "no answer"));
@@ -124,6 +136,12 @@ internal static class StatusMerge
         else if (inputs.Server?.Note is { } serverNote)
         {
             notes.Add("opencode 2 server: " + serverNote);
+        }
+
+        int n = inputs.Server?.UncheckedCount ?? 0;
+        if (n > 0)
+        {
+            notes.Add(string.Create(CultureInfo.InvariantCulture, $"{n} opencode 2 sessions not checked for waiting (read limit or failed read: shown stale)"));
         }
 
         if (inputs.Wakes.Problem is not { } wakes)
@@ -138,13 +156,58 @@ internal static class StatusMerge
     /// The rows with their one-table cells (the time in a step is counted when the table is drawn).
     /// </summary>
     public static List<StatusRow> Fill(IEnumerable<StatusRow> rows, Inputs inputs) =>
-        [.. rows.Select(r => r with { Unified = CellsOf(r, inputs) })];
+        [.. rows.Select(r => Joined(r, inputs.Server) with { Unified = CellsOf(r, inputs) })];
+
+    /// <summary>
+    /// A run's row with the session it joins (as the server shows it) or its session mismatch (m9).
+    /// </summary>
+    private static StatusRow Joined(StatusRow r, ServerSnapshot? server)
+    {
+        if (r.Session is not null || r.Record is not null || r.Wake is not null || SessionId(r) is not { } id)
+        {
+            return r;
+        }
+
+        if (Mismatch(r, server))
+        {
+            return r with { SessionMismatch = true };
+        }
+
+        return server is not null && server.Sessions.TryGetValue(id, out ServerSession? s) ? r with { JoinedSession = s } : r;
+    }
 
     /// <summary>
     /// The session id a run recorded (status.json <c>session_id</c>), when it is one.
     /// </summary>
     internal static string? SessionId(StatusRow r) =>
         Json.Str(r.Status, "session_id") is { Length: <= ServerSession.MaxId } id && id.StartsWith("ses", StringComparison.Ordinal) ? id : null;
+
+    /// <summary>
+    /// The session a run's row joins: the session id the run recorded, unless the server shows that session belongs to
+    /// another run (its <c>metadata.run</c> is not the run id: a session mismatch, never joined). A session the server
+    /// does not show (lost, or a stale read) cannot be checked here and stays joined by its id; an action on it checks
+    /// <c>metadata.run</c> again right before its call (<see cref="WatchActions"/>).
+    /// </summary>
+    internal static string? JoinedId(StatusRow r, ServerSnapshot? server) => SessionId(r) is { } id && !Mismatch(r, id, server) ? id : null;
+
+    /// <summary>
+    /// Whether the run's recorded session is shown by the server as another run's (<c>metadata.run</c> missing or not the
+    /// run id).
+    /// </summary>
+    internal static bool Mismatch(StatusRow r, ServerSnapshot? server) => SessionId(r) is { } id && Mismatch(r, id, server);
+
+    private static bool Mismatch(StatusRow r, string id, ServerSnapshot? server) =>
+        server is not null && server.Sessions.TryGetValue(id, out ServerSession? s) && !string.Equals(s.Run, r.RunId, StringComparison.Ordinal);
+
+    /// <summary>
+    /// The note of a run whose recorded session belongs to another run.
+    /// </summary>
+    public const string MismatchNote = "session mismatch";
+
+    /// <summary>
+    /// The note of a session that could be waiting unseen (its permission or inbox read skipped or failed).
+    /// </summary>
+    public const string UncheckedNote = "waiting not checked";
 
     /// <summary>
     /// The owner track a run recorded (status.json <c>owner_track</c>), when it is a track name.
@@ -164,7 +227,7 @@ internal static class StatusMerge
             marks.Add(WakeMark);
         }
 
-        if (SessionId(r) is { } id && inputs.Server is { } server && server.Sessions.TryGetValue(id, out ServerSession? s) && s.ReloadFailed)
+        if (JoinedId(r, inputs.Server) is { } id && inputs.Server is { } server && server.Sessions.TryGetValue(id, out ServerSession? s) && s.ReloadFailed)
         {
             marks.Add(ReloadMark);
         }
@@ -204,7 +267,9 @@ internal static class StatusMerge
             }
 
             string state = SessionState(s.Id, server, inputs.EventsOf(s.Id));
-            if (s.Track is null && state is not (StatusStates.Running or StatusStates.Waiting))
+            // A running session whose waiting reads are missing reads stale, and is shown all the same.
+            bool live = inputs.EventsOf(s.Id)?.Active ?? server.Active.Contains(s.Id);
+            if (s.Track is null && state is not (StatusStates.Running or StatusStates.Waiting) && !(server.Answered && live && state is StatusStates.Stale))
             {
                 hidden++;
                 continue;
@@ -285,11 +350,23 @@ internal static class StatusMerge
             return StatusStates.Waiting;
         }
 
+        // M1: a session whose permission or inbox read was skipped or failed may be waiting unseen: never idle or
+        // running with confidence.
+        bool notChecked = server.WaitingUnchecked(id, active);
         if (active)
         {
-            return StatusStates.Running;
+            return notChecked ? StatusStates.Stale : StatusStates.Running;
         }
 
+        string state = SettledState(s, ev);
+        return notChecked && state is StatusStates.Idle ? StatusStates.Stale : state;
+    }
+
+    /// <summary>
+    /// The state of a session that neither runs nor waits: by its outcome (failed also when left busy without idle).
+    /// </summary>
+    private static string SettledState(ServerSession s, EventOverlay.SessionEvents? ev)
+    {
         return Outcome(s, ev) switch
         {
             "interrupted" => StatusStates.Interrupted,
@@ -297,6 +374,21 @@ internal static class StatusMerge
             _ when ev?.Active is null && s.BusyWithoutIdle => StatusStates.Failed,
             _ => StatusStates.Idle,
         };
+    }
+
+    /// <summary>
+    /// Whether session <paramref name="id"/>'s waiting reads are missing in <paramref name="server"/> (with the events'
+    /// running flag), so its row says <see cref="UncheckedNote"/>.
+    /// </summary>
+    private static bool Unchecked(string id, ServerSnapshot? server, EventOverlay.SessionEvents? ev)
+    {
+        if (server is null)
+        {
+            return false;
+        }
+
+        bool active = ev?.Active ?? server.Active.Contains(id);
+        return server.WaitingUnchecked(id, active);
     }
 
     private static int OpenPermissions(string id, ServerSnapshot server, EventOverlay.SessionEvents? ev)
@@ -323,11 +415,12 @@ internal static class StatusMerge
 
     private static Cells CellsOf(StatusRow r, Inputs inputs)
     {
-        string note = Note(r);
         if (r.Session is { } s)
         {
-            return SessionCells(r, s, inputs, note);
+            return SessionCells(r, s, inputs, Note(r, Unchecked(s.Id, inputs.Server, inputs.EventsOf(s.Id)) ? UncheckedNote : null));
         }
+
+        string note = Note(r);
 
         if (r.Record is { } rec)
         {
@@ -339,7 +432,7 @@ internal static class StatusMerge
             return new Cells(w.Track, SessionMeta.Worker, EndedState(w.Status ?? StatusStates.Unknown), "-", Since: null, "-", "-", w.Status ?? "-", note);
         }
 
-        return RunCells(r, inputs, note);
+        return RunCells(r, inputs);
     }
 
     private static Cells SessionCells(StatusRow r, ServerSession s, Inputs inputs, string note)
@@ -360,11 +453,16 @@ internal static class StatusMerge
         return new Cells(s.Track ?? "-", s.Role ?? "-", state, step, since, "-", StatusText.Money(cost), Outcome(s, ev) ?? "-", note);
     }
 
-    private static Cells RunCells(StatusRow r, Inputs inputs, string note)
+    private static Cells RunCells(StatusRow r, Inputs inputs)
     {
         JsonObject? live = r.Status?["live"] as JsonObject;
-        string? id = SessionId(r);
+        // m9: a recorded session the server shows as another run's is not joined (its state and step are not this run's).
+        string? id = JoinedId(r, inputs.Server);
+        string? extra = id is not null && Unchecked(id, inputs.Server, inputs.EventsOf(id)) ? UncheckedNote : null;
+        string note = Note(r, Mismatch(r, inputs.Server) ? MismatchNote : extra);
         string state = id is not null && inputs.Server is { } server ? SessionState(id, server, inputs.EventsOf(id)) : RunState(r, live);
+        // M6: a failed index read leaves this row as last read: a run not known to have ended may have since.
+        state = inputs.IndexProblem is not null && !r.Ended ? StatusStates.Stale : state;
         (string step, DateTimeOffset? since) = RunStep(r, live, id is null ? null : inputs.EventsOf(id));
         string cost = r.Status is null ? "-" : StatusText.Money(Json.Dec(live, "cost_usd"));
         string verdict = r.Ended ? r.State : "-";
@@ -423,7 +521,12 @@ internal static class StatusMerge
             : (EventOverlay.StepText, at ?? r.StartedAt);
     }
 
-    private static string Note(StatusRow r) => r.Marks.Count > 0 ? "! " + string.Join(", ", r.Marks) + "; " + r.Detail : r.Detail;
+    // The T8 marks first, then what the row's state cannot be sure of (session mismatch, waiting not checked), then the detail.
+    private static string Note(StatusRow r, string? extra = null)
+    {
+        string detail = extra is null ? r.Detail : extra + "; " + r.Detail;
+        return r.Marks.Count > 0 ? "! " + string.Join(", ", r.Marks) + "; " + detail : detail;
+    }
 
     /// <summary>
     /// A server time (milliseconds since the epoch) as a time; null outside years 1970 to 9999.

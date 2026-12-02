@@ -2,8 +2,11 @@
 // {schema: 1, track, sessionId, pid, transcriptPath, startedAt}, written by P3-11's session-start hook. This slice only
 // reads them when they are there, never writes or removes one. Each file is read like a run's file (StatusFile: no
 // link, a regular file of at most 1 MiB, strict JSON) under the scan's budget, every field checked on its own; a file
-// that cannot be used is one row that says so. Liveness is the pid (T5): a live pid is running, a pid that is gone is
-// lost, a pid /proc cannot tell is stale; no step or tool is shown (T5), and the fill (C4) is P3-11's.
+// that cannot be used is one row that says so. Liveness is the pid (T5): a live pid whose process started no later than
+// the record's startedAt (/proc/<pid>/stat starttime plus the boot time) is running, one started after it is a reused
+// pid (lost), a pid that is gone is lost, a pid /proc cannot tell, a record without startedAt, or any record off Linux is
+// stale (never running unverified; P3-11 adds start ticks and the boot id to the record); no step or tool is shown
+// (T5), and the fill (C4) is P3-11's.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -18,6 +21,11 @@ internal static class ClaudeRecordSource
     /// The most record files read.
     /// </summary>
     public const int MaxRecords = 200;
+
+    /// <summary>
+    /// How much later than the record's <c>startedAt</c> its process may seem to have started and still be its own.
+    /// </summary>
+    internal static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// One record: its file, track, Claude session id and pid (each null when the file does not hold a usable one), when
@@ -71,13 +79,40 @@ internal static class ClaudeRecordSource
         }
 
         ProcProbe probe = reader.Proc.Stat(pid);
-        string state = probe.Kind switch
+        return probe.Kind switch
         {
-            ProbeKind.Present when !probe.Stat.Exited => StatusStates.Running,
-            ProbeKind.Absent or ProbeKind.Present => StatusStates.Lost,
-            _ => StatusStates.Stale,
+            ProbeKind.Present when !probe.Stat.Exited => Verified(fields, probe.Stat, reader.Proc),
+            ProbeKind.Absent or ProbeKind.Present => fields with { State = StatusStates.Lost, Problem = null },
+            _ => fields with { State = StatusStates.Stale, Problem = "its pid cannot be checked" },
         };
-        return fields with { State = state, Problem = state is StatusStates.Stale ? "its pid cannot be checked" : null };
+    }
+
+    /// <summary>
+    /// A record whose pid is a live process: running only when that process started no later than the record's
+    /// <c>startedAt</c> (the record is written after its process started; a reused pid always starts later: lost).
+    /// Without <c>startedAt</c>, off Linux, or when the start cannot be read: stale, never running unverified.
+    /// </summary>
+    private static Record Verified(Record fields, ProcStat stat, ProcFs proc)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return fields with { State = StatusStates.Stale, Problem = "its pid cannot be told from a reused one off Linux" };
+        }
+
+        if (fields.StartedAt is not { } startedAt)
+        {
+            return fields with { State = StatusStates.Stale, Problem = "the record has no startedAt; its pid cannot be told from a reused one" };
+        }
+
+        if (proc.StartOf(stat) is not { } start)
+        {
+            return fields with { State = StatusStates.Stale, Problem = "its process's start time cannot be read" };
+        }
+
+        // The boot time is whole seconds (the start reads up to 1 s early, never late); the slack covers clock steps.
+        return start > startedAt + StartSlack
+            ? fields with { State = StatusStates.Lost, Problem = "its pid now belongs to a process started after the record (pid reused)" }
+            : fields with { State = StatusStates.Running, Problem = null };
     }
 
     /// <summary>

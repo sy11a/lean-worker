@@ -5,9 +5,13 @@
 //   - GET /api/session/active (running);
 //   - the open permission requests (GET /api/permission/request for the server's default location and for each
 //     distinct session directory, at most MaxLocations; deduplicated by request id), and the undelivered inbox items of
-//     the sessions that are not running (GET /api/session/<id>/inbox, at most MaxProbes): together, waiting;
+//     the sessions that are not running (GET /api/session/<id>/inbox, at most MaxProbes): together, waiting. The slots
+//     go first to the running sessions, then the launcher's (a track in their metadata) and the joined runs', then the
+//     other tools'; a session whose read was skipped by a bound or failed is recorded (PermissionsUnchecked,
+//     InboxUnchecked), so the table never calls it idle or running with confidence (StatusMerge: stale, "waiting not
+//     checked");
 //   - the sessions a run of the index names but the listing does not hold (archived, or unknown: a 404 is lost),
-//     looked up one by one (GET /api/session/<id>, at most MaxProbes).
+//     looked up one by one (GET /api/session/<id>, at most MaxProbes), before the waiting reads, which cover them too.
 // Every answer is untrusted input: bounded in size by Opencode2Api (MaxBody), parsed strictly (no duplicate key), then
 // checked per field (ServerSession); an answer of the wrong shape for the listing or the active set makes the whole
 // source stale, a wrong item or a failed sub-read only drops that item (counted in the note). The whole read has one
@@ -15,6 +19,7 @@
 // that long, and its rows are stale, never lost. Nothing here throws but a cancellation of the caller's token.
 
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
@@ -76,7 +81,11 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         }
 
         return new ServerSnapshot(Answered: true, Problem: null, sessions, probes.Unknown, active, probes.Permissions, probes.Inbox,
-            notes.Count > 0 ? string.Join("; ", notes) : null, clock.GetUtcNow());
+            notes.Count > 0 ? string.Join("; ", notes) : null, clock.GetUtcNow())
+        {
+            PermissionsUnchecked = probes.PermissionsUnchecked,
+            InboxUnchecked = probes.InboxUnchecked,
+        };
     }
 
     /// <summary>
@@ -181,8 +190,10 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, HashSet<string>> _permissions = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _locationsRead = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _inboxRead = new(StringComparer.Ordinal);
+        private bool _defaultRead;
         private int _failed;
-        private int _next = -1;
 
         public Dictionary<string, ServerSession> Found { get; } = new(StringComparer.Ordinal);
 
@@ -194,37 +205,97 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
         public int Failed => Volatile.Read(ref _failed);
 
+        /// <summary>
+        /// The sessions whose open permission requests were not read (their location's read skipped by
+        /// <see cref="Limits.MaxLocations"/>, or failed).
+        /// </summary>
+        public HashSet<string> PermissionsUnchecked { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The sessions whose inbox was not read (skipped by <see cref="Limits.MaxProbes"/>, or failed); a running
+        /// session's inbox is not read (an inbox item makes only a session that is not running wait).
+        /// </summary>
+        public HashSet<string> InboxUnchecked { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The reads in two rounds: first the lookups of the wanted ids the listing lacks (so a joined run's archived
+        /// session gets its waiting reads too), then the permission locations and the inboxes, their slots given first
+        /// to the running sessions, then the launcher's (a track in their metadata) and the joined runs', then the rest;
+        /// orchestrators first within each. <paramref name="sessions"/> gets the sessions found by the lookups.
+        /// </summary>
         public async Task RunAsync(Dictionary<string, ServerSession> sessions, HashSet<string> active, IReadOnlyCollection<string> wanted)
         {
+            HashSet<string> joined = new(wanted, StringComparer.Ordinal);
+            IEnumerable<string> missing = wanted.Where(id => !sessions.ContainsKey(id)).Distinct(StringComparer.Ordinal).Take(limits.MaxProbes);
+            await Task.WhenAll(Workers([.. missing.Select(id => (Func<Task>)(async () => await LookupAsync(id).ConfigureAwait(false)))])).ConfigureAwait(false);
+            foreach ((string id, ServerSession s) in Found)
+            {
+                _ = sessions.TryAdd(id, s);
+            }
+
+            IOrderedEnumerable<ServerSession> order = sessions.Values.OrderBy(s => Rank(s, active, joined)).ThenBy(s => s.Role is SessionMeta.Orchestrator ? 0 : 1);
+            List<ServerSession> ranked = [.. order.ThenBy(s => s.Id, StringComparer.Ordinal)];
+            List<string> locations = [.. ranked.Select(s => s.Directory).OfType<string>().Distinct(StringComparer.Ordinal).Take(limits.MaxLocations)];
+            List<string> inboxes = [.. ranked.Where(s => !active.Contains(s.Id)).Select(s => s.Id).Take(limits.MaxProbes)];
             List<Func<Task>> reads = [async () => await PermissionsAsync(directory: null).ConfigureAwait(false)];
-            reads.AddRange(sessions.Values.Select(s => s.Directory).OfType<string>().Distinct(StringComparer.Ordinal).Take(limits.MaxLocations)
-                .Select(dir => (Func<Task>)(async () => await PermissionsAsync(dir).ConfigureAwait(false))));
-            // Orchestrators first: an inbox item waiting for one is what the operator acts on.
-            IEnumerable<ServerSession> idle = sessions.Values.Where(s => !active.Contains(s.Id))
-                .OrderBy(s => s.Role is SessionMeta.Orchestrator ? 0 : 1).Take(limits.MaxProbes);
-            reads.AddRange(idle.Select(s => (Func<Task>)(async () => await InboxAsync(s.Id).ConfigureAwait(false))));
-            reads.AddRange(wanted.Where(id => !sessions.ContainsKey(id)).Distinct(StringComparer.Ordinal).Take(limits.MaxProbes)
-                .Select(id => (Func<Task>)(async () => await LookupAsync(id).ConfigureAwait(false))));
-            // At most Parallel workers, each taking the next read until none is left.
-            int workers = Math.Clamp(limits.Parallel, 1, reads.Count);
-            await Task.WhenAll(Enumerable.Range(0, workers).Select(async _ => await WorkerAsync(reads).ConfigureAwait(false))).ConfigureAwait(false);
+            reads.AddRange(locations.Select(dir => (Func<Task>)(async () => await PermissionsAsync(dir).ConfigureAwait(false))));
+            reads.AddRange(inboxes.Select(id => (Func<Task>)(async () => await InboxAsync(id).ConfigureAwait(false))));
+            await Task.WhenAll(Workers(reads)).ConfigureAwait(false);
             lock (_gate)
             {
                 foreach ((string id, HashSet<string> requests) in _permissions)
                 {
                     Permissions[id] = requests;
                 }
+
+                foreach (ServerSession s in sessions.Values)
+                {
+                    // A session without a location is covered by the server's default location's read.
+                    if (s.Directory is { } dir ? !_locationsRead.Contains(dir) : !_defaultRead)
+                    {
+                        _ = PermissionsUnchecked.Add(s.Id);
+                    }
+
+                    if (!active.Contains(s.Id) && !_inboxRead.Contains(s.Id))
+                    {
+                        _ = InboxUnchecked.Add(s.Id);
+                    }
+                }
             }
+        }
+
+        /// <summary>
+        /// The workers of one round of reads: at most <see cref="Limits.Parallel"/>, each taking the next read until none
+        /// is left.
+        /// </summary>
+        private List<Task> Workers(List<Func<Task>> reads)
+        {
+            StrongBox<int> next = new(-1);
+            int workers = Math.Clamp(limits.Parallel, 1, Math.Max(1, reads.Count));
+            return [.. Enumerable.Range(0, workers).Select(async _ => await WorkerAsync(reads, () => Interlocked.Increment(ref next.Value)).ConfigureAwait(false))];
+        }
+
+        /// <summary>
+        /// The order of the waiting reads' slots: running sessions, then the launcher's and the joined runs', then the rest.
+        /// </summary>
+        private static int Rank(ServerSession s, HashSet<string> active, HashSet<string> joined)
+        {
+            if (active.Contains(s.Id))
+            {
+                return 0;
+            }
+
+            return s.Track is not null || joined.Contains(s.Id) ? 1 : 2;
         }
 
         /// <summary>
         /// One worker: the next read not taken yet, until none is left; any failure of a read (the deadline included)
         /// is counted, never thrown.
         /// </summary>
-        private async Task WorkerAsync(List<Func<Task>> reads)
+        private async Task WorkerAsync(List<Func<Task>> reads, Func<int> take)
         {
             int at;
-            while ((at = Interlocked.Increment(ref _next)) < reads.Count)
+            while ((at = take()) < reads.Count)
             {
                 try
                 {
@@ -254,6 +325,18 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
                     Add(session, id);
                 }
             }
+
+            lock (_gate)
+            {
+                if (directory is null)
+                {
+                    _defaultRead = true;
+                }
+                else
+                {
+                    _ = _locationsRead.Add(directory);
+                }
+            }
         }
 
         private void Add(string session, string request)
@@ -275,6 +358,12 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             JsonNode? answer = await server.GetAsync("/api/session/" + Uri.EscapeDataString(id) + "/inbox", "GET /api/session/<id>/inbox", token).ConfigureAwait(false);
             if (answer is null)
             {
+                // A 404: the session is gone since the listing; nothing waits in it.
+                lock (_gate)
+                {
+                    _ = _inboxRead.Add(id);
+                }
+
                 return;
             }
 
@@ -286,6 +375,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             lock (_gate)
             {
                 Inbox[id] = Math.Min(data.Count, MaxItems);
+                _ = _inboxRead.Add(id);
             }
         }
 

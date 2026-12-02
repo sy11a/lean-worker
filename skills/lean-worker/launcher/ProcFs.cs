@@ -66,24 +66,65 @@ internal sealed class ProcFs(string root)
     }
 
     /// <summary>
-    /// The signals this process ignores: the <c>SigIgn</c> mask of <c>self/status</c>, bit
-    /// <c>n - 1</c> for signal number <c>n</c>; null when the file or the line cannot be read.
+    /// The clock ticks per second of the start times in a stat line (<c>sysconf(_SC_CLK_TCK)</c> on Linux; null elsewhere
+    /// or when it cannot be told). A test sets its own.
     /// </summary>
-    public ulong? IgnoredSignals()
+    public long? TicksPerSecond { get; init; } = OperatingSystem.IsLinux() ? NativeMethods.ClockTicks() : null;
+
+    /// <summary>
+    /// The boot time (the <c>btime</c> line of <c>stat</c>, seconds since the epoch); null when it cannot be read.
+    /// </summary>
+    public DateTimeOffset? BootTime()
+    {
+        return LineValue(Path.Combine(Root, "stat"), "btime ") is { } value
+               && long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long seconds) && seconds is > 0 and < 253_402_300_799
+            ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+            : null;
+    }
+
+    /// <summary>
+    /// The rest of the first line of <paramref name="path"/> that starts with <paramref name="field"/>, trimmed; null when
+    /// the file cannot be read or has no such line.
+    /// </summary>
+    private static string? LineValue(string path, string field)
     {
         string[] lines;
         try
         {
-            lines = File.ReadAllLines(Path.Combine(Root, "self", "status"));
+            lines = File.ReadAllLines(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
 
-        const string Field = "SigIgn:";
-        string? line = Array.Find(lines, l => l.StartsWith(Field, StringComparison.Ordinal));
-        return line is not null && ulong.TryParse(line.AsSpan(Field.Length).Trim(), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong mask)
+        string? line = Array.Find(lines, l => l.StartsWith(field, StringComparison.Ordinal));
+        return line?[field.Length..].Trim();
+    }
+
+    /// <summary>
+    /// When the process of <paramref name="stat"/> started (the boot time plus its start ticks); null when the boot time
+    /// or the tick rate cannot be told.
+    /// </summary>
+    public DateTimeOffset? StartOf(ProcStat stat)
+    {
+        if (BootTime() is not { } boot || TicksPerSecond is not { } hz || hz <= 0 || stat.StartTicks < 0)
+        {
+            return null;
+        }
+
+        double seconds = (double)stat.StartTicks / hz;
+        return seconds < 1e9 ? boot.AddSeconds(seconds) : null;
+    }
+
+    /// <summary>
+    /// The signals this process ignores: the <c>SigIgn</c> mask of <c>self/status</c>, bit
+    /// <c>n - 1</c> for signal number <c>n</c>; null when the file or the line cannot be read.
+    /// </summary>
+    public ulong? IgnoredSignals()
+    {
+        return LineValue(Path.Combine(Root, "self", "status"), "SigIgn:") is { } value
+               && ulong.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong mask)
             ? mask
             : null;
     }

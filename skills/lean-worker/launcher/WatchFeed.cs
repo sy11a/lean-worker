@@ -1,7 +1,8 @@
 // What `status --watch` draws from on v2 (spec T4; plan P3-10): the latest read of each source, each kept up to date by
 // a loop of its own, so the draw loop never waits on any source and one slow source holds up no other.
 //   - the index: read again every interval (the v1 scope read; its file reads have their own deadlines, but a blocked
-//     read is never awaited by the draw loop);
+//     read is never awaited by the draw loop); a read that throws keeps the last rows, records the failure and its time
+//     for the header, and the rows' live states read stale until a read succeeds;
 //   - the server: a snapshot every interval, or at once when the events ask for one (a new session, a dropped stream);
 //     a read that fails keeps the last sessions but marks them stale (Answered false), never lost; the connection is
 //     opened again on the next round;
@@ -41,6 +42,8 @@ internal sealed class WatchFeed : IAsyncDisposable
     private UndeliveredWakes _wakes = UndeliveredWakes.None;
     private List<ClaudeRecordSource.Record> _records = [];
     private string? _eventsProblem;
+    private string? _indexProblem;
+    private DateTimeOffset? _indexFailedAt;
     private long _version;
 
     /// <summary>
@@ -101,7 +104,7 @@ internal sealed class WatchFeed : IAsyncDisposable
     {
         lock (_gate)
         {
-            return new StatusMerge.Inputs(_server, _wakes, _records) { Events = Events.View() };
+            return new StatusMerge.Inputs(_server, _wakes, _records) { Events = Events.View(), IndexProblem = _indexProblem };
         }
     }
 
@@ -190,13 +193,37 @@ internal sealed class WatchFeed : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// One read of the index. A read that fails is recorded with its time (the header says so, and the last rows' live
+    /// states read stale, M6) until a read succeeds; it is never swallowed silently.
+    /// </summary>
     private async Task IndexAsync(CancellationToken token)
     {
-        StatusScope.Listing? listing = await _readIndex().ConfigureAwait(false);
+        StatusScope.Listing? listing;
+        try
+        {
+            listing = await _readIndex().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ServerSource.Usable(ex, token))
+        {
+            lock (_gate)
+            {
+                // The time of the first failure since the last good read.
+                _indexFailedAt ??= _reader.Clock.GetUtcNow();
+                string at = _indexFailedAt.Value.ToString("HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+                _indexProblem = $"run index reads failing since {at} ({TerminalText.Clean(ex.Message, 200)}); its runs are shown as last read, live ones stale";
+            }
+
+            Bump();
+            return;
+        }
+
         token.ThrowIfCancellationRequested();
         lock (_gate)
         {
             _index = listing ?? _index with { Rows = [] };
+            _indexProblem = null;
+            _indexFailedAt = null;
         }
 
         Bump();

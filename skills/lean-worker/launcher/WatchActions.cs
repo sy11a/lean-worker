@@ -1,8 +1,17 @@
 // The two actions of `status --watch` on v2 (spec T4; plan P3-10): interrupt the selected row's session (L4: the request
 // V2Stop sends, POST /api/session/<id>/interrupt) and send it a message (K3: POST /api/session/<id>/synthetic with a
-// fresh msg_ id and delivery steer). No model is asked; the operator picks the row (up/down or k/j), presses i or m,
-// types the message (m), and confirms with y; any other key at a confirmation cancels. The row's session is fixed
-// when the action is chosen, so a redraw that moves the rows cannot change which session the confirmation acts on.
+// msg_ id and delivery steer). No model is asked; the operator picks the row (up/down or k/j), presses i or m, types the
+// message (m), and confirms with y; any other key at a confirmation cancels. The row's session is fixed when the action
+// is chosen, so a redraw that moves the rows cannot change which session the confirmation acts on.
+//   - The target is checked twice: at the choice (a row whose session is archived, or whose run's recorded session the
+//     server shows as another run's, "session mismatch", is refused) and right before the call: GET /api/session/<id>,
+//     and the call is refused as "target changed" when the session is archived or gone, or (a run's row) its
+//     metadata.run is no longer the run id (K3: an archived session runs a synthetic message's turn and stays archived).
+//   - The message id is made when the send is confirmed and kept with its session and text: a retry of the same text to
+//     the same session after an unknown outcome reuses it (K2: the same id to the same session gives no second turn).
+//     Once the POST was sent, a timeout or a failure is "outcome unknown (msg_... may have landed)", never "failed".
+//   - q with an action in flight waits for its answer up to CallWait ("q again to abandon"); the final answer, or
+//     "outcome unknown" when abandoned, is printed on the restored terminal (StatusWatch.Unified).
 //
 // Concurrency: keys are handled on the draw loop; the call itself runs on a task of its own (on a connection opened for
 // it and closed after, bounded by CallWait), so a slow server never holds up the table; its answer is shown in the
@@ -10,6 +19,7 @@
 // shown is cleaned (TerminalText); the typed message keeps printable characters only, at most MaxMessage of them.
 
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
@@ -33,9 +43,13 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     private readonly object _gate = new();
     private Mode _mode = Mode.Browse;
     private string _typed = string.Empty;
-    private (string Session, string Shown)? _target;
+    private Target? _target;
     private string? _answer;
     private bool _busy;
+    private bool _quitting;
+    private string? _inFlight;
+    private string? _inFlightId;
+    private (string Session, string Text, string Id)? _unsettled;
     private long _version;
 
     /// <summary>
@@ -57,6 +71,12 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     }
 
     /// <summary>
+    /// The session an action acts on, as fixed at the choice: its id, how it is named, and the run id its
+    /// <c>metadata.run</c> must hold (a run's row; null for a session's own row).
+    /// </summary>
+    private sealed record Target(string Session, string Shown, string? Run);
+
+    /// <summary>
     /// The key of the selected row (<see cref="StatusListing.RowKey"/>), kept across redraws; null: none yet.
     /// </summary>
     public string? Selected { get; private set; }
@@ -65,6 +85,34 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     /// Counts every change the footer shows (a prompt, an answer).
     /// </summary>
     public long Version => Interlocked.Read(ref _version);
+
+    /// <summary>
+    /// Whether an action's call is in flight.
+    /// </summary>
+    public bool InFlight
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _busy;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The last action's answer (null: none yet).
+    /// </summary>
+    public string? Answer
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _answer;
+            }
+        }
+    }
 
     /// <summary>
     /// The index of the selected row in <paramref name="rows"/> (the first row when the selection is gone).
@@ -117,6 +165,38 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         return outcome;
     }
 
+    /// <summary>
+    /// The watch is quitting with an action in flight: the footer says it waits for the answer, q again abandons it.
+    /// </summary>
+    public void Quitting()
+    {
+        lock (_gate)
+        {
+            _quitting = true;
+            _mode = Mode.Browse;
+        }
+
+        Bump();
+    }
+
+    /// <summary>
+    /// The line printed on the restored terminal when the watch ends: the answer of an action that ended while the
+    /// watch was quitting, or "outcome unknown" for one still in flight (abandoned); null when no action was waited for.
+    /// </summary>
+    public string? FinalLine()
+    {
+        lock (_gate)
+        {
+            if (_busy)
+            {
+                return "outcome unknown" + (_inFlightId is { } id ? " (" + id + " may have landed)" : string.Empty) + ": " + (_inFlight ?? "the action")
+                       + " was abandoned before it answered";
+            }
+
+            return _quitting ? _answer : null;
+        }
+    }
+
     private Outcome Browse(ConsoleKeyInfo key, IReadOnlyList<StatusRow> rows)
     {
         if (StatusWatch.Quits(key))
@@ -165,23 +245,50 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     }
 
     /// <summary>
-    /// Opens the prompt of an action on <paramref name="row"/>'s session, fixed now; a row without one is refused.
+    /// Opens the prompt of an action on <paramref name="row"/>'s session, fixed now; a row without one, with an
+    /// archived one, or whose run's recorded session is another run's (m9) is refused.
     /// </summary>
     private void Choose(StatusRow row, Mode mode)
     {
-        string? session = row.Session?.Id ?? StatusMerge.SessionId(row);
+        (string? session, string? run, string? refused) = TargetOf(row);
         lock (_gate)
         {
             if (session is null)
             {
-                _answer = "this row has no opencode 2 session to act on";
+                _answer = refused ?? "this row has no opencode 2 session to act on";
                 return;
             }
 
-            _target = (session, UnifiedTable.Describe(row) + " session " + TerminalText.Clean(session, ServerSession.MaxId));
+            _target = new Target(session, UnifiedTable.Describe(row) + " session " + TerminalText.Clean(session, ServerSession.MaxId), run);
             _typed = string.Empty;
             _mode = mode;
         }
+    }
+
+    /// <summary>
+    /// The session an action on <paramref name="row"/> acts on, the run id its metadata must name (a run's row), or why
+    /// the row is refused.
+    /// </summary>
+    private static (string? Session, string? Run, string? Refused) TargetOf(StatusRow row)
+    {
+        if (row.Session is { } s)
+        {
+            return s.Archived ? (null, null, "session " + TerminalText.Clean(s.Id, ServerSession.MaxId) + " is archived and is not acted on (K3)") : (s.Id, null, null);
+        }
+
+        if (row.Record is not null || row.Wake is not null || StatusMerge.SessionId(row) is not { } id)
+        {
+            return (null, null, null);
+        }
+
+        if (row.SessionMismatch)
+        {
+            return (null, null, StatusMerge.MismatchNote + ": the session run " + TerminalText.Clean(row.RunId, 64) + " recorded belongs to another run; not acted on");
+        }
+
+        return row.JoinedSession is { Archived: true }
+            ? (null, null, "session " + TerminalText.Clean(id, ServerSession.MaxId) + " is archived and is not acted on (K3)")
+            : (id, row.RunId, null);
     }
 
     private Outcome Type(ConsoleKeyInfo key)
@@ -211,8 +318,9 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
 
     private Outcome Confirm(ConsoleKeyInfo key, Mode mode)
     {
-        (string Session, string Shown) target;
+        Target target;
         string text;
+        string? messageId = null;
         lock (_gate)
         {
             if (key.KeyChar is not ('y' or 'Y') || _target is not { } t)
@@ -229,12 +337,22 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
 
             target = t;
             text = _typed;
+            if (mode is Mode.ConfirmSend)
+            {
+                // The id is made now and kept with its session and text: a retry of an unsettled send reuses it (K2).
+                messageId = _unsettled is { } u && string.Equals(u.Session, target.Session, StringComparison.Ordinal) && string.Equals(u.Text, text, StringComparison.Ordinal)
+                    ? u.Id
+                    : NewMessageId();
+            }
+
             _busy = true;
             _mode = Mode.Browse;
-            _answer = (mode is Mode.ConfirmSend ? "sending to " : "interrupting ") + target.Shown + " ...";
+            _inFlight = mode is Mode.ConfirmSend ? "the message to " + target.Shown : "the interrupt of " + target.Shown;
+            _inFlightId = messageId;
+            _answer = (mode is Mode.ConfirmSend ? "sending " + messageId + " to " : "interrupting ") + target.Shown + " ...";
         }
 
-        _ = Task.Run(async () => await RunAsync(mode, target, text).ConfigureAwait(false), CancellationToken.None);
+        _ = Task.Run(async () => await RunAsync(mode, target, text, messageId).ConfigureAwait(false), CancellationToken.None);
         return Outcome.None;
     }
 
@@ -247,16 +365,18 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     }
 
     /// <summary>
-    /// The call of one action on a connection of its own; its answer (or why it failed) goes to the footer.
+    /// The call of one action on a connection of its own: the target checked again, then the call; its answer (or why
+    /// it was refused, or that its outcome is unknown) goes to the footer.
     /// </summary>
-    private async Task RunAsync(Mode mode, (string Session, string Shown) target, string text)
+    private async Task RunAsync(Mode mode, Target target, string text, string? messageId)
     {
         string answer;
-        using CancellationTokenSource call = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        call.CancelAfter(CallWait);
+        Call call = new();
+        using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        deadline.CancelAfter(CallWait);
         try
         {
-            (IStatusServer? server, string? problem) = await open(call.Token).ConfigureAwait(false);
+            (IStatusServer? server, string? problem) = await open(deadline.Token).ConfigureAwait(false);
             if (server is null)
             {
                 answer = "not sent: " + (problem ?? "no opencode 2 server");
@@ -265,36 +385,104 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
             {
                 using (server)
                 {
-                    answer = mode is Mode.ConfirmSend
-                        ? await SendAsync(server, target, text, call.Token).ConfigureAwait(false)
-                        : await InterruptAsync(server, target, call.Token).ConfigureAwait(false);
+                    answer = await CallAsync(server, mode, target, text, messageId, call, deadline.Token).ConfigureAwait(false);
                 }
             }
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
-            answer = "failed: " + (call.IsCancellationRequested && !stop.IsCancellationRequested ? "no answer in time" : ServerSource.Problem(ex));
+            string why = deadline.IsCancellationRequested && !stop.IsCancellationRequested ? "no answer in time" : ServerSource.Problem(ex);
+            answer = call.Posted
+                ? (mode is Mode.ConfirmSend ? "outcome unknown (" + messageId + " may have landed): " : "outcome unknown (the interrupt may have landed): ")
+                  + why + "; " + target.Shown + (mode is Mode.ConfirmSend ? "; m with the same text retries with the same id" : string.Empty)
+                : "not sent: " + why;
         }
 
         lock (_gate)
         {
+            if (mode is Mode.ConfirmSend)
+            {
+                // A send that did not provably land keeps its id for a retry of the same text to the same session.
+                _unsettled = call.Posted && !call.Done ? (target.Session, text, messageId!) : null;
+            }
+
             _answer = answer;
             _busy = false;
+            _inFlight = null;
+            _inFlightId = null;
         }
 
         Bump();
     }
 
-    private static async Task<string> InterruptAsync(IStatusServer server, (string Session, string Shown) target, CancellationToken token)
+    /// <summary>
+    /// The target checked again (M2), then the action's call; the answer for the footer.
+    /// </summary>
+    private static async Task<string> CallAsync(IStatusServer server, Mode mode, Target target, string text, string? messageId, Call call, CancellationToken token)
     {
+        if (await RecheckAsync(server, target, token).ConfigureAwait(false) is { } changed)
+        {
+            return "not sent: target changed (" + changed + ")";
+        }
+
+        if (mode is Mode.ConfirmSend)
+        {
+            return await SendAsync(server, target, text, messageId!, call, token).ConfigureAwait(false);
+        }
+
+        return await InterruptAsync(server, target, call, token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Whether a call's request was sent (after it, a failure leaves the outcome unknown) and whether it answered.
+    /// </summary>
+    private sealed class Call
+    {
+        public bool Posted { get; set; }
+
+        public bool Done { get; set; }
+    }
+
+    /// <summary>
+    /// <c>GET /api/session/&lt;id&gt;</c> right before the call (M2): why the target changed (gone, archived, another run's,
+    /// an answer that cannot be used), or null when it still holds.
+    /// </summary>
+    private static async Task<string?> RecheckAsync(IStatusServer server, Target target, CancellationToken token)
+    {
+        JsonNode? answer = await server.GetAsync("/api/session/" + Uri.EscapeDataString(target.Session), "GET /api/session/<id>", token).ConfigureAwait(false);
+        if (answer is null)
+        {
+            return "the server no longer knows the session";
+        }
+
+        if (ServerSession.Read(answer["data"]) is not { } s || !string.Equals(s.Id, target.Session, StringComparison.Ordinal))
+        {
+            return "the server's answer for the session could not be used";
+        }
+
+        if (s.Archived)
+        {
+            return "the session is archived";
+        }
+
+        return target.Run is { } run && !string.Equals(s.Run, run, StringComparison.Ordinal)
+            ? StatusMerge.MismatchNote + ": the session is no longer run " + TerminalText.Clean(run, 64) + "'s"
+            : null;
+    }
+
+    private static async Task<string> InterruptAsync(IStatusServer server, Target target, Call call, CancellationToken token)
+    {
+        call.Posted = true;
         bool interrupted = await server.InterruptAsync(target.Session, token).ConfigureAwait(false);
+        call.Done = true;
         return interrupted ? "interrupted " + target.Shown : "nothing was running in " + target.Shown + " (interrupted: false)";
     }
 
-    private static async Task<string> SendAsync(IStatusServer server, (string Session, string Shown) target, string text, CancellationToken token)
+    private static async Task<string> SendAsync(IStatusServer server, Target target, string text, string id, Call call, CancellationToken token)
     {
-        string id = NewMessageId();
+        call.Posted = true;
         await server.SteerAsync(target.Session, id, text, token).ConfigureAwait(false);
+        call.Done = true;
         return "message " + id + " sent to " + target.Shown;
     }
 
@@ -313,6 +501,8 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
             string shown = _target?.Shown ?? string.Empty;
             string prompt = _mode switch
             {
+                _ when _quitting => "quitting: waiting up to " + ((int)CallWait.TotalSeconds).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                    + " s for the answer of the action in flight; q again to abandon it",
                 Mode.ConfirmInterrupt => "interrupt " + shown + "? y to confirm, any other key cancels",
                 // The end of a long message stays in view (the frame cuts a line at its width).
                 Mode.Typing => "message (Enter to finish, Esc cancels): " + TerminalText.Clean(_typed.Length > 60 ? "..." + _typed[^60..] : _typed, MaxMessage) + "_",

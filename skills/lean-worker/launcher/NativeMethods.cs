@@ -1,7 +1,7 @@
 // The few libc calls the opencode 2 checks need and .NET does not offer (Linux only; callers check
 // OperatingSystem.IsLinux first): the effective uid, the passwd entry's home, an open that cannot block on a FIFO,
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
-// link count), read, close and rename (the install's swaps). statx is used instead of fstat because
+// link count), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
 
 using System.Globalization;
@@ -42,6 +42,9 @@ internal static partial class NativeMethods
     private const int DirectoryFile = 0x4000;
     private const int SymlinkFile = 0xA000;
     private const int Enoent = 2;
+
+    // <unistd.h>: _SC_CLK_TCK (glibc, every Linux architecture).
+    private const int ScClkTck = 2;
     private const int Eintr = 4;
 
     /// <summary>
@@ -65,6 +68,15 @@ internal static partial class NativeMethods
         int dirOffset = (3 * IntPtr.Size) + (2 * sizeof(uint));
         IntPtr dir = Marshal.ReadIntPtr(entry, dirOffset);
         return dir == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(dir);
+    }
+
+    /// <summary>
+    /// The clock ticks per second of /proc's times (<c>sysconf(_SC_CLK_TCK)</c>); null when it cannot be told.
+    /// </summary>
+    public static long? ClockTicks()
+    {
+        long ticks = sysconf(ScClkTck);
+        return ticks > 0 ? ticks : null;
     }
 
     /// <summary>
@@ -256,4 +268,8 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int kill(int pid, int sig);
+
+    [LibraryImport(LibC)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial nint sysconf(int name);
 }

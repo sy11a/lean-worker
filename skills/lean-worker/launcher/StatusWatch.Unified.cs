@@ -1,8 +1,10 @@
-// `status --watch` as the one table (spec T1, T4; plan P3-10), when an opencode 2 server is configured or a Claude
-// record exists; the v1 watch (StatusWatch.cs) is unchanged otherwise. The sources are kept up to date by WatchFeed (the
+// `status --watch` as the one table (spec T1, T4; plan P3-10), when an opencode 2 server is configured, a Claude record
+// exists or a wake is open; the v1 watch (StatusWatch.cs) is unchanged otherwise. The sources are kept up to date by WatchFeed (the
 // server's snapshots and GET /api/event, the index, the files, each on its own loop); this loop only draws and reads
 // keys: it redraws when any source or the footer changed (Version), when the window was resized, and once a second for
-// the TIME column, and it never awaits a source. The two actions (interrupt, message) are WatchActions'. With output
+// the TIME column, and it never awaits a source. The two actions (interrupt, message) are WatchActions'; q with one in
+// flight waits for its answer up to CallWait (q again abandons it) and prints the answer, or "outcome unknown", on the
+// restored terminal. With output
 // redirected: one line per change of a row's state, as the v1 line mode, from the same feed (no actions: no terminal).
 
 using System.Runtime.CompilerServices;
@@ -16,10 +18,25 @@ internal sealed partial class StatusWatch
     /// </summary>
     private static readonly TimeSpan _linePoll = TimeSpan.FromMilliseconds(250);
 
+    /// <summary>
+    /// Whether the watch draws the one table: a server is configured, or the state directory holds a Claude record or
+    /// an open wake (M4: the wakes stay marked when runtime.json's opencode2 block is broken or removed).
+    /// </summary>
     private bool UnifiedWanted()
     {
         StatusSources sources = settings.Sources;
-        return sources.ServerConfigured || (sources.StateRoot is not null && sources.ReadFiles(reader).Records.Count > 0);
+        if (sources.ServerConfigured)
+        {
+            return true;
+        }
+
+        if (sources.StateRoot is null)
+        {
+            return false;
+        }
+
+        (UndeliveredWakes wakes, List<ClaudeRecordSource.Record> records) = sources.ReadFiles(reader);
+        return records.Count > 0 || wakes.Open.Count > 0;
     }
 
     private async Task<int> UnifiedAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
@@ -54,6 +71,20 @@ internal sealed partial class StatusWatch
             Restore();
         }
 
+        // M3: the answer of an action waited for at quit, or "outcome unknown" for one abandoned, on the restored terminal.
+        if (actions.FinalLine() is { } final)
+        {
+            try
+            {
+                await output.WriteLineAsync("lean-worker status: " + TerminalText.Clean(final, StatusText.ScopeLimit)).ConfigureAwait(false);
+                await output.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // A closed output: nothing to print on.
+            }
+        }
+
         return 0;
     }
 
@@ -62,9 +93,17 @@ internal sealed partial class StatusWatch
         long drawn = -1;
         long second = -1;
         List<StatusRow> rows = [];
+        // M3: q with an action in flight waits for its answer (up to CallWait on the watch's clock; the call itself is
+        // bounded by CallWait too); a second q abandons it.
+        DateTimeOffset? quitBy = null;
         while (!stop.IsCancellationRequested)
         {
             DateTimeOffset now = reader.Clock.GetUtcNow();
+            if (Waited(quitBy, actions, now))
+            {
+                return;
+            }
+
             long version = feed.Version + actions.Version;
             if (version != drawn || now.ToUnixTimeSeconds() != second || _resized)
             {
@@ -76,18 +115,14 @@ internal sealed partial class StatusWatch
 
             if (host.Terminal.ReadKey() is { } key)
             {
-                WatchActions.Outcome outcome = actions.Key(key, rows);
-                if (outcome is WatchActions.Outcome.Quit)
+                WatchActions.Outcome outcome = quitBy is null ? actions.Key(key, rows) : WhileQuitting(key);
+                if (outcome is WatchActions.Outcome.Quit && (quitBy is not null || !actions.InFlight))
                 {
                     return;
                 }
 
-                if (outcome is WatchActions.Outcome.Acknowledge)
-                {
-                    _unacknowledged.Clear();
-                    drawn = -1;
-                }
-
+                quitBy = outcome is WatchActions.Outcome.Quit ? Quitting(actions, now) : quitBy;
+                drawn = outcome is WatchActions.Outcome.Acknowledge ? Acknowledged() : drawn;
                 continue;
             }
 
@@ -96,6 +131,26 @@ internal sealed partial class StatusWatch
                 return;
             }
         }
+    }
+
+    // Quitting, and the action in flight answered or its wait is over.
+    private static bool Waited(DateTimeOffset? quitBy, WatchActions actions, DateTimeOffset now) => quitBy is { } by && (!actions.InFlight || now >= by);
+
+    // While quitting, only a second q (abandon) counts.
+    private static WatchActions.Outcome WhileQuitting(ConsoleKeyInfo key) => Quits(key) ? WatchActions.Outcome.Quit : WatchActions.Outcome.None;
+
+    // q with an action in flight: the footer says the watch waits for its answer; returns until when.
+    private static DateTimeOffset Quitting(WatchActions actions, DateTimeOffset now)
+    {
+        actions.Quitting();
+        return now + WatchActions.CallWait;
+    }
+
+    // Every ended row acknowledged; returns the version that forces a redraw.
+    private long Acknowledged()
+    {
+        _unacknowledged.Clear();
+        return -1;
     }
 
     /// <summary>

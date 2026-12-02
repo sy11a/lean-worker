@@ -437,9 +437,16 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
 - With an opencode 2 server configured (`runtime.json`), `status` without `--here`, `--run` or `--owner` shows the
   whole machine as one table: the runs, the server's sessions and the Claude orchestrator records, with the
   columns track, role, state, step, time in it, fill, cost, verdict and note. A `!` after the verdict marks an
-  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload. A source that
-  does not answer shows its rows as `stale`. In `status --watch` select a row with up/down, then `i` interrupts its
-  session or `m` sends it a message; both ask for `y` first.
+  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload; open wakes
+  draw this table even without a working server entry. A source that does not answer shows its rows as `stale`; so
+  does a session whose waiting could not be checked (note `waiting not checked`, counted in the header), a Claude
+  record whose pid cannot be verified against its `startedAt`, and, in `--watch`, the live runs while the run index
+  cannot be read (the header says since when). A run whose recorded session belongs to another run notes
+  `session mismatch`. In `status --watch` select a row with up/down, then `i` interrupts its session or `m` sends it
+  a message; both ask for `y` first, and the session is checked again right before the call (archived, gone or
+  another run's: refused, "target changed"). After a send whose answer was lost the footer says "outcome unknown
+  (msg_... may have landed)"; sending the same text again reuses that id, so it lands at most once. `q` while an
+  action runs waits up to 20 s for its answer (`q` again abandons) and prints it after the table closes.
 
 ## Records
 

@@ -4,7 +4,7 @@
 // (never argv, never an environment variable of this process, never printed), the listener check before any byte is
 // sent (ServerProbe: the unit's cgroup), V1's accepted versions; then ServerSource with its deadline. A server that does
 // not answer, refuses the password or gives a version not accepted is a stale source (its rows say so), never an exit
-// code of `status`. Without an opencode2 block and without a record the one table is not drawn: the v1 table holds.
+// code of `status`. Without an opencode2 block, a record and an open wake the one table is not drawn: the v1 table holds.
 
 namespace LeanWorker;
 

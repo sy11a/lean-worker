@@ -22,6 +22,29 @@ internal sealed record ServerSnapshot(
     private static readonly IReadOnlySet<string> _none = new HashSet<string>(StringComparer.Ordinal);
 
     /// <summary>
+    /// The sessions whose open permission requests were not read (a location past the read's bound, or a failed read).
+    /// </summary>
+    public IReadOnlySet<string> PermissionsUnchecked { get; init; } = _none;
+
+    /// <summary>
+    /// The sessions not running whose inbox was not read (past the read's bound, or a failed read).
+    /// </summary>
+    public IReadOnlySet<string> InboxUnchecked { get; init; } = _none;
+
+    /// <summary>
+    /// Whether session <paramref name="id"/> could be waiting unseen: its permission read is missing, or it is not
+    /// running (<paramref name="active"/>) and its inbox read is missing. Such a session is never called idle or
+    /// running with confidence.
+    /// </summary>
+    public bool WaitingUnchecked(string id, bool active) =>
+        Answered && (PermissionsUnchecked.Contains(id) || (!active && InboxUnchecked.Contains(id)));
+
+    /// <summary>
+    /// How many sessions of this read could be waiting unseen (the header's count).
+    /// </summary>
+    public int UncheckedCount => Answered ? Sessions.Keys.Count(id => WaitingUnchecked(id, Active.Contains(id))) : 0;
+
+    /// <summary>
     /// A server that did not answer: no sessions, every row of it <c>stale</c>.
     /// </summary>
     public static ServerSnapshot Stale(string problem, DateTimeOffset at)
