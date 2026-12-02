@@ -15,7 +15,8 @@
 //   rules are asks only the guard raises), so these checks are what tells the operator why.
 // `opencode2 orchestrator` (P3-12; spec R1) reuses two of them with lean-worker-reload in the guard's place: the version
 // entry pins it (RequireReloadPin), and GET /api/plugin lists it active with the same list rule (CheckPluginsAsync with a
-// required name). A worker launch does not need the reload plugin.
+// required name), for the default location and for the orchestrator's git root before and after its session's create
+// (CheckPluginsAtAsync with a required name, review M1). A worker launch does not need the reload plugin.
 // The seams (Options.SandboxProbe, the accepted list, the server handler) are in-process only.
 
 using System.Diagnostics;
@@ -382,22 +383,55 @@ internal static class V2WorkerChecks
     /// </summary>
     public static async Task CheckPluginsAtAsync(V2Connection server, V2Home home, OpencodeVersion entry, string directory, CancellationToken cancellationToken)
     {
+        (string? location, JsonArray list) = await ListAtAsync(server, directory, cancellationToken).ConfigureAwait(false);
+        CheckListAt(location, list, directory, home, entry, GuardName);
+    }
+
+    /// <summary>
+    /// The rule of the five-argument <c>CheckPluginsAtAsync</c> with <paramref name="required"/> (<see cref="GuardName"/>
+    /// or <see cref="ReloadName"/>) as the plugin that must be listed active at <paramref name="directory"/>: an
+    /// opencode 2 orchestrator checks <see cref="ReloadName"/> at its git root before and after its session's create
+    /// (P3-12 review M1: a project's own plugin folder or config can drop or add a plugin at that location only).
+    /// </summary>
+    public static async Task CheckPluginsAtAsync(V2Connection server, V2Home home, OpencodeVersion entry, string directory, string required, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(required);
+        (string? location, JsonArray list) = await ListAtAsync(server, directory, cancellationToken).ConfigureAwait(false);
+        CheckListAt(location, list, directory, home, entry, required);
+    }
+
+    /// <summary>
+    /// The location's answer checked: answered for <paramref name="directory"/>, and <paramref name="required"/> active.
+    /// </summary>
+    private static void CheckListAt(string? location, JsonArray list, string directory, V2Home home, OpencodeVersion entry, string required)
+    {
+        CheckLocation(location, directory, required);
+        CheckPluginList(list, home, entry, required);
+    }
+
+    /// <summary>
+    /// <c>GET /api/plugin</c> for the location <paramref name="directory"/>, read again while empty.
+    /// </summary>
+    private static async Task<(string? Location, JsonArray List)> ListAtAsync(V2Connection server, string directory, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(server);
-        ArgumentNullException.ThrowIfNull(home);
-        ArgumentNullException.ThrowIfNull(entry);
         ArgumentNullException.ThrowIfNull(directory);
         using Opencode2Api api = new(server);
-        (string? location, JsonArray list) = await ReadUntilListedAsync(async token => await api.PluginsAtAsync(directory, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
-        CheckLocation(location, directory);
-        CheckPluginList(list, home, entry);
+        return await ReadUntilListedAsync(async token => await api.PluginsAtAsync(directory, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Refuses a plugin list answered for another location than <paramref name="directory"/> (the seam unit tests use).
     /// </summary>
-    internal static void CheckLocation(string? location, string directory)
+    internal static void CheckLocation(string? location, string directory) => CheckLocation(location, directory, GuardName);
+
+    /// <summary>
+    /// <see cref="CheckLocation(string?, string)"/> naming <paramref name="required"/> in the refusal.
+    /// </summary>
+    internal static void CheckLocation(string? location, string directory, string required)
     {
         ArgumentNullException.ThrowIfNull(directory);
+        ArgumentNullException.ThrowIfNull(required);
         string asked = ResolvedPath.Of(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)));
         if (location is not null && Path.IsPathFullyQualified(location)
             && string.Equals(ResolvedPath.Of(Path.TrimEndingDirectorySeparator(location)), asked, StringComparison.Ordinal))
@@ -405,7 +439,8 @@ internal static class V2WorkerChecks
             return;
         }
 
-        throw new LaunchException($"GET /api/plugin for the location {ContextLine.Escape(directory)} answered for {(location is null ? "no location" : ContextLine.Escape(location))}, so whether {GuardName} is active where the worker session runs is not known (spec P2)");
+        string where = required is GuardName ? "where the worker session runs is not known (spec P2)" : "where the orchestrator session runs is not known (spec R1)";
+        throw new LaunchException($"GET /api/plugin for the location {ContextLine.Escape(directory)} answered for {(location is null ? "no location" : ContextLine.Escape(location))}, so whether {ContextLine.Escape(required)} is active {where}");
     }
 
     /// <summary>

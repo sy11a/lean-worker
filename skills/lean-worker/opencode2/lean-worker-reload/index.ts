@@ -6,8 +6,11 @@
 // silently, HX-M7-plugin-api).
 //
 // Which sessions: root sessions (no parentID) whose metadata.role is "orchestrator". Every other session is untouched:
-// no check, no steer, no refusal (the guard owns workers). A session whose answer cannot be read is not acted on, and a
-// line goes to the log (stderr, which the unit's journal keeps); it is never refused for that.
+// no check, no steer, no refusal (the guard owns workers). A session is classified only from a real answer (an object
+// whose id is the session's and whose metadata is an object); anything else is a failed read. A failed read of a
+// session not known as an orchestrator is not acted on, and a line goes to the log (stderr, which the unit's journal
+// keeps); it is never refused for that. A failed read of a session known as one (its role remembered, or a state of it
+// kept) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
 //
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
@@ -44,9 +47,10 @@
 //    LEAN_WORKER_BIN or LEAN_WORKER_CONFIG_DIR that is not an absolute path, an unknown limit (absent or 0, a model that
 //    cannot be named, GET /api/model failing), or a step that cannot be read (the message read failing, timing out,
 //    too large or of the wrong shape, or the newest finished assistant message without valid tokens: cause step-read)
-//    blocks the session's tools and steers once per cause saying why; a check that finds the cause gone unblocks (and a
-//    later break of the same cause steers again). A first call (no finished step) is not checked, so the line and the
-//    limit do not block it; a step-read block of an earlier check is lifted by it.
+//    blocks the session's tools and steers once per cause and session saying why; a check that finds the cause gone
+//    unblocks (a later break of the same cause blocks again, without a steer: m6). A read with no finished step is not
+//    checked against the line and the limit: for a session whose state had a step it is a step-read failure (m1);
+//    otherwise (the first call) it lifts only a step-read block, and any other cause stays.
 // 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
 //    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
@@ -54,26 +58,38 @@
 // 6. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
 //    session.tool.failed {type: "unknown"}), except a read, write or edit naming exactly one path, with no `..` part,
 //    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's. A session with
-//    no usable handoff allows nothing.
-// 7. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}) with id `msg_lw` + 24 hex. The id and
-//    text are kept per session and cause until a call with them answers; a failed or unanswered call is logged and sent
-//    again, with the same id and text, on the next check. At most one steer is in flight per session, so two
-//    overlapping checks of one session send it once. The check waits for the call up to STEER_WAIT_MS, so the steer is
-//    posted before the model call it precedes.
+//    no usable handoff allows nothing. A session with no state whose role is not known as "other" (after a plugin
+//    reload or a server restart, the state is gone) is checked first: execute.before awaits its session read and one
+//    check (one per session at a time, at most PROBE_TIMEOUT_MS) and then decides; a session that proves to be an
+//    orchestrator but whose read or check failed is refused (M2). A session with a state never awaits.
+// 7. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}). The key is the cause ("line" at the
+//    line, else the fail-closed cause): each is steered at most once per session (the episode of a failure goes to the
+//    log only, m6). The id is deterministic, `msg_lw` + the first 24 hex of SHA-256(sessionID + "\0" + key), so every
+//    instance of the plugin and every retry sends the same id (M2). A key whose id is already among the ids of the
+//    check's message read is marked steered and not sent (after a reload or restart, a steer already delivered is not
+//    sent twice). The text is kept per key until a call answers. A call is in flight per key; it is not awaited by the
+//    check (MEASURED HX-R1: a steer sent from the context hook reaches the next model call, not the one the hook
+//    precedes, so waiting only delayed the call, m3). A call unanswered after STEER_WAIT_MS is logged and counts as
+//    unanswered: the id is kept, the mark cleared, and the next check sends the same id again (m5), safe with the
+//    read-based skip. A failed call is sent again, with the same id, on the next check.
 //
 // Concurrency: the context hooks of one session, the subscriber and execute.before interleave only at awaits. A check
 // reads the cache, and writes its result, only after its last await, in one synchronous run: it is numbered when it
 // starts, and its result is dropped when a later-started check of the session already wrote one (so a slow check over an
 // old context-line.json or an old message read cannot undo a newer one). The steer's in-flight mark is set in that same
-// run. execute.before awaits nothing.
+// run. execute.before awaits only for a session without a state (6.).
 //
 // State: in memory per plugin instance, keyed by session id, behind state(sessionId) (fill, line, steered,
 // blockedSince, cause), which P3-13 reads to start the succession. A server restart or a plugin reload loses it: the
-// session's next context hook rebuilds it from the message read (a block at the line comes back at that check).
+// session's next context hook, or its next tool call, rebuilds it from the message read (a block at the line comes back
+// at that check; its steer, already in the session's messages, is not sent again).
+//
+// Test seams: under SEAMS, an unregistered Symbol exported from this module (tests import it), on a ctx that has no
+// `location`; opencode's ctx always has one, so the seams are ignored there (m9).
 
 import { execFile } from "node:child_process"
 import { Buffer } from "node:buffer"
-import { randomBytes } from "node:crypto"
+import { createHash } from "node:crypto"
 import { readFileSync, realpathSync, statSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -94,10 +110,14 @@ const MAX_ROLES = 10000
 // The most models whose line, and model and directory pairs whose limit, are cached.
 const MAX_LINES = 100
 const MAX_LIMITS = 1000
-// How long the context-line command may run, how long GET /api/model may take, how long a check waits for its steer.
+// How long the context-line command may run, how long GET /api/model may take, how long a steer call stays in flight
+// before it counts as unanswered (m5), how long execute.before waits for the check of a session without a state (M2).
 const LINE_TIMEOUT_MS = 10000
 const API_TIMEOUT_MS = 5000
 const STEER_WAIT_MS = 20000
+const PROBE_TIMEOUT_MS = 30000
+// The longest metadata.handoff taken (m10).
+const MAX_HANDOFF = 4096
 // The message read (R1): the page size and most pages, as the launcher's Opencode2Api.MessagePage and MaxMessagePages;
 // the most bytes and the longest time of the whole read. The most bytes of the GET /api/model answer.
 const MESSAGE_PAGE = 200
@@ -113,15 +133,16 @@ const PATH_KEYS = ["filePath", "path", "file_path", "file"]
 // A provider/model name as the launcher's --model takes it: no leading `-` (never read as an option), no space or
 // control character.
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+:-]*\/[A-Za-z0-9._@+:\/-]+$/
-// The in-process seams of a test (never set by opencode): the ctx a test hands to setup carries them under this key.
-const SEAMS = Symbol.for("lean-worker-reload.seams")
+// The in-process seams of a test (never set by opencode): the ctx a test hands to setup carries them under this key, an
+// unregistered Symbol only an importer of this module can name (m9); taken only from a ctx without `location`.
+export const SEAMS: unique symbol = Symbol("lean-worker-reload.seams")
 // The v2 home: this file lives in <v2 home>/plugins/lean-worker-reload/ (opencode2 install).
 const V2_HOME = ((): string | null => {
   try { return dirname(dirname(dirname(fileURLToPath(import.meta.url)))) } catch { return null }
 })()
 
 // Why a session is blocked: at its line (with or without a usable handoff), or a fail-closed cause.
-type Cause = "line" | "no-handoff" | "line-file" | "no-launcher" | "unknown-limit" | "step-read"
+type Cause = "line" | "no-handoff" | "line-file" | "no-launcher" | "unknown-limit" | "step-read" | "session-read"
 type Tokens = { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
 // The newest finished step of a message read: none yet, its message id and fields, or why it cannot be read.
 type StepRead = { kind: "none" } | { kind: "step"; message: string; tokens: Tokens } | { kind: "bad"; why: string }
@@ -146,13 +167,14 @@ type SessionState = {
   // At the line: set once, never cleared here (P3-13's succession or R4 ends it).
   atLine: boolean
   failure: Failure | null
-  // Counts the failures that cleared, so a later break of the same cause is a new steer key.
+  // Counts the failures that cleared (the log names it; the steer key is the cause alone, m6).
   episode: number
   blockedSince: number | null
-  // The steer keys a call answered; the kept id and text per key until one does; one steer in flight at a time.
+  // The steer keys a call answered or the message read showed; the kept id and text per key until then; per key the
+  // mark of its call in flight (cleared when it answers or after steerWaitMs, m5).
   steered: Set<string>
   pending: Map<string, { id: string; text: string }>
-  steering: boolean
+  inFlight: Map<string, object>
   // The number of the last check started, and of the last check whose result was written.
   started: number
   applied: number
@@ -175,7 +197,8 @@ type Seams = {
   readTimeoutMs?: number
   maxReadBytes?: number
   steerWaitMs?: number
-  ready?: (api: { state: (sessionId: string) => ReloadState | null }) => void
+  probeTimeoutMs?: number
+  ready?:(api: { state: (sessionId: string) => ReloadState | null }) => void
 }
 
 const message = (e: unknown): string => String((e as { message?: unknown })?.message ?? e)
@@ -234,6 +257,18 @@ const newestStep = (messages: unknown): StepRead => {
   return { kind: "none" }
 }
 
+// The ids of a message read's messages (the steer's read-based skip, M2): every object's string id.
+const idsOf = (messages: unknown): Set<string> => {
+  const ids = new Set<string>()
+  if (!Array.isArray(messages)) return ids
+  for (const m of messages) if (isObject(m) && typeof (m as any).id === "string") ids.add((m as any).id)
+  return ids
+}
+
+// The steer id of `key` for the session (M2): the same in every plugin instance and on every retry.
+const steerId = (sessionID: string, key: string): string =>
+  MESSAGE_PREFIX + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
+
 // "provider/model" of a model reference ({providerID, id} as the create body has it, {providerID, modelID} as
 // GET /api/model has it, or the text itself), or null.
 const modelOf = (m: any): string | null => {
@@ -266,6 +301,7 @@ const divisorOf = (answer: any, model: string): number | null => {
 const handoffProblem = (h: unknown): string | null => {
   if (h === undefined || h === null) return "the session's metadata has no \"handoff\" key"
   if (typeof h !== "string" || h === "") return "the session's metadata \"handoff\" is not a non-empty string"
+  if (h.length > MAX_HANDOFF) return `the session's metadata "handoff" is longer than ${MAX_HANDOFF} characters`
   if (/[\u0000-\u001f\u007f-\u009f]/.test(h)) return "the session's metadata \"handoff\" holds a control character"
   if (!isAbsolute(h)) return "the session's metadata \"handoff\" is not an absolute path"
   if (h.split("/").includes("..")) return "the session's metadata \"handoff\" holds a \"..\" part"
@@ -441,7 +477,8 @@ const bound = <K, V>(map: Map<K, V>, max: number): void => {
 }
 
 const setup = async (ctx: any) => {
-  const seams: Seams = ctx?.[SEAMS] ?? {}
+  // m9: opencode's ctx always carries `location`; seams only on a test's ctx without one.
+  const seams: Seams = (ctx !== null && typeof ctx === "object" && ctx.location === undefined ? ctx[SEAMS] : undefined) ?? {}
   const env = seams.env ?? process.env
   const now = seams.now ?? (() => Date.now())
   const log = seams.log ?? defaultLog
@@ -453,10 +490,13 @@ const setup = async (ctx: any) => {
   const models = seams.models ?? ((directory: string) => readModels(server, directory))
   const messages = seams.messages ?? ((sessionID: string) => readMessages(server, sessionID, readTimeoutMs, maxReadBytes))
   const steerWaitMs = seams.steerWaitMs ?? STEER_WAIT_MS
+  const probeTimeoutMs = seams.probeTimeoutMs ?? PROBE_TIMEOUT_MS
 
   const states = new Map<string, SessionState>()
   const roles = new Map<string, "orchestrator" | "other">()
   const classifying = new Set<string>()
+  // execute.before's check of a session without a state, one per session at a time (M2).
+  const probing = new Map<string, Promise<void>>()
   const lines = new Map<string, { stamp: string; result: Promise<LineResult> }>()
   const limits = new Map<string, Promise<LimitResult>>()
 
@@ -489,7 +529,7 @@ const setup = async (ctx: any) => {
       st = {
         step: null, directory: null, handoff: null, handoffProblem: null, model: null, fill: null, line: null,
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
-        steering: false, started: 0, applied: 0,
+        inFlight: new Map(), started: 0, applied: 0,
       }
     } else {
       states.delete(sessionID)
@@ -510,12 +550,15 @@ const setup = async (ctx: any) => {
     if (typeof api?.get !== "function") throw new Error("ctx.session.get is missing")
     let answer: any
     try { answer = await api.get({ sessionID }) } catch { answer = await api.get(sessionID) }
-    const info = answer?.data ?? answer
-    if (info === null || typeof info !== "object") throw new Error("the session's answer is not an object")
+    const info = isObject(answer?.data) ? answer.data : answer
+    // M3: a classification only from a real answer (the session itself, with an object metadata); else a failed read.
+    if (!isObject(info)) throw new Error("the session's answer is not an object")
+    if (info.id !== sessionID) throw new Error("the session's answer is not this session (its id differs)")
     const meta = info.metadata
+    if (!isObject(meta)) throw new Error("the session's answer has no metadata object")
     const parent = info.parentID
     const root = parent === undefined || parent === null || parent === ""
-    const orchestrator = root && meta !== null && typeof meta === "object" && meta.role === ORCHESTRATOR
+    const orchestrator = root && meta.role === ORCHESTRATOR
     if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null }
     const directory = info.location?.directory
     if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the orchestrator session has no absolute location.directory")
@@ -665,22 +708,36 @@ const setup = async (ctx: any) => {
       + "Tell the operator what this message says, then end your turn."
   }
 
-  // R2, the steer: at most one in flight per session, sent once per key; the id and text are kept until a call answers.
-  const steer = async (sessionID: string, st: SessionState, key: string, text: string): Promise<void> => {
-    if (st.steered.has(key) || st.steering) return
+  // R2, the steer: synchronous, never awaited by the check (m3). Once per key and session (m6); the id deterministic and
+  // skipped when the message read already holds it (M2); one call in flight per key, unanswered after steerWaitMs (m5).
+  const steer = (sessionID: string, st: SessionState, key: string, text: string, ids: Set<string> | null): void => {
+    if (st.steered.has(key) || st.inFlight.has(key)) return
+    let kept = st.pending.get(key)
+    if (kept === undefined) {
+      kept = { id: steerId(sessionID, key), text }
+      st.pending.set(key, kept)
+    }
+    const send = kept
+    if (ids !== null && ids.has(send.id)) {
+      st.steered.add(key)
+      st.pending.delete(key)
+      log(`session ${sessionID}: steer ${send.id} (${key}) is already in the session's messages, so it is not sent again`)
+      return
+    }
     const synthetic = ctx?.session?.synthetic
     if (typeof synthetic !== "function") {
       log(`session ${sessionID}: ctx.session.synthetic is missing, so the ${key} steer cannot be sent (the block holds)`)
       return
     }
-    let kept = st.pending.get(key)
-    if (kept === undefined) {
-      kept = { id: MESSAGE_PREFIX + randomBytes(12).toString("hex"), text }
-      st.pending.set(key, kept)
-    }
-    const send = kept
-    st.steering = true
-    const call = (async (): Promise<void> => {
+    const mark = {}
+    st.inFlight.set(key, mark)
+    const timer = setTimeout(() => {
+      if (st.inFlight.get(key) !== mark) return
+      st.inFlight.delete(key)
+      log(`session ${sessionID}: steer ${send.id} (${key}) has not answered in ${steerWaitMs / 1000} s; it counts as unanswered and is sent again, with the same id, on the next check`)
+    }, steerWaitMs)
+    try { (timer as any)?.unref?.() } catch { /* no unref */ }
+    void (async (): Promise<void> => {
       try {
         await synthetic.call(ctx.session, { sessionID, id: send.id, text: send.text, delivery: "steer" })
         st.steered.add(key)
@@ -689,18 +746,20 @@ const setup = async (ctx: any) => {
       } catch (e) {
         log(`session ${sessionID}: steer ${send.id} (${key}) failed (${clean(message(e))}); it is sent again, with the same id, on the next check`)
       } finally {
-        st.steering = false
+        clearTimeout(timer)
+        if (st.inFlight.get(key) === mark) st.inFlight.delete(key)
       }
     })()
-    const timer = delay(steerWaitMs)
-    try { await Promise.race([call, timer.promise]) } finally { timer.cancel() }
   }
 
-  // R1: the session's newest finished step, read through the server (a failed read is bad: fail closed for this check).
-  const stepOf = async (sessionID: string): Promise<StepRead> => {
-    try { return newestStep(await messages(sessionID)) } catch (e) {
-      return { kind: "bad", why: `its messages cannot be read through the server (${clean(message(e))}), so its fill is not known` }
+  // R1: the session's newest finished step, read through the server (a failed read is bad: fail closed for this check),
+  // and the ids of the messages read (null when the read failed).
+  const stepOf = async (sessionID: string): Promise<{ step: StepRead; ids: Set<string> | null }> => {
+    let list: unknown
+    try { list = await messages(sessionID) } catch (e) {
+      return { step: { kind: "bad", why: `its messages cannot be read through the server (${clean(message(e))}), so its fill is not known` }, ids: null }
     }
+    return { step: newestStep(list), ids: Array.isArray(list) ? idsOf(list) : null }
   }
 
   // R1, the check before a model call (see the header).
@@ -709,8 +768,17 @@ const setup = async (ctx: any) => {
     if (sessionID === "" || roles.get(sessionID) === "other") return
     let info: Info
     try { info = await readInfo(sessionID) } catch (e) {
-      log(`session ${sessionID}: its metadata cannot be read, so it is not checked (${message(e)})`)
-      return
+      // M3: a session known as an orchestrator is blocked (fail closed); any other is not acted on (no worker refused).
+      if (roles.get(sessionID) !== "orchestrator" && !states.has(sessionID)) {
+        log(`session ${sessionID}: its metadata cannot be read, so it is not checked (${message(e)})`)
+        return
+      }
+      const known = stateFor(sessionID)
+      known.applied = ++known.started
+      return conclude(sessionID, known, null, {
+        cause: "session-read",
+        why: `this session cannot be read through the server (${clean(message(e))}), so its fill is not known`,
+      }, null)
     }
     if (!info.orchestrator) {
       remember(sessionID, "other")
@@ -721,16 +789,17 @@ const setup = async (ctx: any) => {
     const number = ++st.started
     const model = modelOf(request?.model) ?? info.model
     const reading = stepOf(sessionID)
-    let step: StepRead
+    let read: { step: StepRead; ids: Set<string> | null }
     let line: LineResult
     let limit: LimitResult
     if (model === null || !MODEL_NAME.test(model)) {
       line = { ok: false, cause: "unknown-limit", why: `the model of this call is not known${model === null ? "" : ` ("${clean(model, 100)}" is not a provider/model name)`}, so its context limit is not known (C5)` }
       limit = { divisor: null, why: line.why }
-      step = await reading
+      read = await reading
     } else {
-      [step, line, limit] = await Promise.all([reading, lineOf(model), limitOf(model, info.directory)])
+      [read, line, limit] = await Promise.all([reading, lineOf(model), limitOf(model, info.directory)])
     }
+    const step = read.step
 
     // From here to the steer's in-flight mark: no await.
     if (states.get(sessionID) !== st) {
@@ -745,8 +814,15 @@ const setup = async (ctx: any) => {
     st.handoffProblem = problem
     st.model = model
     let failure: Failure | null = null
-    // No finished step yet: no check (the first call); a failure of an earlier check is gone with it.
-    if (step.kind !== "none") {
+    if (step.kind === "none") {
+      // m1: no finished step read. A session that had one: step-read. Else the first call: not checked against the
+      // line and the limit; it lifts only a step-read block, any other cause stays.
+      if (st.step !== null) {
+        failure = { cause: "step-read", why: `its message read found no finished step, but this session had one (${clean(st.step.message, 100)}), so its fill is not known` }
+      } else if (st.failure !== null && st.failure.cause !== "step-read") {
+        failure = st.failure
+      }
+    } else {
       if (!line.ok) failure = { cause: line.cause, why: line.why }
       else st.line = line.line
       if (limit.divisor === null) failure ??= { cause: "unknown-limit", why: limit.why }
@@ -759,6 +835,12 @@ const setup = async (ctx: any) => {
         if (limit.divisor !== null) st.fill = sumOf(tokens) / limit.divisor
       }
     }
+    return conclude(sessionID, st, model, failure, read.ids)
+  }
+
+  // The synchronous end of a check (no await): the line, the failure, the block and the steer. `ids`: the ids of the
+  // check's message read, null without one.
+  const conclude = (sessionID: string, st: SessionState, model: string | null, failure: Failure | null, ids: Set<string> | null): void => {
     if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine) {
       st.atLine = true
       log(`session ${sessionID}: at its line (${percent(st.fill)} >= ${percent(st.line)} of ${model}); its tools are blocked but for its handoff${st.handoff === null ? " (none usable: every tool)" : ""}`)
@@ -767,22 +849,55 @@ const setup = async (ctx: any) => {
     st.failure = st.atLine ? null : failure
     if (before !== null && (st.failure === null || st.failure.cause !== before.cause)) st.episode++
     if (st.failure !== null && (before === null || before.cause !== st.failure.cause)) {
-      log(`session ${sessionID}: tools blocked (${st.failure.cause}): ${st.failure.why}`)
+      log(`session ${sessionID}: tools blocked (${st.failure.cause}, episode ${st.episode}): ${st.failure.why}`)
     } else if (before !== null && st.failure === null && !st.atLine) {
       log(`session ${sessionID}: unblocked (${before.cause} is gone)`)
     }
     if (blocked(st)) st.blockedSince ??= now()
     else st.blockedSince = null
 
-    if (st.atLine) return steer(sessionID, st, "line", lineText(st))
-    if (st.failure !== null) return steer(sessionID, st, `${st.failure.cause}:${st.episode}`, failureText(st, st.failure))
+    if (st.atLine) steer(sessionID, st, "line", lineText(st), ids)
+    else if (st.failure !== null) steer(sessionID, st, st.failure.cause, failureText(st, st.failure), ids)
   }
 
-  // R2, the block: no await.
+  // M2: the check of a session without a state, run by execute.before; one per session at a time.
+  const probe = (sessionID: string): Promise<void> => {
+    let running = probing.get(sessionID)
+    if (running === undefined) {
+      running = (async (): Promise<void> => {
+        try { await check({ sessionID }) } finally { probing.delete(sessionID) }
+      })()
+      probing.set(sessionID, running)
+    }
+    return running
+  }
+
+  // R2, the block. A session with a checked state: no await. A session without one (none, or only the subscriber's
+  // record) whose role is not known as "other": its check first, at most probeTimeoutMs (M2).
   const before = async (call: any): Promise<void> => {
     const sessionID = typeof call?.sessionID === "string" ? call.sessionID : ""
-    const st = states.get(sessionID)
-    if (st === undefined || !blocked(st)) return
+    if (sessionID === "") return
+    let st = states.get(sessionID)
+    if (st === undefined || st.applied === 0) {
+      if (roles.get(sessionID) === "other") return
+      let failed = "no check wrote its state"
+      const timer = delay(probeTimeoutMs)
+      try {
+        const done = await Promise.race([probe(sessionID).then(() => true), timer.promise.then(() => false)])
+        if (!done) failed = `its check took longer than ${probeTimeoutMs / 1000} s`
+      } catch (e) {
+        failed = `its check failed (${clean(message(e))})`
+      } finally {
+        timer.cancel()
+      }
+      st = states.get(sessionID)
+      if (st === undefined || st.applied === 0) {
+        // Not proven an orchestrator: untouched (no worker refused). Proven one: fail closed.
+        if (roles.get(sessionID) !== "orchestrator") return
+        throw new Error(`${PREFIX}this orchestrator session could not be checked against its context line (${failed}), so this tool call is refused; the next check decides again`)
+      }
+    }
+    if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
     if (isHandoffCall(tool, call?.input ?? {}, st)) return
     if (st.atLine) {

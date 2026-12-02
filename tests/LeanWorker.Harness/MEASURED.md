@@ -338,6 +338,10 @@ Measured with `lean-worker-reload` loaded under 2.4.2 (`ReloadCases`, the stub r
   HX-R2-handoff-asked on `028af64`, where the plugin took the step from the event, the check before the call after the
   crossing step had no step yet. On the fix (`1ade18f`, which reads `GET /api/session/<id>/message` in the check),
   HX-R2 passes: `/message` already holds the finished step (`finish`, `tokens`) when that hook runs.
+- **Not measured** (the P3-12 review's M2 relies on both): whether a steer queued by `session.synthetic` already
+  shows, with its id, in `GET /api/session/<id>/message` before the call that carries it (the plugin skips a steer
+  whose id its read finds); and what `ctx.session.synthetic` does with an id already sent to the same session while
+  a turn runs. HX-K5 (b) measured only the HTTP route to an idle session (the same id: 200, no second call).
 
 ## HX-M7-plugin-load (plan A2, V3, G2)
 
