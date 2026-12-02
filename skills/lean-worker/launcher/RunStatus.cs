@@ -160,20 +160,25 @@ internal sealed class RunStatus
     /// right after the run dir exists, then the pointer in the per-user index; from here until
     /// the run's last status write, SIGTERM, SIGINT and SIGHUP are recorded. <paramref name="owner"/>
     /// is the launch's --owner key (already checked), if any; <paramref name="ownerTrack"/> the
-    /// launch's owner track (resolved by the launch), if any.
+    /// launch's owner track (resolved by the launch), if any; <paramref name="continuesFrom"/> and
+    /// <paramref name="generation"/> what the run continues and its generation (W4).
     /// </summary>
     public static RunStatus? Open(string runDir, string name, string chainId, int round, string? profile, string runtime,
         string provider, string model, decimal budgetUsd, decimal? wrapUpUsd, int timeoutMinutes, DateTimeOffset startedAt, string? worktree,
-        string? owner = null, string? ownerTrack = null)
+        string? owner = null, string? ownerTrack = null, string? continuesFrom = null, int generation = ContinueFrom.FirstGeneration)
     {
         RunStatusSpec spec = new(runDir, name, chainId, round, profile, runtime, provider, model, budgetUsd, wrapUpUsd,
-            timeoutMinutes, startedAt, worktree);
+            timeoutMinutes, startedAt, worktree)
+        {
+            ContinuesFrom = continuesFrom,
+            Generation = generation,
+        };
         return Open(spec, owner, variable => Environment.GetEnvironmentVariable(variable), ProcFs.Host, TimeProvider.System, Environment.ProcessId,
             handleSignals: true, ownerTrack);
     }
 
     /// <summary>
-    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?, string?)"/>
+    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?, string?, string?, int)"/>
     /// with its inputs: the environment (the kill switch, the owner variables, the index folder),
     /// /proc, the clock, the launcher's pid and whether the signal handler is registered.
     /// </summary>
@@ -896,6 +901,9 @@ internal sealed class RunStatus
                 ["chain_id"] = _spec.ChainId,
                 ["round"] = _spec.Round,
                 ["parent_run"] = _owner?.ParentRun,
+                // W4: the run this one continues (its run id) and the run's generation.
+                ["continuesFrom"] = _spec.ContinuesFrom,
+                ["generation"] = _spec.Generation,
             },
             ["launcher"] = _launcher.DeepClone(),
             ["worker"] = _worker?.DeepClone(),

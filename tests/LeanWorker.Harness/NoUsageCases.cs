@@ -82,7 +82,7 @@ public sealed class NoUsageCases
     private static (List<int> Streak, List<bool> Stops, int Max) Rule(List<StepTokens?> steps)
     {
         FillGauge gauge = new(new ModelLimit(Input: null, 200000, ModelLimits.Server), StubKey, 0.4);
-        Meter meter = new(Book(), "harness", Path.GetTempPath(), budget: 10m, wrapUpAt: null, string.Empty, gauge);
+        Meter meter = new(Book(), "harness", Path.GetTempPath(), budget: 10m, wrapUp: false, string.Empty, gauge);
         List<int> streak = [];
         List<bool> stops = [];
         foreach (StepTokens? step in steps)

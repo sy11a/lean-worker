@@ -97,6 +97,11 @@ internal sealed class V2Client
         };
     }
 
+    /// <summary>
+    /// The note naming the worker session: its id, track and generation (W4).
+    /// </summary>
+    private string SessionNote() => string.Create(CultureInfo.InvariantCulture, $"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation {_spec.Generation})");
+
     // The paths the session's floor and its tool-shell sandbox are built from (spec P1, section 8a).
     private SandboxPaths? _sandbox;
 
@@ -134,7 +139,7 @@ internal sealed class V2Client
             await V2WorkerChecks.CheckPluginsAtAsync(_server, home, entry, _workingDirectory, CancellationToken.None).ConfigureAwait(false);
         }
 
-        notes.Add($"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation 1)");
+        notes.Add(SessionNote());
         live?.SessionCreated(_sessionId);
         using Opencode2Api api = new(_server);
         V2Drive? drive = null;
@@ -302,7 +307,7 @@ internal sealed class V2Client
         WorkerSessionBody body = Opencode2Runtime.WorkerBody(_spec, sandbox);
         FloorV2.CreateSandboxFolders(sandbox);
         string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
-            body, instructions, CancellationToken.None).ConfigureAwait(false);
+            body, instructions, _spec.Generation, CancellationToken.None).ConfigureAwait(false);
         _ = string.Equals(id, _sessionId, StringComparison.Ordinal)
             ? id
             : throw new LaunchException($"the opencode 2 session {ContextLine.Escape(id)} is not {_sessionId}, the one the run client names");

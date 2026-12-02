@@ -85,7 +85,7 @@ internal static class StatusScope
     /// <paramref name="primary"/>. A bare entry, a prunable one or one whose directory is gone is
     /// skipped; none when <paramref name="cwd"/> is in no repository or git does not answer.
     /// </summary>
-    private static async Task<List<string>> WorktreeRunsRootsAsync(string cwd, string primary, ReadBudget budget)
+    internal static async Task<List<string>> WorktreeRunsRootsAsync(string cwd, string primary, ReadBudget budget)
     {
         List<string> found = [];
         if (await Git.RunAsync(cwd, "worktree", "list", "--porcelain", "-z").ConfigureAwait(false) is not { } listing)

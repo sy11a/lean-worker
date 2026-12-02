@@ -168,16 +168,36 @@ public sealed class RunStatusClaudeStreamTests : IDisposable
         Assert.Equal(seq, _rig.Status.Seq);
     }
 
+    /// <summary>
+    /// W1: the main chain's step (1000 + 9200 cache read + 50 output = 10250 tokens) is finished by its
+    /// message_delta; against a 20000-token window with the line at 40 % it crosses the line, so that line's status
+    /// write already shows the wrap-up. The budget is far away: the share of it plays no part any more.
+    /// </summary>
     [Fact]
-    public void The_wrap_up_flag_is_written_on_the_line_that_crosses_the_share()
+    public void The_wrap_up_flag_is_written_on_the_line_whose_finished_step_crosses_the_context_line()
     {
-        using StatusRig rig = new(new ClaudeRuntime(), budget: 4m, wrapUpAt: 0.5m);
+        using StatusRig rig = new(new ClaudeRuntime(), budget: 1000m, wrapUp: true, fill: SmallWindow());
         rig.Feed(MessageStart);
         Assert.False(rig.Live()["wrapped_up"]!.GetValue<bool>());
+        Assert.False(File.Exists(rig.Meter.WrapUpFile));
 
         rig.Feed(MessageDelta);
 
         Assert.True(rig.Live()["wrapped_up"]!.GetValue<bool>());
+        Assert.True(File.Exists(rig.Meter.WrapUpFile));
         Assert.Equal(2.02m, rig.Live()["cost_usd"]!.GetValue<decimal>());
     }
+
+    [Fact]
+    public void A_bare_run_crossing_the_context_line_writes_no_wrap_up_flag()
+    {
+        using StatusRig rig = new(new ClaudeRuntime(), budget: 1000m, wrapUp: false, fill: SmallWindow());
+        rig.Feed(MessageStart);
+        rig.Feed(MessageDelta);
+
+        Assert.False(rig.Live()["wrapped_up"]!.GetValue<bool>());
+        Assert.False(File.Exists(rig.Meter.WrapUpFile));
+    }
+
+    private static FillGauge SmallWindow() => new(new ModelLimit(Input: null, 20000, "server"), "anthropic/m", 0.4);
 }

@@ -1002,6 +1002,8 @@ internal sealed class SessionFollower
         _outcome.LastStepOutput = Json.Num(raw?["output"]);
         _outcome.Thinking += Json.Num(raw?["reasoning"]);
         _ = _meter.Fill?.Step(tokens);
+        // W1: the root's fill reaching the line wraps the run up (wrapup.json).
+        _ = _meter.CheckLine();
     }
 
     private void Text(string message, string? text)

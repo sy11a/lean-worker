@@ -27,7 +27,7 @@ public sealed class SessionFollowerTests : IDisposable
     public SessionFollowerTests()
     {
         _api = new FakeSessionApi(_clock);
-        _meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 1_000_000_000_000m, wrapUpAt: null, string.Empty, _gauge);
+        _meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 1_000_000_000_000m, wrapUp: false, string.Empty, _gauge);
         _follower = new SessionFollower(_api, Root, _meter, _outcome, live: null, Model, r =>
         {
             lock (_stops)
@@ -99,7 +99,7 @@ public sealed class SessionFollowerTests : IDisposable
     [Fact]
     public async Task A_step_the_cap_is_reached_on_asks_for_the_meter_stopAsync()
     {
-        Meter capped = new(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 50m, wrapUpAt: null, string.Empty);
+        Meter capped = new(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 50m, wrapUp: false, string.Empty);
         List<WorkerStop> stops = [];
         FakeSessionApi api = new FakeSessionApi(_clock).Hangs(Connected(), Started(), StepEnded(Root, "a1", 100), Succeeded());
         SessionFollower follower = new(api, Root, capped, new Outcome(), live: null, Model, r => stops.Add(r), _ => { }, _clock);

@@ -41,7 +41,7 @@ internal static partial class RunAsyncGolden
         "duration_ms", "total_cost_usd", "reported_cost_usd", "budget_usd", "wrap_up_usd", "wrapped_up", "hook_checks",
         "continued_from", "escalate_to", "worktree", "gate", "model_traits", "tokens", "context_first_call", "first_call_cache_read",
         "first_call_cache_read_share", "context_peak", "permission_denials", "write_scope", "changed_files", "out_of_scope",
-        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "owner_track", "fill", "fill_max", "no_usage_steps_max", "evidence_lines",
+        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "continuesFrom", "generation", "owner_track", "fill", "fill_max", "no_usage_steps_max", "evidence_lines",
     ];
 
     /// <summary>

@@ -16,4 +16,15 @@ internal sealed record RunStatusSpec(
     decimal? WrapUpUsd,
     int TimeoutMinutes,
     DateTimeOffset StartedAt,
-    string? Worktree);
+    string? Worktree)
+{
+    /// <summary>
+    /// The run id this run continues (W4), or null.
+    /// </summary>
+    public string? ContinuesFrom { get; init; }
+
+    /// <summary>
+    /// The run's generation (W4): the continued run's + 1, else 1.
+    /// </summary>
+    public int Generation { get; init; } = ContinueFrom.FirstGeneration;
+}

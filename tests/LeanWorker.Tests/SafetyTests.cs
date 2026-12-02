@@ -28,7 +28,7 @@ public class SafetyTests
         PriceBook book = PriceBook.FromJson(JsonNode.Parse("""
             {"unknownModel":"error","rates":{"USD":1},"models":{"anthropic/a":{"input":1,"output":1},"anthropic/b":{"input":1,"output":9}}}
             """)!.AsObject());
-        Meter meter = new(book, "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUpAt: null, string.Empty);
+        Meter meter = new(book, "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUp: false, string.Empty);
         _ = meter.Add(new Usage("1", "other", 0, 1_000_000, 0, 0, 0, 0));
         Assert.Equal(9m, meter.Spent);
         _ = Assert.Single(meter.Notes);

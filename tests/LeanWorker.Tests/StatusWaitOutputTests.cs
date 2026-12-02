@@ -91,7 +91,7 @@ public sealed class StatusWaitOutputTests : IDisposable
 
     [Theory]
     [InlineData("success", 0, "1 of 1 runs ended success")]
-    [InlineData("wrapped-up", 3, "1 of 1 runs ended, 1 wrapped up near the budget")]
+    [InlineData("wrapped-up", 3, "1 of 1 runs ended, 1 wrapped up at the context line")]
     [InlineData("error", 1, "1 of 1 runs ended not success")]
     [InlineData("budget-exceeded", 1, "1 of 1 runs ended not success")]
     [InlineData("no-usage", 1, "1 of 1 runs ended not success")]

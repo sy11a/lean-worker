@@ -249,22 +249,31 @@ public sealed class NoUsageLaunchTests : IDisposable
     }
 
     /// <summary>
+    /// W1: one main-chain call finished over the context line (100,050 tokens of claude-haiku-4-5's 200,000 cross the
+    /// 40 % line), so the meter writes wrapup.json for it.
+    /// </summary>
+    private static string[] LineCall(string id) => [Start(id, Counts(100000)), Delta(Counts(100000, 50))];
+
+    // A lean run (wrap-up on, W1) far below its budget: only the context line makes the meter write wrapup.json.
+    private static void Lean(Options o)
+    {
+        o.Mode = "auto";
+        o.MaxBudgetUsd = 2m;
+    }
+
+    /// <summary>
     /// m1: a no-usage stop, then a metering failure on a later line already in the pipe (the wrap-up file cannot be
-    /// written, its path is a directory): the meter's stop came first, so the run reads no-usage.
+    /// written, its path is a directory, and a finished step crosses the line): the meter's stop came first, so the
+    /// run reads no-usage.
     /// </summary>
     [Fact]
     public async Task A_no_usage_stop_followed_by_a_metering_failure_reads_no_usageAsync()
     {
         string root = _dirs.NewRoot();
         string script = "mkdir \"$LEAN_WORKER_RUN_DIR/wrapup.json\"\n" +
-            Emit(thenWait: true, [.. ZeroCall("z1"), .. ZeroCall("z2"), .. ZeroCall("z3"), Start("m1", Counts(1000000))]);
+            Emit(thenWait: true, [.. ZeroCall("z1"), .. ZeroCall("z2"), .. ZeroCall("z3"), .. LineCall("m1")]);
 
-        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o =>
-        {
-            o.Mode = "auto";
-            o.MaxBudgetUsd = 2m;
-            o.WrapUpAt = 0.5m;
-        });
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o => Lean(o));
 
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         Assert.Contains("metering failed, worker stopped", await File.ReadAllTextAsync(Path.Combine(runDir, "stderr.txt.launcher"), TestContext.Current.CancellationToken), StringComparison.Ordinal);
@@ -352,23 +361,19 @@ public sealed class NoUsageLaunchTests : IDisposable
     }
 
     /// <summary>
-    /// m1 (issue #185): a metering failure (the wrap-up file cannot be written, its path is a directory) kills the
-    /// worker first; a later line in the pipe completes the streak. The first stop's reason decides (StopOnce keeps
-    /// it), so the run reads budget-exceeded, as a metering failure's kill does, not no-usage.
+    /// m1 (issue #185): a metering failure (the wrap-up file cannot be written, its path is a directory, and a finished
+    /// step crosses the line) kills the worker first; a later line in the pipe completes the streak. The first stop's
+    /// reason decides (StopOnce keeps it), so the run reads budget-exceeded, as a metering failure's kill does, not
+    /// no-usage.
     /// </summary>
     [Fact]
     public async Task A_metering_failure_kill_followed_by_a_completed_streak_reads_budget_exceededAsync()
     {
         string root = _dirs.NewRoot();
         string script = "mkdir \"$LEAN_WORKER_RUN_DIR/wrapup.json\"\n" +
-            Emit(thenWait: true, [Start("m1", Counts(1000000)), .. ZeroCall("z1"), .. ZeroCall("z2"), .. ZeroCall("z3")]);
+            Emit(thenWait: true, [.. LineCall("m1"), .. ZeroCall("z1"), .. ZeroCall("z2"), .. ZeroCall("z3")]);
 
-        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o =>
-        {
-            o.Mode = "auto";
-            o.MaxBudgetUsd = 2m;
-            o.WrapUpAt = 0.5m;
-        });
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o => Lean(o));
 
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         Assert.Contains("metering failed, worker stopped", await File.ReadAllTextAsync(Path.Combine(runDir, "stderr.txt.launcher"), TestContext.Current.CancellationToken), StringComparison.Ordinal);
@@ -388,19 +393,18 @@ public sealed class NoUsageLaunchTests : IDisposable
     public async Task A_metering_failure_kill_alone_reads_budget_exceededAsync()
     {
         string root = _dirs.NewRoot();
-        string script = "mkdir \"$LEAN_WORKER_RUN_DIR/wrapup.json\"\n" + Emit(thenWait: true, [Start("m1", Counts(1000000)), .. ZeroCall("z1"), .. ZeroCall("z2")]);
+        string script = "mkdir \"$LEAN_WORKER_RUN_DIR/wrapup.json\"\n" + Emit(thenWait: true, [.. LineCall("m1"), .. ZeroCall("z1"), .. ZeroCall("z2")]);
 
-        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o =>
-        {
-            o.Mode = "auto";
-            o.MaxBudgetUsd = 2m;
-            o.WrapUpAt = 0.5m;
-        });
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(root, script, o => Lean(o));
 
         Assert.Equal(1, code);
-        JsonObject s = RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout));
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+        Assert.Contains("metering failed, worker stopped", await File.ReadAllTextAsync(Path.Combine(runDir, "stderr.txt.launcher"), TestContext.Current.CancellationToken), StringComparison.Ordinal);
+        JsonObject s = RunAsyncGolden.Summary(runDir);
         Assert.Equal("budget-exceeded", s["status"]!.GetValue<string>());
         Assert.Equal(2, s["no_usage_steps_max"]!.GetValue<int>());
+        // W1: wrapup.json was never written, so the run claims no wrap-up.
+        Assert.False(s["wrapped_up"]!.GetValue<bool>());
     }
 
     [Fact]

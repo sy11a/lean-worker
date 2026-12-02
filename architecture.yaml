@@ -24,7 +24,7 @@ metric_debt:
     cyclomatic_complexity: 16
   - project: "LeanWorker"
     symbol: "M:LeanWorker.LaunchRun.ResolveOptions"
-    cyclomatic_complexity: 19
+    cyclomatic_complexity: 16
   - project: "LeanWorker"
     symbol: "M:LeanWorker.OpencodeRuntime.Parse(System.Text.Json.Nodes.JsonObject,LeanWorker.Outcome)"
     cyclomatic_complexity: 19

@@ -5,14 +5,14 @@
 // Project notes (<runs-root>/project.md) are given to every worker unless --no-project-notes;
 // a per-task --system file is appended after them.
 //
-// Spend is metered live from the worker's stream with the price book (prices.json). Past the wrap-up share of the
-// budget a pre-tool hook blocks every tool call, so the worker's last message is a handoff; at the budget the
-// launcher stops the worker.
+// Spend is metered live from the worker's stream with the price book (prices.json). Once the context fill reaches the
+// model's line (context-line.json, spec W1) a pre-tool hook blocks every tool call, so the worker's last message is a
+// handoff; at the budget the launcher stops the worker.
 //
-// Exit codes: 0 = worker finished without error (or a gate chain ended clean), 1 = worker reported an error
-// (or the provider's output limit truncated the run),
-// 2 = launcher failed, 3 = worker wrapped up near its budget and left a handoff (continue with
-// --continue-from <run-dir>), 4 = a gate chain ended stuck, 5 = a gate chain ended in an error,
+// Exit codes (spec W6, RunEnd): 0 = worker finished without error (or a gate chain ended clean), 1 = every failed end
+// (an error, truncated, budget-exceeded, no-usage, out-of-scope, ...),
+// 2 = launcher failed or the launch was refused, 3 = worker wrapped up at the line and left a handoff (continue with
+// --continue-from <run>), 4 = a gate chain ended stuck, 5 = a gate chain ended in an error,
 // 8 = the opencode 2 server does not answer (or refuses the password, or gives no version), 9 = its version is not
 // accepted (opencode-versions.json).
 

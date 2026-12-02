@@ -12,24 +12,148 @@ public class MeterTests
     private static PriceBook Book() => PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject());
 
     [Fact]
-    public void Wraps_up_at_the_share_and_reports_the_cap_once()
+    public void Reports_the_cap_once_and_spending_past_half_the_budget_no_longer_wraps_up()
     {
         string dir = Directory.CreateTempSubdirectory().FullName;
-        Meter meter = new(Book(), "anthropic", dir, budget: 10, wrapUpAt: 0.5m, "HANDOFF please");
+        Meter meter = new(Book(), "anthropic", dir, budget: 10, wrapUp: true, "HANDOFF please", Gauge());
         Assert.False(meter.Add(new Usage("1", "m", 4, 0, 0, 0, 0, 0)));
-        Assert.False(meter.WrappedUp);
         Assert.False(meter.Add(new Usage("2", "m", 2, 0, 0, 0, 0, 0)));
-        Assert.True(meter.WrappedUp);
-        Assert.Contains("HANDOFF please", File.ReadAllText(meter.WrapUpFile), StringComparison.Ordinal);
+        Assert.False(meter.CheckLine());
+        Assert.False(meter.WrappedUp);
+        Assert.False(File.Exists(meter.WrapUpFile));
         Assert.True(meter.Add(new Usage("3", "m", 5, 0, 0, 0, 0, 0)));
         Assert.False(meter.Add(new Usage("4", "m", 1, 0, 0, 0, 0, 0)));
         Assert.Equal(12m, meter.Spent);
+        Assert.False(meter.WrappedUp);
+    }
+
+    // ---- the W1 wrap-up on the context line (Meter.CheckLine)
+
+    private static Meter Lined(FillGauge? gauge, bool wrapUp = true, decimal budget = 10) =>
+        new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, budget, wrapUp, "HANDOFF please", gauge);
+
+    [Fact]
+    public void W1_a_step_below_the_line_writes_no_marker()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = gauge.Step(Numbers(39_999));
+
+        Assert.False(meter.CheckLine());
+        Assert.False(meter.WrappedUp);
+        Assert.False(File.Exists(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void W1_a_step_at_the_line_writes_the_marker_once_and_later_steps_over_it_do_not_again()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = gauge.Step(Numbers(10_000));
+        Assert.False(meter.CheckLine());
+
+        _ = gauge.Step(Numbers(40_000));
+        Assert.True(meter.CheckLine());
+        Assert.True(meter.WrappedUp);
+        string first = File.ReadAllText(meter.WrapUpFile);
+
+        _ = gauge.Step(Numbers(90_000));
+        Assert.False(meter.CheckLine());
+        _ = gauge.Step(tokens: null);
+        Assert.False(meter.CheckLine());
+        Assert.True(meter.WrappedUp);
+        Assert.Equal(first, File.ReadAllText(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void W1_a_step_over_the_line_wraps_up_even_when_earlier_steps_never_reached_it()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = gauge.Step(Numbers(75_000));
+
+        Assert.True(meter.CheckLine());
+        Assert.True(meter.WrappedUp);
+        Assert.False(meter.CapReached);
+    }
+
+    [Fact]
+    public void W1_the_marker_carries_the_fill_the_spend_the_budget_and_the_handoff_reason()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge, budget: 10);
+        Assert.False(meter.Add(new Usage("1", "m", 3, 0, 0, 0, 0, 0)));
+        _ = gauge.Step(Numbers(45_000));
+        Assert.True(meter.CheckLine());
+
+        JsonObject marker = JsonNode.Parse(File.ReadAllText(meter.WrapUpFile))!.AsObject();
+        Assert.Equal(["at", "fill", "spent_usd", "budget_usd", "reason"], marker.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.True(DateTimeOffset.TryParse(marker["at"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture, out _));
+        JsonObject fill = marker["fill"]!.AsObject();
+        Assert.Equal(0.45, fill["share"]!.GetValue<double>());
+        Assert.Equal(45_000, fill["tokens"]!.GetValue<long>());
+        Assert.Equal(100_000, fill["divisor"]!.GetValue<long>());
+        Assert.Equal(0.4, fill["line"]!.GetValue<double>());
+        Assert.Equal("server", fill["source"]!.GetValue<string>());
+        Assert.Equal(3m, marker["spent_usd"]!.GetValue<decimal>());
+        Assert.Equal(10m, marker["budget_usd"]!.GetValue<decimal>());
+        Assert.Equal("Context nearly full (45 % of the window; the line is 40 %). Tool calls are now blocked. HANDOFF please", marker["reason"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// The state follows the marker: when wrapup.json cannot be written (its path is a folder), the failure goes up as
+    /// an exception both callers take as a metering failure, the run claims no wrap-up, and a later step over the line,
+    /// once the file can be written, wraps up after all.
+    /// </summary>
+    [Fact]
+    public void W1_when_wrapup_json_cannot_be_written_the_run_claims_no_wrap_up_and_the_failure_goes_up()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = Directory.CreateDirectory(meter.WrapUpFile);
+        _ = gauge.Step(Numbers(45_000));
+
+        Exception? ex = Record.Exception(() => meter.CheckLine());
+
+        Assert.True(ex is IOException or UnauthorizedAccessException, $"not a metering failure the callers catch: {ex}");
+        Assert.False(meter.WrappedUp);
+
+        Directory.Delete(meter.WrapUpFile);
+        _ = gauge.Step(Numbers(46_000));
+        Assert.True(meter.CheckLine());
+        Assert.True(meter.WrappedUp);
+        Assert.True(File.Exists(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void W1_a_bare_run_never_wraps_up_however_full_the_context()
+    {
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge, wrapUp: false);
+        _ = gauge.Step(Numbers(99_000));
+
+        Assert.False(meter.CheckLine());
+        Assert.False(meter.WrappedUp);
+        Assert.False(File.Exists(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void W1_a_meter_without_a_gauge_or_with_steps_without_numbers_never_wraps_up()
+    {
+        Meter bare = Lined(gauge: null);
+        Assert.False(bare.CheckLine());
+
+        FillGauge gauge = Gauge();
+        Meter meter = Lined(gauge);
+        _ = gauge.Step(tokens: null);
+        Assert.False(meter.CheckLine());
+        Assert.False(File.Exists(meter.WrapUpFile));
     }
 
     [Fact]
     public void A_call_reported_twice_counts_once()
     {
-        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUpAt: null, string.Empty);
+        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUp: false, string.Empty);
         _ = meter.Add(new Usage("1", "m", 1, 0, 0, 0, 0, 0));
         _ = meter.Add(new Usage("1", "m", 3, 0, 0, 0, 0, 0));
         Assert.Equal(3m, meter.Spent);
@@ -41,7 +165,7 @@ public class MeterTests
     private static FillGauge Gauge() => new(new ModelLimit(Input: null, 100000, "server"), "anthropic/m", 0.4);
 
     private static Meter WithGauge(FillGauge gauge, decimal budget = 100) =>
-        new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, budget, wrapUpAt: null, string.Empty, gauge);
+        new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, budget, wrapUp: false, string.Empty, gauge);
 
     private static StepTokens Numbers(long input) => new(input, 0, 0, 0, 0);
 
@@ -102,7 +226,7 @@ public class MeterTests
     [Fact]
     public void A_meter_without_a_gauge_never_stops_for_no_usage()
     {
-        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUpAt: null, string.Empty);
+        Meter meter = new(Book(), "anthropic", Directory.CreateTempSubdirectory().FullName, 100, wrapUp: false, string.Empty);
 
         Assert.False(meter.StopForNoUsage());
         Assert.False(meter.NoUsageStopped);

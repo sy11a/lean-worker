@@ -25,7 +25,7 @@ public sealed class SessionFollowerToolTests : IDisposable
     public SessionFollowerToolTests()
     {
         _api = new FakeSessionApi(_clock);
-        Meter meter = new(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 1_000_000_000_000m, wrapUpAt: null, string.Empty);
+        Meter meter = new(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dir, budget: 1_000_000_000_000m, wrapUp: false, string.Empty);
         _follower = new SessionFollower(_api, Root, meter, _outcome, live: null, Model, r =>
         {
             lock (_stops)

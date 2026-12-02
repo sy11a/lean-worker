@@ -26,12 +26,13 @@ internal sealed class StatusWait(StatusReader reader, StatusHost host, TextWrite
     public const int AllSuccess = 0;
 
     /// <summary>
-    /// A run ended not success: failed, orphaned, lost, gone, or a gate chain that did not end clean.
+    /// A run ended not success: failed (budget-exceeded, no-usage and permission-denied included, W6), orphaned,
+    /// lost, gone, or a gate chain that did not end clean.
     /// </summary>
     public const int SomeFailed = 1;
 
     /// <summary>
-    /// None failed, at least one wrapped up near its budget.
+    /// None failed, at least one wrapped up (its context fill reached the line, W1).
     /// </summary>
     public const int SomeWrappedUp = 3;
 
@@ -263,7 +264,7 @@ internal sealed class StatusWait(StatusReader reader, StatusHost host, TextWrite
             SomeFailed => string.Create(_ic, $"{units.Count(u => u.Ended && JudgeUnit(u) is Verdict.Failed)} of {units.Count} runs ended not success"),
             Unresolved => string.Create(_ic,
                 $"{units.Count - ended} of {units.Count} runs stayed unknown or unreadable past the grace of {StatusText.Duration(settings.Grace)}"),
-            SomeWrappedUp => string.Create(_ic, $"{ended} of {units.Count} runs ended, {units.Count(u => u.Ended && JudgeUnit(u) is Verdict.WrappedUp)} wrapped up near the budget"),
+            SomeWrappedUp => string.Create(_ic, $"{ended} of {units.Count} runs ended, {units.Count(u => u.Ended && JudgeUnit(u) is Verdict.WrappedUp)} wrapped up at the context line"),
             _ => string.Create(_ic, $"{ended} of {units.Count} runs ended success"),
         };
     }
@@ -271,17 +272,18 @@ internal sealed class StatusWait(StatusReader reader, StatusHost host, TextWrite
     /// <summary>
     /// What an ended run counts as: wrapped-up; success when its final state is success and, when
     /// its end records an exit code, that code is 0 (a gate chain that ended stuck or in an error
-    /// records success with 4 or 5); anything else is a failure (orphaned, lost and gone included).
+    /// records success with 4 or 5); anything else is a failure (orphaned, lost and gone included,
+    /// and every end W6 adds: budget-exceeded, no-usage, permission-denied).
     /// </summary>
     internal static Verdict Judge(StatusRow row)
     {
-        if (row.State is "wrapped-up")
+        if (row.State is RunEnd.WrappedUp)
         {
             return Verdict.WrappedUp;
         }
 
         bool clean = row.Status?["end"] is not JsonObject end || StatusProbe.NumOrNull(end["exit_code"]) is null or 0;
-        return row.State is "success" && clean ? Verdict.Success : Verdict.Failed;
+        return row.State is RunEnd.Success && clean ? Verdict.Success : Verdict.Failed;
     }
 
     /// <summary>

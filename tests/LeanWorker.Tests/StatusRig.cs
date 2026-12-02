@@ -15,14 +15,14 @@ internal sealed class StatusRig : IDisposable
 
     private readonly TempDirs _dirs = new();
 
-    public StatusRig(IRuntime runtime, decimal budget = 100m, decimal? wrapUpAt = null, FillGauge? fill = null)
+    public StatusRig(IRuntime runtime, decimal budget = 100m, bool wrapUp = false, FillGauge? fill = null)
     {
         Runtime = runtime;
         RunDir = _dirs.Create("lw-rig");
         Clock = new FakeClock(StatusDocs.Now);
         Proc = new FakeProcRoot();
         Proc.Add(4000, 7432110);
-        Meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dirs.Create("lw-rig-meter"), budget, wrapUpAt, "HANDOFF", fill);
+        Meter = new Meter(PriceBook.FromJson(JsonNode.Parse(BookJson)!.AsObject()), "anthropic", _dirs.Create("lw-rig-meter"), budget, wrapUp, "HANDOFF", fill);
         Outcome = new Outcome { Fill = fill };
         Status = new RunStatus(new RunStatusSpec(RunDir, "rig", "rig", 1, Profile: null, "opencode", "anthropic", "m", budget, WrapUpUsd: null, 60,
             StatusDocs.Now, Worktree: null), Proc.Fs, Clock, 4000);
@@ -45,13 +45,14 @@ internal sealed class StatusRig : IDisposable
     public RunStatus Status { get; }
 
     /// <summary>
-    /// One stream line, as the launcher handles it: the runtime parses it, the Meter prices its
-    /// usage, then the writer sees it.
+    /// One stream line, as the launcher handles it: the runtime parses it (a finished step feeds the gauge), the
+    /// Meter checks the context line (W1), prices its usage, then the writer sees it.
     /// </summary>
     public void Feed(string line)
     {
         JsonObject obj = JsonNode.Parse(line)!.AsObject();
         Usage? usage = Runtime.Parse(obj, Outcome);
+        _ = Meter.CheckLine();
         if (usage is null)
         {
             Status.OnLine(Runtime, obj, usage: false);
