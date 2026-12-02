@@ -112,6 +112,40 @@ public sealed partial class StatusUnifiedTableTests
         Assert.DoesNotContain(" !", StatusTableRows.Plain(narrowest[2]), StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// The plain line of a Claude record (spec T5) merged and filled as `status` does it.
+    /// </summary>
+    private static string[] ClaudeLine(ClaudeRecordSource.Record record)
+    {
+        StatusMerge.Inputs inputs = StatusMergeTests.Inputs(server: null, wakes: null, record);
+        StatusScope.Listing merged = StatusMerge.Merge(StatusMergeTests.Listing(since: null), inputs, new StatusMerge.Scope(ExtraRows: true, Track: null));
+        List<string> lines = UnifiedTable.Lines([.. StatusMerge.Fill(merged.Rows, inputs)], _now);
+        return lines[1].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+    }
+
+    [Fact]
+    public void A_claude_record_row_shows_no_step_or_cost_and_its_fill()
+    {
+        ClaudeRecordSource.Record record = new("/state/orchestrators/repo.json", "repo", "c0ffee", 4242, _now - TimeSpan.FromHours(1), StatusStates.Running, Problem: null)
+        {
+            Fill = "41%!",
+        };
+
+        string[] cells = ClaudeLine(record);
+
+        Assert.Equal(["repo", "claude", "running", "claude", "c0ffee", "-", "-", "41%!", "-", "-", "pid", "4242"], cells, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void A_claude_record_row_without_a_fill_shows_a_dash()
+    {
+        ClaudeRecordSource.Record record = new("/state/orchestrators/repo.json", "repo", "c0ffee", 4242, _now - TimeSpan.FromHours(1), StatusStates.Lost, Problem: null);
+
+        string[] cells = ClaudeLine(record);
+
+        Assert.Equal(["repo", "claude", "lost", "claude", "c0ffee", "-", "-", "-", "-", "-", "pid", "4242"], cells, StringComparer.Ordinal);
+    }
+
     [Fact]
     public void A_frame_below_the_minimum_width_says_so()
     {

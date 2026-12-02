@@ -34,24 +34,26 @@ internal sealed class FakeProcRoot : IDisposable
 
     /// <summary>
     /// A stat line as the kernel writes it: 22 fields up to the start time, then a few more. The
-    /// command name sits in parentheses; a test may give one with spaces and parentheses of its own.
+    /// command name sits in parentheses; a test may give one with spaces and parentheses of its own. The parent pid
+    /// (field 4) is 1 unless <paramref name="ppid"/> is given (the session-start hook's walk follows it).
     /// </summary>
-    public static string Line(int pid, string comm, char state, int pgrp, int session, long startTicks)
+    public static string Line(int pid, string comm, char state, int pgrp, int session, long startTicks, int ppid = 1)
     {
         CultureInfo ic = CultureInfo.InvariantCulture;
         string[] rest =
         [
-            state.ToString(), "1", pgrp.ToString(ic), session.ToString(ic), "0", "-1", "4194560", "100", "0", "0", "0",
+            state.ToString(), ppid.ToString(ic), pgrp.ToString(ic), session.ToString(ic), "0", "-1", "4194560", "100", "0", "0", "0",
             "1", "2", "0", "0", "20", "0", "1", "0", startTicks.ToString(ic), "123456", "789",
         ];
         return pid.ToString(ic) + " (" + comm + ") " + string.Join(' ', rest) + "\n";
     }
 
     /// <summary>
-    /// A live process (state S) whose group and session default to its own pid, as a setsid leader's do.
+    /// A live process (state S) whose group and session default to its own pid, as a setsid leader's do, and whose
+    /// parent is <paramref name="ppid"/> (default 1).
     /// </summary>
-    public void Add(int pid, long startTicks, char state = 'S', int? pgrp = null, int? session = null, string comm = "worker") =>
-        AddRaw(pid, Line(pid, comm, state, pgrp ?? pid, session ?? pid, startTicks));
+    public void Add(int pid, long startTicks, char state = 'S', int? pgrp = null, int? session = null, string comm = "worker", int ppid = 1) =>
+        AddRaw(pid, Line(pid, comm, state, pgrp ?? pid, session ?? pid, startTicks, ppid));
 
     /// <summary>
     /// The boot time: the <c>btime</c> line of the root's <c>stat</c> (whole seconds since the epoch).

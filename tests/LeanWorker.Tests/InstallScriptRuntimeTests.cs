@@ -17,6 +17,10 @@ public sealed class InstallScriptRuntimeTests : IDisposable
     private const string End = "# Appends the delegation rule";
     private const string Written = "{\"schema\": 1, \"opencodeDefault\": \"v1\"}\n";
 
+    // Every command of section 6 that writes under ~/.claude: the folder, the new {}, the backup and the jq result.
+    private static readonly string[] _settingsWrites =
+        ["cp \"$user_settings\" \"$backup\"", "echo '{}' > \"$user_settings\"", "mv \"$tmp\" \"$user_settings\"", "mkdir -p \"$HOME/.claude\""];
+
     private readonly TempDirs _dirs = new();
     private readonly string _base;
     private readonly string _home;
@@ -99,9 +103,87 @@ public sealed class InstallScriptRuntimeTests : IDisposable
     {
         string[] lines = Script().Split('\n');
 
-        Assert.Contains("sed -n '2,24p' \"$0\"", Script(), StringComparison.Ordinal);
-        Assert.All(lines[1..24], l => Assert.StartsWith("#", l, StringComparison.Ordinal));
-        Assert.False(lines[24].StartsWith('#'), lines[24]);
+        Assert.Contains("sed -n '2,26p' \"$0\"", Script(), StringComparison.Ordinal);
+        Assert.All(lines[1..26], l => Assert.StartsWith("#", l, StringComparison.Ordinal));
+        Assert.False(lines[26].StartsWith('#'), lines[26]);
+    }
+
+    // ---- section 6: the Claude Code SessionStart hook (spec T5) ----
+
+    private static string HookBlock()
+    {
+        string script = Script();
+        int start = script.IndexOf("# ---------- 6. Claude Code SessionStart hook ----------", StringComparison.Ordinal);
+        int end = script.IndexOf("# ---------- next steps ----------", StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "install.sh has no section 6 before its next steps");
+        return script[start..end];
+    }
+
+    private static int At(string text, string part)
+    {
+        int at = text.IndexOf(part, StringComparison.Ordinal);
+        Assert.True(at >= 0, "missing: " + part);
+        Assert.Equal(-1, text.IndexOf(part, at + 1, StringComparison.Ordinal));
+        return at;
+    }
+
+    [Fact]
+    public void The_flag_is_parsed_and_shown_in_the_help()
+    {
+        string script = Script();
+
+        Assert.Contains("add_session_hook=0", script, StringComparison.Ordinal);
+        Assert.Contains("--add-session-hook) add_session_hook=1; shift ;;", script, StringComparison.Ordinal);
+        string[] help = script.Split('\n')[1..26];
+        Assert.Contains(help, l => l.Contains("[--add-session-hook]", StringComparison.Ordinal));
+        Assert.Contains(help, l => l.Contains("--add-session-hook adds it to ~/.claude/settings.json", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Section_6_prints_the_entry_always_and_writes_the_settings_only_with_the_flag()
+    {
+        string block = HookBlock();
+        int print = At(block, "echo \"     $hook_entry\"");
+        int flag = At(block, "\n    if [ \"$add_session_hook\" = 1 ]; then");
+        int notAdded = At(block, "ok \"not added (re-run with --add-session-hook to add it)\"");
+
+        Assert.Contains("hook_cmd=\"\\\"$launcher/bin/Release/net8.0/LeanWorker\\\" hook session-start\"", block, StringComparison.Ordinal);
+        Assert.True(print < flag, "the entry is printed inside the flag's branch");
+        // Every write to the settings file (the backup copy, the new {} and the jq result moved over it) is in the flag's branch.
+        Assert.All(_settingsWrites, w => Assert.InRange(At(block, w), flag, notAdded));
+        // Before the flag's branch nothing is written: only the two echo lines of the entry.
+        Assert.DoesNotContain(">", block[..flag].Replace(">/dev/null", string.Empty, StringComparison.Ordinal), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Section_6_backs_up_first_needs_jq_adds_once_and_leaves_a_symlink_alone()
+    {
+        string block = HookBlock();
+        int jq = At(block, "if ! command -v jq >/dev/null; then warn");
+        int link = At(block, "elif [ -L \"$user_settings\" ]; then warn \"$user_settings is a symlink: add the entry above to it yourself\"");
+        int create = At(block, "mkdir -p \"$HOME/.claude\"");
+        int present = At(block, "ok \"SessionStart hook already present\"");
+        int backup = At(block, "backup=\"$user_settings.bak-$(date +%Y%m%d-%H%M%S)\"");
+        int copy = At(block, "cp \"$user_settings\" \"$backup\"");
+        int write = At(block, "mv \"$tmp\" \"$user_settings\"");
+
+        // jq, then the symlink, are checked before anything is made or written; a symlink stops at its warning.
+        Assert.True(jq < link && link < create, "jq and the symlink are not checked first");
+        Assert.True(present < backup && backup < copy && copy < write, "the backup is not taken before the write, or not only when the hook is added");
+        Assert.Contains("[.hooks.SessionStart[]?.hooks[]?.command] | index($c)", block, StringComparison.Ordinal);
+        Assert.Contains("'.hooks.SessionStart = ((.hooks.SessionStart // []) + [{\"hooks\": [{\"type\": \"command\", \"command\": $c}]}])'", block, StringComparison.Ordinal);
+        Assert.Contains("jq empty \"$user_settings\" 2>/dev/null || die", block, StringComparison.Ordinal);
+        // A settings file made by this run ({}) needs no backup.
+        Assert.Contains("[ -f \"$user_settings\" ] || { echo '{}' > \"$user_settings\"; hook_existed=0; }", block, StringComparison.Ordinal);
+        Assert.Contains("if [ \"$hook_existed\" = 1 ]; then", block, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Section_6_runs_only_for_a_claude_orchestrator_and_says_when_the_flag_is_skipped()
+    {
+        string block = HookBlock();
+
+        Assert.True(At(block, "if uses claude; then") < At(block, "elif [ \"$add_session_hook\" = 1 ]; then warn \"--add-session-hook skipped: Claude Code does not orchestrate here (--orchestrator)\""));
     }
 
     [Fact]
