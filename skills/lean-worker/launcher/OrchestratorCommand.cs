@@ -1,7 +1,8 @@
 // `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (spec I2, I3, I6, plan G6, G7): starts an
 // opencode 2 orchestrator by creating its session, never a binary. The track is --track, else the repository's name
 // (I2: the main worktree's directory name, the same from a linked worktree). The checks of a v2 launch run first (the
-// v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9); then I3: a live orchestrator session of the
+// v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9), then R1 (P3-12): the version entry pins
+// lean-worker-reload and GET /api/plugin lists it active (else exit 2); then I3: a live orchestrator session of the
 // track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2), as does a running Claude
 // orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.LiveHolder: the reader's
 // pid rule), checked before the server is reached. Else the session is created with
@@ -43,6 +44,12 @@ internal static class OrchestratorCommand
         /// The /proc a Claude record's pid and the current boot id are read from.
         /// </summary>
         public ProcFs Proc { get; init; } = ProcFs.Host;
+
+        /// <summary>
+        /// The accepted list whose entry for the server's version must pin lean-worker-reload (spec R1); the one built
+        /// into the launcher unless a test gives its own (the same list <see cref="Connect"/> checks against).
+        /// </summary>
+        public OpencodeVersions Versions { get; init; } = OpencodeVersions.Shipped();
     }
 
     /// <summary>
@@ -82,6 +89,7 @@ internal static class OrchestratorCommand
             string handoff = handoffOption is null ? Path.Combine(root, DefaultHandoff) : Path.GetFullPath(handoffOption, cwd);
             RefuseClaudeHolder(host, track);
             (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
+            await V2WorkerChecks.CheckPluginsAsync(server, home, ReloadEntry(host, server), V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api api = new(server);
             TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
             if (sessions.Live(SessionMeta.Orchestrator) is { Count: > 0 } live)
@@ -111,6 +119,20 @@ internal static class OrchestratorCommand
             await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
             return 2;
         }
+    }
+
+    /// <summary>
+    /// R1 (P3-12): the entry of the server's version, which must pin lean-worker-reload; RunAsync then has
+    /// GET /api/plugin (the server's default location, read again while empty, as a worker launch reads it) list it
+    /// active from its pinned folder, with only built-in plugins and pinned folders besides. Each refusal is exit 2: a
+    /// start without the plugin would leave the orchestrator unchecked against its context line.
+    /// </summary>
+    private static OpencodeVersion ReloadEntry(Host host, V2Connection server)
+    {
+        OpencodeVersion entry = host.Versions.Entry(server.Version)
+            ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(server.Version)}");
+        V2WorkerChecks.RequireReloadPin(entry);
+        return entry;
     }
 
     /// <summary>

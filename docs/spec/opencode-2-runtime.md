@@ -304,7 +304,7 @@ As built (P3-10):
   permission request, or not active with an inbox item), running (active), interrupted or failed (the outcome),
   failed (busy without idle and not active: cut by a restart), idle; running or idle become stale when the waiting
   reads are missing (above). A run without a session keeps the reader's state; an ended one shows idle or failed by
-  its end. The fill of a session row is `-` (C4 for opencode orchestrators comes with P3-12); a Claude record's is
+  its end. The fill of a session row is `-` (C1 for opencode orchestrators comes with P3-13); a Claude record's is
   C4 from its transcript (P3-11, above).
 - **T8 marks** (a `!` after the verdict and in the note; a marked row is never cut by the listing's window): a
   `budget-exceeded`, `no-usage` or `permission-denied` run; an undelivered wake (`status.json` `wake: undelivered`,
@@ -352,8 +352,8 @@ As built (P3-10):
   the reload trigger (R1) and the worker wrap-up (W1) read it through one reader; no per-project file is read. A
   missing file means the default alone. (D10) `unit`
 - **C3** An entry with `line` above 0.40 needs `reason` and `signedBy: "operator"`; without them the file is
-  invalid and every reader fails loudly (status: an error row; a launch: exit 2; the plugin: no tool runs until the
-  file is fixed). (D10) `unit`
+  invalid and every reader fails loudly (status: an error row; a launch: exit 2; the plugin: no tool of an
+  orchestrator runs but reading and writing its handoff until the file is fixed, R1 as built). (D10) `unit`
 - **C4** For a Claude session the same sum (input + cache creation + cache read + output) is taken from the
   transcript's last assistant usage, over the `window` of the model's entry in `context-line.json`. The Claude
   entries' `line` is set under Claude Code's measured compaction point (open item 5); until it is measured the
@@ -378,6 +378,42 @@ As built (P3-10):
 - **R2** At the line it posts a steering message (`ctx.session.synthetic`, `delivery: "steer"`) asking for the
   handoff (the track's handoff path from the session's metadata) and blocks every tool but reading and writing that
   path (`ctx.tool.hook("execute.before")` throws). (D11) `HX-R2-handoff-asked`
+- **R1, R2 as built** (P3-12; `skills/lean-worker/opencode2/lean-worker-reload/`, a package folder embedded,
+  installed, hashed and checked exactly as `lean-worker-guard`, V3):
+  - *Sessions:* only root sessions (no `parentID`) whose `metadata.role` is `orchestrator`; every other session gets
+    no check, no steer and no refusal (the guard owns workers). A session whose answer cannot be read is not acted on
+    and a line goes to the plugin's log (the server's stderr).
+  - *Record:* the plugin iterates `ctx.event.subscribe` and keeps, per session, the five C1 fields of the last
+    `session.step.ended` with tokens (never the cumulative `tokens`; a step with no positive field keeps the last one,
+    C6), at most 1,000 sessions (the least recently recorded unblocked one dropped first). The loop awaits nothing; a
+    session's role is looked up beside it. A stream that ends is subscribed again after 1 s, doubling to 30 s.
+  - *Check* (`ctx.session.hook("context")`, before every model call; none until a step is recorded): fill = the
+    step's sum / min(`limit.input`, `limit.context`) of the call's model (else the session's) from `GET /api/model`
+    with `location[directory]` = the session's directory (HTTP Basic with the password of the v2 home's
+    `service.json`; a known limit cached per model and directory for the plugin's life, an unknown one asked again);
+    the line from `$LEAN_WORKER_BIN context-line --model <provider/model> --json` (argv, no shell; the unit sets
+    `LEAN_WORKER_BIN` and `LEAN_WORKER_CONFIG_DIR`, plan G18), cached per model while the user's and the shipped
+    `context-line.json` keep their inode, size, mtime and ctime.
+  - *Fail closed (C3, C5):* the command's non-zero exit (an invalid file), an answer without a line, a missing
+    `LEAN_WORKER_BIN` or `LEAN_WORKER_CONFIG_DIR`, or an unknown limit (absent or 0, the model not named, the call
+    failing) blocks the session's tools as at the line, with one steer per cause saying why; the next check that finds
+    the cause gone unblocks.
+  - *At the line* (fill >= line): the session stays blocked for its life (P3-13 ends it). One steer per session
+    (`ctx.session.synthetic`, `delivery: "steer"`, id `msg_lw` + 24 hex) names `metadata.handoff` and asks for the
+    handoff written there and the turn ended; a session without a usable handoff (absolute, no `..`, no control
+    character) is blocked from every tool and its steer names the missing key. The id and text are kept until a call
+    with them answers; a failure is logged and the same steer sent again on the next check, never two delivered. The
+    check waits up to 20 s for the call, so the steer is posted before the model call it precedes.
+  - *Block:* `execute.before` throws for every call but a `read`, `write` or `edit` naming exactly one path, with no
+    `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's.
+  - *Concurrency:* a check reads the step and writes its result only after its last await, in one synchronous run;
+    a check whose result a later-started check of the same session already wrote drops its own; one steer is in
+    flight per session, so overlapping checks send it once; `execute.before` awaits nothing.
+  - *State:* in memory per plugin instance, behind `state(sessionId)` (fill, line, steered, blockedSince, cause) for
+    P3-13. A server restart or a plugin reload loses it: the session's next recorded step and the check after it
+    rebuild it (a session past its line is blocked again at that check, and steered again, once).
+  - `opencode2 orchestrator` refuses (exit 2) unless the server's version entry pins `lean-worker-reload` and
+    `GET /api/plugin` lists it active (the guard's list rule); a worker launch does not need it.
 - **R3** When the handoff file is written it creates the successor (I6), prompts it with the handoff path and
   waits for the successor's first finished step (`ctx.session.create` with `metadata`, then `.prompt`). Only then it
   archives the predecessor (`PATCH /api/session/<id>` `{archived: true}`). (D11) `HX-R3-succession`
@@ -1277,7 +1313,8 @@ L4, W5), `sandbox/` (the tool shell's `HOME` and `/tmp`, section 8a), in `status
 - the provider block is the operator's: install writes none, and only providers bundled in the binary are
   supported (V3);
 - no v2 launch is possible yet, as V1's accepted list is empty; the entry that adds 2.4.2 must pin
-  `lean-worker-guard` (P2), whose hash it records then.
+  `lean-worker-guard` (P2) and `lean-worker-reload` (R1: `opencode2 orchestrator` refuses without it), whose hashes
+  it records then.
 
 ## 14. How a track moves later
 

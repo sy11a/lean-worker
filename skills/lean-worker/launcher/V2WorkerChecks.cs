@@ -13,6 +13,9 @@
 //   the guard from its pinned folder as active. The worker step (V2Client) checks the list again for the session's own
 //   location after the create (M1) and after the run (m8). Without the guard no shell runs at all (the floor's shell
 //   rules are asks only the guard raises), so these checks are what tells the operator why.
+// `opencode2 orchestrator` (P3-12; spec R1) reuses two of them with lean-worker-reload in the guard's place: the version
+// entry pins it (RequireReloadPin), and GET /api/plugin lists it active with the same list rule (CheckPluginsAsync with a
+// required name). A worker launch does not need the reload plugin.
 // The seams (Options.SandboxProbe, the accepted list, the server handler) are in-process only.
 
 using System.Diagnostics;
@@ -27,6 +30,21 @@ internal static class V2WorkerChecks
     /// The guard plugin folder every accepted version must pin (spec P2).
     /// </summary>
     public const string GuardName = "lean-worker-guard";
+
+    /// <summary>
+    /// The reload plugin folder an orchestrator start needs pinned and active (spec R1, R2; P3-12): it checks an
+    /// orchestrator's fill before each model call, steers it to write its handoff at the line, and blocks its tools.
+    /// </summary>
+    public const string ReloadName = "lean-worker-reload";
+
+    /// <summary>
+    /// What is lost without each required plugin, for the refusal's text.
+    /// </summary>
+    private static readonly Dictionary<string, string> _without = new(StringComparer.Ordinal)
+    {
+        [GuardName] = "tool shells would run unsandboxed and no v2 worker runs (spec P2)",
+        [ReloadName] = "no orchestrator session would be checked against its context line, steered to its handoff or blocked there (spec R1, R2)",
+    };
 
     /// <summary>
     /// How long the plugin list may stay empty after the server started (2.4.2 answers <c>[]</c> until its plugins are
@@ -177,6 +195,20 @@ internal static class V2WorkerChecks
     }
 
     /// <summary>
+    /// Refuses a version entry that does not pin <see cref="ReloadName"/> (an orchestrator start, spec R1).
+    /// </summary>
+    public static void RequireReloadPin(OpencodeVersion entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        if (entry.Plugins.ContainsKey(ReloadName))
+        {
+            return;
+        }
+
+        throw new LaunchException($"opencode-versions.json does not pin {ReloadName} for version {ContextLine.Escape(entry.Version)}: without it {_without[ReloadName]}, so no opencode 2 orchestrator starts");
+    }
+
+    /// <summary>
     /// Why the tool-shell sandbox cannot run on this machine, or null when it can (see the file's header).
     /// </summary>
     public static string? SandboxProblem()
@@ -296,12 +328,32 @@ internal static class V2WorkerChecks
     /// </summary>
     public static async Task CheckPluginsAsync(V2Connection server, V2Home home, OpencodeVersion entry, CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(entry);
+        CheckPluginList(await DefaultListAsync(server, cancellationToken).ConfigureAwait(false), home, entry, GuardName);
+    }
+
+    /// <summary>
+    /// The rule of the four-argument <c>CheckPluginsAsync</c> with <paramref name="required"/> (<see cref="GuardName"/>
+    /// or <see cref="ReloadName"/>) as the plugin that must be listed active.
+    /// </summary>
+    public static async Task CheckPluginsAsync(V2Connection server, V2Home home, OpencodeVersion entry, string required, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(required);
+        CheckPluginList(await DefaultListAsync(server, cancellationToken).ConfigureAwait(false), home, entry, required);
+    }
+
+    /// <summary>
+    /// <c>GET /api/plugin</c> for the server's default location, read again while empty.
+    /// </summary>
+    private static async Task<JsonArray> DefaultListAsync(V2Connection server, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(server);
         using Opencode2Api api = new(server);
         (_, JsonArray list) = await ReadUntilListedAsync(async token => (null, await api.PluginsAsync(token).ConfigureAwait(false)), cancellationToken).ConfigureAwait(false);
-        CheckPluginList(list, home, entry);
+        return list;
     }
 
     /// <summary>
@@ -322,10 +374,10 @@ internal static class V2WorkerChecks
     }
 
     /// <summary>
-    /// The rule of <see cref="CheckPluginsAsync"/> for the location <paramref name="directory"/> (M1, m8): the plugin
+    /// The rule of <see cref="CheckPluginsAsync(V2Connection, V2Home, OpencodeVersion, CancellationToken)"/> for the location <paramref name="directory"/> (M1, m8): the plugin
     /// list asked with the query location[directory] set to it, read again while empty, must answer for that location (its
     /// <c>location.directory</c> the same real path; a server that ignores the query answers for its default location and
-    /// so refuses) and pass <see cref="CheckPluginList"/>. Run after the worker session's create (the guard active where
+    /// so refuses) and pass <see cref="CheckPluginList(JsonArray, V2Home, OpencodeVersion)"/>. Run after the worker session's create (the guard active where
     /// the session runs) and after the run (no plugin was dropped in during it).
     /// </summary>
     public static async Task CheckPluginsAtAsync(V2Connection server, V2Home home, OpencodeVersion entry, string directory, CancellationToken cancellationToken)
@@ -357,17 +409,24 @@ internal static class V2WorkerChecks
     }
 
     /// <summary>
-    /// The rule of <see cref="CheckPluginsAsync"/> on one answer (the seam unit tests use).
+    /// The rule of <see cref="CheckPluginsAsync(V2Connection, V2Home, OpencodeVersion, CancellationToken)"/> on one answer (the seam unit tests use).
     /// </summary>
-    internal static void CheckPluginList(JsonArray list, V2Home home, OpencodeVersion entry)
+    internal static void CheckPluginList(JsonArray list, V2Home home, OpencodeVersion entry) => CheckPluginList(list, home, entry, GuardName);
+
+    /// <summary>
+    /// <see cref="CheckPluginList(JsonArray, V2Home, OpencodeVersion)"/> with <paramref name="required"/> as the plugin
+    /// that must be listed active from its pinned folder.
+    /// </summary>
+    internal static void CheckPluginList(JsonArray list, V2Home home, OpencodeVersion entry, string required)
     {
         ArgumentNullException.ThrowIfNull(list);
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(required);
         const string what = "GET /api/plugin";
         Dictionary<string, string> pinned = entry.Plugins.Keys.ToDictionary(
             name => name, name => Path.TrimEndingDirectorySeparator(Path.Combine(home.Plugins, name)), StringComparer.Ordinal);
-        bool guardActive = false;
+        bool requiredActive = false;
         foreach (JsonNode? node in list)
         {
             if (node is not JsonObject plugin || plugin["source"] is not JsonObject source || Json.Str(source, "type") is not { } type)
@@ -397,14 +456,28 @@ internal static class V2WorkerChecks
                 throw new LaunchException($"the pinned plugin {ContextLine.Escape(name)} is listed by the opencode 2 server with state {ContextLine.Escape(status)}, not active (D16, spec P2)");
             }
 
-            guardActive |= name is GuardName;
+            requiredActive |= string.Equals(name, required, StringComparison.Ordinal);
         }
 
-        if (guardActive)
+        if (requiredActive)
         {
             return;
         }
 
-        throw new LaunchException($"the opencode 2 server does not list {GuardName} as an active plugin (GET /api/plugin), so tool shells would run unsandboxed (spec P2); check the server's log and restart it");
+        throw NotActive(required);
+    }
+
+    /// <summary>
+    /// The refusal of a plugin list that does not show <paramref name="required"/> active.
+    /// </summary>
+    private static LaunchException NotActive(string required)
+    {
+        if (required is GuardName)
+        {
+            return new LaunchException($"the opencode 2 server does not list {GuardName} as an active plugin (GET /api/plugin), so tool shells would run unsandboxed (spec P2); check the server's log and restart it");
+        }
+
+        string without = _without.TryGetValue(required, out string? text) ? text : "the launch cannot go on";
+        return new LaunchException($"the opencode 2 server does not list {ContextLine.Escape(required)} as an active plugin (GET /api/plugin), so {without}; check the server's log and restart it");
     }
 }
