@@ -32,7 +32,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     /// </summary>
     private delegate IAsyncEnumerable<JsonObject> Script(FakeV2Server server, string id, string runDir, CancellationToken cancellationToken);
 
-    private sealed record Launched(string RunDir, string Id, int Code, string Stdout, JsonObject Summary, string Report);
+    private sealed record Launched(string RunDir, string Id, int Code, string Stdout, JsonObject Summary, string Report, string Root);
 
     /// <summary>
     /// The run client: reads its prompt, touches <paramref name="marker"/> and exits.
@@ -127,7 +127,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         _seen = [.. server.Requests];
         return new Launched(runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code, stdout,
-            RunAsyncGolden.Summary(runDir), await File.ReadAllTextAsync(Path.Combine(runDir, "report.md"), TestContext.Current.CancellationToken));
+            RunAsyncGolden.Summary(runDir), await File.ReadAllTextAsync(Path.Combine(runDir, "report.md"), TestContext.Current.CancellationToken), root);
     }
 
     // The requests of the last launch.
@@ -341,6 +341,14 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.True(run.Code == exit, Why(run));
         Assert.Equal(status, run.Summary["status"]!.GetValue<string>());
         Assert.Equal(GateChain.Clean, run.Summary["gate"]?["decision"]?.GetValue<string>());
+
+        // A clean final round does not continue the chain (review P3-08r2 finding 2), whatever its status.
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+
+        // The clean line names a round that did not end success, so it does not read as an all-clear (finding 3);
+        // the success's line is the plain clean one.
+        const string Clean = "gate:     clean after 1 round(s), findings 0";
+        Assert.Equal([status is RunEnd.Success ? Clean : Clean + "; round permission-denied"], GateLegacyGoldenTests.GateLines(run.Stdout));
     }
 
     /// <summary>
@@ -359,6 +367,14 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.True(run.Code is 1, Why(run));
         Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
         Assert.Equal(GateChain.Continue, run.Summary["gate"]?["decision"]?.GetValue<string>());
+
+        // The decision stays "continue", but the chain does not go on (review P3-08r2 finding 2): continues is false in
+        // summary.json and in the ledger's last row.
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+        JsonObject row = JsonNode.Parse((await File.ReadAllLinesAsync(Path.Combine(run.Root, "runs.jsonl"), TestContext.Current.CancellationToken))[^1])!.AsObject();
+        Assert.Equal(GateChain.Continue, row["gate"]?["decision"]?.GetValue<string>());
+        Assert.False(row["gate"]!["continues"]!.GetValue<bool>());
+
         _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
         Assert.Equal("1", (await File.ReadAllTextAsync(Path.Combine(scratch, "n"), TestContext.Current.CancellationToken)).Trim());
         Assert.Contains("gate:     round 1, 3 finding(s); chain ended: round permission-denied", run.Stdout, StringComparison.Ordinal);
@@ -369,6 +385,33 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.Equal(RunEnd.PermissionDenied, end["status"]?.GetValue<string>());
         Assert.Equal(1, end["exit_code"]?.GetValue<int>());
         Assert.False(end.ContainsKey("gate"), status.ToJsonString());
+    }
+
+    /// <summary>
+    /// Review P3-08r2 coverage note: the M1 round in its worktree (named explicitly here, not only through
+    /// <see cref="LaunchAsync"/>'s default). The chain ends, so the worktree is not kept for it (<c>KeepForChain</c>,
+    /// action kept, reason chain): it goes through the normal finish, and a worker that changed nothing leaves an
+    /// empty worktree that is removed.
+    /// </summary>
+    [Fact]
+    public async Task M1_a_permission_denied_round_with_a_continue_gate_does_not_keep_its_worktree_for_the_chainAsync()
+    {
+        string scratch = _dirs.Create("lw-oc2-gate");
+        string gate = await GateLoopTests.WriteSequenceScriptAsync(scratch, (1, 3), (0, 0));
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: true, leave: null, token),
+            o => o.Worktree = "oc2-m1-wt", profile: GateLoopTests.GateProfile(gate));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        Assert.Equal(GateChain.Continue, run.Summary["gate"]?["decision"]?.GetValue<string>());
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+
+        JsonObject worktree = run.Summary["worktree"]!.AsObject();
+        Assert.Equal("removed", worktree["action"]?.GetValue<string>());
+        Assert.Equal("empty", worktree["reason"]?.GetValue<string>());
+        Assert.False(Directory.Exists(worktree["path"]!.GetValue<string>()), worktree.ToJsonString());
+        _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
     }
 
     // ---- the worker's own report.md, read bounded and without a link ----

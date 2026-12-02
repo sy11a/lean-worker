@@ -21,15 +21,24 @@ public class StatsTests
         Assert.Equal(new StatsRow("code", "minimax-coding-plan/MiniMax-M3", 3, 1, 1, 1, 2.0m, 2.0m, 3m), rows[1]);
     }
 
-    [Fact]
-    public void A_clean_gate_decision_counts_as_success_whatever_the_worker_status_says()
+    /// <summary>
+    /// Review P3-08r2 finding 1: a clean gate counts as a success only when the round's status is <c>success</c> (the
+    /// <c>LaunchRun.ContinuesChain</c> rule), not whenever the status is anything but <c>permission-denied</c>: any
+    /// after-gate status change (W3's permission-denied, a later out-of-scope, an error) is not a success.
+    /// </summary>
+    [Theory]
+    [InlineData("success", 1)]
+    [InlineData("error", 0)]
+    [InlineData("out-of-scope", 0)]
+    [InlineData("permission-denied", 0)]
+    public void A_clean_gate_decision_counts_as_success_only_when_the_worker_status_is_success(string status, int success)
     {
-        // Status "error" would not count as a success without the gate rule, so this fails if the rule is dropped.
         List<StatsRow> rows = Commands.StatsRows([
-            R(/*lang=json,strict*/ """{"profile":"code","model":"claude-sonnet-5","status":"error","total_cost_usd":1.0,"gate":{"decision":"clean"}}"""),
+            R($$$"""{"profile":"code","model":"claude-sonnet-5","status":"{{{status}}}","total_cost_usd":1.0,"gate":{"decision":"clean"}}"""),
         ]);
         StatsRow row = Assert.Single(rows);
-        Assert.Equal(1, row.Success);
+        Assert.Equal(1, row.Runs);
+        Assert.Equal(success, row.Success);
     }
 
     [Fact]
@@ -87,16 +96,18 @@ public class StatsTests
     }
 
     [Fact]
-    public void A_commands_gate_row_counts_by_its_chain_decision_alone()
+    public void A_commands_gate_row_counts_by_its_chain_decision_and_a_success_status_not_by_its_commands()
     {
+        // The commands' own outcome ("findings") never decides; only a clean decision on a success counts.
         const string CommandsJson = /*lang=json,strict*/ """[{"name":"lint","outcome":"findings","exit_code":1,"count":2,"report_path":null,"error":null,"duration_ms":5}]""";
         List<StatsRow> rows = Commands.StatsRows([
+            R("""{"profile":"code","model":"claude-sonnet-5","status":"success","total_cost_usd":1.0,"gate":{"decision":"clean","commands":""" + CommandsJson + "}}"),
             R("""{"profile":"code","model":"claude-sonnet-5","status":"error","total_cost_usd":1.0,"gate":{"decision":"clean","commands":""" + CommandsJson + "}}"),
             R("""{"profile":"code","model":"claude-sonnet-5","status":"success","total_cost_usd":1.0,"gate":{"decision":"error","commands":""" + CommandsJson + "}}"),
             R("""{"profile":"code","model":"claude-sonnet-5","status":"success","total_cost_usd":1.0,"gate":{"decision":"stuck","commands":""" + CommandsJson + "}}"),
         ]);
         StatsRow row = Assert.Single(rows);
-        Assert.Equal(3, row.Runs);
+        Assert.Equal(4, row.Runs);
         Assert.Equal(1, row.Success);
     }
 }
