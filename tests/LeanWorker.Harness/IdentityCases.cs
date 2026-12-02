@@ -76,12 +76,16 @@ public sealed class IdentityCases : IAsyncDisposable
     /// Spec I3: <c>opencode2 orchestrator</c> in a git repository creates the track's orchestrator session (exit 0,
     /// the id and the TUI line printed); a second start on the live track is refused (exit 2) and creates nothing;
     /// after the first session is archived (<c>PATCH /api/session/&lt;id&gt; {archived: true}</c>, as MEASURED.md's
-    /// HX-R3-succession did) a new start is allowed and gets a new session.
+    /// HX-R3-succession did) a new start is allowed and gets a new session. P3-12 (spec R1): an orchestrator start
+    /// requires <c>lean-worker-reload</c> pinned in the version entry and listed active, so the rig pins it beside the
+    /// guard and the server gets the unit's lean-worker variables (<see cref="ReloadPin.Pin"/>).
     /// </summary>
     [Fact]
     public async Task HX_I3_track_takenAsync()
     {
+        ReloadPin.Pin(_rig);
         OpencodeServer server = await _rig.StartPassingServerAsync();
+        await ReloadPin.WaitActiveAsync(server);
         string repo = await NewRepoAsync("hx-repo");
         using OpencodeApi raw = server.Api(directory: null);
 
@@ -189,17 +193,22 @@ public sealed class IdentityCases : IAsyncDisposable
 
     /// <summary>
     /// <c>opencode2 orchestrator</c> in-process in <paramref name="cwd"/> with the checks of a v2 launch (runtime.json
-    /// and this user's v1 folders from the launch environment, 2.4.2 accepted, the listener the server's process).
+    /// and this user's v1 folders from the launch environment, 2.4.2 accepted, the listener the server's process); the
+    /// same accepted list is the one whose entry must pin <c>lean-worker-reload</c> (R1).
     /// </summary>
     private async Task<(int Code, string Stdout, string Stderr)> OrchestratorAsync(string cwd)
     {
         await using StringWriter output = new();
         await using StringWriter error = new();
         int pid = _rig.Server!.ProcessId;
+        OpencodeVersions accepted = _rig.Accepted;
         OrchestratorCommand.Host host = new(cwd,
-            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), _rig.Accepted,
+            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), accepted,
                 handler: null, ListenerIdentity.Process(pid), token),
-            TimeProvider.System);
+            TimeProvider.System)
+        {
+            Versions = accepted,
+        };
         int code;
         using (_rig.LaunchEnvironment(cwd))
         {

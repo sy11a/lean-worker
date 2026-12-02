@@ -216,6 +216,16 @@ writes a status file the `status` command reads; read it instead of the run's fi
   (`runtime.json` `wake.relay`, else `msg-relay` on PATH outside the run's repository), but never
   once an orchestrator session of the track was seen: then it waits for the handoff.
   So launch the run with its owner track, end your turn, and act when the wake comes.
+- **opencode 2 orchestrators: the line and the handoff.** In an opencode 2 orchestrator session the
+  server's `lean-worker-reload` plugin checks the context fill against the model's line
+  (`context-line.json`) before every model call. At the line you get one message naming the
+  session's handoff path (`metadata.handoff`): write the handoff there (the goal, what is done, what
+  is in flight, open decisions, the next step) and end your turn. From then on every tool but
+  reading and writing that file is refused. If `context-line.json` is invalid, the launcher is not
+  found, the model has no known limit, or the session's last step cannot be read from the server,
+  the tools are blocked the same way and the message says
+  why: tell the operator and end your turn; the block lifts once it is fixed.
+  `opencode2 orchestrator` refuses to start (exit 2) unless that plugin is pinned and active.
   Do not wait inside a turn for an opencode 2 run: the waiter below is for scripts. A wake that is
   still not delivered after its retries is kept in `<state>/wakes/undelivered.jsonl`, the run's
   status file says `wake: undelivered`, and `lw status` still lists the run: read its report there.

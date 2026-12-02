@@ -1,12 +1,15 @@
 // `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (spec I2, I3, I6, plan G6, G7): starts an
 // opencode 2 orchestrator by creating its session, never a binary. The track is --track, else the repository's name
 // (I2: the main worktree's directory name, the same from a linked worktree). The checks of a v2 launch run first (the
-// v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9); then I3: a live orchestrator session of the
+// v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9), then R1 (P3-12): the version entry pins
+// lean-worker-reload and GET /api/plugin lists it active, for the default location and for the git root the session is
+// placed in (review M1; else exit 2); then I3: a live orchestrator session of the
 // track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2), as does a running Claude
 // orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.LiveHolder: the reader's
 // pid rule), checked before the server is reached. Else the session is created with
 // metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's git root
-// (location.directory), confirmed with a get, and its id and the TUI line are printed: 2.4.2 has no `attach`, the TUI
+// (location.directory), confirmed with a get, the git root's plugin list checked again (a failure archives the new
+// session, exit 2), and its id and the TUI line are printed: 2.4.2 has no `attach`, the TUI
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
 //
@@ -15,6 +18,7 @@
 
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
@@ -43,6 +47,12 @@ internal static class OrchestratorCommand
         /// The /proc a Claude record's pid and the current boot id are read from.
         /// </summary>
         public ProcFs Proc { get; init; } = ProcFs.Host;
+
+        /// <summary>
+        /// The accepted list whose entry for the server's version must pin lean-worker-reload (spec R1); the one built
+        /// into the launcher unless a test gives its own (the same list <see cref="Connect"/> checks against).
+        /// </summary>
+        public OpencodeVersions Versions { get; init; } = OpencodeVersions.Shipped();
     }
 
     /// <summary>
@@ -82,6 +92,12 @@ internal static class OrchestratorCommand
             string handoff = handoffOption is null ? Path.Combine(root, DefaultHandoff) : Path.GetFullPath(handoffOption, cwd);
             RefuseClaudeHolder(host, track);
             (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
+            OpencodeVersion entry = ReloadEntry(host, server);
+            await V2WorkerChecks.CheckPluginsAsync(server, home, entry, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
+
+            // M1: the plugin list at the session's own location (a project's plugin folder or config applies there only):
+            // a refusal here creates no session.
+            await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api api = new(server);
             TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
             if (sessions.Live(SessionMeta.Orchestrator) is { Count: > 0 } live)
@@ -92,6 +108,7 @@ internal static class OrchestratorCommand
 
             SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
             SessionInfo session = await api.CreateConfirmedAsync(meta, root, CancellationToken.None).ConfigureAwait(false);
+            await CheckAfterCreateAsync(api, server, home, entry, root, session.Id).ConfigureAwait(false);
             await output.WriteLineAsync($"opencode2 orchestrator: session {session.Id} (track {track}, generation 1, handoff {ContextLine.Escape(handoff)}, directory {ContextLine.Escape(root)})").ConfigureAwait(false);
             await output.WriteLineAsync(TuiLine(home, server.Url, session.Id)).ConfigureAwait(false);
             return 0;
@@ -110,6 +127,49 @@ internal static class OrchestratorCommand
         {
             await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
             return 2;
+        }
+    }
+
+    /// <summary>
+    /// R1 (P3-12): the entry of the server's version, which must pin lean-worker-reload; RunAsync then has
+    /// GET /api/plugin (the server's default location, read again while empty, as a worker launch reads it) list it
+    /// active from its pinned folder, with only built-in plugins and pinned folders besides. Each refusal is exit 2: a
+    /// start without the plugin would leave the orchestrator unchecked against its context line.
+    /// </summary>
+    private static OpencodeVersion ReloadEntry(Host host, V2Connection server)
+    {
+        OpencodeVersion entry = host.Versions.Entry(server.Version)
+            ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(server.Version)}");
+        V2WorkerChecks.RequireReloadPin(entry);
+        return entry;
+    }
+
+    /// <summary>
+    /// M1, after the create (as a worker's step checks its session's location): lean-worker-reload still listed active
+    /// at <paramref name="root"/>. A failure archives the new session (<c>PATCH {archived: true}</c>, HX-R3-succession)
+    /// and refuses with exit 2, naming the session and whether the archive went through. P3-13's watch repeats this
+    /// check for each live orchestrator (a plugin file added later loads while the server runs).
+    /// </summary>
+    private static async Task CheckAfterCreateAsync(Opencode2Api api, V2Connection server, V2Home home, OpencodeVersion entry, string root, string sessionId)
+    {
+        try
+        {
+            await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException)
+        {
+            string archived;
+            try
+            {
+                await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
+                archived = "is archived";
+            }
+            catch (Exception archive) when (archive is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+            {
+                archived = $"could not be archived ({archive.Message}); archive it by hand";
+            }
+
+            throw new LaunchException($"{ex.Message}; the new orchestrator session {ContextLine.Escape(sessionId)} {archived}, and no orchestrator was started");
         }
     }
 

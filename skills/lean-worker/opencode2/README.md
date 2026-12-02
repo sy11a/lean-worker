@@ -13,11 +13,23 @@ hash again before every v2 run.
   rewritten into a `bwrap` invocation). Every v2 worker launch refuses unless the server's version entry pins it and
   `GET /api/plugin` lists it active, for the server's default location and for the session's own. Its redirect scanner
   is kept text-identical to `launcher/opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines.
-- `lean-worker-reload/` lands in P3-11/P3-12.
+- `lean-worker-reload/` (P3-12, part 1 of R; spec R1, R2, C1-C3, C5): for root sessions whose `metadata.role` is
+  `orchestrator` only, it reads the newest finished step (`GET /api/session/<id>/message`; `session.step.ended` from
+  `ctx.event.subscribe` is only a cache) and checks its C1 fill against the C2 line
+  (`$LEAN_WORKER_BIN context-line --model <m> --json`) in `session.hook("context")` before every model call,
+  and at the line steers once (`session.synthetic`, `delivery: "steer"`) to write the handoff at `metadata.handoff`;
+  from then on `execute.before` refuses every tool but reading and writing that path. An invalid `context-line.json`,
+  a missing `LEAN_WORKER_BIN`/`LEAN_WORKER_CONFIG_DIR`, an unknown limit or a step that cannot be read blocks the same
+  way until fixed (C3, C5).
+  `opencode2 orchestrator` refuses unless the server's version entry pins it and `GET /api/plugin` lists it active; a
+  worker launch does not need it. The succession, R4 and the compaction backstop come in P3-13.
+
+Both are embedded, installed, hashed and checked by the same code (`LeanWorker.csproj`'s glob, `Opencode2Install`,
+`PluginPins`): a plugin is just a folder name in the version entry's `plugins` map.
 
 Change a plugin only in the same pull request that updates its hash in `opencode-versions.json`. The shipped list
-accepts no version yet (V2: a version is added only with a battery run), so the guard's hash is first written by the
-pull request that adds 2.4.2; until then a test or the harness pins it in-process with `PluginPins.FolderHash` of the
-installed folder.
+accepts no version yet (V2: a version is added only with a battery run), so the plugins' hashes are first written by
+the pull request that adds 2.4.2; until then a test or the harness pins them in-process with `PluginPins.FolderHash`
+of the installed folder.
 
 This README is not a plugin and is not embedded.

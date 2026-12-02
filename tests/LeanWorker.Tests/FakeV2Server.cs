@@ -86,6 +86,12 @@ internal sealed class FakeV2Server : HttpMessageHandler
     }
 
     /// <summary>
+    /// <c>PATCH /api/session/&lt;id&gt;</c> answers 200 <c>{data: {}}</c> (the body is kept in <see cref="Requests"/>);
+    /// false: 404 like every other route the fake does not serve.
+    /// </summary>
+    public bool AnswersPatch { get; set; }
+
+    /// <summary>
     /// The list route ignores the archived filter (it lists archived sessions too).
     /// </summary>
     public bool IgnoreFilters { get; set; }
@@ -170,6 +176,7 @@ internal sealed class FakeV2Server : HttpMessageHandler
             ("POST", "/api/session") => Create(body),
             ("GET", "/api/session") => List(Query(uri.Query)),
             ("GET", _) when path.StartsWith("/api/session/", StringComparison.Ordinal) => Get(Uri.UnescapeDataString(path["/api/session/".Length..])),
+            ("PATCH", _) when AnswersPatch && path.StartsWith("/api/session/", StringComparison.Ordinal) => Answer(HttpStatusCode.OK, "{\"data\":{}}"),
             _ => Answer(HttpStatusCode.NotFound, "{}"),
         };
     }

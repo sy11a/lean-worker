@@ -275,6 +275,57 @@ public sealed class ContextLineCommandTests : IDisposable
         Assert.Contains("unknown option '--bogus'", ex.Message, StringComparison.Ordinal);
     }
 
+    // ---- P3-12: the reload plugin's call (lean-worker-reload runs `$LEAN_WORKER_BIN context-line --model <m> --json`)
+
+    /// <summary>
+    /// The argv the reload plugin passes after the launcher's path, the model in its third place.
+    /// </summary>
+    private static string[] PluginArgv(string model) => ["context-line", "--model", model, "--json"];
+
+    [Fact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void The_reload_plugin_calls_the_command_with_exactly_this_argv()
+    {
+        string source = File.ReadAllText(Path.Combine(GuardRig.RepoRoot(), "skills", "lean-worker", "opencode2", "lean-worker-reload", "index.ts"));
+
+        Assert.Contains("run(bin, [\"context-line\", \"--model\", model, \"--json\"], childEnv)", source, StringComparison.Ordinal);
+        Assert.Equal(1, source.Split("\"context-line\"").Length - 1);
+    }
+
+    [Theory]
+    [InlineData("acme/m", 0.35)]
+    [InlineData("acme/n", 0.45)]
+    [InlineData("acme/unlisted", 0.40)]
+    public void The_plugins_argv_answers_exit_0_with_the_resolved_line_on_stdout(string model, double line)
+    {
+        string[] argv = PluginArgv(model);
+        Assert.Equal("context-line", argv[0]);
+
+        (int code, string output, string err) = WithModels().Run(argv[1..]);
+
+        Assert.Equal(0, code);
+        Assert.Equal(string.Empty, err);
+        JsonObject resolved = JsonNode.Parse(output)!["resolved"]!.AsObject();
+        Assert.Equal(model, (string)resolved["model"]!);
+        Assert.Equal(line, (double)resolved["line"]!);
+        Assert.True((double)resolved["line"]! is > 0 and <= 1);
+    }
+
+    [Fact]
+    public void The_plugins_argv_on_an_invalid_user_file_answers_a_non_zero_exit_and_only_the_error_line()
+    {
+        _ = _files.WriteUser(/*lang=json,strict*/ """{"schema":1,"models":{"acme/m":{"line":0.45}}}""");
+
+        (int code, string output, string err) = Run(PluginArgv("acme/m")[1..]);
+
+        Assert.NotEqual(0, code);
+        Assert.Equal(string.Empty, err);
+        JsonObject doc = JsonNode.Parse(output)!.AsObject();
+        Assert.Equal(["error"], doc.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Contains("needs a non-empty \"reason\"", (string)doc["error"]!, StringComparison.Ordinal);
+        _ = Assert.Single(output.TrimEnd('\n').Split('\n'));
+    }
+
     [Fact]
     public void An_empty_model_is_a_launch_failure()
     {

@@ -453,6 +453,68 @@ public sealed class V2WorkerChecksTests : IDisposable
         Assert.True(server.Requests.Count > 10);
     }
 
+    // ---- the reload plugin (P3-12, spec R1): an orchestrator start needs it, a worker launch does not ----
+
+    [Fact]
+    public void An_entry_pinning_the_reload_plugin_passes_and_one_without_it_is_refused()
+    {
+        V2WorkerChecks.RequireReloadPin(Entry(V2WorkerChecks.ReloadName));
+        V2WorkerChecks.RequireReloadPin(Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RequireReloadPin(Entry(V2WorkerChecks.GuardName)));
+
+        Assert.Equal("opencode-versions.json does not pin lean-worker-reload for version 2.4.2: without it no orchestrator session would be checked against its context line, steered to its handoff or blocked there (spec R1, R2), so no opencode 2 orchestrator starts", ex.Message);
+        Assert.Equal("lean-worker-reload", V2WorkerChecks.ReloadName);
+    }
+
+    [Fact]
+    public void The_reload_plugin_ships_with_a_package_json_and_its_main()
+    {
+        IReadOnlyList<PluginFile> files = Opencode2Install.EmbeddedPluginFiles(V2WorkerChecks.ReloadName);
+
+        Assert.Equal(["index.ts", "package.json"], files.Select(f => f.RelativePath).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        JsonNode package = JsonNode.Parse(files.Single(f => f.RelativePath is "package.json").Content)!;
+        Assert.Equal("index.ts", package["main"]!.GetValue<string>());
+        Assert.Equal("module", package["type"]!.GetValue<string>());
+        Assert.StartsWith("sha256-", V2Fixture.ReloadHash, StringComparison.Ordinal);
+        Assert.NotEqual(V2Fixture.GuardHash, V2Fixture.ReloadHash, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void A_worker_list_needs_only_the_guard_and_an_orchestrator_list_needs_the_reload_plugin()
+    {
+        JsonArray guardOnly = [Guard()];
+        JsonArray both = [Guard(), Plugin("local", Pinned(V2WorkerChecks.ReloadName))];
+
+        // A worker launch: the guard-only entry and list pass, with or without the reload plugin pinned.
+        V2WorkerChecks.CheckPluginList(guardOnly, Home(), Entry(V2WorkerChecks.GuardName));
+        V2WorkerChecks.CheckPluginList(guardOnly, Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName));
+        V2WorkerChecks.CheckPluginList(both, Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName));
+        V2WorkerChecks.CheckPluginList(both, Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName), V2WorkerChecks.ReloadName);
+        V2WorkerChecks.CheckPluginList([Plugin("local", Pinned(V2WorkerChecks.ReloadName))], Home(), Entry(V2WorkerChecks.ReloadName), V2WorkerChecks.ReloadName);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() =>
+            V2WorkerChecks.CheckPluginList(guardOnly, Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName), V2WorkerChecks.ReloadName));
+        LaunchException noGuard = Assert.Throws<LaunchException>(() =>
+            V2WorkerChecks.CheckPluginList([Plugin("local", Pinned(V2WorkerChecks.ReloadName))], Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName)));
+
+        Assert.Equal("the opencode 2 server does not list lean-worker-reload as an active plugin (GET /api/plugin), so no orchestrator session would be checked against its context line, steered to its handoff or blocked there (spec R1, R2); check the server's log and restart it", ex.Message);
+        Assert.StartsWith("the opencode 2 server does not list lean-worker-guard as an active plugin (GET /api/plugin), so tool shells would run unsandboxed (spec P2)", noGuard.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_worker_launch_check_passes_on_a_guard_only_server_and_the_orchestrator_check_refuses_itAsync()
+    {
+        using FakeV2Server server = new() { PluginHome = _home };
+
+        await V2WorkerChecks.CheckPluginsAsync(Connection(server), Home(), Entry(V2WorkerChecks.GuardName), Token);
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await V2WorkerChecks.CheckPluginsAsync(Connection(server), Home(), Entry(V2WorkerChecks.GuardName, V2WorkerChecks.ReloadName), V2WorkerChecks.ReloadName, Token));
+
+        Assert.Contains("does not list lean-worker-reload as an active plugin", ex.Message, StringComparison.Ordinal);
+        Assert.All(server.Requests, r => Assert.Equal("GET /api/plugin", r.Method + " " + r.PathAndQuery));
+    }
+
     // ---- the location (M1, m8) ----
 
     [Fact]
