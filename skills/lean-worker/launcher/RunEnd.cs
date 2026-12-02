@@ -1,6 +1,5 @@
 // Spec W6 (plan P3-07): the end states of a worker run, the order LaunchRun.Status() decides them in, and the
-// launcher's exit code for each (SKILL.md section 5 carries the same table). permission-denied (W3) has its slot
-// in the order and its code, and is not produced yet (P3-08).
+// launcher's exit code for each (SKILL.md section 5 carries the same table). permission-denied (W3) comes last.
 
 namespace LeanWorker;
 
@@ -18,7 +17,8 @@ internal static class RunEnd
     public const string OutOfScope = "out-of-scope";
 
     /// <summary>
-    /// W3: a run with a refused permission request; reserved (P3-08 produces it).
+    /// W3: a run with a refused permission request (a v2 run's <c>refused</c> list is not empty), unless a clean gate
+    /// and a report naming every refusal excuse it.
     /// </summary>
     public const string PermissionDenied = "permission-denied";
 
@@ -44,7 +44,7 @@ internal static class RunEnd
     /// the existing ones; then <see cref="WrappedUp"/>,
     /// which replaces <see cref="Success"/> or <see cref="Error"/> once the fill reached the line; then
     /// <see cref="OutOfScope"/>, which replaces <see cref="Success"/> and <see cref="WrappedUp"/>; last
-    /// <see cref="PermissionDenied"/> (reserved), which replaces them too.
+    /// <see cref="PermissionDenied"/>, which replaces them too.
     /// </summary>
     public static IReadOnlyList<string> Order { get; } =
     [

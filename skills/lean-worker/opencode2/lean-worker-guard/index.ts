@@ -22,7 +22,9 @@
 //    arrives while the first call with its id is waiting or running taints the session (its end event carries the
 //    same id and may free the original's lock early): every later call of a tainted session is refused at once, and
 //    evaluate denies all its shell commands. Then:
-//    - while metadata.blocked is set: every tool but a write of <runDir>/report.md is refused (W2);
+//    - while metadata.blocked is set (W2, the launcher's PATCH at the cap), or <runDir>/wrapup.json exists (W1, the
+//      launcher's marker at the line; any entry of that name, and any lstat failure but ENOENT, counts): every tool but
+//      a write of <runDir>/report.md is refused;
 //    - a tool name outside KNOWN_TOOLS is refused (m5); list, glob and grep are not in it (M2);
 //    - shell: only the input fields command, description and timeout pass (m1); the model's command must hold no
 //      control character but tab and newline (m1), pass the redirect scanner shared with v1, and every simple command
@@ -52,7 +54,8 @@
 //    only when the request's resources are exactly the text execute.before recorded for that call id in this process
 //    (used once); every other shell resource is denied, a sandbox prefix the model typed itself included. Without the
 //    guard every shell call stays an ask, which the run client rejects. It also denies (effect "deny", message
-//    "lean-worker-guard: ...") when the session cannot be read, when it is blocked (but for the report write), for
+//    "lean-worker-guard: ...") when the session cannot be read, when it is blocked (but for the report write and the
+//    external_directory access to the run dir that write needs), for
 //    list, glob and grep, for a file action whose resources lie outside the worktree (m5, keyed by action), and
 //    whenever the session's own floor, evaluated again here, says deny.
 //
@@ -716,6 +719,17 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
   if (k !== t.length) bad("tokens after `-- /bin/bash -c`")
 }
 
+// Whether <runDir>/wrapup.json is there (W1: the launcher wrote it at the line). Any entry of that name counts, a link
+// or a folder included, and an answer other than "no such entry" counts too (fail closed).
+const wrapUpMarked = (runDir: string): boolean => {
+  try {
+    lstatSync(join(runDir, "wrapup.json"))
+    return true
+  } catch (e: any) {
+    return e?.code !== "ENOENT"
+  }
+}
+
 const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
   if (typeof sessionID !== "string" || sessionID === "") throw new Error("the call names no session")
   const api = ctx?.session
@@ -728,7 +742,9 @@ const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
   if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the session has no absolute location.directory")
   if (meta === null || typeof meta !== "object") throw new Error("the session has no metadata")
   if (typeof meta.runDir !== "string" || !isAbsolute(meta.runDir)) throw new Error("the session's metadata has no absolute runDir")
-  const blocked = meta.blocked !== undefined && meta.blocked !== null && meta.blocked !== false
+  // W2: metadata.blocked (the launcher's PATCH at the cap); W1 on v2: <runDir>/wrapup.json, the marker the launcher
+  // writes at the line, blocks the same way.
+  const blocked = (meta.blocked !== undefined && meta.blocked !== null && meta.blocked !== false) || wrapUpMarked(meta.runDir)
   const raw = info?.permissions
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("the session has no permission floor")
   const rules: Rule[] = raw.map((r: any) => {
@@ -1173,6 +1189,16 @@ const pathsRefusal = (write: boolean, paths: string[], session: Session): string
   return null
 }
 
+// W2: an external_directory resource the report write needs while blocked (the run dir lies outside the worktree): the
+// run dir itself, its "<dir>/*" or "<dir>/**" pattern, or the report, each compared by real path; nothing else.
+const reportFolder = (resource: string, runDir: string, report: string): boolean => {
+  if (!isAbsolute(resource)) return false
+  const bare = resource.endsWith("/**") ? resource.slice(0, -3) : resource.endsWith("/*") ? resource.slice(0, -2) : resource
+  if (bare.includes("*") || bare.includes("?")) return false
+  const real = realOf(bare)
+  return real === report || real === realOf(runDir)
+}
+
 const isReportWrite = (tool: string, input: any, session: Session): boolean => {
   if (!REPORT_TOOLS.has(tool)) return false
   const paths = pathsOf(tool, input)
@@ -1381,7 +1407,8 @@ const setup = async (ctx: any) => {
     const resources: string[] = Array.isArray(request?.resources) ? request.resources.map(String) : []
     if (session.blocked) {
       const report = realOf(join(session.runDir, "report.md"))
-      const ok = REPORT_TOOLS.has(action) && resources.length > 0 && resources.every((r) => realOf(resolve(session.directory, r)) === report)
+      const ok = (REPORT_TOOLS.has(action) && resources.length > 0 && resources.every((r) => realOf(resolve(session.directory, r)) === report))
+        || (action === "external_directory" && resources.length > 0 && resources.every((r) => reportFolder(r, session.runDir, report)))
       if (!ok) deny("the run is blocked: only <runDir>/report.md may be written")
       return
     }

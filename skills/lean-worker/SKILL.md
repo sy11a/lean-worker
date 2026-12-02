@@ -264,15 +264,15 @@ cgroup).
 The launcher checks the end states in this order (the first that applies wins): `budget-exceeded`,
 `no-usage`, then `truncated`, `timed-out`, `crashed`, `no-result`, `error`, `success`; a `success` (or an
 `error`) becomes `wrapped-up` when the fill reached the line; then `out-of-scope` replaces `success` and
-`wrapped-up`, and `permission-denied` (reserved, not produced yet) will replace them last.
+`wrapped-up`, and `permission-denied` replaces them last.
 
 | Status | Exit | Meaning |
 |---|---|---|
 | `success` | 0 | the worker finished |
 | `wrapped-up` | 3 | the fill reached the line; a continuation is offered |
-| `budget-exceeded` | 1 | the launcher stopped the worker at the budget |
+| `budget-exceeded` | 1 | the budget was reached; the worker got one final turn for its report, then was stopped |
 | `no-usage` | 1 | three steps in a row without token numbers |
-| `permission-denied` | 1 | reserved: a run with a refused permission request (not produced yet) |
+| `permission-denied` | 1 | an opencode 2 run had a permission request refused (`refused` in `summary.json`) |
 | `truncated`, `timed-out`, `crashed`, `no-result`, `error`, `out-of-scope` | 1 | see below |
 | gate clean / stuck / error | 0 / 4 / 5 | see "Gate" |
 | launch refused (profile, identity, line file, unknown limit, a `wrapUpAt` on v2, a continuation without a report) | 2 | nothing ran |
@@ -295,8 +295,18 @@ The launcher checks the end states in this order (the first that applies wins): 
   context.
 - An `escalate:` line means the run failed on a model that has a next one in the profile's chain.
   Offer it to the user in one sentence; run it only on their go.
-- `status: budget-exceeded`: the launcher stopped the worker at the budget before it could hand off.
-  Check the state with `git status`, then raise the profile's budget or split the task.
+- `status: budget-exceeded`: the spend reached the budget. The worker's tools were blocked and it got
+  one final turn for its report (a `HANDOFF`, in `report.md`), then the launcher stopped it: on opencode 2
+  through one steering message, on the other runtimes one more step under the wrap-up hook (a run
+  without that hook is stopped at once). Read the report, check the state with `git status`, then raise
+  the profile's budget or split the task.
+- `status: permission-denied` (exit 1): an opencode 2 run had a permission request refused (the floor or
+  the guard said no). `summary.json` (`refused`) and the result block list each refused action with its
+  resources. The run stays `permission-denied` unless the worker ended `success`, the profile has at
+  least one gate, every gate passed, and the report has a `## Refused actions` section (exactly that
+  heading, outside code fences, once) whose list items name each refused action and its resource on one
+  line. Without a gate it is always `permission-denied`. Show the user the list; if a refused command is
+  needed, add it to the profile's `allowedTools`.
 - `status: no-usage` (exit 1): the launcher stopped the worker after three steps in a row without
   token numbers (the provider sent no usage, or only zeros), so neither its cost nor its context fill
   could be metered. The evidence block says so (`- no-usage: 3 steps in a row without token numbers`)

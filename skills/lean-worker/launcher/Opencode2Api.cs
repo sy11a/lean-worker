@@ -17,7 +17,7 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
+internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl, IDisposable
 {
     /// <summary>
     /// The longest one call may take, a new connection's listener check included (up to
@@ -387,9 +387,36 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         ArgumentNullException.ThrowIfNull(id);
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
-        string what = $"PUT /api/experimental/session/{ContextLine.Escape(id)}/instructions/entries/{ContextLine.Escape(key)}";
-        _ = await SendAsync(HttpMethod.Put, "/api/experimental/session/" + Uri.EscapeDataString(id) + "/instructions/entries/" + Uri.EscapeDataString(key),
-            new JsonObject { ["value"] = value }, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        _ = await SessionCallAsync(HttpMethod.Put, "/api/experimental/session/", id, ("/instructions/entries/" + Uri.EscapeDataString(key), "/instructions/entries/" + ContextLine.Escape(key)),
+            new JsonObject { ["value"] = value }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task PatchSessionAsync(string id, JsonObject body, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        _ = await SessionCallAsync(HttpMethod.Patch, "/api/session/", id, (string.Empty, string.Empty), body, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public async Task SteerAsync(string id, string inputId, string text, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(inputId);
+        ArgumentNullException.ThrowIfNull(text);
+        _ = await SessionCallAsync(HttpMethod.Post, "/api/session/", id, ("/synthetic", "/synthetic"),
+            new JsonObject { ["id"] = inputId, ["text"] = text, ["delivery"] = "steer" }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// One call on session <paramref name="id"/> under <paramref name="prefix"/>, then <paramref name="suffix"/> (its
+    /// path form, escaped for the URL, and its form in messages), with <paramref name="body"/>; returns its answer.
+    /// </summary>
+    private async Task<JsonNode?> SessionCallAsync(HttpMethod method, string prefix, string id, (string Path, string Shown) suffix, JsonObject body, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        string what = $"{method.Method} {prefix}{ContextLine.Escape(id)}{suffix.Shown}";
+        JsonNode? answer = await SendAsync(method, prefix + Uri.EscapeDataString(id) + suffix.Path, body, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        return answer;
     }
 
     /// <inheritdoc/>
@@ -466,9 +493,9 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
 
     /// <summary>
     /// One call: the parsed JSON answer of a 200, null for a 404 when <paramref name="notFoundIsNull"/>, and null for a
-    /// 204 only on a PUT (the one call whose 2.4.2 answer is 204: the instruction entry; to any other call a 204 is an
-    /// error, so a get never reads it as "not found"); any other status is a <see cref="LaunchException"/> with its
-    /// <see cref="LaunchException.HttpStatus"/>.
+    /// 204 only on a PUT or a PATCH (the calls whose 2.4.2 answer is 204: the instruction entry, the session PATCH of
+    /// HX-M7-session-config; to any other call a 204 is an error, so a get never reads it as "not found"); any other
+    /// status is a <see cref="LaunchException"/> with its <see cref="LaunchException.HttpStatus"/>.
     /// </summary>
     private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, CancellationToken cancellationToken) =>
         (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, cancellationToken).ConfigureAwait(false)).Answer;
@@ -486,7 +513,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, IDisposable
         using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body);
         V2Call.Answer answer = await V2Call.SendAsync(client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<int>? holders = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last.Holders : null;
-        bool noContent = method == HttpMethod.Put;
+        bool noContent = method == HttpMethod.Put || method == HttpMethod.Patch;
         if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || (noContent && answer.Status is HttpStatusCode.NoContent))
         {
             return (null, holders);

@@ -297,9 +297,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   reaches the line, checked right after each finished step fed the gauge; a bare Claude run has no wrap-up. The
   refusal applies to v2 runs only in phase 3: a `--wrap-up-at` or a profile's `wrapUpAt` refuses a v2 run (exit 2,
   before the server is asked); a v1 or Claude run ignores it with `WARNING: wrapUpAt is removed (W1)` on stderr and
-  wraps up on the line. The refusal everywhere comes with phase 5. `--mode auto` is now always lean. A v2 run has no
-  tool block at the line yet (the guard does not read `wrapup.json`): it is `wrapped-up` when the session ends on
-  its own after the line. The meter counts the run as wrapped up only once `wrapup.json` is written; a write that
+  wraps up on the line. The refusal everywhere comes with phase 5. `--mode auto` is now always lean. On a v2 run the
+  guard reads `wrapup.json` too (P3-08): once it exists in the run dir (any entry of that name; an `lstat` that fails
+  for any reason but "no such entry" counts) every tool but a write of `<runDir>/report.md` is refused, as under
+  `metadata.blocked`; the run is `wrapped-up` when the session ends on its own after the line. The meter counts the run as wrapped up only once `wrapup.json` is written; a write that
   fails is a metering failure (the run is stopped and ends as error), never a wrap-up without its marker.
 - **W2** At the dollar budget the launcher sets `blocked: "budget"` in the session's `metadata`; the guard plugin
   (P2) then refuses every tool but writing `report.md`, and the launcher sends one steering message asking for the
@@ -307,11 +308,52 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `permissions` array is the other route. It applies mid-run (`HX-M7-session-config`): a tool call already chosen
   in the running step fails `permission.rejected`, and from the next step on the denied tool is not offered.) (D13)
   `unit`, `HX-W2-budget-cap`
+  As built (P3-08), v2 (`V2FinalTurn`): at the cap the follower starts the final turn instead of the stop; on a pool
+  thread the launcher (1) PATCHes the session's `metadata` with `blocked: "budget"` (`SessionMeta` accepts `blocked`,
+  only `"budget"`, only on a worker), (2) PATCHes its `permissions` with the session's floor followed by `{*, *, deny}`
+  and allows of `edit`/`write` of `<runDir>/report.md` and of `external_directory` for the run dir, `<runDir>/*` and
+  the report (the run dir lies outside the worktree; each path as written and real; last match wins, so nothing the
+  floor allowed survives), (3) sends exactly one steer (`POST /api/session/<id>/synthetic`, `delivery: "steer"`, input
+  id `msg_lw` + 24 hex of SHA-256 of `<track>/<run>/budget`, so a retry never doubles the turn) asking for the report
+  with the `HANDOFF` block, unless the session's end was already seen, (4) lets the turn end: the run waits for the
+  session's end, and asks the stop once 3 root steps ended after the cap's (the step in flight, the report write, the
+  closing text), (5) stops through the one stop (W5) however the turn ended, the session's own end included. Before
+  that stop the final turn is closed: a cap reached later sends nothing, and a lock or steer under way is awaited (each
+  call time-limited), so no steer reaches the session after the stop. A PATCH or steer that fails asks the stop at once
+  (fail closed) and the summary names the failed step. The run is `budget-exceeded` whatever way the turn ended. A
+  `report.md` the worker wrote itself (only possible while blocked) is read once with `ContinueFrom`'s bounded,
+  no-link read and becomes the body of the launcher's `report.md`; a refused one (a link, not a regular file, over
+  1 MiB) is noted and not used. Not measured: the resource 2.4.2 gives an `external_directory` request for a file
+  outside the worktree (the guard accepts the run dir, its `/*` or `/**` pattern, or the report, by real path, and
+  nothing else while blocked); `HX-W2-budget-cap` must show the report write passing.
+  As built (P3-08), v1 and Claude (G12): the cap writes `wrapup.json` with the budget reason (`Meter.WriteBudgetMarker`;
+  a write that fails is a metering failure, so the worker is stopped at once and the note names it), which the
+  existing Claude hook and v1 plugin read to deny every tool call; one more step may give the report, then the
+  existing v1 stop (the stream thread's one kill). Never more than one extra step: a second call first seen after
+  the cap stops at once (Claude reports a call at its start, so that call is stopped before any output; a final step
+  that ends the turn is followed by Claude's result line and the worker's own exit), the final call finishing on the
+  line it was first seen on stops (opencode v1 reports a call only at its end), and a finished step without usage or
+  of an older call stops. Only runs with wrap-up on (the hook or the plugin installed) get the final turn; a run
+  without that tool block keeps the immediate stop at the cap. After the cap no W1 wrap-up is written.
 - **W3** A run with a refused permission request ends as `permission-denied` (exit 1) unless the worker ended with
   `success`, at least one gate is configured and every gate passes, and `report.md` has a `## Refused actions`
   section naming each refused action (its permission and resource) and how the work was finished without it. With
   no gate configured the status stays `permission-denied` (the closed reading of D17). (D17) `unit`,
   `HX-W3-permission-denied`
+  As built (P3-08): `LaunchRun.Status()` (through `Outcome.RefusalStatus`) applies the rule after `out-of-scope` when
+  `Refusals.Total` is above 0 (v2 runs; v1 and Claude runs have no `refused` list). The status is decided before the
+  gate and again after it: on a `success` with a gate configured the rule waits for the gate (which runs only on a
+  `success`), then turns the run `permission-denied` unless the gate's round is clean (every command clean) and the
+  report covers the refusals; a clean gate then keeps the round's exit code (1 for `permission-denied`), not 0. The
+  report is the body the launcher writes to `report.md` (the worker's final message, or its own `report.md`, W2).
+  `ReportSections` checks it, closed: the heading is the line `## Refused actions`, exactly, at line start, outside
+  fenced code (a fence opens at up to three spaces and three or more backticks or tildes and closes at a line of the
+  same character, at least as long; an unclosed fence runs to the end), once (a second one counts as none); the
+  section runs to the next level-1 or level-2 heading (ATX, or a setext underline, which also takes the line above it
+  out); a line outside fences starting with `<` (a possible HTML block) makes the whole report not covered; each
+  refused `{action, resources}` must have a list item line (`-`, `*`, `+`, or `N.`/`N)`, then a space) holding the
+  action and each resource literally, the action outside the resource's span; continuation lines do not count.
+  Refusals not itemised exactly (more than `Refusals.MaxItems`, or a text cut at `MaxText`) are never covered.
 - **W4** A `--continue-from` run copies the predecessor's `report.md` into its inbox as `previous-report.md`, and
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
   As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id that is not a directory
@@ -385,8 +427,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `status --wait` keeps its codes (0, 1, 3, 6, 7) and counts the three new statuses as failed (1). (D13, D14, D17)
   `unit`
   As built (P3-07): `RunEnd` holds the statuses, their order and their exit codes; `LaunchRun.Status()` decides in
-  that order (a v2 session's own `crashed`/`error` right after `no-usage`), and `permission-denied` has its slot
-  (last) without being produced (P3-08). `StatusWait.Judge` counts every end but `success` (exit 0) and
+  that order (a v2 session's own `crashed`/`error` right after `no-usage`), and `permission-denied` comes last (W3,
+  produced since P3-08). `StatusWait.Judge` counts every end but `success` (exit 0) and
   `wrapped-up` as failed.
 
 ## 7. Wakes (K)
@@ -486,7 +528,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   gets its reused calls refused (and, if one overlaps, its session stopped) rather than another call's lock released.
   So no tool shell can swap a checked folder for a link between a server-side file tool's real-path check and
   its use (bwrap's pid 1 exit kills anything a shell left running; the test run measures it). `execute.before`: while
-  `metadata.blocked` is set, every tool but a write (`edit`/`write`) of `<runDir>/report.md` is refused (W2); a tool
+  `metadata.blocked` is set, or `<runDir>/wrapup.json` exists (W1; any entry of that name, and an `lstat` failure
+  other than `ENOENT`, counts), every tool but a write (`edit`/`write`) of `<runDir>/report.md` is refused (W2); a tool
   name the guard does not know (`shell`, `read`, `edit`, `write`, `apply_patch`, `patch`, `multiedit`, `webfetch`,
   `websearch`) is refused; a shell call keeps only `command`, `description` and `timeout` (any other field refuses),
   its command must hold no C0 control character but tab and newline, no DEL and no C1 character, it runs the v1
@@ -557,7 +600,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   be registered, every shell call is refused. `evaluate` raises a shell ask to `allow` only for the text recorded
   for the call it names (the request's `source` fields and `callID`; which one 2.4.2 sets is not measured, and a
   wrong guess refuses), once, and denies every other shell resource, a prefix the model typed itself included; it also
-  denies when the session cannot be read, when it is blocked (but for the report write), for `list`, `glob` and
+  denies when the session cannot be read, when it is blocked (but for the report write and an `external_directory`
+  request naming only the run dir, its `/*` or `/**` pattern, or the report, by real path), for `list`, `glob` and
   `grep`, for a file action (by action, whatever the tool's name) whose resources lie outside the worktree or, for an
   edit action, in `.git` or `.opencode`, and whenever the session's floor, evaluated again in the guard (`*` any
   text, `?` one character, last match wins), says deny. D16 (plan section 9): a v2 worker launch also refuses (exit
@@ -576,7 +620,7 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **P3** `--auto`, `--yolo` and `--dangerously-skip-permissions` are never passed: `Opencode2Runtime.ClientCommand`
   refuses an argument list holding one (`ForbiddenFlags`). No automation with a shell action is created. (D17) `unit`
 - **P4** Battery: compound commands, paths outside the worktree, writes to `.git`, each with the expected rejection
-  and the resulting run status (W3; until P3-08 sets `permission-denied`, the `refused` list). (D17) `HX-P4-*`
+  and the resulting run status (W3: `permission-denied`, with the `refused` list). (D17) `HX-P4-*`
 - **P5** A refused action is read from the event stream (`Refusals`, fed by `SessionFollower` for the run's session
   and its children) on every path, **each refusal counted once, on its tool call's failure**: a rule that says `deny`
   (the floor's, or the guard's `evaluate`) makes no request, only `session.tool.failed` with `error.type:

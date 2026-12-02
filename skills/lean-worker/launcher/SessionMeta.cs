@@ -1,9 +1,10 @@
 // The metadata the launcher puts on every opencode 2 session it creates (spec I4, I6, plan G6), read and written
-// strictly: {track, role, run, owner, generation, runDir?, handoff?, predecessor?}. A worker carries runDir (the guard
+// strictly: {track, role, run, owner, generation, runDir?, handoff?, predecessor?, blocked?}. A worker carries runDir (the guard
 // needs its report.md path), an orchestrator carries handoff (R2 reads the handoff path from here); a successor (I6)
 // carries predecessor. Opencode keeps metadata opaque, so a session made by someone else (a TUI's own session, another
 // tool) may hold anything: TrackSessions reads this shape only for sessions whose metadata names the track it looks
-// for. Unknown keys are refused; the keys later slices add (W2's blocked, R4's reloadFailed) are added here with them.
+// for. Unknown keys are refused; the keys later slices add (R4's reloadFailed) are added here with them. W2's blocked
+// ("budget", a worker's only) is set by the launcher's PATCH at the cap, never on create.
 //
 // The session id is chosen by the launcher (I4): "ses_lw" + the first 24 hex digits of SHA-256 of "<track>/<run>", the
 // input and digits of K2's message id ("msg_lw" + the same digits). POST /api/session with an id that exists returns
@@ -16,6 +17,29 @@ namespace LeanWorker;
 
 internal sealed record SessionMeta(string Track, string Role, string Run, string Owner, int Generation, string? RunDir, string? Handoff, string? Predecessor)
 {
+    /// <summary>
+    /// W2: <c>blocked</c>, set by the launcher's PATCH at the cap (only on a worker, only <see cref="BlockedBudget"/>);
+    /// the guard then refuses every tool but a write of <c>&lt;runDir&gt;/report.md</c>. Null on create.
+    /// </summary>
+    public string? Blocked { get; init; }
+
+    /// <summary>
+    /// The one value of <see cref="Blocked"/> (W2).
+    /// </summary>
+    public const string BlockedBudget = "budget";
+
+    /// <summary>
+    /// This metadata with <c>blocked: "budget"</c> (W2), checked.
+    /// </summary>
+    public SessionMeta WithBudgetBlock() => Checked(this with { Blocked = BlockedBudget });
+
+    /// <summary>
+    /// The id of the cap's one steer to the worker session of run <paramref name="run"/> (W2): <c>msg_lw</c> + 24 hex of
+    /// SHA-256 of <c>&lt;track&gt;/&lt;run&gt;/budget</c>, never a wake's id (a run id holds no '/'), so a retry with
+    /// it never doubles the turn (K5 b).
+    /// </summary>
+    public static string BudgetSteerId(string track, string run) => MessageIdPrefix + Hash(track, run + "/budget");
+
     public const string Worker = "worker";
     public const string Orchestrator = "orchestrator";
 
@@ -33,7 +57,7 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
 
     private static readonly HashSet<string> _keys = new(StringComparer.Ordinal)
     {
-        "track", "role", "run", "owner", "generation", "runDir", "handoff", "predecessor",
+        "track", "role", "run", "owner", "generation", "runDir", "handoff", "predecessor", "blocked",
     };
 
     /// <summary>
@@ -100,6 +124,11 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
             o["predecessor"] = Predecessor;
         }
 
+        if (Blocked is not null)
+        {
+            o["blocked"] = Blocked;
+        }
+
         return o;
     }
 
@@ -127,7 +156,10 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
         try
         {
             return Checked(new SessionMeta(Required(o, "track"), Required(o, "role"), Required(o, "run"),
-                Required(o, "owner"), generation, Optional(o, "runDir"), Optional(o, "handoff"), Optional(o, "predecessor")));
+                Required(o, "owner"), generation, Optional(o, "runDir"), Optional(o, "handoff"), Optional(o, "predecessor"))
+            {
+                Blocked = Optional(o, "blocked"),
+            });
         }
         catch (LaunchException ex)
         {
@@ -160,6 +192,11 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
         }
 
         CheckRole(meta);
+        if (meta.Blocked is { } blocked && (!string.Equals(blocked, BlockedBudget, StringComparison.Ordinal) || meta.Role is not Worker))
+        {
+            throw new LaunchException($"blocked is \"{BlockedBudget}\" on a worker session only (W2)");
+        }
+
         if (meta.Predecessor is { } predecessor && (meta.Generation < 2 || !predecessor.StartsWith("ses", StringComparison.Ordinal)))
         {
             throw new LaunchException("a predecessor is a session id (ses...) and comes with a generation above 1 (I6)");

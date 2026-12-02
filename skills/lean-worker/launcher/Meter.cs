@@ -1,8 +1,10 @@
 // Live spend meter. The launcher feeds it every usage record the worker streams; it prices each API call with
-// the price book and reports when the hard cap is reached so the launcher can stop the worker. It also owns the
-// run's context fill gauge (spec C1, C6), which the runtime feeds one finished step at a time, and writes
-// <run>/wrapup.json once the fill reaches the model's line (spec W1, C2; the runtime's pre-tool hook then denies
-// every tool call). There is no budget share any more: wrapUpAt is removed (W1).
+// the price book and reports when the hard cap is reached. The cap is a final turn, not a kill (W2, D13): on v1 and
+// Claude runs (G12) the meter writes <run>/wrapup.json with the budget reason (the runtime's pre-tool hook then denies
+// every tool call) and says when the one extra step is over (FinalStepOver), so the launcher stops the worker then; a
+// v2 run's final turn is V2FinalTurn's. It also owns the run's context fill gauge (spec C1, C6), which the runtime
+// feeds one finished step at a time, and writes <run>/wrapup.json once the fill reaches the model's line (spec W1, C2).
+// There is no budget share any more: wrapUpAt is removed (W1).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -84,15 +86,175 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
                 _order.Add(u.Id);
             }
 
+            bool known = _calls.ContainsKey(u.Id);
             _calls[u.Id] = (u, cost);
             Spent += cost;
 
             if (!CapReached && Spent >= budget)
             {
                 CapReached = true;
+                _capCall = u.Id;
+                _preCapCalls = [.. _calls.Keys];
                 return true;
             }
+
+            TrackAfterCap(u.Id, known);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// G12, under the lock: a call first seen after the cap; the first is the final step, any other a step beyond it.
+    /// </summary>
+    private void TrackAfterCap(string id, bool known)
+    {
+        if (!CapReached || known || _preCapCalls.Contains(id) || string.Equals(id, _capCall, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (_finalCall is null)
+        {
+            _finalCall = id;
+            _finalNew = true;
+        }
+        else if (!string.Equals(id, _finalCall, StringComparison.Ordinal))
+        {
+            _beyondFinal = true;
+        }
+    }
+
+    // The gauge's step count at the last MeterLine: a line finished a step when the count grew since (the runtime's
+    // Parse, right before MeterLine on the same stream thread, is what feeds the gauge).
+    private long _stepsSeen;
+
+    /// <summary>
+    /// One metered line of a v1 or Claude run, called right after the runtime parsed it (<paramref name="priced"/>: its
+    /// usage, null for none); true when the worker is to be stopped now. Whether the line finished a step is read from
+    /// the gauge (its step count grew since the last call).
+    /// The cap (W6: checked first, budget-exceeded before no-usage) is a final turn, not a kill (W2, G12):
+    /// <c>wrapup.json</c> with the budget reason makes the existing Claude hook and v1 plugin deny every tool call, one
+    /// more step may give the report, then <see cref="FinalStepOver"/> stops the worker. A marker that cannot be written
+    /// throws (the pump's metering failure stops the worker at once, fail closed). A run without that block
+    /// (<see cref="CapFinalTurn"/> false) is stopped at the cap. A step with all-zero numbers is a usage line and can
+    /// complete the no-usage streak.
+    /// </summary>
+    public bool MeterLine(Usage? priced)
+    {
+        long steps = Fill?.Steps ?? 0;
+        bool finishedStep = steps > _stepsSeen;
+        _stepsSeen = steps;
+        if (priced is not null && Add(priced))
+        {
+            if (!CapFinalTurn)
+            {
+                return true;
+            }
+
+            WriteBudgetMarker();
+            return false;
+        }
+
+        return FinalStepOver(priced, finishedStep) || StopForNoUsage();
+    }
+
+    // G12: the call that reached the cap, the calls known then, the first call after it (the final step) and whether a
+    // further call was seen.
+    private string? _capCall;
+    private HashSet<string> _preCapCalls = new(StringComparer.Ordinal);
+    private string? _finalCall;
+    private bool _finalNew;
+    private bool _beyondFinal;
+
+    /// <summary>
+    /// G12: whether a v1 or Claude run's cap gets its final turn: only with wrap-up on, the runs whose runtime installs
+    /// the hook (Claude) or the plugin switch (opencode v1) that denies tool calls once <c>wrapup.json</c> exists. A run
+    /// without that block keeps the immediate stop at the cap (no step runs with its tools unblocked).
+    /// </summary>
+    public bool CapFinalTurn => wrapUp;
+
+    /// <summary>
+    /// The reason <c>wrapup.json</c> carries at the cap (W2, G12): the Claude hook and the v1 plugin show it when they
+    /// deny a tool call.
+    /// </summary>
+    public const string BudgetReason = "The dollar budget of this run is spent. Tool calls are now blocked. ";
+
+    /// <summary>
+    /// G12 (v1 and Claude runs): the cap's final turn. Writes <c>wrapup.json</c> with the budget reason (the existing
+    /// Claude hook and v1 plugin then deny every tool call), so one more step can give the report before the hard stop
+    /// (<see cref="FinalStepOver"/>). Called once, on the line whose usage reached the cap. A write that fails is noted
+    /// and thrown (the caller's metering failure: the worker is stopped at once, fail closed); the run still ends
+    /// <c>budget-exceeded</c>.
+    /// </summary>
+    public void WriteBudgetMarker()
+    {
+        lock (_lock)
+        {
+            try
+            {
+                File.WriteAllText(WrapUpFile, new JsonObject
+                {
+                    ["at"] = DateTimeOffset.Now.ToString("o"),
+                    ["spent_usd"] = Spent,
+                    ["budget_usd"] = budget,
+                    ["reason"] = BudgetReason + handoffText,
+                }.ToJsonString(Json.Indented), Json.Utf8);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Notes.Add("the budget cap's final turn: writing wrapup.json failed, so the worker was stopped at once (G12): " + EvidenceBlock.OneLine(ex.Message));
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// G12: whether the hard stop after the cap's final step is due, on the line (metered after <see cref="Add"/>, or
+    /// with no usage) that carried <paramref name="u"/> (null: none) and finished a step of the gauge when
+    /// <paramref name="finishedStep"/>. Never more than one extra step:
+    /// <list type="bullet">
+    /// <item>a second call first seen after the cap is due at once (Claude reports a call at its start: the call after
+    /// the final one is stopped there, before it gives any output; Claude's result line follows a final step that ends
+    /// the turn, so that step is not cut);</item>
+    /// <item>the final call finishing on the line it was first seen on is due (opencode v1 reports a call only when it
+    /// ends: the step after it would otherwise run whole before it is seen);</item>
+    /// <item>a finished step without usage, or of a call known before the cap other than the cap's own, is due (fail
+    /// closed); the cap's own call finishing (Claude: the cap reached at its start) is not.</item>
+    /// </list>
+    /// False before the cap.
+    /// </summary>
+    public bool FinalStepOver(Usage? u, bool finishedStep)
+    {
+        lock (_lock)
+        {
+            if (!CapReached)
+            {
+                return false;
+            }
+
+            bool firstSeenNow = _finalNew;
+            _finalNew = false;
+            if (_beyondFinal)
+            {
+                return true;
+            }
+
+            if (!finishedStep)
+            {
+                return false;
+            }
+
+            if (u is null)
+            {
+                return true;
+            }
+
+            if (string.Equals(u.Id, _capCall, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            return !string.Equals(u.Id, _finalCall, StringComparison.Ordinal) || firstSeenNow;
         }
     }
 
@@ -112,7 +274,9 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
 
         lock (_lock)
         {
-            if (WrappedUp)
+            // After the cap no wrap-up: the cap's final turn is under way (W2; on v1/Claude its wrapup.json carries the
+            // budget reason, which a wrap-up must not overwrite), and the run is budget-exceeded.
+            if (WrappedUp || CapReached)
             {
                 return false;
             }

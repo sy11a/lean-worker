@@ -17,7 +17,7 @@
 // tool), counted, and written to the result block and summary.json's "refused" as {action, resources, count}. Every
 // string from the server is escaped and cut to a bound; at most MaxItems items are kept (the count of the rest is still
 // added to Total). The counted keys are never dropped (m10), so a call is never counted twice. The run's status becomes
-// permission-denied in P3-08, not here.
+// permission-denied in LaunchRun.Status() (W3), not here; Itemised gives it the pairs a report must name.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -146,6 +146,24 @@ internal sealed class Refusals
                 ["count"] = i.Count,
             }),];
         }
+    }
+
+    /// <summary>
+    /// W3 (G16): the refused <c>{action, resources}</c> pairs, in the order first seen, and whether they name every
+    /// refusal exactly: false when a refusal was counted beyond <see cref="MaxItems"/> (not itemised) or a text was cut
+    /// at <see cref="MaxText"/>, so no report can be checked against them (W3's "on any doubt, not covered"). Read only
+    /// after the follower stopped, as <see cref="Total"/>.
+    /// </summary>
+    public (IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> Items, bool Exact) Itemised()
+    {
+        lock (_gate)
+        {
+            Settle();
+            bool exact = _items.Sum(i => (long)i.Count) == _total && _items.TrueForAll(i => !Cut(i.Action) && !i.Resources.Any(r => Cut(r)));
+            return ([.. _items.Select(i => (i.Action, (IReadOnlyList<string>)i.Resources))], exact);
+        }
+
+        static bool Cut(string text) => text.Length == MaxText + 3 && text.EndsWith("...", StringComparison.Ordinal);
     }
 
     /// <summary>

@@ -70,7 +70,8 @@ internal static class Launcher
 
     /// <summary>
     /// The launcher's exit code after a round: the round's own code, or the gate chain's when the
-    /// round's gate ended the chain (0 clean, 4 stuck, 5 error).
+    /// round's gate ended the chain (4 stuck, 5 error). A clean gate keeps the round's code: 0 for its success, 1 when
+    /// W3 turned the round into permission-denied after the gate (its report did not name every refusal).
     /// </summary>
     internal static int ChainExitCode(GateOutcome? lastGate, int code)
     {
@@ -81,7 +82,7 @@ internal static class Launcher
 
         return lastGate.Decision switch
         {
-            GateChain.Clean => 0,
+            GateChain.Clean => code,
             GateChain.Stuck => 4,
             GateChain.Error => 5,
             _ => code,
