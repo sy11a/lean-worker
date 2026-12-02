@@ -434,6 +434,12 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
 - `prices`: the merged price book, with each entry's date.
 - `status --watch --owner <key> [--bell]`: for the user's terminal pane, a live table of the runs
   (`q` quits, `a` acknowledges the ones that ended); with output redirected, one line per change.
+- With an opencode 2 server configured (`runtime.json`), `status` without `--here`, `--run` or `--owner` shows the
+  whole machine as one table: the runs, the server's sessions and the Claude orchestrator records, with the
+  columns track, role, state, step, time in it, fill, cost, verdict and note. A `!` after the verdict marks an
+  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload. A source that
+  does not answer shows its rows as `stale`. In `status --watch` select a row with up/down, then `i` interrupts its
+  session or `m` sends it a message; both ask for `y` first.
 
 ## Records
 

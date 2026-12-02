@@ -109,7 +109,11 @@ internal static class StatusCommand
         }
 
         DateTimeOffset now = reader.Clock.GetUtcNow();
-        if (await StatusScope.ReadAsync(a, cwd, reader, env, now, since, reap: true).ConfigureAwait(false) is not { } listing)
+        // T1: with an opencode 2 server configured, the default scope is the whole machine (every indexed run, every
+        // session of the server); --wait keeps the caller's own runs (a script waits for what it launched).
+        bool machine = Machine(a, env.Sources);
+        StatusArgs scope = machine ? a with { All = true } : a;
+        if (await StatusScope.ReadAsync(scope, cwd, reader, env, now, since, reap: true).ConfigureAwait(false) is not { } listing)
         {
             string message = a.Run is not null
                 ? $"no run dir {TerminalText.Clean(Path.GetFullPath(a.Run, cwd), StatusText.ScopeLimit)}; usage: {Usage}"
@@ -119,18 +123,60 @@ internal static class StatusCommand
         }
 
         // An invalid context-line.json (spec C3) is one error line under the header; the runs are listed as ever.
-        string? contextLineError = env.ContextLineError() is { } reason ? ContextLineErrorLine(reason) : null;
+        string? contextLineError = HeaderError(env);
         if (host is not null && (a.Wait || a.Watch))
         {
             // Every later read of --wait and --watch reaps nothing.
             async Task<StatusScope.Listing?> ReadAgainAsync() =>
-                await StatusScope.ReadAsync(a, cwd, reader, env, reader.Clock.GetUtcNow(), since, reap: false).ConfigureAwait(false);
-            return await RepeatAsync(a, listing, async () => await ReadAgainAsync().ConfigureAwait(false), new Inputs(output, reader, env, host, contextLineError)).ConfigureAwait(false);
+                Named(await StatusScope.ReadAsync(scope, cwd, reader, env, reader.Clock.GetUtcNow(), since, reap: false).ConfigureAwait(false), machine);
+            return await RepeatAsync(a, Named(listing, machine)!, async () => await ReadAgainAsync().ConfigureAwait(false),
+                new Inputs(output, reader, env, host, contextLineError)).ConfigureAwait(false);
         }
 
+        listing = await UnifyAsync(Named(listing, machine)!, a, env.Sources, reader).ConfigureAwait(false);
         StatusListing.Shown shown = StatusListing.Select(listing, reader, now, a.StartedAfter);
         await StatusListing.PrintAsync(output, a.Json, listing, shown, now, a.Since ?? "24h", contextLineError).ConfigureAwait(false);
         return 0;
+    }
+
+    /// <summary>
+    /// T1: the default scope (no --owner, --all, --here or --run) is the whole machine when an opencode 2 server is
+    /// configured; --wait keeps the caller's own runs.
+    /// </summary>
+    internal static bool Machine(StatusArgs a, StatusSources sources) =>
+        sources.ServerConfigured && !a.Wait && a.Run is null && !a.Here && !a.All && a.Owner is null;
+
+    /// <summary>
+    /// The listing of the whole-machine scope named so.
+    /// </summary>
+    private static StatusScope.Listing? Named(StatusScope.Listing? listing, bool machine) =>
+        machine && listing is not null ? listing with { Scope = "whole machine (" + listing.Scope + ")", Name = "machine" } : listing;
+
+    /// <summary>
+    /// The header's error lines: an invalid <c>context-line.json</c> (C3) and an invalid <c>runtime.json</c>.
+    /// </summary>
+    private static string? HeaderError(StatusEnvironment env)
+    {
+        string? contextLine = env.ContextLineError() is { } reason ? ContextLineErrorLine(reason) : null;
+        string? runtime = env.Sources.ConfigProblem is { } problem ? $"{RuntimeConfig.FileName} invalid: {TerminalText.Clean(problem, MessageLimit)}" : null;
+        return contextLine is not null && runtime is not null ? contextLine + "; " + runtime : contextLine ?? runtime;
+    }
+
+    /// <summary>
+    /// The one-shot listing as the one table (spec T1) when the other sources give one: the server read once (its rows
+    /// stale when it does not answer), the wakes and records read, and merged (<see cref="StatusMerge"/>); else the
+    /// listing as it is (the v1 table).
+    /// </summary>
+    internal static async Task<StatusScope.Listing> UnifyAsync(StatusScope.Listing listing, StatusArgs a, StatusSources sources, StatusReader reader)
+    {
+        if (!sources.ServerConfigured && sources.StateRoot is null)
+        {
+            return listing;
+        }
+
+        List<string> wanted = [.. listing.Rows.Select(r => StatusMerge.SessionId(r)).OfType<string>().Distinct(StringComparer.Ordinal)];
+        StatusMerge.Inputs inputs = await sources.ReadAsync(reader, wanted, CancellationToken.None).ConfigureAwait(false);
+        return inputs.Unified ? StatusMerge.Merge(listing, inputs, StatusMerge.ScopeOf(a)) : listing;
     }
 
     /// <summary>
@@ -159,6 +205,8 @@ internal static class StatusCommand
         StatusWatch.Settings watch = new(interval, a.StartedAfter, a.Bell, Color: string.IsNullOrEmpty(inputs.Env.Variable("NO_COLOR")))
         {
             ContextLineError = inputs.ContextLineError,
+            Sources = inputs.Env.Sources,
+            Scope = StatusMerge.ScopeOf(a),
         };
         return await new StatusWatch(inputs.Reader, inputs.Host, inputs.Output, watch).RunAsync(first, read).ConfigureAwait(false);
     }

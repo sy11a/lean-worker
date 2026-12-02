@@ -269,14 +269,7 @@ internal static class StatusText
 
     private static JsonObject RowJson(StatusRow r)
     {
-        JsonObject o = r.Status?.DeepClone().AsObject() ?? new JsonObject
-        {
-            ["dir"] = Path.GetFullPath(r.Dir),
-            ["id"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(r.Dir)),
-            ["name"] = r.Name,
-            ["started_at"] = r.StartedAt is { } t ? RunStatus.Stamp(t) : null,
-            ["summary_status"] = r.SummaryStatus,
-        };
+        JsonObject o = r.Status?.DeepClone().AsObject() ?? FilelessJson(r);
         o["state"] = r.State;
         o["liveness"] = r.Liveness;
         o["detail"] = r.Detail;
@@ -286,7 +279,40 @@ internal static class StatusText
         }
 
         AddListingFields(o, r);
+        if (r.Unified is not null)
+        {
+            // The one table (spec T2): its cells beside the run's own fields.
+            o["table"] = UnifiedTable.Json(r);
+        }
+
         return o;
+    }
+
+    /// <summary>
+    /// The --json object of a row without a status file: a run's directory fields, or for a row of the server, a record
+    /// or a wake (no directory) its key.
+    /// </summary>
+    private static JsonObject FilelessJson(StatusRow r)
+    {
+        if (r.SourceKey is { } key)
+        {
+            return new JsonObject
+            {
+                ["key"] = key,
+                ["name"] = r.Name,
+                ["started_at"] = r.StartedAt is { } s ? RunStatus.Stamp(s) : null,
+                ["ended_at"] = r.EndedAt is { } e ? RunStatus.Stamp(e) : null,
+            };
+        }
+
+        return new JsonObject
+        {
+            ["dir"] = Path.GetFullPath(r.Dir),
+            ["id"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(r.Dir)),
+            ["name"] = r.Name,
+            ["started_at"] = r.StartedAt is { } t ? RunStatus.Stamp(t) : null,
+            ["summary_status"] = r.SummaryStatus,
+        };
     }
 
     /// <summary>

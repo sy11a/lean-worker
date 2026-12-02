@@ -1,7 +1,8 @@
 namespace LeanWorker;
 
 /// <summary>
-/// The states the status reader derives (never written to a file) besides the ledger's statuses.
+/// The states the status reader derives (never written to a file) besides the ledger's statuses; and the states of
+/// the one table of spec T3 (running, waiting, idle, interrupted, failed, lost, stale; P3-10).
 /// </summary>
 internal static class StatusStates
 {
@@ -27,4 +28,24 @@ internal static class StatusStates
     /// A run whose pointer names the same run dir as another pointer: shown, never trusted.
     /// </summary>
     public const string SharedDir = "shared-dir";
+
+    /// <summary>
+    /// T3: a session with an open permission request, or one not running with an undelivered inbox item.
+    /// </summary>
+    public const string Waiting = "waiting";
+
+    /// <summary>
+    /// T3: a session that is not running and has nothing waiting.
+    /// </summary>
+    public const string Idle = "idle";
+
+    /// <summary>
+    /// T3: a session whose last execution was interrupted.
+    /// </summary>
+    public const string Interrupted = "interrupted";
+
+    /// <summary>
+    /// T3: a row whose source stopped answering (never derived from a file's age).
+    /// </summary>
+    public const string Stale = "stale";
 }

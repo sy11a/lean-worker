@@ -231,6 +231,50 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **T8** An undelivered wake and a `budget-exceeded`, `no-usage` or `permission-denied` run are visible in the
   default table without a flag. (D13, D14, D15, D17) `unit`
 
+As built (P3-10):
+- **Sources** (`StatusSources`): the server is the one `runtime.json` names (`RuntimeConfig.FromEnvironment`), reached
+  with the password file (`ServerPassword.Read`; the password never goes into argv, the table, a log or an
+  exception text), the verified listener (`ServerProbe`) and the shipped-version check (V); `status` skips the
+  password-inside-home and V3 pin checks. Without a configured server and without a Claude record the v1 table, its
+  `--json` and its goldens are unchanged. The records (`<state>/orchestrators/*.json`, T5) are read, never written:
+  a record that cannot be read (a link, not JSON) or lacks `schema: 1`, `track` or `pid` is a `stale` row with the
+  reason in its note; the pid gives `running` (alive,
+  not a zombie), `lost` (gone or exited) or `stale` (`/proc` cannot tell). A record has no start ticks, so a reused
+  pid reads as `running`. The wake log `<state>/wakes/undelivered.jsonl` (K4) is read without a lock (the writers
+  hold it only for one append), its last 1 MiB at most; a torn last line is skipped.
+- **Scope** (T1): with a configured server and no `--here`, `--run` or `--owner`, `status` (one-shot, `--json` and
+  `--watch`, not `--wait`) reads the index as `--all` and the header names it `whole machine (...)`. `--here` and
+  `--run` add no server or record rows; `--owner track:<t>` adds that track's; another `--owner` adds none.
+- **Server reads** (`ServerSource`, every answer untrusted: bounded sizes, a wrong type refused per field, never a
+  crash; one 10 s deadline per snapshot): `GET /api/session?parentID=null&archived=false&limit=50` paged by cursor
+  (I7's page bound; a repeated cursor ends it, with a note), `GET /api/session/active`, `GET /api/permission/request`
+  for the default location and each session's directory (at most 16), `GET /api/session/<id>/inbox` for sessions not
+  active (at most 64, orchestrators first) and `GET /api/session/<id>` for each session id a run recorded that the
+  list lacks (404: `lost`); at most 4 at once. A failed list or active read makes the snapshot stale; a failed
+  sub-read only drops its item and is counted in the header note.
+- **Merge** (`StatusMerge`): one row per run or session, joined by `status.json` `session_id`. A session no run joins
+  is a row when its metadata names a track or it is running or waiting; an idle session of another tool is counted in
+  the header only. Each record is a row; each open wake whose run the index no longer lists is a row. States as
+  T3, in order: stale (no answer), lost (404), waiting (an open permission request, or not active with an inbox
+  item), running (active), interrupted or failed (the outcome), failed (busy without idle and not active: cut by a
+  restart), idle. A run without a session keeps the reader's state; an ended one shows idle or failed by its end.
+  The fill of a session row is `-` (C4 for orchestrators comes with P3-11/P3-12).
+- **T8 marks** (a `!` after the verdict and in the note; a marked row is never cut by the listing's window): a
+  `budget-exceeded`, `no-usage` or `permission-denied` run; an undelivered wake (`status.json` `wake: undelivered`,
+  `pending` while the launcher is dead, or a `undelivered.jsonl` id without a `delivered` line, unless `status.json`
+  says `pending` while the launcher lives); `reloadFailed` in a session's metadata.
+- **Table** (`UnifiedTable`, T2): TRACK, ROLE, STATE, NAME, STEP, TIME, FILL, COST, VERDICT, NOTE. On a terminal the
+  width drops FILL, COST, TIME, ROLE, STEP, TRACK, NOTE in that order; STATE, NAME and VERDICT stay. Every cell is
+  cleaned (`TerminalText`). `--json` rows carry a `table` object (`source`, the cells, `marks`, `session_id`).
+- **`--watch`** (T4, `WatchFeed`, `WatchActions`): the index, the files, the server snapshot and `GET /api/event` each
+  run on a loop of their own; the draw loop reads their latest copies and never awaits a source. Events update an
+  overlay (state, step, permissions, inbox, cost) on top of the last snapshot; a new session or a dropped stream asks
+  for a snapshot at once; the stream is reopened after 1 s doubling to 30 s. A snapshot that fails keeps the last
+  sessions, marked stale. Keys: up/down (or k/j) select a row, `i` interrupt (L4) and `m` message (K3, a fresh
+  `msg_lw` id, delivery `steer`), each confirmed with `y`; `a` acknowledges, `q` quits. The session is fixed when the
+  action is chosen; one action runs at a time, on a connection of its own, bounded at 20 s, its answer in the footer.
+  The v1 watch is unchanged without a v2 source.
+
 ## 4. Context fill (C)
 
 - **C1** fill = (`input` + `cache.read` + `cache.write` + `output` + `reasoning`) of the last

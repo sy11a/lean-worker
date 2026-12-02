@@ -23,9 +23,8 @@ internal static class StatusTable
     private const string Green = "\u001b[32m";
     private const string Yellow = "\u001b[33m";
 
-    private const int NameMin = 16;
-    private const int NameMax = 28;
-    private const int Gap = 2;
+    private const int NameMin = TableLayout.NameMin;
+    private const int Gap = TableLayout.Gap;
 
     private static readonly CultureInfo _ic = CultureInfo.InvariantCulture;
 
@@ -38,6 +37,21 @@ internal static class StatusTable
     internal sealed record FrameData(string Scope, List<StatusRow> Rows, IReadOnlySet<StatusRow> Unacknowledged, bool Color, bool OwnerColumn)
     {
         public string? HeaderError { get; init; }
+
+        /// <summary>
+        /// Whether the rows are drawn as the one table of spec T2 (<see cref="UnifiedTable"/>, rows already filled).
+        /// </summary>
+        public bool Unified { get; init; }
+
+        /// <summary>
+        /// The row the watch's actions apply to (an index into <see cref="Rows"/>; -1: none). One table only.
+        /// </summary>
+        public int SelectedIndex { get; init; } = -1;
+
+        /// <summary>
+        /// The lines under the rows (the watch's prompt, its last action's answer, the keys). One table only.
+        /// </summary>
+        public IReadOnlyList<string> Footer { get; init; } = [];
     }
 
     /// <summary>
@@ -69,6 +83,12 @@ internal static class StatusTable
     /// </summary>
     public static List<string> Frame(FrameData data, DateTimeOffset now, int width, int height)
     {
+        ArgumentNullException.ThrowIfNull(data);
+        if (data.Unified)
+        {
+            return UnifiedTable.Frame(data, now, width, height);
+        }
+
         if (width < MinWidth)
         {
             return [Fit(string.Create(_ic, $"terminal too narrow ({MinWidth} columns needed)"), width, right: false)];
@@ -103,18 +123,7 @@ internal static class StatusTable
     private static (List<Column> Columns, int NameWidth) Layout(int width, bool ownerColumn)
     {
         List<Column> dropOrder = [.. ownerColumn ? [_owner] : Array.Empty<Column>(), _fill, _profile, _inOut, _model, _runtime, _budget, _last];
-        HashSet<Column> kept = [.. dropOrder];
-        int Needed() => Ordered(kept).Sum(c => c.Width) + (Gap * (Ordered(kept).Count - 1));
-        foreach (Column c in dropOrder.Where(_ => Needed() > width))
-        {
-            _ = kept.Remove(c);
-        }
-
-        int spare = width - Needed();
-        int nameWidth = Math.Min(NameMax, NameMin + spare);
-        spare -= nameWidth - NameMin;
-        List<Column> columns = [.. Ordered(kept).Select(c => c == _last ? c with { Width = c.Width + spare } : c)];
-        return (columns, nameWidth);
+        return TableLayout.Fit(width, dropOrder, kept => Ordered(kept), c => c.Width, (c, spare) => c == _last ? c with { Width = c.Width + spare } : c);
     }
 
     // The columns in display order: STATE NAME [OWNER] [PROFILE] [RT] [MODEL] CALLS [IN/OUT] COST [FILL] [BUDG] ELAPSED [LAST].
@@ -124,7 +133,7 @@ internal static class StatusTable
         return [.. all.Where(c => c == _state || c == _nameMarker || c == _calls || c == _cost || c == _elapsed || kept.Contains(c))];
     }
 
-    private static string Header(FrameData data, DateTimeOffset now)
+    internal static string Header(FrameData data, DateTimeOffset now)
     {
         int attention = data.Rows.Count(r => r.Attention);
         return string.Create(_ic,
@@ -289,7 +298,7 @@ internal static class StatusTable
     /// trailing <c>!</c> (the table's attention mark) at or above the run's line; <c>-</c> without a fill (an old
     /// run, no step with numbers yet) or with a share outside 0 to 999%.
     /// </summary>
-    private static string FillText(StatusRow r)
+    internal static string FillText(StatusRow r)
     {
         JsonObject? live = Live(r);
         if (live?["fill"] is not JsonObject fill || Json.Dec(fill, "share") is not { } share || share is < 0 or > 9.99m)

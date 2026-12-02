@@ -11,7 +11,7 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWriter output, StatusWatch.Settings settings)
+internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, TextWriter output, StatusWatch.Settings settings)
 {
     /// <summary>
     /// Alternate screen on, cursor hidden.
@@ -51,6 +51,16 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
     internal sealed record Settings(TimeSpan Interval, DateTimeOffset? StartedAfter, bool Bell, bool Color)
     {
         public string? ContextLineError { get; init; }
+
+        /// <summary>
+        /// The sources of the one table (spec T1, T4); <see cref="StatusSources.None"/>: the v1 watch.
+        /// </summary>
+        public StatusSources Sources { get; init; } = StatusSources.None;
+
+        /// <summary>
+        /// Which rows of the other sources the scope adds (<see cref="StatusMerge.ScopeOf"/>).
+        /// </summary>
+        public StatusMerge.Scope Scope { get; init; } = new(ExtraRows: false, Track: null);
     }
 
     private enum Pause
@@ -65,6 +75,11 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
     /// </summary>
     public async Task<int> RunAsync(StatusScope.Listing first, Func<Task<StatusScope.Listing?>> read)
     {
+        if (UnifiedWanted())
+        {
+            return await UnifiedAsync(first, read).ConfigureAwait(false);
+        }
+
         return host.Terminal.OutputRedirected
             ? await LinesAsync(first, read).ConfigureAwait(false)
             : await TableAsync(first, read).ConfigureAwait(false);
@@ -81,7 +96,8 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
             bool firstFrame = true;
             while (!stop.IsCancellationRequested)
             {
-                await DrawAsync(listing, firstFrame, stop.Token).ConfigureAwait(false);
+                (StatusTable.FrameData data, DateTimeOffset now, int rings) = NextFrame(listing, firstFrame);
+                await WriteFrameAsync(data, now, rings, stop.Token).ConfigureAwait(false);
                 firstFrame = false;
                 if (await PauseAsync(stop.Token).ConfigureAwait(false) is Pause.Quit)
                 {
@@ -141,7 +157,10 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
         }
     }
 
-    private async Task DrawAsync(StatusScope.Listing listing, bool firstFrame, CancellationToken stop)
+    /// <summary>
+    /// The next frame of the v1 table, with the number of rows that ended since the last one.
+    /// </summary>
+    private (StatusTable.FrameData Data, DateTimeOffset Now, int Rings) NextFrame(StatusScope.Listing listing, bool firstFrame)
     {
         DateTimeOffset now = reader.Clock.GetUtcNow();
         StatusListing.Shown shown = StatusListing.Select(listing, reader, now, settings.StartedAfter);
@@ -165,6 +184,14 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
         {
             HeaderError = settings.ContextLineError,
         };
+        return (data, now, rings);
+    }
+
+    /// <summary>
+    /// Writes one frame in place of the last, with a bell per newly ended row when asked for.
+    /// </summary>
+    private async Task WriteFrameAsync(StatusTable.FrameData data, DateTimeOffset now, int rings, CancellationToken stop)
+    {
         StringBuilder frame = new(BeginFrame);
         _ = frame.AppendJoin(EndLine + "\r\n", StatusTable.Frame(data, now, host.Terminal.Width, host.Terminal.Height));
         _ = frame.Append(EndLine).Append(EndFrame);
@@ -205,12 +232,12 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
         {
             if (host.Terminal.ReadKey() is { } key)
             {
-                if (key.KeyChar is 'q' or 'Q' || (key.Key is ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control)))
+                if (Quits(key))
                 {
                     return Pause.Quit;
                 }
 
-                if (key.KeyChar is 'a' or 'A')
+                if (Acknowledges(key))
                 {
                     _unacknowledged.Clear();
                     return Pause.Refresh;
@@ -230,6 +257,33 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
         }
 
         return Pause.Refresh;
+    }
+
+    /// <summary>
+    /// q, Q or Ctrl+C: the watch ends.
+    /// </summary>
+    internal static bool Quits(ConsoleKeyInfo key) =>
+        key.KeyChar is 'q' or 'Q' || (key.Key is ConsoleKey.C && key.Modifiers.HasFlag(ConsoleModifiers.Control));
+
+    /// <summary>
+    /// a or A: every ended row is acknowledged.
+    /// </summary>
+    internal static bool Acknowledges(ConsoleKeyInfo key) => key.KeyChar is 'a' or 'A';
+
+    /// <summary>
+    /// Records a row's state for the line mode; the text of its change (the old state and the new one, or the new one
+    /// for a row seen first), or null when it did not change.
+    /// </summary>
+    private string? Change(string key, string state, bool ended)
+    {
+        bool known = _seen.TryGetValue(key, out (string State, bool Ended) before);
+        _seen[key] = (state, ended);
+        if (known && string.Equals(before.State, state, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        return known ? TerminalText.Clean(before.State, StatusText.CellLimits[0]) + " -> " + state : state;
     }
 
     /// <summary>
@@ -283,15 +337,10 @@ internal sealed class StatusWatch(StatusReader reader, StatusHost host, TextWrit
         {
             string key = StatusListing.UnitKey(r, shown.View);
             string state = TerminalText.Clean(StatusText.StateText(r, r.Status?["live"] as JsonObject), StatusText.CellLimits[0]);
-            bool known = _seen.TryGetValue(key, out (string State, bool Ended) before);
-            _seen[key] = (state, r.Ended);
-            if (known && string.Equals(before.State, state, StringComparison.Ordinal))
+            if (Change(key, state, r.Ended) is { } change)
             {
-                continue;
+                lines.Add($"{stamp} {TerminalText.Clean(r.Name, StatusText.CellLimits[1])} {change} {Tail(r, now)}");
             }
-
-            string change = known ? TerminalText.Clean(before.State, StatusText.CellLimits[0]) + " -> " + state : state;
-            lines.Add($"{stamp} {TerminalText.Clean(r.Name, StatusText.CellLimits[1])} {change} {Tail(r, now)}");
         }
 
         return lines;

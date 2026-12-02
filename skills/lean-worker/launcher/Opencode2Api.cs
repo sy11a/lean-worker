@@ -17,7 +17,7 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl, IWakeSessions, IDisposable
+internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl, IWakeSessions, IStatusServer
 {
     /// <summary>
     /// The longest one call may take, a new connection's listener check included (up to
@@ -126,6 +126,14 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         string what = $"GET /api/session/{ContextLine.Escape(id)}";
         JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, cancellationToken).ConfigureAwait(false);
         return answer is null ? (false, null, what) : (true, Data(answer, what), what);
+    }
+
+    /// <inheritdoc/>
+    public async Task<JsonNode?> GetAsync(string pathAndQuery, string what, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(pathAndQuery);
+        ArgumentNullException.ThrowIfNull(what);
+        return await SendAsync(HttpMethod.Get, pathAndQuery, body: null, what, notFoundIsNull: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
