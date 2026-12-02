@@ -13,6 +13,9 @@ hash again before every v2 run.
   rewritten into a `bwrap` invocation). Every v2 worker launch refuses unless the server's version entry pins it and
   `GET /api/plugin` lists it active, for the server's default location and for the session's own. Its redirect scanner
   is kept text-identical to `launcher/opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines.
+  It constrains every session but a root orchestrator session (no `parentID`; `metadata.role: orchestrator`, an
+  absolute `handoff`, no `runDir`), which it passes through untouched, decided from a real session read on every
+  call (#277, the operator's decision); such a session's only constraint is `lean-worker-reload`.
 - `lean-worker-reload/` (P3-12, part 1 of R; spec R1, R2, C1-C3, C5): for root sessions whose `metadata.role` is
   `orchestrator` only, it reads the newest finished step (`GET /api/session/<id>/message`; `session.step.ended` from
   `ctx.event.subscribe` is only a cache) and checks its C1 fill against the C2 line

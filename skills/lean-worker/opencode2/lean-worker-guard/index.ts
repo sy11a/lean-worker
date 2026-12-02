@@ -4,6 +4,17 @@
 // active (V2WorkerChecks). It registers only the hooks of HOOKS, each checked against KNOWN_HOOKS first (2.4.2's
 // permission and session hooks accept any name silently, HX-M7-plugin-api).
 //
+// Which sessions (#277, the operator's decision of 2026-12-02): every session but a root orchestrator session. First, on
+// every call of every hook, before any lock or state, passThrough reads the session: a real answer of ctx.session.get
+// (an object whose id is the call's session id) for a root session (no parentID) whose metadata is an object with
+// role "orchestrator", an absolute string handoff and no runDir key passes untouched (execute.before takes no id or
+// lock and refuses nothing, execute.after releases nothing, evaluate leaves the effect as it is); the reload plugin is
+// its only constraint. Nothing of that answer is kept. Every other session, a child session (it inherits its parent's
+// metadata), a session with both runDir and role "orchestrator", and any read that is not such an answer (a throw, an
+// odd shape) takes the worker path below unchanged, which fails closed on what it cannot read. Who can make a session
+// pass: whoever holds the server password (a create or a metadata update) or runs code in the server (a plugin); a
+// worker's tool shell runs in the sandbox without either, and its server-side file tools are held to its worktree.
+//
 // What it reads, on every call: the session (ctx.session.get): its location.directory (the worktree), its metadata
 // (runDir, blocked) and its permissions (the floor FloorV2 built). From the environment it reads only SHELL (the shell
 // 2.4.2 runs a tool shell's command with): a shell call is refused unless it is bash or sh, as the guard's '\'' quoting
@@ -754,6 +765,35 @@ const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
   return { directory, runDir: meta.runDir, blocked, rules, wrap: sandboxPrefix(rules, directory, meta.runDir) }
 }
 
+const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v)
+
+// #277 (the operator's decision, 2026-12-02): whether the call's session is a root opencode 2 orchestrator session,
+// which the guard lets through untouched. Read on every call (never cached, so no later metadata change is outlived),
+// and true only from a real answer of ctx.session.get: an object whose id is the call's session id, with no parent
+// (parentID absent or null: 2.4.2's Session.Info leaves it out on a root session; a child inherits its parent's
+// metadata and so is never passed), whose metadata is an object with role "orchestrator", an absolute string handoff and
+// no runDir key at all (I4: an orchestrator carries handoff instead of runDir; a session with both is a worker's shape
+// and stays guarded). Any other answer, a throw, or a missing ctx.session.get is false: the caller then goes on to the
+// worker path, which fails closed on what it cannot read. Never throws.
+const passThrough = async (ctx: any, sessionID: unknown): Promise<boolean> => {
+  try {
+    if (typeof sessionID !== "string" || sessionID === "") return false
+    const api = ctx?.session
+    if (typeof api?.get !== "function") return false
+    let answer: any
+    try { answer = await api.get({ sessionID }) } catch { answer = await api.get(sessionID) }
+    const info = isObject(answer?.data) ? answer.data : answer
+    if (!isObject(info) || info.id !== sessionID) return false
+    if (info.parentID !== undefined && info.parentID !== null) return false
+    const meta = info.metadata
+    if (!isObject(meta)) return false
+    if (Object.prototype.hasOwnProperty.call(meta, "runDir")) return false
+    return meta.role === "orchestrator" && typeof meta.handoff === "string" && meta.handoff !== "" && isAbsolute(meta.handoff)
+  } catch {
+    return false
+  }
+}
+
 // The real path of `p`: its deepest existing ancestor resolved (links followed), the rest appended.
 const realOf = (p: string): string => {
   let current = resolve(p)
@@ -1299,6 +1339,8 @@ const setup = async (ctx: any) => {
   }
 
   const before = async (call: any): Promise<void> => {
+    // #277: a root orchestrator session passes untouched: no id taken, no lock, no check, no rewrite.
+    if (await passThrough(ctx, call?.sessionID)) return
     const tool = String(call?.tool ?? "")
     const sessionID = String(call?.sessionID ?? "")
     const callID = callIdOf(call)
@@ -1381,12 +1423,18 @@ const setup = async (ctx: any) => {
   }
 
   const after = async (call: any): Promise<void> => {
+    // #277: nothing to release or forget for a pass-through session (its execute.before took nothing). Should its
+    // metadata change while a guarded call runs, the lock it holds stays taken: a later guarded call then waits and is
+    // refused (closed), and the call's end event still releases it.
+    if (await passThrough(ctx, call?.sessionID)) return
     const callID = callIdOf(call)
     if (callID === null) return
     releaseCall(String(call?.sessionID ?? ""), callID)
   }
 
   const evaluate = async (request: any): Promise<void> => {
+    // #277: a root orchestrator session's request keeps the effect the server gave it (no allow, no deny).
+    if (await passThrough(ctx, request?.sessionID)) return
     const sessionID = String(request?.sessionID ?? "")
     const ids = requestCallIds(request)
     const deny = (why: string): void => {
