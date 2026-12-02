@@ -42,7 +42,8 @@ internal static class StatusListing
     /// <summary>
     /// The key of one row across reads: its index pointer, else its run dir.
     /// </summary>
-    public static string RowKey(StatusRow row) => row.Pointer is { } pointer ? "p:" + pointer : "d:" + Path.GetFullPath(row.Dir);
+    public static string RowKey(StatusRow row) =>
+        row.SourceKey ?? (row.Pointer is { } pointer ? "p:" + pointer : "d:" + Path.GetFullPath(row.Dir));
 
     /// <summary>
     /// Whether a run (a chain's first round) is in a --started-after scope: its start (the status
@@ -60,22 +61,39 @@ internal static class StatusListing
         string? headerError = null)
     {
         List<(StatusRow Row, int Depth)> nested = StatusLayout.Nest(StatusText.Order(shown.Rows), shown.View.ByRunId);
+        StatusMerge.Inputs? unified = listing.Unified;
         if (json)
         {
             IEnumerable<StatusRow> rounds = nested.SelectMany(n => shown.View.Rounds[n.Row].Select(r => r with { Depth = n.Depth }));
-            JsonObject doc = StatusText.Document(rounds, now, listing.Name, listing.Caller);
+            JsonObject doc = StatusText.Document(unified is null ? rounds : StatusMerge.Fill(rounds, unified), now, listing.Name, listing.Caller);
+            if (listing.Note is { } jsonNote && unified is not null)
+            {
+                doc["note"] = jsonNote;
+            }
+
             await output.WriteLineAsync(doc.ToJsonString(Json.Indented)).ConfigureAwait(false);
             return;
         }
 
         string header = StatusText.Header(listing.Scope, shown.Rows, shown.Hidden, sinceText);
-        await output.WriteLineAsync(listing.Note is { } note ? header + ", " + note : header).ConfigureAwait(false);
+        await output.WriteLineAsync(listing.Note is { } note ? header + ", " + TerminalText.Clean(note, StatusText.ScopeLimit) : header).ConfigureAwait(false);
         if (headerError is not null)
         {
             await output.WriteLineAsync(headerError).ConfigureAwait(false);
         }
 
-        await PrintLinesAsync(output, [.. nested.Select(n => n.Row with { Depth = n.Depth })], now, listing.OwnerColumn).ConfigureAwait(false);
+        List<StatusRow> rows = [.. nested.Select(n => n.Row with { Depth = n.Depth })];
+        if (unified is not null)
+        {
+            foreach (string line in UnifiedTable.Lines(StatusMerge.Fill(rows, unified), now))
+            {
+                await output.WriteLineAsync(line).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        await PrintLinesAsync(output, rows, now, listing.OwnerColumn).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -91,13 +109,20 @@ internal static class StatusListing
 
     /// <summary>
     /// Whether a listing with a window lists a row: live, orphaned, unknown, unreadable and
-    /// shared-dir rows always, whatever their age (they are what the operator has to see); ended
+    /// shared-dir rows and rows with a T8 mark always, whatever their age (they are what the operator has to see); ended
     /// rows with a final state (lost and gone included) and legacy rows when they ended (or,
     /// without an end time, started) after the cutoff, or carry no time at all.
     /// </summary>
     private static bool InWindow(StatusRow r, DateTimeOffset cutoff)
     {
         if (r.Live || r.State is StatusStates.Orphaned or StatusStates.Unknown or StatusStates.Unreadable or StatusStates.SharedDir)
+        {
+            return true;
+        }
+
+        // T8: a marked row (an undelivered wake until a delivery is recorded, budget-exceeded, no-usage,
+        // permission-denied, a failed reload) is shown whatever its age. Marks are set only by the one table's merge.
+        if (r.Marks.Count > 0)
         {
             return true;
         }

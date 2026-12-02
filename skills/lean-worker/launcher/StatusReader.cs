@@ -249,6 +249,7 @@ internal sealed class StatusReader(ProcFs proc, TimeProvider clock, string? boot
                 ParentRun = r.ParentRun,
                 Chain = r.Chain,
                 Depth = r.Depth,
+                Marks = r.Marks,
             };
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException and not StackOverflowException)

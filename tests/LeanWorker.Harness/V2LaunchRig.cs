@@ -476,6 +476,42 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     }
 
     /// <summary>
+    /// Makes the launcher of the run in <paramref name="runDir"/> read as gone once <see cref="RunAsync"/> has returned:
+    /// the rig runs the launcher in the test host, so the run's status.json and its index pointer name a live process
+    /// (the test host) and the run would stay `ending`. Adds 1 to <c>launcher.start_ticks</c> in both files (the pointer is
+    /// the <c>.json</c> in the index folder, <see cref="Records"/>, whose <c>run_dir</c> is <paramref name="runDir"/>);
+    /// fails when either file or its start ticks is missing.
+    /// </summary>
+    public async Task EndLauncherAsync(string runDir)
+    {
+        string status = Path.Combine(runDir, "status.json");
+        Assert.True(File.Exists(status), "no status.json in the run dir " + runDir);
+        string full = Path.GetFullPath(runDir);
+        List<string> pointers = [];
+        foreach (string file in Directory.GetFiles(Records, "*.json", SearchOption.TopDirectoryOnly))
+        {
+            string? dir = JsonNode.Parse(await File.ReadAllTextAsync(file, Cancel))?["run_dir"]?.GetValue<string>();
+            if (dir is not null && Path.GetFullPath(dir) == full)
+            {
+                pointers.Add(file);
+            }
+        }
+
+        Assert.True(pointers.Count is 1, "the index pointers of " + runDir + " in " + Records + ": " + pointers.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        await BumpStartTicksAsync(status);
+        await BumpStartTicksAsync(pointers[0]);
+    }
+
+    private static async Task BumpStartTicksAsync(string path)
+    {
+        JsonObject doc = JsonNode.Parse(await File.ReadAllTextAsync(path, Cancel))!.AsObject();
+        long ticks = 0;
+        Assert.True(doc["launcher"]?["start_ticks"] is JsonValue value && value.TryGetValue(out ticks), "no launcher.start_ticks in " + path);
+        doc["launcher"]!["start_ticks"] = ticks + 1;
+        await File.WriteAllTextAsync(path, doc.ToJsonString(), Cancel);
+    }
+
+    /// <summary>
     /// The msg-relay runner of every launch of the rig (P3-09): it records each call and starts nothing, so a harness
     /// launch never messages a real relay (the harness may run inside a session whose MSG_RELAY_NAME is set).
     /// </summary>

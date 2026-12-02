@@ -63,6 +63,66 @@ internal sealed record StatusRow(
     /// </summary>
     public int Depth { get; init; }
 
+    /// <summary>
+    /// The opencode 2 session of a row from the server alone (no run of the index joins it); null for a run's row.
+    /// </summary>
+    public ServerSession? Session { get; init; }
+
+    /// <summary>
+    /// The opencode 2 session a run's row joins, as the server last showed it (set by <see cref="StatusMerge.Fill"/>);
+    /// null for other rows, a run without a session, or one the server does not show.
+    /// </summary>
+    public ServerSession? JoinedSession { get; init; }
+
+    /// <summary>
+    /// A run's recorded session is shown by the server as another run's (its <c>metadata.run</c> is not the run id): not
+    /// joined, and no action acts on it (set by <see cref="StatusMerge.Fill"/>).
+    /// </summary>
+    public bool SessionMismatch { get; init; }
+
+    /// <summary>
+    /// The Claude orchestrator record of a record row (spec T5); null otherwise.
+    /// </summary>
+    public ClaudeRecordSource.Record? Record { get; init; }
+
+    /// <summary>
+    /// The undelivered wake of a row for a run the index no longer lists (spec T8); null otherwise.
+    /// </summary>
+    public UndeliveredWakes.Wake? Wake { get; init; }
+
+    /// <summary>
+    /// T8: why the row needs attention in the one table without a flag (an undelivered wake, a budget-exceeded,
+    /// no-usage or permission-denied run, a failed reload); empty when nothing is marked.
+    /// </summary>
+    public IReadOnlyList<string> Marks { get; init; } = [];
+
+    /// <summary>
+    /// The row's cells in the one table (spec T2), set by <see cref="StatusMerge.Fill"/> when the listing is drawn as
+    /// one table; null in the v1 table.
+    /// </summary>
+    public StatusMerge.Cells? Unified { get; init; }
+
+    /// <summary>
+    /// The row's key across reads when it is not a run's: its session, record or wake; null for a run.
+    /// </summary>
+    public string? SourceKey
+    {
+        get
+        {
+            if (Session is { } s)
+            {
+                return "s:" + s.Id;
+            }
+
+            if (Record is { } r)
+            {
+                return "r:" + r.File;
+            }
+
+            return Wake is { } w ? "w:" + w.Id : null;
+        }
+    }
+
     public bool Live => Liveness is LeanWorker.Liveness.Alive;
 
     /// <summary>

@@ -14,6 +14,12 @@ internal sealed record StatusEnvironment(Func<string, string?> Variable, string?
     public Func<string?> ContextLineError { get; init; } = static () => null;
 
     /// <summary>
+    /// The sources of the one table besides the index (spec T1: the opencode 2 server, the undelivered wakes, the
+    /// Claude records); <see cref="StatusSources.None"/> (the v1 table) unless the environment gives them.
+    /// </summary>
+    public StatusSources Sources { get; init; } = StatusSources.None;
+
+    /// <summary>
     /// No environment at all: no caller identity, no index.
     /// </summary>
     public static StatusEnvironment None { get; } = new(_ => null, IndexFolder: null);
@@ -27,6 +33,7 @@ internal sealed record StatusEnvironment(Func<string, string?> Variable, string?
         return new StatusEnvironment(name => HostVariable(name), StatusIndex.Folder(name => HostVariable(name)))
         {
             ContextLineError = static () => CheckContextLine(() => ConfigDir.FromEnvironment(), ContextLine.ShippedPath()),
+            Sources = StatusSources.Host(name => HostVariable(name)),
         };
     }
 

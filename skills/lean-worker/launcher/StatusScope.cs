@@ -21,7 +21,14 @@ internal static class StatusScope
     /// for ended rows (null: none), whether rows show their owner, the caller for --json, the
     /// scope's name and a note for the header.
     /// </summary>
-    internal sealed record Listing(string Scope, List<StatusRow> Rows, TimeSpan? Since, bool OwnerColumn, JsonObject? Caller, string Name, string? Note);
+    internal sealed record Listing(string Scope, List<StatusRow> Rows, TimeSpan? Since, bool OwnerColumn, JsonObject? Caller, string Name, string? Note)
+    {
+        /// <summary>
+        /// The other sources of the one table (spec T1, <see cref="StatusMerge"/>) when the listing is drawn as it; null
+        /// for the v1 table.
+        /// </summary>
+        public StatusMerge.Inputs? Unified { get; init; }
+    }
 
     /// <summary>
     /// One read of the scope <paramref name="a"/> names, every row checked at <paramref name="now"/>;

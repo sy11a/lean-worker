@@ -434,6 +434,21 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
 - `prices`: the merged price book, with each entry's date.
 - `status --watch --owner <key> [--bell]`: for the user's terminal pane, a live table of the runs
   (`q` quits, `a` acknowledges the ones that ended); with output redirected, one line per change.
+- With an opencode 2 server configured (`runtime.json`), `status` without `--here`, `--run` or `--owner` shows the
+  whole machine as one table: the runs, the server's sessions and the Claude orchestrator records, with the
+  columns track, role, state, step, time in it, fill, cost, verdict and note. A `!` after the verdict marks an
+  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload; open wakes
+  draw this table even without a working server entry. A source that does not answer shows its rows as `stale`; so
+  does a session whose waiting could not be checked (note `waiting not checked`, counted in the header), a Claude
+  record whose pid cannot be verified against its `startedAt`, and, in `--watch`, the live runs while the run index
+  cannot be read (the header says since when). A run whose recorded session belongs to another run notes
+  `session mismatch`. In `status --watch` select a row with up/down, then `i` interrupts its session or `m` sends it
+  a message; both ask for `y` first, and the session is checked again right before the call (archived, gone or
+  another run's: refused, "target changed"). After a send whose answer was lost the footer says "outcome unknown
+  (msg_... may have landed)"; sending the same text to the same session again reuses that id, so it lands at most
+  once. `q` or Ctrl+C while an action runs waits up to 20 s for its answer (`q` or Ctrl+C again abandons) and prints
+  it after the table closes. A `status --watch` started with the v1 table switches to this one when an open wake or
+  a Claude record appears.
 
 ## Records
 
