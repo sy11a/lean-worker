@@ -65,13 +65,17 @@
 // 7. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}). The key is the cause ("line" at the
 //    line, else the fail-closed cause): each is steered at most once per session (the episode of a failure goes to the
 //    log only, m6). The id is deterministic, `msg_lw` + the first 24 hex of SHA-256(sessionID + "\0" + key), so every
-//    instance of the plugin and every retry sends the same id (M2). A key whose id is already among the ids of the
-//    check's message read is marked steered and not sent (after a reload or restart, a steer already delivered is not
-//    sent twice). The text is kept per key until a call answers. A call is in flight per key; it is not awaited by the
-//    check (MEASURED HX-R1: a steer sent from the context hook reaches the next model call, not the one the hook
+//    instance of the plugin and every retry sends the same id (M2). What keeps a steer from reaching the session twice
+//    is the server: `synthetic` dedupes by id (MEASURED HX-R2-steer-repeat: the same id posted twice, both answered
+//    200, is delivered once and starts one execution, to an idle session and during a turn). A key whose id is already
+//    among the ids of the check's message read is marked steered and not sent; that skip is only an optimisation and
+//    covers only a steer already delivered: a steer still queued (the call after the crossing step held) is not in the
+//    message read (MEASURED HX-R2-steer-visible), so after a reload or restart it is sent again and the server's
+//    dedupe drops it. The text is kept per key until a call answers. A call is in flight per key; it is not awaited by
+//    the check (MEASURED HX-R1: a steer sent from the context hook reaches the next model call, not the one the hook
 //    precedes, so waiting only delayed the call, m3). A call unanswered after STEER_WAIT_MS is logged and counts as
-//    unanswered: the id is kept, the mark cleared, and the next check sends the same id again (m5), safe with the
-//    read-based skip. A failed call is sent again, with the same id, on the next check.
+//    unanswered: the id is kept, the mark cleared, and the next check sends the same id again (m5), safe by the
+//    server's id dedupe. A failed call is sent again, with the same id, on the next check.
 //
 // Concurrency: the context hooks of one session, the subscriber and execute.before interleave only at awaits. A check
 // reads the cache, and writes its result, only after its last await, in one synchronous run: it is numbered when it
@@ -82,7 +86,8 @@
 // State: in memory per plugin instance, keyed by session id, behind state(sessionId) (fill, line, steered,
 // blockedSince, cause), which P3-13 reads to start the succession. A server restart or a plugin reload loses it: the
 // session's next context hook, or its next tool call, rebuilds it from the message read (a block at the line comes back
-// at that check; its steer, already in the session's messages, is not sent again).
+// at that check; its steer is skipped when the message read lists it, else sent again with the same id, which the
+// server's id dedupe delivers once: HX-R2-steer-repeat).
 //
 // Test seams: under SEAMS, an unregistered Symbol exported from this module (tests import it), on a ctx that has no
 // `location`; opencode's ctx always has one, so the seams are ignored there (m9).
@@ -257,7 +262,8 @@ const newestStep = (messages: unknown): StepRead => {
   return { kind: "none" }
 }
 
-// The ids of a message read's messages (the steer's read-based skip, M2): every object's string id.
+// The ids of a message read's messages (the steer's read-based skip, M2, an optimisation only: a queued steer is not
+// listed, HX-R2-steer-visible): every object's string id.
 const idsOf = (messages: unknown): Set<string> => {
   const ids = new Set<string>()
   if (!Array.isArray(messages)) return ids
@@ -265,7 +271,8 @@ const idsOf = (messages: unknown): Set<string> => {
   return ids
 }
 
-// The steer id of `key` for the session (M2): the same in every plugin instance and on every retry.
+// The steer id of `key` for the session (M2): the same in every plugin instance and on every retry, so the server's
+// id dedupe of `synthetic` delivers it once (HX-R2-steer-repeat).
 const steerId = (sessionID: string, key: string): string =>
   MESSAGE_PREFIX + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
 
@@ -713,8 +720,10 @@ const setup = async (ctx: any) => {
       + "Tell the operator what this message says, then end your turn."
   }
 
-  // R2, the steer: synchronous, never awaited by the check (m3). Once per key and session (m6); the id deterministic and
-  // skipped when the message read already holds it (M2); one call in flight per key, unanswered after steerWaitMs (m5).
+  // R2, the steer: synchronous, never awaited by the check (m3). Once per key and session (m6); one call in flight per
+  // key, unanswered after steerWaitMs (m5). M2: the id is deterministic, and the server's id dedupe of `synthetic` is
+  // what keeps a resend (retry, reload, restart) from a second delivery (HX-R2-steer-repeat). The skip below is an
+  // optimisation for a steer already delivered: a queued one is not in the message read (HX-R2-steer-visible).
   const steer = (sessionID: string, st: SessionState, key: string, text: string, ids: Set<string> | null): void => {
     if (st.steered.has(key) || st.inFlight.has(key)) return
     let kept = st.pending.get(key)

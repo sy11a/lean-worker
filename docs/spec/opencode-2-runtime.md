@@ -417,7 +417,12 @@ As built (P3-10):
     the turn ended; a session without a usable handoff (absolute, at most 4,096 characters, no `..`, no control
     character) is blocked from every tool and its steer names the missing key. Each steer's id is `msg_lw` + the first
     24 hex of SHA-256(session id + NUL + key), the key `line` or the fail-closed cause, so every plugin instance and
-    every retry sends the same id; a key whose id the check's message read already holds is not sent. The text is kept
+    every retry sends the same id. What keeps a resend (a retry, a plugin reload, a server restart) from a second
+    delivery is the server's id dedupe of `synthetic` (MEASURED `HX-R2-steer-repeat`: the same id posted twice, both
+    200, delivers once and starts one execution, to an idle session and during a turn). A key whose id the check's
+    message read already holds is not sent; that skip is an optimisation and covers only a steer already delivered,
+    since a queued steer is not listed by `GET /api/session/<id>/message` while the call after the crossing step is
+    held (MEASURED `HX-R2-steer-visible`, 10 reads over 2 s: the user prompt and the assistant only). The text is kept
     until a call answers; a failure is logged and the same steer sent again on the next check; a call unanswered after
     20 s counts as unanswered (sent again, same id, on the next check). The check does not wait for the call: a steer
     sent from the `context` hook reaches the next model call, not the one the hook precedes (MEASURED HX-R1); the tools
@@ -432,8 +437,8 @@ As built (P3-10):
     that proves to be an orchestrator but whose read or check failed is refused.
   - *State:* in memory per plugin instance, behind `state(sessionId)` (fill, line, steered, blockedSince, cause) for
     P3-13. A server restart or a plugin reload loses it: the session's next check or tool call rebuilds it from the
-    message read (a session past its line is blocked again at that check; its steer, already among its messages, is
-    not sent again).
+    message read (a session past its line is blocked again at that check; its steer is skipped when the read lists
+    it, else sent again with the same id and delivered once by the server's dedupe, `HX-R2-steer-repeat`).
   - `opencode2 orchestrator` refuses (exit 2) unless the server's version entry pins `lean-worker-reload` and
     `GET /api/plugin` lists it active (the guard's list rule), for the server's default location and, before the
     create, for the git root the session is placed in (a project's plugin folder or config applies at its location
