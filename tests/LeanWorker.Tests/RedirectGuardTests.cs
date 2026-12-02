@@ -743,7 +743,8 @@ public sealed class RedirectGuardTests : IDisposable
     /// <summary>
     /// P3-05: the guard's TypeScript cases (tests/LeanWorker.Tests/guard/guard-runner.ts: load, the ask-to-allow raise,
     /// the per-piece profile check and the parser differential, the redirect guard, C0/C1, unknown tools and fields,
-    /// the search allow-list, SHELL, the shape check, fail closed, the file tools' real paths, blocked mode, the lock)
+    /// the search allow-list, SHELL, the shape check, fail closed, the file tools' real paths, blocked mode, the lock, and
+    /// #277's pass-through of root orchestrator sessions with its negatives)
     /// and every redirect corpus case of this class run against the v2 guard (an allowed case must not be refused by
     /// the redirect check, a denied one must be refused), under node with the real floors of FloorV2.
     /// </summary>
@@ -770,6 +771,8 @@ public sealed class RedirectGuardTests : IDisposable
         // P3-08: the wrapup.json block and the blocked run's external_directory cases ran.
         Assert.Equal(3, results.Keys.Count(k => k.StartsWith("blocked by wrapup.json:", StringComparison.Ordinal)));
         Assert.Contains(results.Keys, k => k.StartsWith("blocked: external_directory", StringComparison.Ordinal));
+        // #277: the root orchestrator pass-through, its negatives and the per-call re-read ran.
+        Assert.Equal(4, results.Keys.Count(k => k.StartsWith("#277 ", StringComparison.Ordinal)));
     }
 
     private string BuildCasesScript(IReadOnlyList<(string Label, string Tool, string Command)> cases)

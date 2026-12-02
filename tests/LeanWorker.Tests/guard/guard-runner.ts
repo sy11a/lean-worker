@@ -32,7 +32,8 @@ const test = (name: string, fn: () => Promise<void>): void => { cases.push([name
 
 // ---- the fake ctx ----
 
-type Opts = { noPermission?: boolean; permissionThrows?: boolean; noTool?: boolean; getThrows?: boolean; module?: any }
+// answer: what ctx.session.get returns instead of {data: <the session>} (#277: a non-object or odd answer).
+type Opts = { noPermission?: boolean; permissionThrows?: boolean; noTool?: boolean; getThrows?: boolean; module?: any; answer?: (q: any) => any }
 
 const channel = () => {
   const items: any[] = []
@@ -55,9 +56,12 @@ const makeGuard = async (floor: string | any[] = "bash", opts: Opts = {}, extra:
   const hooks = new Map<string, any>()
   const sessions = new Map<string, any>()
   const events = channel()
+  let reads = 0
   const ctx: any = {
     session: { get: async (q: any) => {
+      reads++
       if (opts.getThrows) throw new Error("the server is gone")
+      if (opts.answer !== undefined) return opts.answer(q)
       const s = sessions.get(typeof q === "string" ? q : q?.sessionID)
       if (s === undefined) throw new Error("no such session")
       return { data: s }
@@ -85,7 +89,7 @@ const makeGuard = async (floor: string | any[] = "bash", opts: Opts = {}, extra:
     return c
   }
   const ev = async (req: any): Promise<any> => { const r = { sessionID: "s1", ...req }; await evaluate(r); return r }
-  return { hooks, sessions, events, ctx, before, after, evaluate, call, run, ev }
+  return { hooks, sessions, events, ctx, before, after, evaluate, call, run, ev, reads: () => reads }
 }
 
 const isRefused = (c: any): boolean => String(c.input.command).startsWith(REFUSED)
@@ -693,6 +697,218 @@ test("lock: a wait past 300 s is refused, holds no token, and its end event rele
   } finally {
     mock.timers.reset()
   }
+})
+
+// ---- #277: root orchestrator sessions pass through (spec P2) ----
+
+// A root opencode 2 orchestrator session as `opencode2 orchestrator` creates it (SessionMeta.ForOrchestrator: role and an
+// absolute handoff, no runDir), with `meta` merged into its metadata and `top` into the answer; a key set to undefined is
+// removed.
+const orchestrator = (meta: any = {}, top: any = {}): any => {
+  const s: any = { id: "s1", location: { directory: fx.worktree }, metadata: { role: "orchestrator", handoff: join(fx.worktree, ".lean-worker", "handoff.md"), ...meta }, ...top }
+  for (const k of Object.keys(s.metadata)) if (s.metadata[k] === undefined) delete s.metadata[k]
+  for (const k of Object.keys(s)) if (s[k] === undefined) delete s[k]
+  return s
+}
+
+// Every hook leaves the session's calls as they are: execute.before refuses nothing (a shell call the floor would refuse,
+// an unknown tool, a file outside the worktree, a call without an id), takes no lock (a second call does not wait),
+// evaluate keeps whatever effect the request carries, execute.after does nothing; each hook call reads the session
+// exactly once.
+const assertUntouched = async (g: any, tag: string): Promise<void> => {
+  const reads = g.reads()
+  let hooks = 0
+  const pass = async (hook: string, call: any): Promise<void> => {
+    hooks++
+    try { await g[hook](call) } catch (e) { fail(`${tag}: ${hook} refused ${JSON.stringify(call)}: ${(e as any)?.message ?? e}`) }
+  }
+  const input = { command: "rm -rf x > /etc/passwd", extra: true }
+  const first = { tool: "shell", sessionID: "s1", id: tag + "-1", input }
+  await pass("before", first)
+  expect(first.input === input && input.command === "rm -rf x > /etc/passwd" && input.extra === true && Object.keys(input).length === 2, tag + ": the shell call was changed: " + JSON.stringify(first.input))
+  const again = { tool: "shell", sessionID: "s1", id: tag + "-1", input: { command: "echo again" } }
+  const second = pass("before", again)
+  expect(await settled(second), tag + ": a second call of the session waited (a lock was taken)")
+  await second
+  expect(again.input.command === "echo again", tag + ": the second call was changed: " + JSON.stringify(again.input))
+  for (const [tool, toolInput] of [["task", { prompt: "x" }], ["read", { filePath: "/etc/passwd" }], ["write", { filePath: join(fx.worktree, ".git", "config"), content: "x" }], ["glob", { pattern: "**" }]] as Array<[string, any]>) {
+    const call = { tool, sessionID: "s1", id: tag + "-" + tool, input: toolInput }
+    await pass("before", call)
+    expect(call.input === toolInput, `${tag}: the ${tool} call was changed`)
+  }
+  await pass("before", { tool: "shell", sessionID: "s1", input: { command: "echo no-id" } })
+  for (const effect of [undefined, "ask", "allow", "deny"]) {
+    for (const [action, resources] of [["shell", ["rm -rf x"]], ["external_directory", ["/"]], ["read", [fx.passwordFile]], ["glob", ["**"]], ["edit", [join(fx.worktree, ".git", "config")]]] as Array<[string, string[]]>) {
+      const r: any = { sessionID: "s1", action, resources, source: { id: tag + "-1" } }
+      if (effect !== undefined) r.effect = effect
+      await pass("evaluate", r)
+      expect(r.effect === effect && r.message === undefined, `${tag}: evaluate ${action} with effect ${effect} became ${r.effect} (${r.message})`)
+    }
+  }
+  await pass("after", first)
+  await pass("after", again)
+  await pass("after", { tool: "shell", sessionID: "s1" })
+  expect(g.reads() - reads === hooks, `${tag}: ${hooks} hook calls read the session ${g.reads() - reads} times (once each expected)`)
+}
+
+// Nothing of the pass-through calls was kept: once the session reads as a worker's, a call with an id used while it passed
+// is not "used before", takes the lock at once (none is held) and is rewritten into the sandbox; an id that passed has no
+// issued text, so a sandboxed text named by it is denied.
+const assertNothingRecorded = async (g: any, tag: string): Promise<void> => {
+  const pending = g.call("shell", { command: "echo hi" }, tag + "-1")
+  expect(await settled(pending), tag + ": the worker call waited (a lock outlived the pass-through)")
+  const c = await pending
+  expect(c.input.command === wrapOf("bash") + " " + quote("echo hi"), tag + ": not rewritten into the sandbox: " + c.input.command)
+  const forged = await g.ev({ action: "shell", resources: [wrapOf("bash") + " " + quote("rm -rf x")], source: { id: tag + "-task" } })
+  expect(forged.effect === "deny", tag + ": a sandboxed text named by a passed call's id was " + forged.effect)
+  expect((await g.ev({ action: "shell", resources: [c.input.command], source: { id: tag + "-1" } })).effect === "allow", tag + ": the worker call's own text was not raised")
+  await g.after(c)
+}
+
+test("#277 pass: a root orchestrator session passes all three hooks untouched, and nothing of it is recorded", async () => {
+  const variants: Array<[string, any]> = [
+    ["parentID absent", orchestrator()],
+    ["parentID null", orchestrator({}, { parentID: null })],
+    ["with a worker floor", orchestrator({}, { permissions: fx.floors.bash })],
+    ["without location", orchestrator({}, { location: undefined })],
+  ]
+  for (const [why, shape] of variants) {
+    const g = await makeGuard()
+    g.sessions.set("s1", shape)
+    await assertUntouched(g, why)
+    g.sessions.set("s1", session("bash"))
+    await assertNothingRecorded(g, why)
+  }
+  // The answer itself (not wrapped in {data}) is read the same way.
+  let current: any = orchestrator()
+  const g = await makeGuard("bash", { answer: () => current })
+  await assertUntouched(g, "bare answer")
+  current = session("bash")
+  await assertNothingRecorded(g, "bare answer")
+})
+
+// Every hook is refused as for a session that cannot be read: what the worker path did before #277 for these shapes.
+const assertClosed = async (g: any, why: string): Promise<void> => {
+  const reason = (e: any): never => fail(why + ": " + e.message)
+  await throws(() => g.call("shell", { command: "echo a" }, why + "-s"), "cannot be read").catch(reason)
+  await throws(() => g.call("read", { filePath: "a.cs" }, why + "-r"), "cannot be read").catch(reason)
+  await throws(() => g.before({ tool: "shell", sessionID: "s1", input: { command: "echo a" } }), "carries no id").catch(reason)
+  for (const effect of [undefined, "allow"]) {
+    const r: any = { sessionID: "s1", action: "read", resources: ["a.cs"] }
+    if (effect !== undefined) r.effect = effect
+    await g.evaluate(r)
+    expect(r.effect === "deny" && String(r.message).includes("cannot be read"), `${why}: evaluate with effect ${effect} became ${r.effect} (${r.message})`)
+  }
+}
+
+test("#277 negatives: a child, runDir null or \"\", another role, a bad handoff, another id, a non-object answer or a throwing get is guarded (fail closed)", async () => {
+  const shapes: Array<[string, any]> = [
+    ["parentID", orchestrator({}, { parentID: "ses_parent" })],
+    ["parentID empty", orchestrator({}, { parentID: "" })],
+    ["runDir null", orchestrator({ runDir: null })],
+    ["runDir empty", orchestrator({ runDir: "" })],
+    ["role worker", orchestrator({ role: "worker" })],
+    ["role missing", orchestrator({ role: undefined })],
+    ["role Orchestrator", orchestrator({ role: "Orchestrator" })],
+    ["handoff missing", orchestrator({ handoff: undefined })],
+    ["handoff relative", orchestrator({ handoff: ".lean-worker/handoff.md" })],
+    ["handoff empty", orchestrator({ handoff: "" })],
+    ["handoff number", orchestrator({ handoff: 42 })],
+    ["handoff array", orchestrator({ handoff: [join(fx.worktree, "h.md")] })],
+    ["metadata not an object", orchestrator({}, { metadata: "orchestrator" })],
+    ["metadata an array", orchestrator({}, { metadata: [orchestrator().metadata] })],
+    ["another id", orchestrator({}, { id: "s2" })],
+    ["no id", orchestrator({}, { id: undefined })],
+  ]
+  for (const [why, shape] of shapes) {
+    const g = await makeGuard()
+    g.sessions.set("s1", shape)
+    await assertClosed(g, why)
+  }
+  const answers: Array<[string, () => any]> = [
+    ["null", () => null],
+    ["a string", () => "s1"],
+    ["a number", () => 42],
+    ["an array", () => [orchestrator()]],
+    ["data an array", () => ({ data: [orchestrator()] })],
+    ["data a string", () => ({ data: "s1" })],
+  ]
+  for (const [why, answer] of answers) {
+    await assertClosed(await makeGuard("bash", { answer }), "answer " + why)
+  }
+  const g = await makeGuard("bash", { getThrows: true })
+  await assertClosed(g, "get throws")
+})
+
+// Guarded exactly as a worker: a shell call rewritten into the sandbox and raised once, the lock taken, a command the
+// floor does not allow refused, a read of the password file denied whatever effect it came with, no id refused.
+const assertWorker = async (g: any, why: string): Promise<void> => {
+  const c = await g.call("shell", { command: "echo hi" }, why + "-1")
+  expect(c.input.command === wrapOf("bash") + " " + quote("echo hi"), why + ": not rewritten into the sandbox: " + c.input.command)
+  const waiting = g.call("read", { filePath: "a.cs" }, why + "-2")
+  expect(!(await settled(waiting)), why + ": the second call did not wait for the lock")
+  expect((await g.ev({ action: "shell", resources: [c.input.command], source: { id: why + "-1" } })).effect === "allow", why + ": the sandboxed text was not raised")
+  await g.after(c)
+  expect(await settled(waiting), why + ": the lock was not released")
+  await g.after(await waiting)
+  await refused(g, "rm -rf x", why + "-3")
+  expect((await g.ev({ action: "read", resources: [fx.passwordFile], effect: "allow" })).effect === "deny", why + ": a read of the password file was not denied")
+  await throws(() => g.before({ tool: "shell", sessionID: "s1", input: { command: "echo a" } }), "carries no id")
+}
+
+test("#277 negatives: an orchestrator role with an absolute runDir (and a worker's floor) is guarded as a worker", async () => {
+  const handoff = join(fx.worktree, ".lean-worker", "handoff.md")
+  const shapes: Array<[string, any]> = [
+    ["role orchestrator with runDir", session("bash", { metadata: { role: "orchestrator", handoff } })],
+    ["role orchestrator with runDir, parentID", session("bash", { metadata: { role: "orchestrator", handoff }, top: { parentID: "ses_parent" } })],
+    ["role orchestrator with runDir, no handoff", session("bash", { metadata: { role: "orchestrator" } })],
+    ["role worker with a handoff", session("bash", { metadata: { role: "worker", handoff } })],
+  ]
+  for (const [why, shape] of shapes) {
+    const g = await makeGuard()
+    g.sessions.set("s1", shape)
+    await assertWorker(g, why)
+  }
+})
+
+test("#277 the decision is re-read on every call: an answer that changes between calls changes the outcome", async () => {
+  const g = await makeGuard()
+  const worker = session("bash")
+  const orch = orchestrator()
+  const read = async (fn: () => Promise<unknown>, why: string): Promise<void> => {
+    const n = g.reads()
+    await fn()
+    expect(g.reads() > n, why + ": the session was not read")
+  }
+  g.sessions.set("s1", orch)
+  const a = { tool: "shell", sessionID: "s1", id: "f1", input: { command: "rm -rf x" } }
+  await read(() => g.before(a), "orchestrator before")
+  expect(a.input.command === "rm -rf x", "the orchestrator's call was changed: " + a.input.command)
+  g.sessions.set("s1", worker)
+  await read(() => refused(g, "rm -rf x", "f2"), "worker before")
+  g.sessions.set("s1", orch)
+  const b = { tool: "shell", sessionID: "s1", id: "f3", input: { command: "rm -rf x" } }
+  await read(() => g.before(b), "orchestrator before again")
+  expect(b.input.command === "rm -rf x", "the orchestrator's call was changed after a worker read: " + b.input.command)
+  for (const [shape, expected] of [[orch, undefined], [worker, "deny"], [orch, undefined]] as Array<[any, string | undefined]>) {
+    g.sessions.set("s1", shape)
+    const r: any = { sessionID: "s1", action: "shell", resources: ["rm -rf x"] }
+    await read(() => g.evaluate(r), "evaluate")
+    expect(r.effect === expected, `evaluate as ${shape === orch ? "orchestrator" : "worker"} was ${r.effect}`)
+  }
+  // A guarded call's lock outlives an execute.after that reads the session as an orchestrator's (the spec's closed side):
+  // the next worker call waits until the held call's end event releases it.
+  g.sessions.set("s1", worker)
+  const held = await g.call("read", { filePath: "a.cs" }, "f4")
+  g.sessions.set("s1", orch)
+  await read(() => g.after(held), "orchestrator after")
+  g.sessions.set("s1", worker)
+  const next = g.call("read", { filePath: "a.cs" }, "f5")
+  expect(!(await settled(next)), "an execute.after read as an orchestrator's released the worker call's lock")
+  g.events.push({ type: "session.tool.success", data: { sessionID: "s1", id: "f4" } })
+  await settle()
+  expect(await settled(next), "the held call's end event did not release the lock")
+  await g.after(await next)
 })
 
 // ---- the redirect corpus on the v2 file (GuardPluginTests passes RedirectGuardTests' cases) ----

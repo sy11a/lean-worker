@@ -448,6 +448,30 @@ command with `unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD;` (b2 above). Eit
 `HOME` = the v2 home can still read the password from `service.json` (both the settings file and the registry
 under `$XDG_STATE_HOME/opencode/`) unless the floor denies reading those paths. That leak was not measured.
 
+## HX-277-no-password-routes (#277, the pass-through's open route 1)
+
+Why: since #277 the guard passes a root session with `role: orchestrator`, an absolute `handoff` and no `runDir`. A
+sandboxed worker shell can reach the server's loopback port, so a session route that answered without the password
+would let a worker make such a session. Run (`OrchestratorGuardCases`, the guard and the reload plugin loaded, `serve
+--service`): a worker session is created with the password; then, **without any `Authorization` header**, `POST
+/api/session` with an orchestrator's metadata, `PATCH /api/session/<id>` giving the worker session an orchestrator's
+metadata, the fork and import routes 2.4.2's `/openapi.json` lists (`POST /api/session/<id>/fork`, `POST
+/api/experimental/session/import`; `fixtures/2.4.2/api.json` lists neither), and `POST /api/session/<id>/prompt`.
+Then, with the password: the created and imported ids are read, the session lists, and the worker session's metadata
+and messages are compared with before; the stub model's requests are counted.
+
+| Route (no password) | Status |
+| --- | --- |
+| `POST /api/session` (orchestrator metadata) | not yet measured |
+| `PATCH /api/session/<id>` (orchestrator metadata) | not yet measured |
+| `POST /api/session/<id>/fork` | not yet measured |
+| `POST /api/experimental/session/import` | not yet measured |
+| `POST /api/session/<id>/prompt` | not yet measured |
+
+The case expects 401 for each, no session created, imported or changed, and no model request; it writes every status
+to `measure/HX_277_no_password_routesAsync.txt`. The table is filled from that file on the first harness run (the case
+was written in the #277 test run, which did not run the harness).
+
 ## HX-M7-attach (plan G7, A4)
 
 Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.

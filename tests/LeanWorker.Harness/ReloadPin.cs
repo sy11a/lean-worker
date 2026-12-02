@@ -33,10 +33,10 @@ internal static class ReloadPin
     }
 
     /// <summary>
-    /// Waits (up to 30 s) until <paramref name="server"/> lists <c>lean-worker-reload</c> active in <c>GET /api/plugin</c>;
-    /// fails the case otherwise.
+    /// Waits (up to 30 s) until <paramref name="server"/> lists the plugin folder <paramref name="name"/> (by default
+    /// <c>lean-worker-reload</c>; #277 also waits for the guard) active in <c>GET /api/plugin</c>; fails the case otherwise.
     /// </summary>
-    public static async Task WaitActiveAsync(OpencodeServer server)
+    public static async Task WaitActiveAsync(OpencodeServer server, string name = V2WorkerChecks.ReloadName)
     {
         ArgumentNullException.ThrowIfNull(server);
         long start = TimeProvider.System.GetTimestamp();
@@ -44,7 +44,7 @@ internal static class ReloadPin
         while (TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(30))
         {
             (int status, body) = await server.GetAsync("/api/plugin", V2LaunchRig.Cancel);
-            if (status is 200 && (JsonNode.Parse(body)?["data"] as JsonArray ?? []).Any(p => HookLog.Text(p?["source"]?["path"])?.EndsWith("/" + V2WorkerChecks.ReloadName, StringComparison.Ordinal) is true
+            if (status is 200 && (JsonNode.Parse(body)?["data"] as JsonArray ?? []).Any(p => HookLog.Text(p?["source"]?["path"])?.EndsWith("/" + name, StringComparison.Ordinal) is true
                     && HookLog.Text(p?["state"]?["status"]) is "active"))
             {
                 return;
@@ -53,6 +53,6 @@ internal static class ReloadPin
             await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, V2LaunchRig.Cancel);
         }
 
-        Assert.Fail("the server did not list " + V2WorkerChecks.ReloadName + " active within 30 s: " + body);
+        Assert.Fail("the server did not list " + name + " active within 30 s: " + body);
     }
 }
