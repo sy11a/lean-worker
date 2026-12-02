@@ -14,11 +14,13 @@ hash again before every v2 run.
   `GET /api/plugin` lists it active, for the server's default location and for the session's own. Its redirect scanner
   is kept text-identical to `launcher/opencode-plugin.ts` between the `BEGIN`/`END shared redirect scanner` lines.
 - `lean-worker-reload/` (P3-12, part 1 of R; spec R1, R2, C1-C3, C5): for root sessions whose `metadata.role` is
-  `orchestrator` only, it records each `session.step.ended` (`ctx.event.subscribe`), checks the C1 fill against the
-  C2 line (`$LEAN_WORKER_BIN context-line --model <m> --json`) in `session.hook("context")` before every model call,
+  `orchestrator` only, it reads the newest finished step (`GET /api/session/<id>/message`; `session.step.ended` from
+  `ctx.event.subscribe` is only a cache) and checks its C1 fill against the C2 line
+  (`$LEAN_WORKER_BIN context-line --model <m> --json`) in `session.hook("context")` before every model call,
   and at the line steers once (`session.synthetic`, `delivery: "steer"`) to write the handoff at `metadata.handoff`;
   from then on `execute.before` refuses every tool but reading and writing that path. An invalid `context-line.json`,
-  a missing `LEAN_WORKER_BIN`/`LEAN_WORKER_CONFIG_DIR` or an unknown limit blocks the same way until fixed (C3, C5).
+  a missing `LEAN_WORKER_BIN`/`LEAN_WORKER_CONFIG_DIR`, an unknown limit or a step that cannot be read blocks the same
+  way until fixed (C3, C5).
   `opencode2 orchestrator` refuses unless the server's version entry pins it and `GET /api/plugin` lists it active; a
   worker launch does not need it. The succession, R4 and the compaction backstop come in P3-13.
 

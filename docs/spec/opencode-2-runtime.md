@@ -372,9 +372,10 @@ As built (P3-10):
 
 - **R1** One server plugin, `lean-worker-reload`, loaded from the v2 home and pinned to an exact version (V3),
   checks C1 for every root session whose metadata says `role: orchestrator`. v2 has no step-end hook: the plugin
-  records each `session.step.ended` through `ctx.event.subscribe` (which does not block) and acts in
-  `ctx.session.hook("context")`, which runs before each model call, so no model call starts past the line
-  unchecked. (D11) `HX-R1-reload-line`
+  acts in `ctx.session.hook("context")`, which runs before each model call, and reads the session's newest finished
+  step there through the server (`GET /api/session/<id>/message`), so no model call starts past the line
+  unchecked. `session.step.ended` through `ctx.event.subscribe` arrives asynchronously, possibly after the next
+  call's hook (HX-R2-handoff-asked on 028af64), so it is only a cache, never the source. (D11) `HX-R1-reload-line`
 - **R2** At the line it posts a steering message (`ctx.session.synthetic`, `delivery: "steer"`) asking for the
   handoff (the track's handoff path from the session's metadata) and blocks every tool but reading and writing that
   path (`ctx.tool.hook("execute.before")` throws). (D11) `HX-R2-handoff-asked`
@@ -383,21 +384,31 @@ As built (P3-10):
   - *Sessions:* only root sessions (no `parentID`) whose `metadata.role` is `orchestrator`; every other session gets
     no check, no steer and no refusal (the guard owns workers). A session whose answer cannot be read is not acted on
     and a line goes to the plugin's log (the server's stderr).
-  - *Record:* the plugin iterates `ctx.event.subscribe` and keeps, per session, the five C1 fields of the last
-    `session.step.ended` with tokens (never the cumulative `tokens`; a step with no positive field keeps the last one,
-    C6), at most 1,000 sessions (the least recently recorded unblocked one dropped first). The loop awaits nothing; a
-    session's role is looked up beside it. A stream that ends is subscribed again after 1 s, doubling to 30 s.
-  - *Check* (`ctx.session.hook("context")`, before every model call; none until a step is recorded): fill = the
-    step's sum / min(`limit.input`, `limit.context`) of the call's model (else the session's) from `GET /api/model`
-    with `location[directory]` = the session's directory (HTTP Basic with the password of the v2 home's
+  - *Step:* each check reads the session's messages through the server (`GET /api/session/<id>/message`,
+    `order=asc`, 200 per page following `cursor.next`, at most 100 pages, 32 MiB and 10 s in all, every field
+    typed). The step is the newest finished `assistant` message (an id and a `finish`): its five C1 fields (never the
+    cumulative `tokens`), valid only when each is a finite non-negative number (the launcher's `ValidTokens`); one
+    whose fields are all zero keeps the last fill (C6: the finished one before it is taken). No finished assistant
+    message yet: no check (the first call).
+  - *Cache:* the plugin iterates `ctx.event.subscribe` and keeps, per session, the message id and five fields of the
+    last `session.step.ended` with valid tokens, at most 1,000 sessions (the least recently recorded unblocked one
+    dropped first). A check uses them only when they name the message its read found newest, never instead of the
+    read. The loop awaits nothing; a session's role is looked up beside it. A stream that ends is subscribed again
+    after 1 s, doubling to 30 s.
+  - *Check* (`ctx.session.hook("context")`, before every model call; the message read, the line and the limit side by
+    side): fill = the step's sum / min(`limit.input`, `limit.context`) of the call's model (else the session's)
+    from `GET /api/model` with `location[directory]` = the session's directory (HTTP Basic with the password of the
+    v2 home's
     `service.json`; a known limit cached per model and directory for the plugin's life, an unknown one asked again);
     the line from `$LEAN_WORKER_BIN context-line --model <provider/model> --json` (argv, no shell; the unit sets
     `LEAN_WORKER_BIN` and `LEAN_WORKER_CONFIG_DIR`, plan G18), cached per model while the user's and the shipped
     `context-line.json` keep their inode, size, mtime and ctime.
   - *Fail closed (C3, C5):* the command's non-zero exit (an invalid file), an answer without a line, a missing
-    `LEAN_WORKER_BIN` or `LEAN_WORKER_CONFIG_DIR`, or an unknown limit (absent or 0, the model not named, the call
-    failing) blocks the session's tools as at the line, with one steer per cause saying why; the next check that finds
-    the cause gone unblocks.
+    `LEAN_WORKER_BIN` or `LEAN_WORKER_CONFIG_DIR`, an unknown limit (absent or 0, the model not named, the call
+    failing), or a step that cannot be read (the message read failing, timing out, too large or of the wrong shape, or
+    the newest finished assistant message without valid tokens) blocks the session's tools as at the line, with one
+    steer per cause saying why; the next check that finds the cause gone unblocks. A first call (no finished step) is
+    not checked, and lifts a step-read block.
   - *At the line* (fill >= line): the session stays blocked for its life (P3-13 ends it). One steer per session
     (`ctx.session.synthetic`, `delivery: "steer"`, id `msg_lw` + 24 hex) names `metadata.handoff` and asks for the
     handoff written there and the turn ended; a session without a usable handoff (absolute, no `..`, no control
@@ -406,12 +417,12 @@ As built (P3-10):
     check waits up to 20 s for the call, so the steer is posted before the model call it precedes.
   - *Block:* `execute.before` throws for every call but a `read`, `write` or `edit` naming exactly one path, with no
     `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's.
-  - *Concurrency:* a check reads the step and writes its result only after its last await, in one synchronous run;
+  - *Concurrency:* a check reads the cache and writes its result only after its last await, in one synchronous run;
     a check whose result a later-started check of the same session already wrote drops its own; one steer is in
     flight per session, so overlapping checks send it once; `execute.before` awaits nothing.
   - *State:* in memory per plugin instance, behind `state(sessionId)` (fill, line, steered, blockedSince, cause) for
-    P3-13. A server restart or a plugin reload loses it: the session's next recorded step and the check after it
-    rebuild it (a session past its line is blocked again at that check, and steered again, once).
+    P3-13. A server restart or a plugin reload loses it: the session's next check rebuilds it from the message read
+    (a session past its line is blocked again at that check, and steered again, once).
   - `opencode2 orchestrator` refuses (exit 2) unless the server's version entry pins `lean-worker-reload` and
     `GET /api/plugin` lists it active (the guard's list rule); a worker launch does not need it.
 - **R3** When the handoff file is written it creates the successor (I6), prompts it with the handoff path and

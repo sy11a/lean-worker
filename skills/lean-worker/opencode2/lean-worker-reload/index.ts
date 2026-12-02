@@ -12,52 +12,64 @@
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
 // directory), both set by the unit (plan G18); <v2 home>/.config/opencode/service.json ({port, password}) for
-// GET /api/model. The password goes only into that call's Authorization header: never into argv, the log, a steer or an
-// error text.
+// GET /api/model and GET /api/session/<id>/message. The password goes only into those calls' Authorization header:
+// never into argv, the log, a steer or an error text. Every server answer is bounded in size and time and read field by
+// field (a field of the wrong type is a failed read).
 //
 // What it does:
-// 1. R1, the record: ctx.event.subscribe is iterated (HX-M7-plugin-api: an async iterable of every server event); each
-//    session.step.ended with tokens keeps that step's five fields (C1: input, output, reasoning, cache.read,
-//    cache.write; never the session's cumulative tokens) for its session, the last one only, read as the launcher's
-//    StepTokens reads them (a step without tokens, or with no positive field, keeps the last one: C6). The subscriber
-//    never awaits anything and never throws out; a session whose role is not known yet is recorded and its role looked
-//    up beside the loop (a non-orchestrator's record is then dropped). At most MAX_SESSIONS sessions are kept, the
-//    least recently recorded unblocked one dropped first. A stream that ends or fails is subscribed again after 1 s,
-//    doubling to 30 s.
-// 2. R1, the check: ctx.session.hook("context") runs before every agent model call. For an orchestrator with a recorded
-//    step: fill = the step's sum / min(limit.input, limit.context) of the call's model (else the session's), the limit
-//    from GET /api/model?location[directory]=<the session's directory> (a known limit cached per model and directory for
-//    the plugin's life; an unknown one asked again on the next check); the line from
+// 1. R1, the step: the check reads the session's messages through the server (GET /api/session/<id>/message,
+//    order=asc, MESSAGE_PAGE per page following cursor.next, as the launcher's L3 re-read; at most MAX_MESSAGE_PAGES
+//    pages, MAX_READ_BYTES in all, within READ_TIMEOUT_MS in all). The step is the newest finished assistant message
+//    (type "assistant", an id, a finish, as SessionFollower.Finished): its five fields (C1: input, output, reasoning,
+//    cache.read, cache.write; never the session's cumulative tokens), valid only as the launcher's ValidTokens takes
+//    them (each a finite non-negative number) and read as StepTokens reads them. One whose fields are all zero keeps the
+//    last fill (C6): the newest earlier finished one with a positive field is taken. No finished assistant message yet:
+//    no check (the first call). The event stream does not decide the step: session.step.ended reaches the subscriber
+//    asynchronously, after the next call's context hook may already have run (HX-R2-handoff-asked on 028af64).
+// 2. The cache: ctx.event.subscribe is iterated (HX-M7-plugin-api: an async iterable of every server event); each
+//    session.step.ended with valid tokens and an assistantMessageID keeps that message id and its five fields for its
+//    session. A check uses them only when they name the same message its read found newest, never instead of the read.
+//    The subscriber never awaits anything and never throws out; a session whose role is not known yet is recorded and
+//    its role looked up beside the loop (a non-orchestrator's record is then dropped). At most MAX_SESSIONS sessions are
+//    kept, the least recently recorded unblocked one dropped first. A stream that ends or fails is subscribed again
+//    after 1 s, doubling to 30 s.
+// 3. R1, the check: ctx.session.hook("context") runs before every agent model call. For an orchestrator: fill = the
+//    step's sum / min(limit.input, limit.context) of the call's model (else the session's), the limit from
+//    GET /api/model?location[directory]=<the session's directory> (a known limit cached per model and directory for the
+//    plugin's life; an unknown one asked again on the next check); the line from
 //    `$LEAN_WORKER_BIN context-line --model <provider/model> --json` (an argv array, no shell; its resolved.line),
 //    cached per model and run again when either context-line.json (the user's in LEAN_WORKER_CONFIG_DIR, the shipped one
-//    beside the launcher) changes inode, size, mtime or ctime. No step recorded yet: no check.
-// 3. Fail closed (C3, C5): an invalid context-line.json (the command's non-zero exit, or an answer without a line), a
-//    LEAN_WORKER_BIN or LEAN_WORKER_CONFIG_DIR that is not an absolute path, or an unknown limit (absent or 0, a model
-//    that cannot be named, GET /api/model failing) blocks the session's tools and steers once per cause saying why; a
-//    check that finds the cause gone unblocks (and a later break of the same cause steers again).
-// 4. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
+//    beside the launcher) changes inode, size, mtime or ctime. The message read, the line and the limit run side by side.
+// 4. Fail closed (C3, C5): an invalid context-line.json (the command's non-zero exit, or an answer without a line), a
+//    LEAN_WORKER_BIN or LEAN_WORKER_CONFIG_DIR that is not an absolute path, an unknown limit (absent or 0, a model that
+//    cannot be named, GET /api/model failing), or a step that cannot be read (the message read failing, timing out,
+//    too large or of the wrong shape, or the newest finished assistant message without valid tokens: cause step-read)
+//    blocks the session's tools and steers once per cause saying why; a check that finds the cause gone unblocks (and a
+//    later break of the same cause steers again). A first call (no finished step) is not checked, so the line and the
+//    limit do not block it; a step-read block of an earlier check is lifted by it.
+// 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
 //    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
 //    control character) is blocked all the same, and its steer names the missing key.
-// 5. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
+// 6. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
 //    session.tool.failed {type: "unknown"}), except a read, write or edit naming exactly one path, with no `..` part,
 //    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's. A session with
 //    no usable handoff allows nothing.
-// 6. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}) with id `msg_lw` + 24 hex. The id and
+// 7. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}) with id `msg_lw` + 24 hex. The id and
 //    text are kept per session and cause until a call with them answers; a failed or unanswered call is logged and sent
 //    again, with the same id and text, on the next check. At most one steer is in flight per session, so two
 //    overlapping checks of one session send it once. The check waits for the call up to STEER_WAIT_MS, so the steer is
 //    posted before the model call it precedes.
 //
 // Concurrency: the context hooks of one session, the subscriber and execute.before interleave only at awaits. A check
-// reads the step, and writes its result, only after its last await, in one synchronous run: it is numbered when it
+// reads the cache, and writes its result, only after its last await, in one synchronous run: it is numbered when it
 // starts, and its result is dropped when a later-started check of the session already wrote one (so a slow check over an
-// old context-line.json cannot undo a newer one). The steer's in-flight mark is set in that same run. execute.before
-// awaits nothing.
+// old context-line.json or an old message read cannot undo a newer one). The steer's in-flight mark is set in that same
+// run. execute.before awaits nothing.
 //
 // State: in memory per plugin instance, keyed by session id, behind state(sessionId) (fill, line, steered,
 // blockedSince, cause), which P3-13 reads to start the succession. A server restart or a plugin reload loses it: the
-// next context hook after the session's next recorded step rebuilds it (a block at the line comes back at that check).
+// session's next context hook rebuilds it from the message read (a block at the line comes back at that check).
 
 import { execFile } from "node:child_process"
 import { Buffer } from "node:buffer"
@@ -86,6 +98,13 @@ const MAX_LIMITS = 1000
 const LINE_TIMEOUT_MS = 10000
 const API_TIMEOUT_MS = 5000
 const STEER_WAIT_MS = 20000
+// The message read (R1): the page size and most pages, as the launcher's Opencode2Api.MessagePage and MaxMessagePages;
+// the most bytes and the longest time of the whole read. The most bytes of the GET /api/model answer.
+const MESSAGE_PAGE = 200
+const MAX_MESSAGE_PAGES = 100
+const MAX_READ_BYTES = 32 << 20
+const READ_TIMEOUT_MS = 10000
+const MAX_MODELS_BYTES = 16 << 20
 const RESUBSCRIBE_FIRST_MS = 1000
 const RESUBSCRIBE_MAX_MS = 30000
 const READ_TOOLS = new Set(["read"])
@@ -102,8 +121,12 @@ const V2_HOME = ((): string | null => {
 })()
 
 // Why a session is blocked: at its line (with or without a usable handoff), or a fail-closed cause.
-type Cause = "line" | "no-handoff" | "line-file" | "no-launcher" | "unknown-limit"
+type Cause = "line" | "no-handoff" | "line-file" | "no-launcher" | "unknown-limit" | "step-read"
 type Tokens = { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+// The newest finished step of a message read: none yet, its message id and fields, or why it cannot be read.
+type StepRead = { kind: "none" } | { kind: "step"; message: string; tokens: Tokens } | { kind: "bad"; why: string }
+// One GET on the v2 server (the seam under both server reads).
+type Get = (path: string, signal: AbortSignal) => Promise<Response>
 type Failure = { cause: Cause; why: string }
 type LineResult = { ok: true; line: number } | { ok: false; cause: Cause; why: string }
 type LimitResult = { divisor: number; why: null } | { divisor: null; why: string }
@@ -111,7 +134,8 @@ type RunResult = { code: number | null; stdout: string; stderr: string; error: s
 type Info = { orchestrator: boolean; directory: string; handoff: unknown; model: string | null }
 
 type SessionState = {
-  step: Tokens | null
+  // The cache: the last session.step.ended with valid tokens, by its assistant message id (or the last check's step).
+  step: { message: string; tokens: Tokens } | null
   directory: string | null
   // The usable handoff path, or null with the reason in handoffProblem.
   handoff: string | null
@@ -144,6 +168,12 @@ type Seams = {
   run?: (file: string, args: string[], env: Record<string, string>) => Promise<RunResult>
   stamp?: (paths: string[]) => string
   models?: (directory: string) => Promise<unknown>
+  // The message read: every message of the session, oldest first (replaces the paged GET below it).
+  messages?: (sessionID: string) => Promise<unknown>
+  // The GET under the default models and messages reads (a Response per path; the signal aborts at the read's time).
+  server?: Get
+  readTimeoutMs?: number
+  maxReadBytes?: number
   steerWaitMs?: number
   ready?: (api: { state: (sessionId: string) => ReloadState | null }) => void
 }
@@ -175,6 +205,34 @@ const tokensOf = (tokens: any): Tokens | null => {
 }
 
 const sumOf = (t: Tokens): number => t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
+
+const isObject = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v)
+
+// A token usage as the launcher's SessionFollower.ValidTokens takes it (2.4.2's TokenUsage.Info): an object with input,
+// output, reasoning and cache.read/write, each a finite non-negative number.
+const validTokens = (t: any): boolean => {
+  const n = (v: unknown): boolean => typeof v === "number" && Number.isFinite(v) && v >= 0
+  return isObject(t) && isObject(t.cache) && n(t.input) && n(t.output) && n(t.reasoning) && n(t.cache.read) && n(t.cache.write)
+}
+
+// A finished assistant message, as SessionFollower.Finished: type "assistant", a non-empty id, a finish.
+const finished = (m: any): boolean => m.type === "assistant" && typeof m.id === "string" && m.id !== "" && typeof m.finish === "string"
+
+// R1: the newest finished step of the session's messages (oldest first). none: no finished assistant message yet. bad:
+// a message that is not an object, or the finished message read without valid tokens. A finished message whose fields
+// are all zero keeps the last fill (C6): the read goes on to the one before it.
+const newestStep = (messages: unknown): StepRead => {
+  if (!Array.isArray(messages)) return { kind: "bad", why: "the session's messages are not a list" }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m: any = messages[i]
+    if (!isObject(m)) return { kind: "bad", why: "a message of the session is not an object" }
+    if (!finished(m)) continue
+    if (!validTokens(m.tokens)) return { kind: "bad", why: `the session's finished step ${clean(m.id, 100)} has no valid tokens` }
+    const tokens = tokensOf(m.tokens)
+    if (tokens !== null) return { kind: "step", message: m.id, tokens }
+  }
+  return { kind: "none" }
+}
 
 // "provider/model" of a model reference ({providerID, id} as the create body has it, {providerID, modelID} as
 // GET /api/model has it, or the text itself), or null.
@@ -270,9 +328,9 @@ const defaultStamp = (paths: string[]): string => paths.map((p) => {
   }
 }).join("|")
 
-// GET /api/model for `directory` (C1: the location query), with HTTP Basic (user opencode) and the password of the v2
-// home's service.json. No error text carries the file's content.
-const defaultModels = async (directory: string): Promise<unknown> => {
+// One GET on the v2 server: `path` with HTTP Basic (user opencode) and the password of the v2 home's service.json. No
+// error text carries the file's content.
+const defaultServer: Get = async (path, signal) => {
   if (V2_HOME === null) throw new Error("the plugin does not know the v2 home")
   let port: number
   let password: string
@@ -286,11 +344,81 @@ const defaultModels = async (directory: string): Promise<unknown> => {
   if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof password !== "string" || password === "") {
     throw new Error("the v2 home's service.json has no usable port and password")
   }
-  const url = `http://127.0.0.1:${port}/api/model?${encodeURIComponent("location[directory]")}=${encodeURIComponent(directory)}`
   const authorization = "Basic " + Buffer.from("opencode:" + password, "utf8").toString("base64")
-  const answer = await fetch(url, { headers: { authorization }, signal: AbortSignal.timeout(API_TIMEOUT_MS) })
-  if (!answer.ok) throw new Error(`GET /api/model answered ${answer.status}`)
-  return await answer.json()
+  return await fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization }, signal })
+}
+
+// `p`, or a rejection naming `what` when `signal` aborts first (a body read that ignores the signal still ends).
+const until = <T>(p: Promise<T>, signal: AbortSignal, what: string): Promise<T> => new Promise<T>((done, fail) => {
+  const abort = (): void => fail(new Error(`${what} took longer than its time`))
+  if (signal.aborted) { abort(); return }
+  signal.addEventListener("abort", abort, { once: true })
+  p.then((v) => { signal.removeEventListener("abort", abort); done(v) }, (e) => { signal.removeEventListener("abort", abort); fail(e) })
+})
+
+// One GET's JSON answer and its size in bytes: a 2xx of at most `max` bytes, read before `signal` aborts; else an error
+// naming `what`.
+const getJson = async (get: Get, path: string, what: string, signal: AbortSignal, max: number): Promise<{ json: unknown; size: number }> => {
+  const answer = await until(Promise.resolve().then(() => get(path, signal)), signal, what)
+  const body = answer.body
+  if (!answer.ok) {
+    try { void body?.cancel().catch(() => undefined) } catch { /* nothing to cancel */ }
+    throw new Error(`${what} answered ${answer.status}`)
+  }
+  if (body === null) throw new Error(`${what} answered no body`)
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await until(reader.read(), signal, what)
+      if (done) break
+      size += value.byteLength
+      if (size > max) throw new Error(`${what} answered more than ${max} bytes`)
+      chunks.push(value)
+    }
+  } catch (e) {
+    try { void reader.cancel().catch(() => undefined) } catch { /* already closed */ }
+    throw e
+  }
+  try {
+    return { json: JSON.parse(Buffer.concat(chunks).toString("utf8")), size }
+  } catch {
+    throw new Error(`${what} answered no JSON`)
+  }
+}
+
+// GET /api/model for `directory` (C1: the location query).
+const readModels = async (get: Get, directory: string): Promise<unknown> => {
+  const path = `/api/model?${encodeURIComponent("location[directory]")}=${encodeURIComponent(directory)}`
+  return (await getJson(get, path, "GET /api/model", AbortSignal.timeout(API_TIMEOUT_MS), MAX_MODELS_BYTES)).json
+}
+
+// R1: every message of the session, oldest first: GET /api/session/<id>/message?order=asc, MESSAGE_PAGE per page,
+// following cursor.next (as the launcher's Opencode2Api.MessagesAsync), at most MAX_MESSAGE_PAGES pages, `maxBytes` in
+// all and `timeoutMs` in all. An answer without a data list, or with a message that is not an object, is a failed read.
+const readMessages = async (get: Get, sessionID: string, timeoutMs: number, maxBytes: number): Promise<unknown[]> => {
+  const what = "GET /api/session/<id>/message"
+  const signal = AbortSignal.timeout(timeoutMs)
+  const path = `/api/session/${encodeURIComponent(sessionID)}/message`
+  const messages: unknown[] = []
+  let query = `?order=asc&limit=${MESSAGE_PAGE}`
+  let used = 0
+  for (let page = 0; page < MAX_MESSAGE_PAGES; page++) {
+    const { json, size } = await getJson(get, path + query, what, signal, maxBytes - used)
+    used += size
+    const answer: any = json
+    const items = isObject(answer) ? answer.data : undefined
+    if (!Array.isArray(items)) throw new Error(`${what} answered no data list`)
+    for (const item of items) {
+      if (!isObject(item)) throw new Error(`${what} answered a message that is not an object`)
+      messages.push(item)
+    }
+    const next = isObject(answer.cursor) ? answer.cursor.next : undefined
+    if (typeof next !== "string" || next === "" || items.length === 0) return messages
+    query = `?cursor=${encodeURIComponent(next)}&limit=${MESSAGE_PAGE}`
+  }
+  throw new Error(`${what} has more than ${MAX_MESSAGE_PAGES} pages`)
 }
 
 const defaultLog = (line: string): void => {
@@ -319,7 +447,11 @@ const setup = async (ctx: any) => {
   const log = seams.log ?? defaultLog
   const run = seams.run ?? defaultRun
   const stamp = seams.stamp ?? defaultStamp
-  const models = seams.models ?? defaultModels
+  const server = seams.server ?? defaultServer
+  const readTimeoutMs = seams.readTimeoutMs ?? READ_TIMEOUT_MS
+  const maxReadBytes = seams.maxReadBytes ?? MAX_READ_BYTES
+  const models = seams.models ?? ((directory: string) => readModels(server, directory))
+  const messages = seams.messages ?? ((sessionID: string) => readMessages(server, sessionID, readTimeoutMs, maxReadBytes))
   const steerWaitMs = seams.steerWaitMs ?? STEER_WAIT_MS
 
   const states = new Map<string, SessionState>()
@@ -406,16 +538,17 @@ const setup = async (ctx: any) => {
     })()
   }
 
-  // R1, the record: synchronous, never throws.
+  // R1, the cache: synchronous, never throws.
   const record = (event: any): void => {
     try {
       if (String(event?.type ?? "") !== STEP_ENDED) return
       const data = event?.data ?? event?.properties ?? event
       const sessionID = typeof data?.sessionID === "string" && data.sessionID !== "" ? data.sessionID : null
       if (sessionID === null || roles.get(sessionID) === "other") return
-      const tokens = tokensOf(data?.tokens)
-      if (tokens === null) return
-      stateFor(sessionID).step = tokens
+      const messageID = typeof data?.assistantMessageID === "string" && data.assistantMessageID !== "" ? data.assistantMessageID : null
+      const tokens = validTokens(data?.tokens) ? tokensOf(data.tokens) : null
+      if (messageID === null || tokens === null) return
+      stateFor(sessionID).step = { message: messageID, tokens }
       if (!roles.has(sessionID)) classify(sessionID)
     } catch (e) {
       log(`a ${STEP_ENDED} event could not be recorded (${message(e)})`)
@@ -425,7 +558,7 @@ const setup = async (ctx: any) => {
   const follow = async (): Promise<void> => {
     const subscribe = ctx?.event?.subscribe
     if (typeof subscribe !== "function") {
-      log("ctx.event.subscribe is missing: no step is recorded, so no orchestrator is checked")
+      log("ctx.event.subscribe is missing: no step is cached (each check reads the session's messages)")
       return
     }
     let wait = RESUBSCRIBE_FIRST_MS
@@ -563,6 +696,13 @@ const setup = async (ctx: any) => {
     try { await Promise.race([call, timer.promise]) } finally { timer.cancel() }
   }
 
+  // R1: the session's newest finished step, read through the server (a failed read is bad: fail closed for this check).
+  const stepOf = async (sessionID: string): Promise<StepRead> => {
+    try { return newestStep(await messages(sessionID)) } catch (e) {
+      return { kind: "bad", why: `its messages cannot be read through the server (${clean(message(e))}), so its fill is not known` }
+    }
+  }
+
   // R1, the check before a model call (see the header).
   const check = async (request: any): Promise<void> => {
     const sessionID = typeof request?.sessionID === "string" ? request.sessionID : ""
@@ -577,17 +717,19 @@ const setup = async (ctx: any) => {
       return
     }
     remember(sessionID, "orchestrator")
-    const st = states.get(sessionID)
-    if (st === undefined || st.step === null) return
+    const st = stateFor(sessionID)
     const number = ++st.started
     const model = modelOf(request?.model) ?? info.model
+    const reading = stepOf(sessionID)
+    let step: StepRead
     let line: LineResult
     let limit: LimitResult
     if (model === null || !MODEL_NAME.test(model)) {
       line = { ok: false, cause: "unknown-limit", why: `the model of this call is not known${model === null ? "" : ` ("${clean(model, 100)}" is not a provider/model name)`}, so its context limit is not known (C5)` }
       limit = { divisor: null, why: line.why }
+      step = await reading
     } else {
-      [line, limit] = await Promise.all([lineOf(model), limitOf(model, info.directory)])
+      [step, line, limit] = await Promise.all([reading, lineOf(model), limitOf(model, info.directory)])
     }
 
     // From here to the steer's in-flight mark: no await.
@@ -603,10 +745,20 @@ const setup = async (ctx: any) => {
     st.handoffProblem = problem
     st.model = model
     let failure: Failure | null = null
-    if (!line.ok) failure = { cause: line.cause, why: line.why }
-    else st.line = line.line
-    if (limit.divisor === null) failure ??= { cause: "unknown-limit", why: limit.why }
-    else if (st.step !== null) st.fill = sumOf(st.step) / limit.divisor
+    // No finished step yet: no check (the first call); a failure of an earlier check is gone with it.
+    if (step.kind !== "none") {
+      if (!line.ok) failure = { cause: line.cause, why: line.why }
+      else st.line = line.line
+      if (limit.divisor === null) failure ??= { cause: "unknown-limit", why: limit.why }
+      if (step.kind === "bad") {
+        failure ??= { cause: "step-read", why: step.why }
+      } else {
+        // The cache counts only when it names the step the read found newest.
+        const tokens = st.step !== null && st.step.message === step.message ? st.step.tokens : step.tokens
+        st.step = { message: step.message, tokens }
+        if (limit.divisor !== null) st.fill = sumOf(tokens) / limit.divisor
+      }
+    }
     if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine) {
       st.atLine = true
       log(`session ${sessionID}: at its line (${percent(st.fill)} >= ${percent(st.line)} of ${model}); its tools are blocked but for its handoff${st.handoff === null ? " (none usable: every tool)" : ""}`)

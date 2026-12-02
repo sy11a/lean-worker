@@ -222,7 +222,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
   session's handoff path (`metadata.handoff`): write the handoff there (the goal, what is done, what
   is in flight, open decisions, the next step) and end your turn. From then on every tool but
   reading and writing that file is refused. If `context-line.json` is invalid, the launcher is not
-  found, or the model has no known limit, the tools are blocked the same way and the message says
+  found, the model has no known limit, or the session's last step cannot be read from the server,
+  the tools are blocked the same way and the message says
   why: tell the operator and end your turn; the block lifts once it is fixed.
   `opencode2 orchestrator` refuses to start (exit 2) unless that plugin is pinned and active.
   Do not wait inside a turn for an opencode 2 run: the waiter below is for scripts. A wake that is
