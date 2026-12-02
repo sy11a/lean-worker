@@ -7,7 +7,9 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// P3-12 (spec R1, R2, C1-C5): the TypeScript cases of <c>lean-worker-reload</c>
 /// (<c>tests/LeanWorker.Tests/reload/reload-runner.ts</c>, run once per class by <see cref="ReloadRun"/>) against the
-/// shipped plugin installed in a temp v2 home: which sessions are acted on, C1's fill from the last step, the line from
+/// shipped plugin installed in a temp v2 home: which sessions are acted on, C1's fill from the last step, R1's step as
+/// the newest finished assistant message of the session's messages read in the check (the step event only a cache, a
+/// failed or invalid read blocking as <c>step-read</c>), the paged message read and its bounds, the line from
 /// the launcher command and its cache, the one steer and the block at the line, fail closed per cause, the concurrency
 /// rules, the 1000-session bound, the password, and the plugin's own defaults (GET /api/model on a loopback server, the
 /// command as a real script, the line files' real stamps). The cases are grouped by their name's prefix, one fact per
@@ -16,7 +18,7 @@ namespace LeanWorker.Tests;
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 {
-    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:"];
+    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:"];
 
     /// <summary>
     /// Fails with every case of <paramref name="prefix"/> that did not pass; at least <paramref name="atLeast"/> such
@@ -35,6 +37,12 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void The_fill_is_the_last_steps_five_fields_over_min_input_context_and_no_step_means_no_check() => AssertGroup("C1:", 5);
 
     [Fact]
+    public void The_step_is_the_newest_finished_message_read_in_the_check_the_event_only_a_cache_and_a_bad_read_blocks_as_step_read() => AssertGroup("R1", 6);
+
+    [Fact]
+    public void The_message_read_pages_by_cursor_at_most_100_pages_within_its_size_and_time_and_fails_closed_on_a_bad_answer() => AssertGroup("message read:", 6);
+
+    [Fact]
     public void The_line_comes_from_the_launcher_command_by_exact_argv_cached_until_a_line_file_changes() => AssertGroup("line:", 3);
 
     [Fact]
@@ -44,7 +52,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void An_invalid_line_file_no_launcher_or_an_unknown_limit_blocks_with_one_steer_per_cause_until_fixed() => AssertGroup("fail closed:", 6);
 
     [Fact]
-    public void Overlapping_checks_failed_or_slow_steers_and_a_bad_event_stream_never_send_two_steers_or_block() => AssertGroup("concurrency:", 6);
+    public void Overlapping_checks_failed_or_slow_steers_and_a_bad_event_stream_never_send_two_steers_or_block() => AssertGroup("concurrency:", 7);
 
     [Fact]
     public void At_most_1000_session_states_are_kept_the_oldest_unblocked_dropped_first() => AssertGroup("bound:", 1);
@@ -64,6 +72,6 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 38, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 51, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }

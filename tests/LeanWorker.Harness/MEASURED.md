@@ -325,6 +325,20 @@ guard and a reload plugin need are measured. A refusal can come from `permission
 floor deny) or a throw in `execute.before` (reads as `unknown`). A shell command can be rewritten, but not its
 environment. Events come from iterating `ctx.event.subscribe(…)`. R5's buffer can be written as a percent directly.
 
+## HX-R1: when a steer and a step reach the reload plugin (P3-12)
+
+Measured with `lean-worker-reload` loaded under 2.4.2 (`ReloadCases`, the stub reporting `PROMPT_TOKENS`).
+- **A steer sent from inside `session.hook("context")` is not part of that call's request.** It reaches the next
+  agent call. In `HX-R1-reload-line` (`harness-after-fix.log` of P3-12f), the 41 % session's crossing step is
+  agent call 1. The check before call 2 sees it, blocks, and sends `session.synthetic({…, delivery: "steer"})`. Call 2's
+  request carries no steer, and the tool call it makes (`echo r1-after`) is refused by `execute.before`. That refusal
+  is a `role: tool` message with the plugin's prefix, not a steer. The steer is in call 3's request, once, as a
+  `role: user` message.
+- **`session.step.ended` can reach a plugin's subscriber after the next call's `context` hook has run.** In
+  HX-R2-handoff-asked on `028af64`, where the plugin took the step from the event, the check before the call after the
+  crossing step had no step yet. On the fix (`1ade18f`, which reads `GET /api/session/<id>/message` in the check),
+  HX-R2 passes: `/message` already holds the finished step (`finish`, `tokens`) when that hook runs.
+
 ## HX-M7-plugin-load (plan A2, V3, G2)
 
 Run (`PluginLoadCases.cs`): a text scan of the binary around the loader, then `--help`, `serve --help` and `plugin

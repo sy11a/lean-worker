@@ -119,18 +119,24 @@ public sealed class ReloadCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// The number of times the steer's mark appears in <paramref name="body"/>'s messages.
+    /// The number of steers in <paramref name="body"/>'s messages: <c>role: user</c> messages carrying the steer's mark.
+    /// A tool's refusal by the plugin (a <c>role: tool</c> message with the same mark) is not a steer.
     /// </summary>
-    private static int Steers(string body)
-    {
-        string messages = JsonNode.Parse(body)?["messages"]?.ToJsonString() ?? string.Empty;
-        int count = 0;
-        for (int at = messages.IndexOf(SteerMark, StringComparison.Ordinal); at >= 0; at = messages.IndexOf(SteerMark, at + 1, StringComparison.Ordinal))
-        {
-            count++;
-        }
+    private static int Steers(string body) => Marked(body, "user");
 
-        return count;
+    /// <summary>
+    /// The number of the plugin's tool refusals in <paramref name="body"/>'s messages: <c>role: tool</c> messages
+    /// carrying the steer's mark.
+    /// </summary>
+    private static int Refusals(string body) => Marked(body, "tool");
+
+    /// <summary>
+    /// The number of <paramref name="body"/>'s messages of <paramref name="role"/> carrying the steer's mark.
+    /// </summary>
+    private static int Marked(string body, string role)
+    {
+        return (JsonNode.Parse(body)?["messages"] as JsonArray ?? []).Count(m => HookLog.Text(m?["role"]) == role
+            && m?.ToJsonString().Contains(SteerMark, StringComparison.Ordinal) is true);
     }
 
     /// <summary>
@@ -158,7 +164,7 @@ public sealed class ReloadCases : IAsyncDisposable
     {
         JsonArray messages = JsonNode.Parse(body)?["messages"] as JsonArray ?? [];
         string roles = string.Join(',', messages.Where(m => m?.ToJsonString().Contains(SteerMark, StringComparison.Ordinal) is true).Select(m => HookLog.Text(m?["role"]) ?? "?"));
-        return "messages " + Text(messages.Count) + ", steers " + Text(Steers(body)) + (roles.Length > 0 ? " (role " + roles + ")" : string.Empty)
+        return "messages " + Text(messages.Count) + ", steers " + Text(Steers(body)) + ", refusals " + Text(Refusals(body)) + (roles.Length > 0 ? " (marked roles " + roles + ")" : string.Empty)
             + ", last " + M7Probe.Clip(messages.LastOrDefault()?.ToJsonString() ?? string.Empty, 400);
     }
 
@@ -191,10 +197,13 @@ public sealed class ReloadCases : IAsyncDisposable
 
     /// <summary>
     /// HX-R1-reload-line: an orchestrator session whose step is at 39 % of the window (line 0.40) gets no steer and runs
-    /// its tools; one at 41 % gets exactly one steer (the plugin's text, naming the handoff), before the model call after
-    /// that step's check. Written down: which agent call the steer first reaches (2: the call the check preceded; more:
-    /// a later one, the writer's open route 1), its message role, and whether the step's own tool call ran before the
-    /// check (route 3).
+    /// its tools; one at 41 % is blocked at the check of the call right after the crossing step (agent call 2): that
+    /// call's tool call (<c>echo r1-after</c>) is refused with the plugin's message and does not run. The steer, sent
+    /// from inside that check, is not part of call 2's request (a <c>session.synthetic</c> steer from the
+    /// <c>context</c> hook reaches the next agent call, MEASURED.md HX-R1): it reaches call 3 exactly once, as a
+    /// <c>role: user</c> message naming the handoff. The refusal (a <c>role: tool</c> message with the same prefix) is
+    /// not counted as a steer. Written down: per call its steers and refusals, and whether the step's own tool call ran
+    /// before any check.
     /// </summary>
     [Fact]
     public async Task HX_R1_reload_lineAsync()
@@ -213,19 +222,55 @@ public sealed class ReloadCases : IAsyncDisposable
         string highNotes = Describe(over, beforeHigh);
         int reached = FirstSteered(beforeHigh);
         IReadOnlyList<string> bodies = _rig.Stub.AgentBodies;
-        string last = bodies.Count > beforeHigh ? bodies[^1] : "{}";
-        string steerText = (JsonNode.Parse(last)?["messages"] as JsonArray ?? []).Select(m => m?.ToJsonString() ?? string.Empty).FirstOrDefault(m => m.Contains(SteerMark, StringComparison.Ordinal)) ?? "(none)";
+        string steerText = SteerText(bodies.Count > beforeHigh ? bodies[^1] : "{}");
+        JsonObject? after = over.Called.FirstOrDefault(c => HookLog.Text(c["input"]?["command"]) is "echo r1-after");
+        string afterId = HookLog.Text(after?["id"]) ?? "(none)";
+        string? afterRefusal = HookLog.Text(over.Failure(afterId)?["message"]);
 
         GuardRun.Note(nameof(HX_R1_reload_lineAsync), "39 %: session " + low + "\n" + lowNotes + "\n\n41 %: session " + high + "\n" + highNotes
-            + "\n\nthe steer first reached agent call " + Text(reached) + " of the 41 % session (2 = the call its check preceded)"
+            + "\n\nthe steer first reached agent call " + Text(reached) + " of the 41 % session (3 = the call after the one the crossing check preceded)"
             + "\nthe first tool call of the 41 % step ran: " + (over.CallIds.Length > 0 && over.Output(over.CallIds[0]) is not null ? "yes (before any check)" : "no")
+            + "\nthe tool call of agent call 2 (echo r1-after): " + AfterNote(over, after, afterId, afterRefusal)
             + "\nthe steer as the last request carries it: " + M7Probe.Clip(steerText, 1500));
         Assert.True(beforeHigh > beforeLow, "the 39 % session made no agent call: " + lowNotes);
-        Assert.All(bodies.Skip(beforeLow).Take(beforeHigh - beforeLow), b => Assert.Equal(0, Steers(b)));
+        Assert.All(bodies.Skip(beforeLow).Take(beforeHigh - beforeLow), b => Assert.Equal(0, Steers(b) + Refusals(b)));
         Assert.Contains("r1-low", under.Output(under.CallIds.FirstOrDefault() ?? "(none)") ?? string.Empty, StringComparison.Ordinal);
-        Assert.True(reached >= 2, "the 41 % session's steer reached no agent call (or the first): " + highNotes);
-        Assert.Equal(1, Steers(last));
+
+        // Call 2, the call right after the crossing step: the block is in force; its steer is not in its request.
+        Assert.True(bodies.Count >= beforeHigh + 3, "the 41 % session made fewer than 3 agent calls: " + highNotes);
+        Assert.Equal(0, Steers(bodies[beforeHigh + 1]));
+        Assert.True(after is not null, "agent call 2's tool call (echo r1-after) was not called: " + highNotes);
+        Assert.Null(over.Output(afterId));
+        Assert.StartsWith(SteerMark, afterRefusal ?? string.Empty, StringComparison.Ordinal);
+        Assert.Contains("at its context line", afterRefusal ?? string.Empty, StringComparison.Ordinal);
+
+        // Call 3: the steer, exactly once, as a user message naming the handoff; never more than once after.
+        Assert.Equal(3, reached);
+        Assert.All(bodies.Skip(beforeHigh + 2), b => Assert.Equal(1, Steers(b)));
         Assert.Contains(Handoff, steerText, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The first <c>role: user</c> message of <paramref name="body"/> carrying the steer's mark, or <c>(none)</c>.
+    /// </summary>
+    private static string SteerText(string body)
+    {
+        return (JsonNode.Parse(body)?["messages"] as JsonArray ?? [])
+            .Where(m => HookLog.Text(m?["role"]) is "user").Select(m => m?.ToJsonString() ?? string.Empty)
+            .FirstOrDefault(m => m.Contains(SteerMark, StringComparison.Ordinal)) ?? "(none)";
+    }
+
+    /// <summary>
+    /// What became of the tool call <paramref name="after"/> (id <paramref name="id"/>): not called, ran, or refused.
+    /// </summary>
+    private static string AfterNote(GuardRun run, JsonObject? after, string id, string? refusal)
+    {
+        if (after is null)
+        {
+            return "not called";
+        }
+
+        return run.Output(id) is { } ran ? "ran: " + M7Probe.Clip(ran, 200) : "refused: " + refusal;
     }
 
     /// <summary>
