@@ -338,7 +338,7 @@ Measured with `lean-worker-reload` loaded under 2.4.2 (`ReloadCases`, the stub r
   HX-R2-handoff-asked on `028af64`, where the plugin took the step from the event, the check before the call after the
   crossing step had no step yet. On the fix (`1ade18f`, which reads `GET /api/session/<id>/message` in the check),
   HX-R2 passes: `/message` already holds the finished step (`finish`, `tokens`) when that hook runs.
-- **Not measured** (the P3-12 review's M2 relies on both): whether a steer queued by `session.synthetic` already
+- **Measured since (P3-12f4), the P3-12 review's M2 asked both:** whether a steer queued by `session.synthetic` already
   shows, with its id, in `GET /api/session/<id>/message` before the call that carries it (the plugin skips a steer
   whose id its read finds); and what `ctx.session.synthetic` does with an id already sent to the same session while
   a turn runs. HX-K5 (b) measured only the HTTP route to an idle session (the same id: 200, no second call).
@@ -348,19 +348,32 @@ Measured with `lean-worker-reload` loaded under 2.4.2 (`ReloadCases`, the stub r
 
 `ReloadCases.HX_R2_steer_visibleAsync`: a 41 % orchestrator step, the stub holding each call 3 s (`SLOW=3`); while
 agent call 2 (the call after the crossing step) is held, `GET /api/session/<id>/message?order=asc&limit=200` is read
-until it lists the steer's fixed id (`msg_lw` + 24 hex of SHA-256 of `<session id>\0line`) or call 3 arrives.
-- **Listed before the next call:** _(to fill after the run: yes/no, after how many reads and ms)_
-- **How the steer is listed:** _(to fill: its message's type and role, and where in the list)_
-- **Calls seen during the reads:** _(to fill: call 2 held throughout, call 3 not yet arrived)_
+until it lists the steer's fixed id (`msg_lw` + 24 hex of SHA-256 of `<session id>\0line`) or call 3 arrives; since
+the run below, it is read again once call 3 has started.
+Run on `8cc4fc0` (P3-12f4, opencode 2.4.2), the case failing on its then assertion (listed while call 2 is held):
+- **Listed before the next call:** no. 10 reads, 200 ms apart, from 3268 ms to 5094 ms after the prompt (call 2 had
+  arrived at 3263 ms): each status 200, 2 messages, the steer's id not among them.
+- **How the steer is listed:** not at all while queued. The 2 messages are the turn's own: the user prompt
+  (`type user`) and the assistant message of call 1 (`type assistant`); neither has a `role` field.
+- **Calls seen during the reads:** call 2 held throughout (2 calls when the reads began and when they ended). Call 3
+  then carried the steer once, as a `role: user` message, after the `execute.before` refusal of call 2's tool call.
+- **What follows:** a steer queued by `session.synthetic` is not in `/message` until delivered, so the plugin's
+  read-based skip finds only a delivered steer; it is an optimisation. M2 rests on the `synthetic` id dedupe
+  (HX-R2-steer-repeat). The case now asserts the steer listed once call 3 has started and pins "not listed while
+  call 2 is held" (2.4.2), so a version that lists it earlier is noticed. The read after call 3 is not yet measured.
 
 ## HX-R2-steer-repeat (P3-12 review M2)
 
 `ReloadCases.HX_R2_steer_repeatAsync`: `POST /api/session/<id>/synthetic` twice with the same input id and text, to
 an idle worker session and to a worker session whose first agent call the stub holds 4 s (`SLOW=4`).
-- **Idle session:** _(to fill: the two statuses, the execution ends, the most deliveries in one request, the requests
-  it started or continued)_
-- **During a turn:** _(to fill: the same, and whether the first call was held through both posts)_
-- **What M2's resend relies on (at most one delivery):** _(to fill)_
+Run on `8cc4fc0` (P3-12f4, opencode 2.4.2), passed:
+- **Idle session:** statuses 200, 200; 1 execution end; at most 1 delivery in one request; 1 request it started (the
+  only request carrying the text).
+- **During a turn:** the first call held through both posts; statuses 200, 200; 1 execution end; at most 1 delivery in
+  one request; 1 request it continued (call 2 of the turn, the only request carrying the text).
+- **What M2's resend relies on (at most one delivery):** holds, idle and in a turn: a repeated `synthetic` id is
+  accepted (200) and delivered once, with one execution. The case now also asserts it across requests (the text in at
+  most one agent request in total, one execution end per post pair).
 
 ## HX-M7-plugin-load (plan A2, V3, G2)
 

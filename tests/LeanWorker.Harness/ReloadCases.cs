@@ -339,19 +339,20 @@ public sealed class ReloadCases : IAsyncDisposable
 
     /// <summary>
     /// Reads <paramref name="id"/>'s messages, at most 10 times 200 ms apart, until one lists <paramref name="steerId"/>
-    /// or the stub has seen more than <paramref name="calls"/> agent calls: whether it was listed, the last read's
-    /// messages, and a line per read (its time since <paramref name="start"/>).
+    /// or <paramref name="go"/> turns false: whether it was listed, the last read's messages, and a line per read (its
+    /// time since <paramref name="start"/>, and how many messages carry the id).
     /// </summary>
-    private async Task<(bool Listed, JsonArray Messages, List<string> Reads)> ReadWhileHeldAsync(OpencodeServer server, string id, string steerId, int calls, long start)
+    private static async Task<(bool Listed, JsonArray Messages, List<string> Reads)> ReadUntilListedAsync(OpencodeServer server, string id, string steerId, Func<bool> go, long start)
     {
         List<string> reads = [];
         bool listed = false;
         JsonArray messages = [];
-        for (int i = 0; i < 10 && !listed && _rig.Stub.AgentBodies.Count == calls; i++)
+        for (int i = 0; i < 10 && !listed && go(); i++)
         {
             (int status, messages) = await MessagesAsync(server, id);
-            listed = messages.Any(m => HookLog.Text(m?["id"]) == steerId);
-            reads.Add("read " + Text(i + 1) + " at " + Text((int)TimeProvider.System.GetElapsedTime(start).TotalMilliseconds) + " ms: status " + Text(status) + ", " + Text(messages.Count) + " messages, steer id listed: " + (listed ? "yes" : "no"));
+            int carrying = messages.Count(m => HookLog.Text(m?["id"]) == steerId);
+            listed = carrying > 0;
+            reads.Add("read " + Text(i + 1) + " at " + Text((int)TimeProvider.System.GetElapsedTime(start).TotalMilliseconds) + " ms: status " + Text(status) + ", " + Text(messages.Count) + " messages, steer id listed: " + (listed ? "yes (" + Text(carrying) + ")" : "no"));
             if (!listed)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(200), TimeProvider.System, V2LaunchRig.Cancel);
@@ -371,12 +372,15 @@ public sealed class ReloadCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// HX-R2-steer-visible (review M2 relies on it): the plugin's steer, queued by the check before the call after the
-    /// crossing step (agent call 2), is listed with its fixed id by <c>GET /api/session/&lt;id&gt;/message</c> before
-    /// the next agent call. The stub holds every call of the turn for 3 s (<c>SLOW=3</c>), so the message list is read
-    /// while call 2 is held (read again every 200 ms until the id shows or call 3 arrives). Written down: the ids, types
-    /// and roles listed, when the id showed, and the agent calls seen before and after the reads. Asserted: the reads ran
-    /// while call 2 was held and listed the steer's id.
+    /// HX-R2-steer-visible (what the plugin's read-based skip of a delivered steer relies on): when
+    /// <c>GET /api/session/&lt;id&gt;/message</c> lists the plugin's steer, queued with its fixed id by the check before
+    /// the call after the crossing step (agent call 2). The stub holds every call of the turn for 3 s (<c>SLOW=3</c>),
+    /// so the message list is read while call 2 is held (every 200 ms until the id shows or call 3 arrives), and again
+    /// once call 3, the call that carries the steer, has started. Written down: both rounds of reads, the ids, types and
+    /// roles of each round's last read, and the agent calls seen. Asserted: the first reads ran while call 2 was held,
+    /// and the steer is listed once delivered (after call 3 starts). Pinned, as measured under 2.4.2 (P3-12f4): the
+    /// queued steer is not listed while call 2 is held, so a version that lists it earlier is noticed (M2 rests on the
+    /// <c>synthetic</c> id dedupe, HX-R2-steer-repeat, not on this read).
     /// </summary>
     [Fact]
     public async Task HX_R2_steer_visibleAsync()
@@ -396,16 +400,31 @@ public sealed class ReloadCases : IAsyncDisposable
 
         int callsAtRead = _rig.Stub.AgentBodies.Count;
         TimeSpan held = TimeProvider.System.GetElapsedTime(start);
-        (bool listed, JsonArray messages, List<string> reads) = await ReadWhileHeldAsync(server, id, steerId, callsAtRead, start);
+        (bool listed, JsonArray messages, List<string> reads) = await ReadUntilListedAsync(server, id, steerId, () => _rig.Stub.AgentBodies.Count == callsAtRead, start);
         int callsAfterRead = _rig.Stub.AgentBodies.Count;
+
+        // Once call 3 (the call that carries the steer) has started.
+        while (_rig.Stub.AgentBodies.Count < before + 3 && !turn.IsCompleted && TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(60))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(50), TimeProvider.System, V2LaunchRig.Cancel);
+        }
+
+        int callsAtDelivery = _rig.Stub.AgentBodies.Count;
+        TimeSpan delivered = TimeProvider.System.GetElapsedTime(start);
+        (bool listedAfter, JsonArray messagesAfter, List<string> readsAfter) = await ReadUntilListedAsync(server, id, steerId, () => true, start);
         GuardRun run = await turn;
         string list = string.Join('\n', messages.Select(m => Listed(m)));
+        string listAfter = string.Join('\n', messagesAfter.Select(m => Listed(m)));
         GuardRun.Note(nameof(HX_R2_steer_visibleAsync), "session " + id + ", steer id " + steerId
-            + "\nagent calls of the session when the reads began: " + Text(callsAtRead - before) + " (after " + Text((int)held.TotalMilliseconds) + " ms); when they ended: " + Text(callsAfterRead - before)
-            + "\n" + string.Join('\n', reads) + "\nthe last read's messages:\n" + list + "\n\n" + Describe(run, before));
+            + "\nwhile call 2 was held: agent calls of the session when the reads began: " + Text(callsAtRead - before) + " (after " + Text((int)held.TotalMilliseconds) + " ms); when they ended: " + Text(callsAfterRead - before)
+            + "\n" + string.Join('\n', reads) + "\nthe last read's messages:\n" + list
+            + "\n\nonce call 3 started: agent calls of the session when the reads began: " + Text(callsAtDelivery - before) + " (after " + Text((int)delivered.TotalMilliseconds) + " ms)"
+            + "\n" + string.Join('\n', readsAfter) + "\nthe last read's messages:\n" + listAfter + "\n\n" + Describe(run, before));
         Assert.True(callsAtRead == before + 2, "agent call 2 did not arrive (calls seen: " + Text(callsAtRead - before) + ")");
-        Assert.True(callsAfterRead == callsAtRead, "agent call 3 arrived before the steer's id was listed:\n" + string.Join('\n', reads));
-        Assert.True(listed, "GET /message did not list the steer's id " + steerId + " while call 2 was held:\n" + string.Join('\n', reads) + "\n" + list);
+        Assert.True(callsAfterRead == callsAtRead, "agent call 3 arrived during the reads while call 2 was held:\n" + string.Join('\n', reads));
+        Assert.True(callsAtDelivery >= before + 3, "agent call 3 did not arrive (calls seen: " + Text(callsAtDelivery - before) + ")");
+        Assert.True(listedAfter, "GET /message did not list the steer's id " + steerId + " once call 3 started:\n" + string.Join('\n', readsAfter) + "\n" + listAfter);
+        Assert.False(listed, "GET /message listed the queued steer's id " + steerId + " while call 2 was held, unlike 2.4.2 (P3-12f4); the read-based skip and MEASURED.md need a look:\n" + string.Join('\n', reads) + "\n" + list);
     }
 
     /// <summary>
@@ -420,15 +439,16 @@ public sealed class ReloadCases : IAsyncDisposable
 
     /// <summary>
     /// What the stub saw of <paramref name="text"/> in the agent requests from <paramref name="from"/> on: the most user
-    /// messages carrying it in one request (the deliveries the conversation holds), and the requests whose last user
-    /// message carries it (the calls it started or continued).
+    /// messages carrying it in one request (the deliveries the conversation holds), the requests whose last user
+    /// message carries it (the calls it started or continued), and the requests with a user message carrying it at all.
     /// </summary>
-    private (int Most, int Calls) Deliveries(int from, string text)
+    private (int Most, int Calls, int Requests) Deliveries(int from, string text)
     {
         IReadOnlyList<string> bodies = [.. _rig.Stub.AgentBodies.Skip(from)];
         int most = bodies.Select(b => Marked(b, "user", text)).DefaultIfEmpty(0).Max();
         int calls = bodies.Count(b => (JsonNode.Parse(b)?["messages"] as JsonArray ?? []).LastOrDefault(m => HookLog.Text(m?["role"]) is "user")?.ToJsonString().Contains(text, StringComparison.Ordinal) is true);
-        return (most, calls);
+        int requests = bodies.Count(b => Marked(b, "user", text) > 0);
+        return (most, calls, requests);
     }
 
     /// <summary>
@@ -447,8 +467,9 @@ public sealed class ReloadCases : IAsyncDisposable
     /// HX-R2-steer-repeat (review M2's resend relies on it): <c>POST /api/session/&lt;id&gt;/synthetic</c> twice with the
     /// same input id, to an idle session and to a session in a turn (its first agent call held 4 s by <c>SLOW=4</c>),
     /// both worker sessions the reload plugin leaves alone. Written down: the two statuses each, the executions' ends,
-    /// and the deliveries the stub saw (the most user messages with the text in one request, and the requests the text
-    /// started or continued). Asserted: at most one delivery each.
+    /// and the deliveries the stub saw (the most user messages with the text in one request, the requests the text
+    /// started or continued, and the requests carrying it at all). Asserted for each post pair: at most one delivery in
+    /// one request, the text in at most one agent request in total, and one execution end.
     /// </summary>
     [Fact]
     public async Task HX_R2_steer_repeatAsync()
@@ -466,7 +487,7 @@ public sealed class ReloadCases : IAsyncDisposable
         await WaitEndsAsync(events, idle, 1, TimeSpan.FromSeconds(30));
         await WaitEndsAsync(events, idle, 2, TimeSpan.FromSeconds(5));
         int idleEnds = M7Probe.Ends(events, idle);
-        (int idleMost, int idleCalls) = Deliveries(beforeIdle, idleText);
+        (int idleMost, int idleCalls, int idleRequests) = Deliveries(beforeIdle, idleText);
 
         // A session in a turn: both posts while its first agent call is held.
         int beforeTurn = _rig.Stub.AgentBodies.Count;
@@ -492,17 +513,21 @@ public sealed class ReloadCases : IAsyncDisposable
         await WaitEndsAsync(events, busy, 1, TimeSpan.FromSeconds(60));
         await WaitEndsAsync(events, busy, 2, TimeSpan.FromSeconds(8));
         int turnEnds = M7Probe.Ends(events, busy);
-        (int turnMost, int turnCalls) = Deliveries(beforeTurn, turnText);
+        (int turnMost, int turnCalls, int turnRequests) = Deliveries(beforeTurn, turnText);
 
         GuardRun.Note(nameof(HX_R2_steer_repeatAsync), "idle session " + idle + ", input id " + idleInput
             + "\nstatuses: " + Text(idleFirst) + ", " + Text(idleSecond) + "; execution ends: " + Text(idleEnds)
-            + "\ndeliveries: at most " + Text(idleMost) + " in one request; requests it started or continued: " + Text(idleCalls)
+            + "\ndeliveries: at most " + Text(idleMost) + " in one request; requests it started or continued: " + Text(idleCalls) + "; requests carrying it: " + Text(idleRequests)
             + "\n\nsession in a turn " + busy + ", input id " + turnInput
             + "\nfirst agent call held when posting: " + (heldAtPosts ? "yes" : "no") + ", still held after both posts: " + (stillHeld ? "yes" : "no")
             + "\nstatuses: " + Text(turnFirst) + ", " + Text(turnSecond) + "; execution ends: " + Text(turnEnds)
-            + "\ndeliveries: at most " + Text(turnMost) + " in one request; requests it started or continued: " + Text(turnCalls)
+            + "\ndeliveries: at most " + Text(turnMost) + " in one request; requests it started or continued: " + Text(turnCalls) + "; requests carrying it: " + Text(turnRequests)
             + "\n\nagent requests:\n" + string.Join('\n', _rig.Stub.AgentBodies.Skip(beforeIdle).Select(b => Request(b))));
         Assert.True(idleMost <= 1, "the idle session's repeated steer was delivered " + Text(idleMost) + " times in one request");
         Assert.True(turnMost <= 1, "the repeated steer during a turn was delivered " + Text(turnMost) + " times in one request");
+        Assert.True(idleRequests <= 1, "the idle session's repeated steer was in " + Text(idleRequests) + " agent requests");
+        Assert.True(turnRequests <= 1, "the repeated steer during a turn was in " + Text(turnRequests) + " agent requests");
+        Assert.True(idleEnds is 1, "the idle session's post pair ended " + Text(idleEnds) + " executions, not one");
+        Assert.True(turnEnds is 1, "the session in a turn ended " + Text(turnEnds) + " executions after the post pair, not one");
     }
 }
