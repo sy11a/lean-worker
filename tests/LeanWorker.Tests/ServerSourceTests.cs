@@ -204,6 +204,75 @@ public sealed class ServerSourceTests
     }
 
     [Fact]
+    public async Task The_inbox_slots_go_to_the_launchers_and_the_joined_sessions_before_other_tools_and_the_rest_read_staleAsync()
+    {
+        // M1: two inbox reads. Other tools' sessions come first in the listing and by id, yet the slots go to the
+        // launcher's session (a track) and the joined run's; the running one needs none. The skipped ones may be
+        // waiting unseen (ses_0tool is): stale, never idle.
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([
+            FakeStatusServer.Session("ses_0tool"),
+            FakeStatusServer.Session("ses_1tool"),
+            FakeStatusServer.Session("ses_tracked", FakeStatusServer.Meta("repo")),
+            FakeStatusServer.Session("ses_joined"),
+            FakeStatusServer.Session("ses_active"),
+        ]);
+        _ = server.Active.Add("ses_active");
+        server.Inbox["ses_0tool"] = 1;
+
+        ServerSnapshot snapshot = await ReadAsync(server, LimitsWith(maxProbes: 2), "ses_joined");
+
+        string[] inboxes = [.. server.Asked.Where(a => a.EndsWith("/inbox", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
+        Assert.Equal(["/api/session/ses_joined/inbox", "/api/session/ses_tracked/inbox"], inboxes, StringComparer.Ordinal);
+        Assert.Equal(["ses_0tool", "ses_1tool"], snapshot.InboxUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Empty(snapshot.PermissionsUnchecked);
+        Assert.Equal(2, snapshot.UncheckedCount);
+        Assert.Equal(("stale", "stale"), (State(snapshot, "ses_0tool"), State(snapshot, "ses_1tool")));
+        Assert.Equal(("idle", "idle", "running"), (State(snapshot, "ses_tracked"), State(snapshot, "ses_joined"), State(snapshot, "ses_active")));
+    }
+
+    [Fact]
+    public async Task The_permission_locations_go_to_the_running_sessions_first_and_a_session_past_the_bound_reads_staleAsync()
+    {
+        // M1: one location besides the default. ses_0tool's directory comes first in the listing and by id; the running
+        // sessions' come first by rank, the first of them by id takes the slot. Running or idle, a session whose location
+        // was not read may be waiting on a permission: stale.
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([
+            FakeStatusServer.Session("ses_0tool", directory: "/work/tool"),
+            FakeStatusServer.Session("ses_act_a", directory: "/work/a"),
+            FakeStatusServer.Session("ses_act_b", directory: "/work/b"),
+        ]);
+        _ = server.Active.Add("ses_act_a");
+        _ = server.Active.Add("ses_act_b");
+
+        ServerSnapshot snapshot = await ReadAsync(server, new ServerSource.Limits(TimeSpan.FromSeconds(10), MaxPages: 100, MaxProbes: 64, MaxLocations: 1, Parallel: 4));
+
+        string[] permissionReads = [.. server.Asked.Where(a => a.StartsWith("/api/permission/request", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
+        Assert.Equal(["/api/permission/request", "/api/permission/request?location%5Bdirectory%5D=%2Fwork%2Fa"], permissionReads, StringComparer.Ordinal);
+        Assert.Equal(["ses_0tool", "ses_act_b"], snapshot.PermissionsUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal("running", State(snapshot, "ses_act_a"));
+        Assert.Equal("stale", State(snapshot, "ses_act_b"));
+        Assert.Equal("stale", State(snapshot, "ses_0tool"));
+        Assert.Equal(2, snapshot.UncheckedCount);
+    }
+
+    [Fact]
+    public async Task A_joined_runs_archived_session_found_by_its_lookup_gets_its_waiting_readsAsync()
+    {
+        // M1: the lookups come first, so an archived session a run joins is covered by the inbox read too.
+        using FakeStatusServer server = new();
+        server.Lookup["ses_archived"] = FakeStatusServer.Archived(FakeStatusServer.Session("ses_archived"));
+        server.Inbox["ses_archived"] = 1;
+
+        ServerSnapshot snapshot = await ReadAsync(server, limits: null, "ses_archived");
+
+        Assert.Contains("/api/session/ses_archived/inbox", server.Asked, StringComparer.Ordinal);
+        Assert.Empty(snapshot.InboxUnchecked);
+        Assert.Equal("waiting", State(snapshot, "ses_archived"));
+    }
+
+    [Fact]
     public async Task Permissions_are_read_for_the_default_location_and_each_directory_and_counted_once_per_requestAsync()
     {
         using FakeStatusServer server = new();
@@ -302,7 +371,10 @@ public sealed class ServerSourceTests
         Assert.True(snapshot!.Answered);
         Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
         Assert.Equal("waiting", State(snapshot, "ses_inbox"));
-        Assert.Equal("idle", State(snapshot, "ses_idle"));
+        // M1: the inbox never read may hold an item: never idle with confidence.
+        Assert.Equal("stale", State(snapshot, "ses_idle"));
+        Assert.Equal(["ses_idle"], snapshot.InboxUnchecked, StringComparer.Ordinal);
+        Assert.Equal(1, snapshot.UncheckedCount);
         Assert.Equal("lost", State(snapshot, "ses_gone"));
     }
 
@@ -336,7 +408,8 @@ public sealed class ServerSourceTests
         Assert.True(snapshot.Answered);
         Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
         Assert.Equal(9, snapshot.Sessions.Count);
-        Assert.Equal(path.EndsWith("ses_inbox/inbox", StringComparison.Ordinal) ? "idle" : "waiting", State(snapshot, "ses_inbox"));
+        // M1: the session whose inbox read failed is not called idle: stale.
+        Assert.Equal(path.EndsWith("ses_inbox/inbox", StringComparison.Ordinal) ? "stale" : "waiting", State(snapshot, "ses_inbox"));
         Assert.Equal("waiting", State(snapshot, "ses_idle"));
         Assert.Equal("waiting", State(snapshot, "ses_permission"));
         Assert.Equal(path.EndsWith("ses_gone", StringComparison.Ordinal) ? "stale" : "lost", State(snapshot, "ses_gone"));

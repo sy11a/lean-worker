@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace LeanWorker.Tests;
@@ -10,8 +11,12 @@ namespace LeanWorker.Tests;
 /// terminal escapes in the plain lines and in the frame; the --json fields of a row (UnifiedTable.Json); and the
 /// selected row and the footer of the watch.
 /// </summary>
-public sealed class StatusUnifiedTableTests
+public sealed partial class StatusUnifiedTableTests
 {
+    // The verdict (its last character, or the cut mark) then the attention mark.
+    [GeneratedRegex("[v~] !", RegexOptions.None, matchTimeoutMilliseconds: 5000)]
+    private static partial Regex MarkAfterVerdict();
+
     private static readonly string[] _all = ["TRACK", "ROLE", "STATE", "NAME", "STEP", "TIME", "FILL", "COST", "VERDICT", "NOTE"];
 
     private static readonly string[] _dropOrder = ["FILL", "COST", "TIME", "ROLE", "STEP", "TRACK", "NOTE"];
@@ -79,6 +84,32 @@ public sealed class StatusUnifiedTableTests
 
         Assert.Equal(_dropOrder.Length, dropped);
         Assert.Equal(["STATE", "NAME", "VERDICT"], StatusTableRows.Titles(StatusTableRows.Frame(Data(Filled()), StatusTable.MinWidth)), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void A_long_verdict_of_a_marked_row_is_cut_never_its_mark_at_any_width()
+    {
+        // m5: a wake row's verdict is the log's status, up to 64 characters: the verdict is cut, the " !" stays.
+        string verdict = new('v', 64);
+        StatusRow marked = Filled("wake-row", Cells(state: "failed", verdict: verdict, note: "-"), marks: [StatusMerge.WakeMark]);
+        StatusRow plain = Filled("plain-row", Cells(state: "failed", verdict: verdict, note: "-"));
+
+        List<string> lines = UnifiedTable.Lines([marked, plain], _now);
+
+        Assert.Matches(MarkAfterVerdict(), lines[1]);
+        Assert.DoesNotContain(" !", lines[2], StringComparison.Ordinal);
+        for (int width = 200; width >= StatusTable.MinWidth; width--)
+        {
+            List<string> frame = StatusTableRows.Frame(Data(plain, marked), width);
+            string row = StatusTableRows.Plain(frame[3]);
+
+            Assert.True(MarkAfterVerdict().IsMatch(row), string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{width}: {row}"));
+        }
+
+        // At the narrowest width VERDICT is the last column: the row ends with the mark.
+        List<string> narrowest = StatusTableRows.Frame(Data(plain, marked), StatusTable.MinWidth);
+        Assert.EndsWith(" !", StatusTableRows.Plain(narrowest[3]).TrimEnd(), StringComparison.Ordinal);
+        Assert.DoesNotContain(" !", StatusTableRows.Plain(narrowest[2]), StringComparison.Ordinal);
     }
 
     [Fact]

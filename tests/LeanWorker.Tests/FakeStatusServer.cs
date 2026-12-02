@@ -7,7 +7,7 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// An opencode 2 server as `status` sees it (the <see cref="IStatusServer"/> seam): its root sessions (one page unless a
 /// route says otherwise), the active set, the open permission requests, the inbox items per session and the sessions a
-/// lookup finds (any other id answers 404). A route (<see cref="Route"/>) answers a path itself, by exact path first,
+/// lookup finds (a listed session or one of <see cref="Lookup"/>; any other id answers 404). A route (<see cref="Route"/>) answers a path itself, by exact path first,
 /// then by the longest prefix: an answer, a throw, or a wait on the call's token. Every call is recorded; the events
 /// are what <see cref="Events"/> yields; the interrupt and the steer are recorded and answered by the hooks.
 /// </summary>
@@ -31,7 +31,7 @@ internal sealed class FakeStatusServer : IStatusServer
     public Dictionary<string, int> Inbox { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// The sessions <c>GET /api/session/&lt;id&gt;</c> finds (archived ones, say); any other id is a 404.
+    /// The sessions <c>GET /api/session/&lt;id&gt;</c> finds besides the listed ones (archived ones, say); any other id is a 404.
     /// </summary>
     public Dictionary<string, JsonObject> Lookup { get; } = new(StringComparer.Ordinal);
 
@@ -177,7 +177,23 @@ internal sealed class FakeStatusServer : IStatusServer
             };
         }
 
-        return parts.Length is 4 && Lookup.TryGetValue(id1, out JsonObject? found) ? new JsonObject { ["data"] = found.DeepClone() } : null;
+        if (parts.Length is not 4)
+        {
+            return null;
+        }
+
+        // A listed session is found by its lookup too (as the server's GET /api/session/<id> finds any session it holds).
+        JsonObject? listed = Sessions.LastOrDefault(s => s["id"] is JsonValue v && v.TryGetValue(out string? sid) && string.Equals(sid, id1, StringComparison.Ordinal));
+        return (listed ?? (Lookup.TryGetValue(id1, out JsonObject? found) ? found : null)) is { } session ? new JsonObject { ["data"] = session.DeepClone() } : null;
+    }
+
+    /// <summary>
+    /// Marks <paramref name="session"/> archived (<c>time.archived</c>, as the wire gives it).
+    /// </summary>
+    public static JsonObject Archived(JsonObject session)
+    {
+        session["time"]!["archived"] = JsonNode.Parse("1700000001000");
+        return session;
     }
 
     public async IAsyncEnumerable<JsonObject> EventsAsync([EnumeratorCancellation] CancellationToken cancellationToken)

@@ -16,27 +16,28 @@ namespace LeanWorker.Tests;
 /// server does not answer.
 /// </summary>
 [Collection("launcher-process-state")]
-public sealed class StatusServerCommandTests : IDisposable
+public sealed class StatusServerCommandTests : IAsyncDisposable
 {
     private const string Secret = "hunter2-p3-10-secret";
 
     private readonly StatusServerRig _rig = new();
 
-    public void Dispose() => _rig.Dispose();
+    public async ValueTask DisposeAsync() => await _rig.DisposeAsync();
 
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     private StatusIndexRig Idx => _rig.Idx;
 
     /// <summary>
-    /// A server with the worker session ses_w (running) of the run "joined", an orchestrator session of track repo and
-    /// a running session of another tool whose directory holds escapes.
+    /// A server with the worker session ses_w (running) of the run "joined" (its id <paramref name="joined"/> in the
+    /// session's metadata.run), an orchestrator session of track repo and a running session of another tool whose
+    /// directory holds escapes.
     /// </summary>
-    private static FakeStatusServer Machine()
+    private static FakeStatusServer Machine(string joined)
     {
         FakeStatusServer server = new();
         server.Sessions.AddRange([
-            FakeStatusServer.Session("ses_w", FakeStatusServer.Meta("repo")),
+            FakeStatusServer.Session("ses_w", FakeStatusServer.Meta("repo", run: joined)),
             FakeStatusServer.Session("ses_o", FakeStatusServer.Meta("repo", SessionMeta.Orchestrator, run: "20261202-000000-orch")),
             FakeStatusServer.Session("ses_tool", directory: "/work/\u001b[2Jtool\u0007"),
         ]);
@@ -45,10 +46,12 @@ public sealed class StatusServerCommandTests : IDisposable
         return server;
     }
 
-    private void AddRuns()
+    // The runs "joined" and "other-owner"; returns the joined run's id.
+    private string AddRuns()
     {
-        _rig.AddJoined();
+        string joined = _rig.AddJoined();
         _ = Idx.Add("other-owner", ["k:2"]);
+        return joined;
     }
 
     [Theory]
@@ -74,8 +77,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [Fact]
     public async Task With_a_server_the_default_lists_the_whole_machine_as_one_table_and_without_one_it_needs_a_callerAsync()
     {
-        AddRuns();
-        using FakeStatusServer server = Machine();
+        using FakeStatusServer server = Machine(AddRuns());
 
         StatusServerRig.Call with = await _rig.CallAsync(_rig.SourcesOf(server), terminal: null);
         StatusServerRig.Call without = await _rig.CallAsync(StatusSources.None, terminal: null);
@@ -99,8 +101,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [Fact]
     public async Task An_owner_scope_with_a_server_lists_that_owners_runs_and_no_session_rowAsync()
     {
-        AddRuns();
-        using FakeStatusServer server = Machine();
+        using FakeStatusServer server = Machine(AddRuns());
 
         StatusServerRig.Call call = await _rig.CallAsync(_rig.SourcesOf(server), terminal: null, "--owner", "k:1");
 
@@ -114,8 +115,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [Fact]
     public async Task The_json_rows_carry_a_table_object_and_the_session_rows_their_keyAsync()
     {
-        AddRuns();
-        using FakeStatusServer server = Machine();
+        using FakeStatusServer server = Machine(AddRuns());
         server.Fail("/api/session/ses_o/inbox");
 
         StatusServerRig.Call call = await _rig.CallAsync(_rig.SourcesOf(server), terminal: null, "--json");
@@ -137,7 +137,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [Fact]
     public async Task Without_a_server_or_a_record_the_v1_listing_is_the_same_byte_for_byteAsync()
     {
-        AddRuns();
+        _ = AddRuns();
         _ = Idx.Add("ended", ["k:1"], endedAgo: TimeSpan.FromMinutes(3), status: "error");
         StatusSources files = new(connect: null, Idx.State, configProblem: null);
         string[][] calls = [["--all"], ["--all", "--json"], ["--owner", "k:1"], ["--owner", "k:1", "--json"]];
@@ -154,10 +154,62 @@ public sealed class StatusServerCommandTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Writes undelivered.jsonl under the rig's state directory with <paramref name="lines"/>.
+    /// </summary>
+    private void WakeLog(params string[] lines)
+    {
+        string log = UndeliveredLog.PathIn(Idx.State);
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(log)!);
+        File.WriteAllText(log, string.Concat(lines.Select(l => l + "\n")));
+    }
+
+    [Theory]
+    [InlineData("no server")]
+    [InlineData("a broken opencode2 block")]
+    public async Task An_open_wake_without_a_server_makes_the_one_table_with_its_marksAsync(string how)
+    {
+        string joined = AddRuns();
+        WakeLog(StatusMergeTests.WakeLine(joined, "undelivered"), StatusMergeTests.WakeLine("20261202-000000-gone", "undelivered", "msg_lw02"));
+        // M4: runtime.json's opencode2 block removed (no server) or broken (a config problem): the wakes are not delivered
+        // in exactly these cases, and their marks stay on the table.
+        StatusSources sources = new(connect: null, Idx.State, configProblem: how is "no server" ? null : "runtime.json: the opencode2 block cannot be used");
+
+        StatusServerRig.Call call = await _rig.CallAsync(sources, terminal: null, "--all");
+
+        string[] lines = StatusIndexRig.Lines(call.Output);
+        Assert.Equal(0, call.Code);
+        Assert.Contains(lines, l => l.StartsWith("TRACK", StringComparison.Ordinal));
+        string run = Assert.Single(lines, l => l.Contains("joined", StringComparison.Ordinal));
+        Assert.Contains(StatusMerge.WakeMark, run, StringComparison.Ordinal);
+        Assert.Contains(" !", run, StringComparison.Ordinal);
+        Assert.Contains(lines, l => l.Contains("20261202-000000-gone", StringComparison.Ordinal) && l.Contains(StatusMerge.WakeMark, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_wake_log_without_an_open_wake_leaves_the_v1_listing_the_same_byte_for_byteAsync()
+    {
+        string joined = AddRuns();
+        WakeLog(StatusMergeTests.WakeLine(joined, "undelivered"), StatusMergeTests.WakeLine(joined, "delivered"));
+        StatusSources files = new(connect: null, Idx.State, configProblem: null);
+
+        foreach (string[] args in new[] { new[] { "--all" }, ["--all", "--json"], ["--owner", "k:1"] })
+        {
+            StatusServerRig.Call none = await _rig.CallAsync(StatusSources.None, terminal: null, args);
+            StatusServerRig.Call withLog = await _rig.CallAsync(files, terminal: null, args);
+
+            Assert.Equal(0, withLog.Code);
+            Assert.Equal(none.Output, withLog.Output);
+            Assert.DoesNotContain("TRACK", withLog.Output, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public async Task A_claude_record_alone_makes_the_one_tableAsync()
     {
-        AddRuns();
+        _ = AddRuns();
+        // M5: the record's pid is a process started (an hour ago, 50 s after the boot) before the record's startedAt.
+        Idx.Proc.Boot(StatusDocs.Now - TimeSpan.FromHours(1));
         string folder = Path.Combine(Idx.State, ClaudeRecordSource.FolderName);
         _ = Directory.CreateDirectory(folder);
         JsonObject record = new()
@@ -193,8 +245,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [MemberData(nameof(SecretPaths))]
     public async Task A_failure_whose_text_holds_the_password_never_shows_itAsync(string where)
     {
-        AddRuns();
-        using FakeStatusServer server = Machine();
+        using FakeStatusServer server = Machine(AddRuns());
         _secretFailures[where](server);
         StatusSources sources = where is "connect"
             ? new StatusSources(_ => throw new HttpRequestException("Basic opencode:" + Secret), Idx.State, configProblem: null)
@@ -217,7 +268,7 @@ public sealed class StatusServerCommandTests : IDisposable
     [UnsupportedOSPlatform("windows")]
     public async Task The_real_sources_of_a_server_that_does_not_answer_show_it_stale_and_never_the_passwordAsync()
     {
-        AddRuns();
+        _ = AddRuns();
         string config = Idx.Outside();
         string passwordFile = Path.Combine(config, "server.password");
         await File.WriteAllTextAsync(passwordFile, Secret + "\n", Token);

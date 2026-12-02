@@ -76,7 +76,7 @@ public sealed class StatusMergeTests
     {
         using FakeStatusServer server = new();
         server.Sessions.AddRange([
-            FakeStatusServer.Session("ses_joined", FakeStatusServer.Meta(Track)),
+            FakeStatusServer.Session("ses_joined", FakeStatusServer.Meta(Track, run: "run-a")),
             FakeStatusServer.Session("ses_orch", FakeStatusServer.Meta(Track, SessionMeta.Orchestrator, run: "20261202-000000-orch")),
             FakeStatusServer.Session("ses_tool_idle"),
             FakeStatusServer.Session("ses_tool_running"),
@@ -121,7 +121,7 @@ public sealed class StatusMergeTests
     public async Task A_run_joined_to_its_session_shows_the_sessions_state_whatever_its_own_file_saysAsync(string session, string state)
     {
         using FakeStatusServer server = new();
-        server.Sessions.Add(FakeStatusServer.Session("ses_x", FakeStatusServer.Meta(Track), outcome: session is "active" or "unknown" ? "succeeded" : session));
+        server.Sessions.Add(FakeStatusServer.Session("ses_x", FakeStatusServer.Meta(Track, run: "run-x"), outcome: session is "active" or "unknown" ? "succeeded" : session));
         if (session is "active")
         {
             _ = server.Active.Add("ses_x");
@@ -269,7 +269,7 @@ public sealed class StatusMergeTests
     public async Task ReloadFailed_marks_a_joined_run_and_a_session_row_and_a_null_one_does_notAsync()
     {
         using FakeStatusServer server = new();
-        JsonObject failed = FakeStatusServer.Meta(Track);
+        JsonObject failed = FakeStatusServer.Meta(Track, run: "run-r");
         failed["reloadFailed"] = "the handoff could not be read";
         JsonObject failedOrch = FakeStatusServer.Meta(Track, SessionMeta.Orchestrator, run: "20261202-000000-orch");
         failedOrch["reloadFailed"] = true;
@@ -339,5 +339,129 @@ public sealed class StatusMergeTests
 
         Assert.Equal(["run-marked"], shown.Rows.Select(r => r.Name), StringComparer.Ordinal);
         Assert.Equal(1, shown.Hidden);
+    }
+
+    [Theory]
+    [InlineData("another run")]
+    [InlineData("no run")]
+    public async Task A_run_whose_session_belongs_to_another_run_is_not_joined_and_says_session_mismatchAsync(string meta)
+    {
+        // m9: run-m recorded ses_m, which the server shows as another run's (or as no run's): not joined.
+        using FakeStatusServer server = new();
+        JsonObject metadata = FakeStatusServer.Meta(Track, run: "run-other");
+        if (meta is "no run")
+        {
+            _ = metadata.Remove("run");
+        }
+
+        server.Sessions.Add(FakeStatusServer.Session("ses_m", metadata, outcome: "failed"));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server, "ses_m"));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null, Run("run-m", "ses_m")), inputs, _all);
+
+        // The session is a row of its own; the run keeps its own (live: running) state, not the session's failed.
+        Assert.Equal(["run-m", "ses_m"], merged.Rows.Select(r => r.Session?.Id ?? r.Name), StringComparer.Ordinal);
+        StatusRow run = Only(StatusMerge.Fill(merged.Rows, inputs), "run-m");
+        Assert.True(run.SessionMismatch);
+        Assert.Null(run.JoinedSession);
+        Assert.Equal(StatusStates.Running, run.Unified!.State);
+        Assert.StartsWith(StatusMerge.MismatchNote + "; ", run.Unified.Note, StringComparison.Ordinal);
+        Assert.Null(StatusMerge.JoinedId(run, inputs.Server));
+    }
+
+    [Fact]
+    public async Task A_run_joined_to_its_own_session_carries_it_and_no_mismatchAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.Add(FakeStatusServer.Session("ses_j", FakeStatusServer.Meta(Track, run: "run-j")));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server, "ses_j"));
+
+        StatusRow run = Only(StatusMerge.Fill(StatusMerge.Merge(Listing(since: null, Run("run-j", "ses_j")), inputs, _all).Rows, inputs), "run-j");
+
+        Assert.False(run.SessionMismatch);
+        Assert.Equal("ses_j", run.JoinedSession?.Id);
+        Assert.Equal("idle", run.Unified!.State);
+        Assert.DoesNotContain(StatusMerge.MismatchNote, run.Unified.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_session_past_the_inbox_bound_reads_stale_with_waiting_not_checked_and_a_header_countAsync()
+    {
+        // M1: one inbox read: the orchestrator's (tracked, orchestrators first); the joined run's worker session is past
+        // the bound and may be waiting unseen.
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([
+            FakeStatusServer.Session("ses_w", FakeStatusServer.Meta(Track, run: "run-a")),
+            FakeStatusServer.Session("ses_o", FakeStatusServer.Meta(Track, SessionMeta.Orchestrator, run: "20261202-000000-orch")),
+        ]);
+        server.Inbox["ses_w"] = 1;
+        ServerSource.Limits limits = new(TimeSpan.FromSeconds(10), MaxPages: 100, MaxProbes: 1, MaxLocations: 16, Parallel: 4);
+        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(_now), limits).ReadAsync(["ses_w"], Token);
+        StatusMerge.Inputs inputs = Inputs(snapshot);
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null, Run("run-a", "ses_w")), inputs, _all);
+
+        StatusMerge.Cells run = CellsOf(merged, inputs, "run-a");
+        Assert.Equal(StatusStates.Stale, run.State);
+        Assert.StartsWith(StatusMerge.UncheckedNote + "; ", run.Note, StringComparison.Ordinal);
+        StatusMerge.Cells orch = CellsOf(merged, inputs, "20261202-000000-orch");
+        Assert.Equal("idle", orch.State);
+        Assert.DoesNotContain(StatusMerge.UncheckedNote, orch.Note, StringComparison.Ordinal);
+        Assert.Contains("1 opencode 2 sessions not checked for waiting (read limit or failed read: shown stale)", merged.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_running_session_whose_permission_read_failed_reads_stale_and_is_still_shownAsync()
+    {
+        // M1: a running session of another tool whose location's permission read failed may be waiting on a permission.
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([FakeStatusServer.Session("ses_busy", directory: "/work/busy"), FakeStatusServer.Session("ses_ok", directory: "/work/ok")]);
+        _ = server.Active.Add("ses_busy");
+        _ = server.Active.Add("ses_ok");
+        server.Fail("/api/permission/request?location%5Bdirectory%5D=%2Fwork%2Fbusy");
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        Assert.Equal(["ses_busy", "ses_ok"], merged.Rows.Select(r => r.Name).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        StatusMerge.Cells busy = CellsOf(merged, inputs, "ses_busy");
+        Assert.Equal(StatusStates.Stale, busy.State);
+        Assert.StartsWith(StatusMerge.UncheckedNote, busy.Note, StringComparison.Ordinal);
+        Assert.Equal(StatusStates.Running, CellsOf(merged, inputs, "ses_ok").State);
+        Assert.Contains("1 opencode 2 sessions not checked for waiting", merged.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_failed_index_read_turns_the_live_runs_stale_and_says_so_and_ended_runs_keep_their_stateAsync()
+    {
+        // M6: the watch's last index read failed: its rows are as last read; a run not known to have ended may have.
+        using FakeStatusServer server = new();
+        server.Sessions.Add(FakeStatusServer.Session("ses_j", FakeStatusServer.Meta(Track, run: "run-j")));
+        _ = server.Active.Add("ses_j");
+        ServerSnapshot snapshot = await SnapshotAsync(server, "ses_j");
+        const string Problem = "run index reads failing since 12:00:00Z (harness); its runs are shown as last read, live ones stale";
+        StatusMerge.Inputs failing = Inputs(snapshot) with { IndexProblem = Problem };
+        StatusMerge.Inputs fine = Inputs(snapshot);
+        StatusScope.Listing listing = Listing(since: null, Run("run-live"), Run("run-j", "ses_j"), Run("run-ended", state: "error", endedAgo: TimeSpan.FromMinutes(2)));
+
+        StatusScope.Listing merged = StatusMerge.Merge(listing, failing, _all);
+
+        Assert.Contains(Problem, merged.Note, StringComparison.Ordinal);
+        Assert.Equal(StatusStates.Stale, CellsOf(merged, failing, "run-live").State);
+        Assert.Equal(StatusStates.Stale, CellsOf(merged, failing, "run-j").State);
+        Assert.Equal("failed", CellsOf(merged, failing, "run-ended").State);
+        StatusScope.Listing again = StatusMerge.Merge(listing, fine, _all);
+        Assert.DoesNotContain("run index", again.Note ?? string.Empty, StringComparison.Ordinal);
+        Assert.Equal(StatusStates.Running, CellsOf(again, fine, "run-live").State);
+        Assert.Equal(StatusStates.Running, CellsOf(again, fine, "run-j").State);
+    }
+
+    [Fact]
+    public void An_open_wake_alone_makes_the_listing_the_one_table_and_a_closed_one_does_not()
+    {
+        // M4: no server, no record: an open wake still draws the one table, so its mark is shown.
+        Assert.True(Inputs(server: null, Wakes(WakeLine("run-w", "undelivered"))).Unified);
+        Assert.False(Inputs(server: null, Wakes(WakeLine("run-w", "undelivered"), WakeLine("run-w", "delivered"))).Unified);
+        Assert.False(Inputs(server: null).Unified);
     }
 }

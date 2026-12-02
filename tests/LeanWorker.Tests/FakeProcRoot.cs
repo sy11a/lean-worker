@@ -10,10 +10,15 @@ internal sealed class FakeProcRoot : IDisposable
 {
     public const string DefaultBoot = "boot-A";
 
+    /// <summary>
+    /// The clock ticks per second of the fake's start times (the real sysconf is never asked).
+    /// </summary>
+    public const long TicksPerSecond = 100;
+
     public FakeProcRoot(string? bootId = DefaultBoot)
     {
         Root = Directory.CreateTempSubdirectory("lw-proc").FullName;
-        Fs = new ProcFs(Root);
+        Fs = new ProcFs(Root) { TicksPerSecond = TicksPerSecond };
         if (bootId is null)
         {
             return;
@@ -47,6 +52,17 @@ internal sealed class FakeProcRoot : IDisposable
     /// </summary>
     public void Add(int pid, long startTicks, char state = 'S', int? pgrp = null, int? session = null, string comm = "worker") =>
         AddRaw(pid, Line(pid, comm, state, pgrp ?? pid, session ?? pid, startTicks));
+
+    /// <summary>
+    /// The boot time: the <c>btime</c> line of the root's <c>stat</c> (whole seconds since the epoch).
+    /// </summary>
+    public void Boot(DateTimeOffset at) =>
+        File.WriteAllText(Path.Combine(Root, "stat"), "cpu  1 2 3 4\nbtime " + at.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture) + "\nprocesses 42\n");
+
+    /// <summary>
+    /// The start ticks (since boot) of a process started at <paramref name="at"/> after a boot at <paramref name="boot"/>.
+    /// </summary>
+    public static long TicksAt(DateTimeOffset boot, DateTimeOffset at) => (long)((at - boot).TotalSeconds * TicksPerSecond);
 
     /// <summary>
     /// A process whose stat file holds exactly <paramref name="content"/>.

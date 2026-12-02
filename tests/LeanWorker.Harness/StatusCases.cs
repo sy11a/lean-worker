@@ -19,7 +19,10 @@ namespace LeanWorker.Harness;
 /// process can be signalled apart from the test host; their states are the session's interrupted or failed outcome,
 /// which the interrupt and the unit cases cover).
 /// HX-T4-watch-actions: --watch on a scripted terminal: i then y on a running session ends it interrupted; m, a message,
-/// Enter and y on an idle session start exactly one turn holding the message.
+/// Enter and y on an idle session start exactly one turn holding the message; the same with the session archived while
+/// the confirmation is open sends nothing ("not sent: target changed", no turn: the M2 re-check against the real
+/// server). HX-T1 also checks the run joins its session by metadata.run (no "session mismatch") and that no session
+/// reads "waiting not checked" when every read answered.
 /// </summary>
 [Collection(LauncherInProcessDefinition.Name)]
 [UnsupportedOSPlatform("windows")]
@@ -185,6 +188,10 @@ public sealed class StatusCases : IAsyncDisposable
         Assert.StartsWith(V2LaunchRig.Track, run, StringComparison.Ordinal);
         Assert.Contains(" idle ", run, StringComparison.Ordinal);
         Assert.Contains("success", run, StringComparison.Ordinal);
+        // m9: the launcher's worker session carries the run's id in metadata.run, so the run joins it; M1: every waiting
+        // read of the real server answered, so nothing reads "not checked".
+        Assert.DoesNotContain(StatusMerge.MismatchNote, run, StringComparison.Ordinal);
+        Assert.DoesNotContain(StatusMerge.UncheckedNote, plain, StringComparison.Ordinal);
         Assert.Contains(" orch ", Row(plain, "20261202-000000-hxt1-orch"), StringComparison.Ordinal);
         Assert.DoesNotContain(plain.Split('\n'), l => l.Contains("session " + worker, StringComparison.Ordinal));
         List<JsonObject> rows = [.. JsonNode.Parse(json)!["runs"]!.AsArray().Select(r => r!.AsObject())];
@@ -291,6 +298,68 @@ public sealed class StatusCases : IAsyncDisposable
         }
 
         await _rig.FinishAsync();
+    }
+
+    [Fact]
+    public async Task HX_T4_watch_archived_targetAsync()
+    {
+        // M2: the target is archived (as a successor archives its predecessor) while the message's confirmation is open:
+        // the y reads the session again and sends nothing (K3: a message to an archived session runs a turn unseen).
+        OpencodeServer server = await _rig.StartPassingServerAsync();
+        using OpencodeApi api = server.Api(directory: null);
+        const string Message = "PROMPT_TOKENS=4 hello to an archived session";
+        string target = await SessionAsync(api, SessionMeta.Orchestrator, "20261202-000000-hxt4-arch", "PROMPT_TOKENS=4 orchestrator step");
+        Assert.True(await MeasureRig.WaitOutcomeAsync(api, target, "succeeded", _end, Cancel), "the orchestrator's step did not succeed");
+        int before = CallsHolding(Message);
+        ScriptTerminal terminal = new();
+        await using StringWriter text = new();
+        await using TextWriter output = TextWriter.Synchronized(text);
+        StatusHost host = new(async (d, t) => await Task.Delay(d, TimeProvider.System, t), terminal, Cancel);
+        Task<int> watch = Task.Run(async () => await StatusCommand.RunAsync(["--watch", "--interval", "1"], output, StatusReader.Host(), _rig.Home.Work, EnvOf(Sources(server)), host), Cancel);
+
+        await Task.Delay(TimeSpan.FromSeconds(3), TimeProvider.System, Cancel);
+        terminal.Press('m');
+        terminal.Type(Message);
+        terminal.Enter();
+        await WaitDrainedAsync(terminal);
+        await ArchiveAsync(api, target);
+        terminal.Press('y');
+        // Time for a turn the message would have started.
+        await Task.Delay(TimeSpan.FromSeconds(10), TimeProvider.System, Cancel);
+        terminal.Press('q');
+        int code = await watch.WaitAsync(_end, TimeProvider.System, Cancel);
+        string seen = "archived: exit " + code.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\n" + text;
+        GuardRun.Note(nameof(HX_T4_watch_archived_targetAsync), seen);
+
+        Assert.Equal(0, code);
+        Assert.True(terminal.Drained, "keys left unread: " + seen);
+        Assert.Equal(before, CallsHolding(Message));
+        Assert.Contains("not sent: target changed (the session is archived)", seen, StringComparison.Ordinal);
+        await _rig.FinishAsync();
+    }
+
+    private static async Task ArchiveAsync(OpencodeApi api, string id)
+    {
+        OpencodeApi.Answer archive = await api.SendAsync(HttpMethod.Patch, "/api/session/" + id, new JsonObject { ["archived"] = true }, Cancel);
+        Assert.True(archive.Status is 204, "archive: " + archive);
+    }
+
+    // The stub calls holding `marker` so far.
+    private int CallsHolding(string marker) => _rig.Stub.AgentBodies.Count(b => b.Contains(marker, StringComparison.Ordinal));
+
+    /// <summary>
+    /// Waits until the watch read every key pressed (up to 30 s), then a moment for the draw loop to handle the last.
+    /// </summary>
+    private static async Task WaitDrainedAsync(ScriptTerminal terminal)
+    {
+        long start = TimeProvider.System.GetTimestamp();
+        while (!terminal.Drained)
+        {
+            Assert.True(TimeProvider.System.GetElapsedTime(start) < _end, "the watch did not read the keys within 30 s");
+            await Task.Delay(TimeSpan.FromMilliseconds(100), TimeProvider.System, Cancel);
+        }
+
+        await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, Cancel);
     }
 
     /// <summary>
