@@ -172,6 +172,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `status --owner track:<name>` finds the run. (D6, D20) `unit` (v1), `HX-I5-no-owner` (v2)
 - **I6** A successor session inherits track, owner and `handoff` and has `generation + 1` and
   `predecessor: <session id>`, all inside `metadata`. (D11) `HX-R3-succession`
+  As built (P3-13): the reload plugin creates it (R3) with exactly `{track, role: orchestrator, run, owner, generation
+  + 1, handoff, predecessor}` (the predecessor's `run` kept), in the predecessor's `location.directory`, with the id
+  `ses_lw` + the first 24 hex of SHA-256 of `<track>/<run>#<generation + 1>`, so every plugin instance and every retry
+  names the same session. `SessionMeta` reads R4's `reloadFailed` (`{at, cause}`, written by the plugin only), so a
+  track whose reload failed is still found by I3, I7 and K3.
 - **I7** Sessions of a track are found by paging `GET /api/session?parentID=null&archived=false` (50 a page,
   `cursor`) and matching `metadata.track` in the client: the list route has no metadata filter. A later page sends
   only `cursor` (it carries the first page's filters). At most 100 pages are read; more is refused (exit 2). (D6)
@@ -304,12 +309,24 @@ As built (P3-10):
   permission request, or not active with an inbox item), running (active), interrupted or failed (the outcome),
   failed (busy without idle and not active: cut by a restart), idle; running or idle become stale when the waiting
   reads are missing (above). A run without a session keeps the reader's state; an ended one shows idle or failed by
-  its end. The fill of a session row is `-` (C1 for opencode orchestrators comes with P3-13); a Claude record's is
-  C4 from its transcript (P3-11, above).
+  its end. The fill of a worker session row is `-`; a Claude record's is C4 from its transcript (P3-11, above). An
+  opencode orchestrator session's (P3-13) is C1 as the reload plugin computes it: for each live one (role
+  `orchestrator`, not archived, with a directory; at most 64) `GET /api/session/<id>/message?order=desc&type=assistant&limit=50`
+  gives the newest finished assistant step (an id and a `finish`; all-zero fields skipped, C6; the newest finished
+  one without valid tokens gives none), its five fields over min(`limit.input`, `limit.context`) of that message's own
+  model from `GET /api/model` for the session's directory (read once per directory per snapshot); anything missing is
+  `-`. The desc order and the type filter are the openapi's, not measured: a server that ignores them gives an older
+  fill or `-`. The same reads check, per live orchestrator directory (at most 16), `GET /api/plugin?location[directory]=`
+  (R1's location check, the reload plugin's name, `active`, the answer for that location; the pinned folder and hash
+  are not compared, as `status` skips V3): a failed check (the plugin not listed active, another location answered, an
+  error status) marks the rows there `! reload plugin not active here`; a read cut by the deadline or the connection
+  is only counted in the header's failed reads.
 - **T8 marks** (a `!` after the verdict and in the note; a marked row is never cut by the listing's window): a
   `budget-exceeded`, `no-usage` or `permission-denied` run; an undelivered wake (`status.json` `wake: undelivered`,
   `pending` while the launcher is dead, or a `undelivered.jsonl` id without a `delivered` line, unless `status.json`
-  says `pending` while the launcher lives); `reloadFailed` in a session's metadata.
+  says `pending` while the launcher lives); `reloadFailed` in a session's metadata (`! reload failed (<cause>)`, the
+  cause from `reloadFailed.cause`, P3-13); a live orchestrator whose location does not show the reload plugin active
+  (`! reload plugin not active here`, P3-13).
 - **Table** (`UnifiedTable`, T2): TRACK, ROLE, STATE, NAME, STEP, TIME, FILL, COST, VERDICT, NOTE. On a terminal the
   width drops FILL, COST, TIME, ROLE, STEP, TRACK, NOTE in that order; STATE, NAME and VERDICT stay; a marked row's
   verdict is fitted to its column less 2 and ` !` appended, so the mark is never cut. Every cell is cleaned
@@ -436,15 +453,21 @@ As built (P3-10):
     has written a state for. A session without one whose role is not known as other (after a plugin reload or a
     server restart) is checked by `execute.before` first (one check per session at a time, at most 30 s); a session
     that proves to be an orchestrator but whose read or check failed is refused.
-  - *State:* in memory per plugin instance, behind `state(sessionId)` (fill, line, steered, blockedSince, cause) for
-    P3-13. A server restart or a plugin reload loses it: the session's next check or tool call rebuilds it from the
+  - *State:* in memory per plugin instance, behind `state(sessionId)` (fill, line, steered, blockedSince, cause; P3-13
+    adds reloadFailed and done), a test seam only: R3 never decides on it alone. A server restart or a plugin reload loses it: the session's next check or tool call rebuilds it from the
     message read (a session past its line is blocked again at that check; its steer is skipped when the read lists
     it, else sent again with the same id and delivered once by the server's dedupe, `HX-R2-steer-repeat`).
   - `opencode2 orchestrator` refuses (exit 2) unless the server's version entry pins `lean-worker-reload` and
     `GET /api/plugin` lists it active (the guard's list rule), for the server's default location and, before the
     create, for the git root the session is placed in (a project's plugin folder or config applies at its location
     only); after the create the git root's list is read again, and a failure archives the new session (exit 2). A
-    worker launch does not need it. P3-13's watch repeats the location check for each live orchestrator.
+    worker launch does not need it. `status` (one-shot and `--watch`, each snapshot) repeats the location check for
+    each live orchestrator's directory (P3-13, T8 above).
+  - *P3-13 changes to the above:* a check without a request model takes the session's model, else the model of the
+    newest finished assistant message of its read (#282); a probe (`execute.before`'s check of a session without a
+    state, or the scan's, R3 below) may block and refuse but never steers. The session read bounds `ctx.session.get`
+    by 5 s and, when it fails (a throw, no answer, an answer that is not the session), reads `GET /api/session/<id>`
+    through the plugin's server access (#283). A session whose metadata has `reloadFailed` is never at its line.
 - **R3** When the handoff file is written it creates the successor (I6), prompts it with the handoff path and
   waits for the successor's first finished step (`ctx.session.create` with `metadata`, then `.prompt`). Only then it
   archives the predecessor (`PATCH /api/session/<id>` `{archived: true}`). (D11) `HX-R3-succession`
@@ -457,6 +480,58 @@ As built (P3-10):
   highest line in use; the plugin's `ctx.session.hook("compaction")` sets the handoff as the result's summary (it
   skips the model call; it cannot veto the compaction). (D11)
   `HX-R5-compaction-backstop`
+- **R3, R4, R5 as built** (P3-13, the same plugin; #279, #282, #283 folded in):
+  - *Trigger (R3):* a session at its line (blocked, no `reloadFailed`) whose handoff was written and whose turn then
+    ended. Written: a `write` or `edit` of exactly the handoff path seen in `tool.hook("execute.after")` with a status
+    that is not a failure, or, from the message read (what survives a plugin reload), a tool part of an assistant
+    message after the crossing step (the first finished step whose fill reached the line; the line steer's message
+    when the fill cannot be recomputed) with that name, `state.status: "completed"` and the handoff path. Ended: a
+    `session.execution.*` end event after the write, or an `idle` message after it in the read. And the file reads back
+    non-empty (a regular file, opened without following a final link, at most 64 KiB read). Until then it stays blocked.
+  - *Succession (R3, I6):* one step per drive, every step decided from what the server holds. The successor's id is
+    deterministic (I6). Absent and triggered: `POST /api/session {id, metadata, location: {directory}}` (an existing
+    id is answered unchanged, I4), confirmed with `GET /api/session/<id>` (the id, the seven keys, the directory, not
+    archived, no parent); a failed create or confirmation is tried again on the next drive, 3 attempts in all.
+    Present: it must be this predecessor's successor; it is prompted by `ctx.session.synthetic` with the fixed id
+    `msg_lw` + 24 hex of SHA-256(successor id + NUL + `succession`), `delivery: "steer"` (to an idle session one call,
+    HX-K5 a; a resend of the same id is delivered once), again at most once a minute until its message read lists that
+    id. Then the drive waits for the successor's first finished assistant message in its read (not the event alone);
+    one whose `finish` is `error` or that carries an `error`, or an `idle` message with outcome `failed` before it, is a
+    failed step. Then the predecessor is re-read (an R4 decided meanwhile keeps it live) and archived (`PATCH
+    /api/session/<id> {archived: true}`, a repeat is a no-op), confirmed by `time.archived` in a read.
+  - *Failures (R4):* `no-handoff` (10 minutes after the line steer, its message's `time.created` when the read lists
+    it, else when this plugin instance first saw the line, with no trigger and no successor), `successor-create` (3
+    failed attempts, a session holding the successor's id that is not this predecessor's successor, or a predecessor
+    without track, owner, run and an integer generation), `successor-first-step` (no finished step within 10 minutes
+    of the successor's `time.created`, or a failed one). On any: the predecessor is unblocked at once (no line block
+    and no line steer for the rest of its life: a session whose metadata has `reloadFailed` is never at its line, also
+    after a reload), then its metadata is re-read and written whole with `reloadFailed: {at: <ISO time>, cause}`
+    (`ctx.session.update` replaces the metadata, HX-M7-plugin-api; `PATCH /api/session/<id> {metadata}` when it fails),
+    confirmed by a re-read and written again on the next drive until it holds. No retry of the succession. A
+    successor created before the failure stays: `status` then shows two live orchestrators of the track (the
+    predecessor marked `! reload failed (<cause>)`), I3 refuses a new start, and K3 wakes the higher generation.
+  - *#279:* while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and
+    the line steer's id not listed posts the line steer again with the same id (`msg_lw` + SHA-256(id + NUL + `line`));
+    listed means delivered. At most once a minute per plugin instance.
+  - *Resumption and concurrency:* a timer drives each session at its line every 15 s; a scan (10 s after setup, then
+    every 60 s) pages `GET /api/session?parentID=null&archived=false` and probes each orchestrator without a state (no
+    steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
+    and a handoff write in `execute.after` drive at once. Drives of one session never overlap within the server
+    process: they are chained on a map under a registered Symbol of `globalThis`, shared by every instance of the
+    plugin there (an old instance after a reload keeps its timers). Each drive re-reads the predecessor, the successor
+    and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
+    and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not
+    measured); then two drives may cross, and a `no-handoff` written while the other creates the successor leaves the
+    successor live and the predecessor unblocked (as `successor-first-step` does). A `reloadFailed` decided but not
+    yet written is lost with a reload; the new instance then drives the session from the start.
+  - *Compaction (R5):* `session.hook("compaction")` for an orchestrator whose handoff file reads back non-empty sets
+    the request's `summary` to its text (at most 64 KiB). Whether 2.4.2 then skips the compaction model call is not
+    measured (`HX-R5-compaction-backstop`); nothing depends on it. `opencode2 install` writes `compaction: {buffer:
+    "N%"}` into the v2 home config (plan G17), N = floor(100 - 5 - the highest line in percent) over the default and
+    every model entry of the operator's and the shipped `context-line.json` (0.40: `"55%"`, compaction at 45 % of the
+    window; a line above 0.94 holds N at 1), and prints the string with what it came from. V3's config check allows
+    `compaction` only as exactly `{buffer: "<1-99>%"}`; a config without it (an install before P3-13) passes. The
+    buffer is not recomputed at launch: raising a line needs a reinstall.
 - **R6** The battery for R1-R5: fill 39 % no reload; 41 % reload; successor alive; predecessor archived; each
   failure path of R4; what an attached TUI does (recorded here when measured). (D11, open 2) the `HX-R*` cases
 - **R7** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the

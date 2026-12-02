@@ -15,7 +15,8 @@
 // T8 marks (attention without a flag): a budget-exceeded, no-usage or permission-denied run; an undelivered wake (the
 // run's status.json says undelivered, or pending while its launcher is gone, or undelivered.jsonl has the wake with no
 // delivered line, unless status.json says pending while the launcher lives: that send is in flight); a session whose
-// metadata has reloadFailed (R4).
+// metadata has reloadFailed (R4; the mark names its cause); a live orchestrator session whose location does not show the
+// reload plugin active (R1's location check, P3-13). An orchestrator session's fill is C1 from the snapshot (P3-13).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -230,7 +231,7 @@ internal static class StatusMerge
 
         if (JoinedId(r, inputs.Server) is { } id && inputs.Server is { } server && server.Sessions.TryGetValue(id, out ServerSession? s) && s.ReloadFailed)
         {
-            marks.Add(ReloadMark);
+            marks.Add(ReloadMarkOf(s));
         }
 
         return marks.Count is 0 ? r : r with { Marks = marks, Attention = true };
@@ -276,13 +277,18 @@ internal static class StatusMerge
                 continue;
             }
 
-            rows.Add(SessionRow(s, state));
+            rows.Add(SessionRow(s, state, server));
         }
 
         return (rows, hidden);
     }
 
-    private static StatusRow SessionRow(ServerSession s, string state)
+    /// <summary>
+    /// R4's mark with its cause when the metadata names one (P3-13).
+    /// </summary>
+    internal static string ReloadMarkOf(ServerSession s) => s.ReloadFailedCause is { } cause ? $"{ReloadMark} ({cause})" : ReloadMark;
+
+    private static StatusRow SessionRow(ServerSession s, string state, ServerSnapshot server)
     {
         string liveness = state switch
         {
@@ -291,7 +297,12 @@ internal static class StatusMerge
             StatusStates.Stale => Liveness.Unknown,
             _ => Liveness.Gone,
         };
-        List<string> marks = s.ReloadFailed ? [ReloadMark] : [];
+        List<string> marks = s.ReloadFailed ? [ReloadMarkOf(s)] : [];
+        if (server.ReloadInactive.Contains(s.Id))
+        {
+            marks.Add(OrchestratorReads.ReloadInactiveMark);
+        }
+
         string detail = "session " + s.Id + (s.Directory is { } dir ? " in " + dir : string.Empty);
         bool ended = liveness is Liveness.Gone;
         return new StatusRow("session:" + s.Id, s.Run ?? s.Id, state, liveness, Status: null, detail, Time(s.Busy) ?? Time(s.Updated),
@@ -454,7 +465,11 @@ internal static class StatusMerge
         }
 
         decimal? cost = ev?.Cost ?? s.Cost;
-        return new Cells(s.Track ?? "-", s.Role ?? "-", state, step, since, "-", StatusText.Money(cost), Outcome(s, ev) ?? "-", note);
+        // P3-13: an opencode orchestrator's C1 fill from the snapshot (the newest finished step at the last read); else "-".
+        string fill = s.Role is SessionMeta.Orchestrator && inputs.Server is { } snapshot && snapshot.Fills.TryGetValue(s.Id, out double share)
+            ? OrchestratorReads.FillText(share)
+            : "-";
+        return new Cells(s.Track ?? "-", s.Role ?? "-", state, step, since, fill, StatusText.Money(cost), Outcome(s, ev) ?? "-", note);
     }
 
     private static Cells RunCells(StatusRow r, Inputs inputs)

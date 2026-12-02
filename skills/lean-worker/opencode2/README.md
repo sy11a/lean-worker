@@ -25,7 +25,12 @@ hash again before every v2 run.
   a missing `LEAN_WORKER_BIN`/`LEAN_WORKER_CONFIG_DIR`, an unknown limit or a step that cannot be read blocks the same
   way until fixed (C3, C5).
   `opencode2 orchestrator` refuses unless the server's version entry pins it and `GET /api/plugin` lists it active; a
-  worker launch does not need it. The succession, R4 and the compaction backstop come in P3-13.
+  worker launch does not need it. P3-13 (R3-R5): once the handoff is written (`execute.after`, or the message read)
+  and the turn ended, it creates the successor (`POST /api/session`, deterministic id), prompts it (`synthetic`, fixed
+  id), waits for its first finished step and archives the predecessor; on no handoff in 10 minutes, a failed create or
+  a failed or missing first step it unblocks the predecessor and writes `reloadFailed {at, cause}` into its metadata;
+  `session.hook("compaction")` sets the handoff as the summary. A timer and a scan of root sessions resume it after a
+  reload or restart.
 
 Both are embedded, installed, hashed and checked by the same code (`LeanWorker.csproj`'s glob, `Opencode2Install`,
 `PluginPins`): a plugin is just a folder name in the version entry's `plugins` map.
