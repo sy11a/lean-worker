@@ -58,7 +58,43 @@ public sealed partial class StatusSkillTextTests
 
         Assert.All(RunEnd.Order.Zip(firsts), p => Assert.True(p.Second >= 0, p.First + " is not in the order paragraph"));
         Assert.Equal([.. firsts.Order()], firsts);
-        Assert.Contains("(reserved, not produced yet)", OneLine(order), StringComparison.Ordinal);
+        Assert.Contains("`out-of-scope` replaces `success` and `wrapped-up`, and `permission-denied` replaces them last.", OneLine(order), StringComparison.Ordinal);
+        Assert.DoesNotContain("reserved", end, StringComparison.Ordinal);
+        Assert.DoesNotContain("not produced yet", end, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void W2_W3_section_5s_table_describes_the_final_turn_and_the_refused_request()
+    {
+        string end = SectionOf(Skill(), EndSection);
+
+        Assert.Contains("| `budget-exceeded` | 1 | the budget was reached; the worker got one final turn for its report, then was stopped |", end, StringComparison.Ordinal);
+        Assert.Contains("| `permission-denied` | 1 | an opencode 2 run had a permission request refused (`refused` in `summary.json`) |", end, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void W2_the_budget_exceeded_bullet_names_the_blocked_tools_the_final_turn_and_the_stop_per_runtime()
+    {
+        string end = OneLine(SectionOf(Skill(), EndSection));
+
+        Assert.Contains("`status: budget-exceeded`: the spend reached the budget.", end, StringComparison.Ordinal);
+        Assert.Contains("The worker's tools were blocked and it got one final turn for its report", end, StringComparison.Ordinal);
+        Assert.Contains("on opencode 2 through one steering message", end, StringComparison.Ordinal);
+        Assert.Contains("on the other runtimes one more step under the wrap-up hook (a run without that hook is stopped at once)", end, StringComparison.Ordinal);
+        Assert.Contains("raise the profile's budget or split the task", end, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void W3_the_permission_denied_bullet_names_every_condition_of_the_excuse()
+    {
+        string end = OneLine(SectionOf(Skill(), EndSection));
+
+        Assert.Contains("`status: permission-denied` (exit 1): an opencode 2 run had a permission request refused", end, StringComparison.Ordinal);
+        Assert.Contains("`summary.json` (`refused`) and the result block list each refused action with its resources", end, StringComparison.Ordinal);
+        Assert.Contains("unless the worker ended `success`, the profile has at least one gate, every gate passed, and the report has a `## Refused actions` section (exactly that heading, outside code fences, once)", end, StringComparison.Ordinal);
+        Assert.Contains("whose list items name each refused action and its resource on one line", end, StringComparison.Ordinal);
+        Assert.Contains("Without a gate it is always `permission-denied`.", end, StringComparison.Ordinal);
+        Assert.Contains("add it to the profile's `allowedTools`", end, StringComparison.Ordinal);
     }
 
     [Fact]

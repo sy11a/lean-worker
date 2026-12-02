@@ -294,6 +294,170 @@ public class MeterTests
         Assert.False(meter.StopForNoUsage());
     }
 
+    // ---- G12: the cap's final turn on v1 and Claude (Meter.MeterLine, WriteBudgetMarker, FinalStepOver)
+
+    private static Usage Call(string id, long input) => new(id, "m", input, 0, 0, 0, 0, 0);
+
+    /// <summary>
+    /// A wrap-up-on meter with a budget of 10 (one input token costs $1) and its gauge.
+    /// </summary>
+    private static (Meter Meter, FillGauge Gauge) Capped(bool wrapUp = true)
+    {
+        FillGauge gauge = Gauge();
+        return (Lined(gauge, wrapUp, budget: 10), gauge);
+    }
+
+    // A line that finishes a step of the gauge (opencode v1's step_finish), then is metered.
+    private static bool StepLine(Meter meter, FillGauge gauge, Usage? u)
+    {
+        _ = gauge.Step(Numbers(1000));
+        return meter.MeterLine(u);
+    }
+
+    [Fact]
+    public void G12_at_the_cap_wrapup_json_is_written_once_with_the_budget_reason_and_the_worker_is_not_stopped()
+    {
+        (Meter meter, _) = Capped();
+        Assert.False(meter.MeterLine(Call("a", 4)));
+        Assert.False(File.Exists(meter.WrapUpFile));
+
+        Assert.False(meter.MeterLine(Call("b", 7)));
+
+        Assert.True(meter.CapReached);
+        Assert.True(meter.CapFinalTurn);
+        JsonObject marker = JsonNode.Parse(File.ReadAllText(meter.WrapUpFile))!.AsObject();
+        Assert.Equal(["at", "spent_usd", "budget_usd", "reason"], marker.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal(11m, marker["spent_usd"]!.GetValue<decimal>());
+        Assert.Equal(10m, marker["budget_usd"]!.GetValue<decimal>());
+        Assert.Equal(Meter.BudgetReason + "HANDOFF please", marker["reason"]!.GetValue<string>());
+        Assert.StartsWith("The dollar budget of this run is spent. Tool calls are now blocked.", Meter.BudgetReason, StringComparison.Ordinal);
+        string first = File.ReadAllText(meter.WrapUpFile);
+
+        // The same call reported again past the budget writes nothing more.
+        Assert.False(meter.MeterLine(Call("b", 9)));
+        Assert.Equal(first, File.ReadAllText(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void G12_after_the_cap_no_W1_marker_is_written_however_full_the_context()
+    {
+        (Meter meter, FillGauge gauge) = Capped();
+        Assert.False(meter.MeterLine(Call("a", 11)));
+        string budget = File.ReadAllText(meter.WrapUpFile);
+
+        _ = gauge.Step(Numbers(95_000));
+        Assert.False(meter.CheckLine());
+
+        Assert.False(meter.WrappedUp);
+        Assert.Equal(budget, File.ReadAllText(meter.WrapUpFile));
+        Assert.Contains(Meter.BudgetReason, budget, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void G12_Claude_the_final_call_runs_and_the_second_new_call_after_the_cap_is_stopped_at_its_start()
+    {
+        // Claude reports a call at its start (no gauge step on those lines) and again as it streams.
+        (Meter meter, _) = Capped();
+        Assert.False(meter.MeterLine(Call("a", 4)));
+        Assert.False(meter.MeterLine(Call("b", 7)));    // the cap, at b's start
+        Assert.False(meter.MeterLine(Call("b", 7)));    // b again
+        Assert.False(meter.MeterLine(Call("c", 1)));    // the final call starts
+        Assert.False(meter.MeterLine(Call("c", 2)));    // and streams
+
+        Assert.True(meter.MeterLine(Call("d", 1)));     // a second new call: stopped at its start
+        Assert.True(meter.MeterLine(Call("e", 1)));     // and any line after it
+    }
+
+    [Fact]
+    public void G12_Claude_the_caps_own_call_and_the_final_call_finishing_a_step_do_not_stop()
+    {
+        (Meter meter, FillGauge gauge) = Capped();
+        Assert.False(meter.MeterLine(Call("b", 11)));   // the cap, at b's start
+
+        Assert.False(StepLine(meter, gauge, Call("b", 11)));   // the cap's own call ends its step
+        Assert.False(meter.MeterLine(Call("c", 1)));           // the final call starts
+        Assert.False(StepLine(meter, gauge, Call("c", 1)));    // and ends its step on a later line
+    }
+
+    [Fact]
+    public void G12_v1_the_final_step_is_stopped_on_the_line_that_ends_it()
+    {
+        // opencode v1 reports a call only at its end: each line with usage finishes a step.
+        (Meter meter, FillGauge gauge) = Capped();
+        Assert.False(StepLine(meter, gauge, Call("a", 4)));
+        Assert.False(StepLine(meter, gauge, Call("b", 7)));    // the cap, on b's end
+
+        Assert.True(StepLine(meter, gauge, Call("c", 1)));     // the final step: stopped as it ends
+    }
+
+    [Fact]
+    public void G12_a_finished_step_without_usage_after_the_cap_stops()
+    {
+        (Meter meter, FillGauge gauge) = Capped();
+        Assert.False(StepLine(meter, gauge, Call("a", 11)));
+
+        _ = gauge.Step(tokens: null);
+        Assert.True(meter.MeterLine(priced: null));
+    }
+
+    [Fact]
+    public void G12_a_line_without_usage_that_finished_no_step_does_not_stop()
+    {
+        (Meter meter, _) = Capped();
+        Assert.False(meter.MeterLine(Call("a", 11)));
+
+        Assert.False(meter.MeterLine(priced: null));
+        Assert.False(meter.MeterLine(priced: null));
+    }
+
+    [Fact]
+    public void G12_a_finished_step_of_a_call_known_before_the_cap_stops()
+    {
+        (Meter meter, FillGauge gauge) = Capped();
+        Assert.False(meter.MeterLine(Call("old", 4)));
+        Assert.False(meter.MeterLine(Call("b", 7)));    // the cap
+
+        Assert.True(StepLine(meter, gauge, Call("old", 4)));
+    }
+
+    [Fact]
+    public void G12_FinalStepOver_is_false_before_the_cap()
+    {
+        (Meter meter, _) = Capped();
+        Assert.False(meter.MeterLine(Call("a", 1)));
+
+        Assert.False(meter.FinalStepOver(u: null, finishedStep: true));
+        Assert.False(meter.FinalStepOver(Call("x", 1), finishedStep: true));
+    }
+
+    [Fact]
+    public void G12_with_wrap_up_off_the_cap_stops_at_once_and_writes_no_marker()
+    {
+        (Meter meter, _) = Capped(wrapUp: false);
+        Assert.False(meter.CapFinalTurn);
+        Assert.False(meter.MeterLine(Call("a", 4)));
+
+        Assert.True(meter.MeterLine(Call("b", 7)));
+
+        Assert.True(meter.CapReached);
+        Assert.False(File.Exists(meter.WrapUpFile));
+    }
+
+    [Fact]
+    public void G12_a_marker_that_cannot_be_written_is_a_metering_failure_with_a_note()
+    {
+        (Meter meter, _) = Capped();
+        _ = Directory.CreateDirectory(meter.WrapUpFile);
+
+        Exception? ex = Record.Exception(() => meter.MeterLine(Call("a", 11)));
+
+        Assert.True(ex is IOException or UnauthorizedAccessException, $"not a metering failure the callers catch: {ex}");
+        Assert.True(meter.CapReached);
+        string note = Assert.Single(meter.Notes, n => n.Contains("wrapup.json", StringComparison.Ordinal));
+        Assert.StartsWith("the budget cap's final turn: writing wrapup.json failed, so the worker was stopped at once (G12): ", note, StringComparison.Ordinal);
+        Assert.DoesNotContain('\n', note);
+    }
+
     private static async Task RunTogetherAsync(int threads, Action<int> work)
     {
         using ManualResetEventSlim go = new(initialState: false);

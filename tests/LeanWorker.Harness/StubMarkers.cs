@@ -15,7 +15,9 @@ namespace LeanWorker.Harness;
 /// three steps); without it the tool is called once. <c>TOOL_SEQ=&lt;json array&gt;</c> (P3-05) scripts the turn's tool
 /// steps: step i (counted by the assistant messages with tool calls after the last user message) calls element i, one
 /// call <c>{"name": …, "arguments": {…}}</c> or an array of them (parallel calls in one step), then text once the
-/// array is used up; it outranks <c>USE_TOOL</c>.
+/// array is used up; it outranks <c>USE_TOOL</c>. P3-08: <c>ANSWER=&lt;json string&gt;</c> is the text answer instead of
+/// <see cref="StubModel.AnswerText"/>; <c>NEXT_SEQ=&lt;json array&gt;</c> is the <c>TOOL_SEQ</c> of the turn a later user
+/// message without markers starts (the launcher's steer), see <see cref="StubRequest"/>.
 /// </summary>
 internal sealed record StubMarkers(
     int PromptTokens,
@@ -30,8 +32,39 @@ internal sealed record StubMarkers(
     int? FailTimes = null,
     int? RetryAfterSeconds = null,
     int? ToolSteps = null,
-    string? ToolSequence = null)
+    string? ToolSequence = null,
+    string? Answer = null)
 {
+    /// <summary>
+    /// The <c>NEXT_SEQ</c> array of <paramref name="text"/> (its JSON text), or null.
+    /// </summary>
+    public static string? NextSequence(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return JsonAfter(text, "NEXT_SEQ=");
+    }
+
+    /// <summary>
+    /// The <c>ANSWER</c> string of <paramref name="text"/>, or null (absent, or not a JSON string).
+    /// </summary>
+    private static string? AnswerAfter(string text)
+    {
+        string? json = JsonAfter(text, "ANSWER=");
+        if (json is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<string>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// The prompt tokens reported when the message has no PROMPT_TOKENS marker.
     /// </summary>
@@ -66,7 +99,8 @@ internal sealed record StubMarkers(
             FailTimes: IntAfter(text, "FAIL_TIMES="),
             RetryAfterSeconds: IntAfter(text, "RETRY_AFTER="),
             ToolSteps: IntAfter(text, "TOOL_STEPS=") is int steps and > 0 ? steps : null,
-            ToolSequence: JsonAfter(text, "TOOL_SEQ="));
+            ToolSequence: JsonAfter(text, "TOOL_SEQ="),
+            Answer: AnswerAfter(text));
     }
 
     /// <summary>
