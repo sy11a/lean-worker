@@ -12,7 +12,8 @@ namespace LeanWorker.Tests;
 /// </summary>
 public sealed class RefusalStatusTests
 {
-    internal const string Covering = "DONE\n\n## Refused actions\n- bash rm -rf x: not needed\n";
+    // The names stand on token boundaries (review P3-08 m5): "x:" would not count, "`rm -rf x`:" does.
+    internal const string Covering = "DONE\n\n## Refused actions\n- bash `rm -rf x`: not needed\n";
 
     /// <summary>
     /// An outcome with one refused <c>bash rm -rf x</c> (or none).
@@ -178,5 +179,85 @@ public sealed class RefusalStatusTests
         Assert.Equal(5, Launcher.ChainExitCode(Gate(GateChain.Error), 1));
         Assert.Equal(1, Launcher.ChainExitCode(Gate(GateChain.Continue), 1));
         Assert.Equal(1, Launcher.ChainExitCode(lastGate: null, 1));
+    }
+
+    // ---- review P3-08 M1: only a success round goes on with the chain ----
+
+    public static TheoryData<string, string?> StatusesByDecisions()
+    {
+        TheoryData<string, string?> data = [];
+        foreach (string status in RunEnd.Order)
+        {
+            foreach (string? decision in (string?[])[GateChain.Clean, GateChain.Continue, GateChain.Stuck, GateChain.Error, null])
+            {
+                data.Add(status, decision);
+            }
+        }
+
+        return data;
+    }
+
+    /// <summary>
+    /// A <see cref="LaunchRun"/> whose round ended <paramref name="status"/> with the gate deciding
+    /// <paramref name="decision"/> (null: no gate ran); the two are private, set as RunAsync and the gate would.
+    /// </summary>
+    private static LaunchRun Round(string status, string? decision)
+    {
+        LaunchRun run = new(new Options());
+        typeof(LaunchRun).GetField("_status", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(run, status);
+        if (decision is not null)
+        {
+            typeof(LaunchRun).GetProperty(nameof(LaunchRun.LastGate))!.SetValue(run, Gate(decision));
+        }
+
+        return run;
+    }
+
+    [Theory]
+    [MemberData(nameof(StatusesByDecisions))]
+    public void Only_a_continue_gate_on_a_success_round_continues_the_chain(string status, string? decision)
+    {
+        LaunchRun run = Round(status, decision);
+
+        Assert.Equal(decision, run.LastGate?.Decision);
+        Assert.Equal(status is RunEnd.Success && decision is GateChain.Continue, run.ContinuesChain);
+    }
+
+    [Theory]
+    [MemberData(nameof(StatusesByDecisions))]
+    public void The_chain_exit_code_for_each_status_and_gate_decision(string status, string? decision)
+    {
+        int code = RunEnd.ExitCode(status);
+        int expected = decision switch
+        {
+            GateChain.Stuck => 4,
+            GateChain.Error => 5,
+            _ => code,
+        };
+
+        int exit = Launcher.ChainExitCode(decision is null ? null : Gate(decision), code);
+
+        Assert.Equal(expected, exit);
+
+        // A round the chain ends on never exits 0 unless it is a success with a clean gate or no gate; a continue gate
+        // that does not go on (M1) keeps the round's own non-zero code.
+        bool continues = Round(status, decision).ContinuesChain;
+        if (continues || decision is not GateChain.Continue)
+        {
+            return;
+        }
+
+        Assert.NotEqual(0, exit);
+        Assert.Equal(code, exit);
+    }
+
+    [Fact]
+    public void A_permission_denied_round_after_a_continue_gate_ends_the_chain_with_exit_1()
+    {
+        LaunchRun run = Round(RunEnd.PermissionDenied, GateChain.Continue);
+
+        Assert.False(run.ContinuesChain);
+        Assert.Equal(1, Launcher.ChainExitCode(run.LastGate, RunEnd.ExitCode(RunEnd.PermissionDenied)));
+        Assert.True(Round(RunEnd.Success, GateChain.Continue).ContinuesChain);
     }
 }

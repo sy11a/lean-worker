@@ -282,7 +282,14 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
         Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the metadata PATCH (blocked: budget) failed, so the session was stopped at once (W2, fail closed): ", StringComparison.Ordinal));
         Assert.DoesNotContain(_seen, r => r.PathAndQuery.EndsWith("/synthetic", StringComparison.Ordinal));
-        _ = Assert.Single(_seen, r => r.Method is "PATCH");
+
+        // Both PATCHes are attempted (review P3-08 m1), metadata first; the note names each failure, the first leading.
+        FakeV2Server.Seen[] patches = [.. _seen.Where(r => r.Method is "PATCH")];
+        Assert.Equal(2, patches.Length);
+        Assert.Contains("\"metadata\"", patches[0].Body, StringComparison.Ordinal);
+        Assert.Contains("\"permissions\"", patches[1].Body, StringComparison.Ordinal);
+        Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the metadata PATCH (blocked: budget) failed", StringComparison.Ordinal)
+                                         && n.Contains("; the budget cap's final turn: the permissions PATCH (deny all but the report write) failed, so the session was stopped at once (W2, fail closed): ", StringComparison.Ordinal));
     }
 
     // ---- W3 and the W6 order ----
@@ -334,6 +341,34 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.True(run.Code == exit, Why(run));
         Assert.Equal(status, run.Summary["status"]!.GetValue<string>());
         Assert.Equal(GateChain.Clean, run.Summary["gate"]?["decision"]?.GetValue<string>());
+    }
+
+    /// <summary>
+    /// Review P3-08 M1: round 1 refused a permission request and its gate found something (continue). The round ends
+    /// permission-denied, so the chain ends there: no round 2 (whose clean gate could hide the refusal), exit 1, the live
+    /// status's end without <c>continue</c> and the gate line saying why.
+    /// </summary>
+    [Fact]
+    public async Task M1_a_permission_denied_round_with_a_continue_gate_ends_the_chainAsync()
+    {
+        string scratch = _dirs.Create("lw-oc2-gate");
+        string gate = await GateLoopTests.WriteSequenceScriptAsync(scratch, (1, 3), (0, 0));
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: true, leave: null, token), profile: GateLoopTests.GateProfile(gate));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        Assert.Equal(GateChain.Continue, run.Summary["gate"]?["decision"]?.GetValue<string>());
+        _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
+        Assert.Equal("1", (await File.ReadAllTextAsync(Path.Combine(scratch, "n"), TestContext.Current.CancellationToken)).Trim());
+        Assert.Contains("gate:     round 1, 3 finding(s); chain ended: round permission-denied", run.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("starting round 2", run.Stdout, StringComparison.Ordinal);
+
+        JsonObject status = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(run.RunDir, RunStatus.FileName), TestContext.Current.CancellationToken))!.AsObject();
+        JsonObject end = status["end"]!.AsObject();
+        Assert.Equal(RunEnd.PermissionDenied, end["status"]?.GetValue<string>());
+        Assert.Equal(1, end["exit_code"]?.GetValue<int>());
+        Assert.False(end.ContainsKey("gate"), status.ToJsonString());
     }
 
     // ---- the worker's own report.md, read bounded and without a link ----

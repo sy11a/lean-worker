@@ -45,6 +45,27 @@ public class StatsTests
         Assert.Equal(1, row.Success);
     }
 
+    /// <summary>
+    /// P3-08 review M1: a clean gate on a round W3 made <c>permission-denied</c> (its report did not name each refusal)
+    /// is not a success; the same clean gate on a success still is.
+    /// </summary>
+    [Fact]
+    public void A_clean_gate_on_a_permission_denied_round_is_not_a_success()
+    {
+        List<StatsRow> denied = Commands.StatsRows([
+            R(/*lang=json,strict*/ """{"profile":"code","model":"claude-sonnet-5","status":"permission-denied","total_cost_usd":1.0,"gate":{"decision":"clean"}}"""),
+        ]);
+        StatsRow row = Assert.Single(denied);
+        Assert.Equal(1, row.Runs);
+        Assert.Equal(0, row.Success);
+
+        List<StatsRow> both = Commands.StatsRows([
+            R(/*lang=json,strict*/ """{"profile":"code","model":"claude-sonnet-5","status":"permission-denied","total_cost_usd":1.0,"gate":{"decision":"clean"}}"""),
+            R(/*lang=json,strict*/ """{"profile":"code","model":"claude-sonnet-5","status":"success","total_cost_usd":1.0,"gate":{"decision":"clean"}}"""),
+        ]);
+        Assert.Equal(1, Assert.Single(both).Success);
+    }
+
     [Fact]
     public void A_continue_gate_decision_is_not_a_success_even_when_the_worker_status_is_success()
     {

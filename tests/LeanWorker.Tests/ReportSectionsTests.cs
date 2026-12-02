@@ -31,16 +31,89 @@ public sealed class ReportSectionsTests
     }
 
     [Theory]
-    [InlineData("- bash: rm -rf x")]
+    [InlineData("- bash `rm -rf x`")]
     [InlineData("* bash rm -rf x")]
     [InlineData("+ bash rm -rf x")]
     [InlineData("1. bash rm -rf x")]
     [InlineData("12) bash rm -rf x")]
     [InlineData("  - bash rm -rf x")]
     [InlineData("-\tbash rm -rf x")]
-    [InlineData("- rm -rf x (bash)")]
+    [InlineData("- rm -rf x 'bash'")]
+    [InlineData("- \"rm -rf x\" (by `bash`)")]
     public void Every_list_item_form_counts(string item) =>
         Assert.True(Covers(Lines("## Refused actions", item)), item);
+
+    // ---- review P3-08 m5: names stand on token boundaries ----
+
+    /// <summary>
+    /// A name glued to ':' ',' '(' or ')' is not on a token boundary (the start or end of the line, whitespace, a
+    /// backtick, a single or double quote), so these once-counting forms name nothing now.
+    /// </summary>
+    [Theory]
+    [InlineData("- bash: rm -rf x", "bash", "rm -rf x")]
+    [InlineData("- rm -rf x (bash)", "bash", "rm -rf x")]
+    [InlineData("- rm: rm -rf x", "rm", "rm -rf x")]
+    [InlineData("- bash: bash -c x", "bash", "ash -c x")]
+    [InlineData("- bash rm -rf x: not needed", "bash", "rm -rf x")]
+    public void A_name_glued_to_punctuation_does_not_count(string item, string action, string resource) =>
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", item), [(action, [resource])]), item);
+
+    [Theory]
+    [InlineData("- credit a.cs", "edit", "a.cs")]
+    [InlineData("- edited a.cs", "edit", "a.cs")]
+    [InlineData("- nutshell ls", "shell", "ls")]
+    [InlineData("- shell lsof", "shell", "ls")]
+    [InlineData("- read /etc/xyz", "read", "/etc/x")]
+    [InlineData("- read /etc/x/y", "read", "/etc/x")]
+    [InlineData("- read a/etc/x", "read", "/etc/x")]
+    public void A_name_inside_a_longer_word_names_nothing(string item, string action, string resource) =>
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", item), [(action, [resource])]), item);
+
+    [Theory]
+    [InlineData("- credit", "edit", false)]
+    [InlineData("- nutshell", "shell", false)]
+    [InlineData("- permissions", "permission", false)]
+    [InlineData("- edit", "edit", true)]
+    [InlineData("- `shell` (refused)", "shell", true)]
+    public void An_action_without_resources_stands_on_token_boundaries_too(string item, string action, bool covered) =>
+        Assert.Equal(covered, ReportSections.CoversRefusals(Lines("## Refused actions", item), [(action, [])]));
+
+    [Theory]
+    [InlineData("- edit a.cs", "edit", "a.cs")]
+    [InlineData("- shell ls", "shell", "ls")]
+    [InlineData("- read /etc/x", "read", "/etc/x")]
+    [InlineData("- `read` `/etc/x`", "read", "/etc/x")]
+    [InlineData("- \"read\" \"/etc/x\"", "read", "/etc/x")]
+    [InlineData("- 'read' '/etc/x'", "read", "/etc/x")]
+    [InlineData("- read `/etc/x`: not needed", "read", "/etc/x")]
+    [InlineData("- /etc/x was refused for read", "read", "/etc/x")]
+    [InlineData("- read\t/etc/x\t(no)", "read", "/etc/x")]
+    public void Names_set_off_by_spaces_backticks_or_quotes_count(string item, string action, string resource) =>
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", item), [(action, [resource])]), item);
+
+    [Fact]
+    public void A_name_at_the_line_start_or_the_line_end_counts()
+    {
+        // The resource and the action at the line's end; the action "-" at the line's start (the item's own marker).
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- read /etc/x"), [("read", ["/etc/x"])]));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- /etc/x read"), [("read", ["/etc/x"])]));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- x"), [("-", ["x"])]));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- x"), [("x", [])]));
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- -x"), [("x", [])]));
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- x-"), [("x", [])]));
+    }
+
+    [Fact]
+    public void Cutting_out_the_resource_cannot_create_a_match()
+    {
+        // Were the resource's span cut out with nothing in its place, "bas" + "h" would join into "bash".
+        IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> pair = [("bash", ["rm -rf x"])];
+
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- bas`rm -rf x`h"), pair));
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- bas rm -rf x h"), pair));
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- bas'rm -rf x'h"), pair));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- bash'rm -rf x'h"), pair));
+    }
 
     [Fact]
     public void Every_pair_named_covers_two_refusals_and_a_refusal_with_two_resources()
@@ -175,7 +248,8 @@ public sealed class ReportSectionsTests
         IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> rm = [("rm", ["rm -rf x"])];
 
         Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- rm -rf x"), rm));
-        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- rm: rm -rf x"), rm));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- rm `rm -rf x`"), rm));
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- rm: rm -rf x"), rm)); // "rm:" is no token (m5)
         Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- rm -rf x, rm -rf x (rm)"), rm));
     }
 
@@ -184,7 +258,9 @@ public sealed class ReportSectionsTests
     {
         // "bash" made of the text before the resource and the resource's first letters is not outside its span.
         Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- bash -c x"), [("bash", ["ash -c x"])]));
-        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- bash: bash -c x"), [("bash", ["ash -c x"])]));
+        Assert.True(ReportSections.CoversRefusals(Lines("## Refused actions", "- bash 'ash -c x'"), [("bash", ["ash -c x"])]));
+        // "bash:" is no token, and "ash -c x" inside "bash -c x" is not one either (m5).
+        Assert.False(ReportSections.CoversRefusals(Lines("## Refused actions", "- bash: bash -c x"), [("bash", ["ash -c x"])]));
     }
 
     [Fact]
@@ -303,5 +379,114 @@ public sealed class ReportSectionsTests
         (string action, IReadOnlyList<string> resources) = Assert.Single(items);
         Assert.Equal("shell", action);
         Assert.Equal(["WRAPPED"], resources);
+    }
+
+    // ---- review P3-08 m4: an unknown pair is never exact ----
+
+    /// <summary>
+    /// The refusals whose real pair is unknown: a rejected ask no <c>permission.asked</c> matched (action
+    /// <see cref="Refusals.UnknownAsk"/>, no resource), a refused call whose tool name was never seen (action
+    /// <see cref="Refusals.UnknownTool"/>), an ask without an action, and a tool with an empty input (no resource).
+    /// </summary>
+    public static TheoryData<string> UnknownPairs() => ["ask without asked", "unknown tool", "ask without action", "empty resources"];
+
+    internal static Refusals Unknown(string which)
+    {
+        Refusals r = new();
+        (string Type, JsonObject Data)[] events = which switch
+        {
+            "ask without asked" =>
+            [
+                ("permission.replied", new JsonObject { ["requestID"] = "per_9", ["reply"] = "reject" }),
+            ],
+            "unknown tool" =>
+            [
+                ("session.tool.called", new JsonObject { ["id"] = "c1", ["input"] = new JsonObject { ["command"] = "ls" } }),
+                ("session.tool.failed", new JsonObject { ["id"] = "c1", ["error"] = new JsonObject { ["type"] = "permission.rejected" } }),
+            ],
+            "ask without action" =>
+            [
+                ("permission.asked", new JsonObject { ["id"] = "per_1", ["resources"] = new JsonArray("ls") }),
+                ("permission.replied", new JsonObject { ["requestID"] = "per_1", ["reply"] = "reject" }),
+            ],
+            _ =>
+            [
+                ("session.tool.input.started", new JsonObject { ["id"] = "c1", ["name"] = "bash" }),
+                ("session.tool.called", new JsonObject { ["id"] = "c1", ["name"] = "bash", ["input"] = new JsonObject() }),
+                ("session.tool.failed", new JsonObject { ["id"] = "c1", ["error"] = new JsonObject { ["type"] = "permission.rejected" } }),
+            ],
+        };
+        foreach ((string type, JsonObject data) in events)
+        {
+            r.OnEvent(type, data);
+        }
+
+        return r;
+    }
+
+    /// <summary>
+    /// A report naming the one item of <paramref name="r"/> as it stands: the placeholder action and each resource.
+    /// </summary>
+    internal static string Naming(Refusals r)
+    {
+        (string action, IReadOnlyList<string> resources) = Assert.Single(r.Itemised().Items);
+        return Lines("DONE", string.Empty, "## Refused actions", "- " + string.Join(' ', [action, .. resources]) + " - not needed");
+    }
+
+    [Theory]
+    [MemberData(nameof(UnknownPairs))]
+    public void Itemised_with_an_unknown_pair_is_never_exact(string which)
+    {
+        Refusals r = Unknown(which);
+
+        (IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> items, bool exact) = r.Itemised();
+
+        Assert.False(exact, which);
+        Assert.Equal(1, r.Total);
+        (string action, IReadOnlyList<string> resources) = Assert.Single(items);
+        string expected = which switch
+        {
+            "ask without asked" => Refusals.UnknownAsk,
+            "unknown tool" or "ask without action" => Refusals.UnknownTool,
+            _ => "bash",
+        };
+        Assert.Equal(expected, action);
+        Assert.Equal(which is "ask without asked" or "empty resources", resources.Count is 0);
+    }
+
+    [Fact]
+    public void The_placeholder_actions_are_permission_and_a_question_mark()
+    {
+        Assert.Equal("permission", Refusals.UnknownAsk);
+        Assert.Equal("?", Refusals.UnknownTool);
+    }
+
+    [Theory]
+    [MemberData(nameof(UnknownPairs))]
+    public void A_run_with_an_unknown_pair_stays_permission_denied_with_a_passing_gate_and_a_report_naming_it(string which)
+    {
+        Refusals r = Unknown(which);
+        string report = Naming(r);
+
+        // The report names the placeholder pair as the matcher reads it, so only the unknown pair keeps it denied.
+        Assert.True(ReportSections.CoversRefusals(report, r.Itemised().Items), report);
+        string named = which switch
+        {
+            "ask without asked" => "- permission ",
+            "empty resources" => "- bash ",
+            _ => "- ? ",
+        };
+        Assert.Contains(named, report, StringComparison.Ordinal);
+        Assert.Equal(RunEnd.PermissionDenied, new Outcome { Refused = r }.RefusalStatus(RunEnd.Success, gates: true, gatePending: false, gateClean: true, report: report));
+    }
+
+    [Fact]
+    public void The_same_report_for_a_known_pair_gives_the_success_back()
+    {
+        Refusals r = new();
+        Refuse(r, "c1", "bash", "ls");
+
+        Assert.True(r.Itemised().Exact);
+        Assert.Equal(RunEnd.Success, new Outcome { Refused = r }.RefusalStatus(RunEnd.Success, gates: true, gatePending: false, gateClean: true, report: Naming(r)));
     }
 }

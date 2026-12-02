@@ -314,8 +314,9 @@ public sealed class V2FinalTurnTests : IDisposable
 
     // ---- fail closed ----
 
+    // A failed PATCH does not skip the other (review P3-08 m1): both are attempted, metadata then permissions.
     [Theory]
-    [InlineData("metadata", "the metadata PATCH (blocked: budget)", "metadata", 0)]
+    [InlineData("metadata", "the metadata PATCH (blocked: budget)", "metadata permissions", 0)]
     [InlineData("permissions", "the permissions PATCH (deny all but the report write)", "metadata permissions", 0)]
     [InlineData("steer", "the steer asking for the report", "metadata permissions steer", 1)]
     public async Task A_failed_step_asks_the_stop_at_once_names_the_step_and_sends_nothing_moreAsync(string failing, string step, string sent, int steers)
@@ -354,8 +355,14 @@ public sealed class V2FinalTurnTests : IDisposable
         await UntilAsync(() => Stops().Length > 0, "the stop");
         await turn.CloseAsync();
 
-        Assert.Equal(["metadata"], _api.Kinds);
-        Assert.Contains("the metadata PATCH (blocked: budget) failed", turn.Failure, StringComparison.Ordinal);
+        // Both PATCHes attempted (m1), each failure noted and each asking the stop; the joined note leads with the first.
+        Assert.Equal(["metadata", "permissions"], _api.Kinds);
+        Assert.Equal([WorkerStop.Meter, WorkerStop.Meter], Stops());
+        Assert.Equal(0, turn.Steers);
+        Assert.Equal(
+            "the budget cap's final turn: the metadata PATCH (blocked: budget) failed, so the session was stopped at once (W2, fail closed): connection reset; "
+            + "the budget cap's final turn: the permissions PATCH (deny all but the report write) failed, so the session was stopped at once (W2, fail closed): connection reset",
+            turn.Failure);
     }
 
     // ---- the session's end and the close ----
