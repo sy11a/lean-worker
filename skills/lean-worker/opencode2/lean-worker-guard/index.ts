@@ -766,14 +766,15 @@ const readSession = async (ctx: any, sessionID: unknown): Promise<Session> => {
 }
 
 const isObject = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v)
+const own = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key)
 
 // #277 (the operator's decision, 2026-12-02): whether the call's session is a root opencode 2 orchestrator session,
 // which the guard lets through untouched. Read on every call (never cached, so no later metadata change is outlived),
-// and true only from a real answer of ctx.session.get: an object whose id is the call's session id, with no parent
-// (parentID absent or null: 2.4.2's Session.Info leaves it out on a root session; a child inherits its parent's
-// metadata and so is never passed), whose metadata is an object with role "orchestrator", an absolute string handoff and
-// no runDir key at all (I4: an orchestrator carries handoff instead of runDir; a session with both is a worker's shape
-// and stays guarded). Any other answer, a throw, or a missing ctx.session.get is false: the caller then goes on to the
+// and true only from a real answer of ctx.session.get: an object whose own id is the call's session id, with no parent
+// (parentID, parentId and parent each absent or null: 2.4.2's Session.Info leaves parentID out on a root session; a
+// child inherits its parent's metadata and so is never passed), whose metadata is an object with own keys role
+// "orchestrator" and handoff an absolute string, and no runDir key at all, own or inherited (I4: an orchestrator carries
+// handoff instead of runDir; a session with both is a worker's shape and stays guarded). Any other answer, a throw, or a missing ctx.session.get is false: the caller then goes on to the
 // worker path, which fails closed on what it cannot read. Never throws.
 const passThrough = async (ctx: any, sessionID: unknown): Promise<boolean> => {
   try {
@@ -783,11 +784,14 @@ const passThrough = async (ctx: any, sessionID: unknown): Promise<boolean> => {
     let answer: any
     try { answer = await api.get({ sessionID }) } catch { answer = await api.get(sessionID) }
     const info = isObject(answer?.data) ? answer.data : answer
-    if (!isObject(info) || info.id !== sessionID) return false
-    if (info.parentID !== undefined && info.parentID !== null) return false
+    if (!isObject(info) || !own(info, "id") || info.id !== sessionID) return false
+    // Any non-null parent field refuses, whatever its name (parentID in 2.4.2; parentId or parent if a version renames it).
+    for (const key of ["parentID", "parentId", "parent"]) if (info[key] !== undefined && info[key] !== null) return false
     const meta = info.metadata
     if (!isObject(meta)) return false
-    if (Object.prototype.hasOwnProperty.call(meta, "runDir")) return false
+    // `in`, not an own-key check: an inherited runDir refuses too.
+    if ("runDir" in meta) return false
+    if (!own(meta, "role") || !own(meta, "handoff")) return false
     return meta.role === "orchestrator" && typeof meta.handoff === "string" && meta.handoff !== "" && isAbsolute(meta.handoff)
   } catch {
     return false

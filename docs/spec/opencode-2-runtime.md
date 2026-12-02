@@ -906,6 +906,10 @@ The sandbox is a worker's: the guard wraps the shell calls of every session it c
 session (`role: orchestrator`, an absolute `handoff`, no `runDir`; the operator's decision, #277) is passed through
 untouched, so its tool shells run unsandboxed under the server, as a v1 opencode orchestrator's do; the reload plugin
 is its only constraint. The hiding below is what keeps a worker from making such a session: it holds no password.
+The accepted trade-off: those shells run with `HOME` = the v2 home and can reach the password, so an orchestrator
+steered by a worker's text could change live worker sessions through the API (`blocked`, `permissions`, `runDir`). That
+is no worse in kind than a v1 orchestrator running with the user's uid, and P2's hash checks before and after each run
+still catch a swapped guard.
 
 A tool shell runs under the server (`bash` → `opencode-pty` → server, `HX-M7-tool-env`) with the server's uid,
 environment and `HOME` = the v2 home, and the host's `ptrace_scope` is 0; `/proc/<pid>/environ` needs only
