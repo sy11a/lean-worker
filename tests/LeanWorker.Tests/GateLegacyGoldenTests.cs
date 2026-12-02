@@ -13,7 +13,7 @@ namespace LeanWorker.Tests;
 public sealed class GateLegacyGoldenTests : IDisposable
 {
     private static readonly string[] _gateSectionKeys =
-        ["chain_id", "round", "outcome", "exit_code", "count", "decision", "error", "report_path", "duration_ms"];
+        ["chain_id", "round", "outcome", "exit_code", "count", "decision", "continues", "error", "report_path", "duration_ms"];
 
     private static readonly string[] _gateJsonKeys =
         ["outcome", "exit_code", "count", "report_path", "error", "duration_ms", "command", "env_names", "path"];
@@ -45,6 +45,9 @@ public sealed class GateLegacyGoldenTests : IDisposable
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("true"), RunAsyncGolden.Tracking(_dirs));
 
         Assert.Equal(0, code);
+
+        // The clean line of a success round carries no "; round <status>" (review P3-08r2 finding 3 changes only a
+        // clean gate on a non-success round).
         Assert.Equal(
             ["gate:     round 1, 3 finding(s); starting round 2", "gate:     clean after 2 round(s), findings 3→0"],
             GateLines(stdout));
@@ -66,6 +69,16 @@ public sealed class GateLegacyGoldenTests : IDisposable
         JsonObject gate1 = RunAsyncGolden.Summary(round1)["gate"]!.AsObject();
         GateCommandScripts.AssertFields(gate1, /*lang=json,strict*/ """{"outcome":"findings","decision":"continue","exit_code":1,"count":3,"error":null}""");
         Assert.Equal(report, gate1["report_path"]!.GetValue<string>());
+
+        // gate.continues (review P3-08r2 finding 2): round 1 goes on to round 2, the clean final round does not; the
+        // ledger rows carry the same, in round order.
+        Assert.True(gate1["continues"]!.GetValue<bool>());
+        JsonObject gate2 = RunAsyncGolden.Summary(round2)["gate"]!.AsObject();
+        Assert.Equal(GateChain.Clean, gate2["decision"]!.GetValue<string>());
+        Assert.False(gate2["continues"]!.GetValue<bool>());
+        string[] ledger = await File.ReadAllLinesAsync(Path.Combine(root, "runs.jsonl"), TestContext.Current.CancellationToken);
+        Assert.Equal(2, ledger.Length);
+        Assert.Equal([true, false], ledger.Select(l => JsonNode.Parse(l)!["gate"]!["continues"]!.GetValue<bool>()));
         Assert.Contains("gate: sh " + script + " (rounds 5, $6)", RunAsyncGolden.Notes_(RunAsyncGolden.Summary(round1)), StringComparer.Ordinal);
 
         string nl = Environment.NewLine;

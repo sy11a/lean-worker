@@ -765,8 +765,11 @@ public sealed class RedirectGuardTests : IDisposable
 
         Dictionary<string, (bool Ok, string? Message)> results = await rig.RunAsync(rig.Fixture(new() { ["corpus"] = cases }));
 
-        GuardRig.AssertAllPassed(results, atLeast: 35);
+        GuardRig.AssertAllPassed(results, atLeast: 40);
         Assert.Contains(results.Keys, k => k.StartsWith("corpus:", StringComparison.Ordinal));
+        // P3-08: the wrapup.json block and the blocked run's external_directory cases ran.
+        Assert.Equal(3, results.Keys.Count(k => k.StartsWith("blocked by wrapup.json:", StringComparison.Ordinal)));
+        Assert.Contains(results.Keys, k => k.StartsWith("blocked: external_directory", StringComparison.Ordinal));
     }
 
     private string BuildCasesScript(IReadOnlyList<(string Label, string Tool, string Command)> cases)

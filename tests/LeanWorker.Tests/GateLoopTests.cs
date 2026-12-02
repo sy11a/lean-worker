@@ -485,4 +485,24 @@ public class GateLoopTests
         Assert.Contains(Launcher.ContinuationHeading, task, StringComparison.Ordinal);
         Assert.Equal(1, CountOccurrences(task, "do nothing"));
     }
+
+    /// <summary>
+    /// P3-08 (W3): a profile without a gate never excuses a refused permission request, whatever the report says and
+    /// whether or not the gate is still to run: the round stays permission-denied and exits 1 (no gate, its own code).
+    /// </summary>
+    [Fact]
+    public void W3_a_run_with_a_refusal_and_no_gate_configured_stays_permission_denied()
+    {
+        Outcome outcome = RefusalStatusTests.Refused();
+
+        foreach (bool pending in (bool[])[false, true])
+        {
+            foreach (bool clean in (bool[])[false, true])
+            {
+                Assert.Equal(RunEnd.PermissionDenied, outcome.RefusalStatus(RunEnd.Success, gates: false, gatePending: pending, gateClean: clean, report: RefusalStatusTests.Covering));
+            }
+        }
+
+        Assert.Equal(1, Launcher.ChainExitCode(lastGate: null, RunEnd.ExitCode(RunEnd.PermissionDenied)));
+    }
 }

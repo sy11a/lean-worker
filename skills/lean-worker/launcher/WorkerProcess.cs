@@ -294,6 +294,8 @@ internal static class WorkerProcess
     /// stopped before the caller's finally signals the client's group (W5): a SIGKILL alone would leave the session
     /// running (L3). Should that stop fail too, the bare interrupt is the fallback (a stop that already threw is not run a
     /// second time). A failure before the feed (the group resolve, the writers) is stopped by <see cref="RunAsync"/>'s catch.
+    /// The budget cap's final turn (W2, <see cref="V2Drive.FinalTurn"/>) is closed before any stop (its lock and steer
+    /// settle first), and once it started the stop runs also after the session's own end.
     /// </para>
     /// <para>
     /// Outside N1: a launcher killed by a signal (SIGTERM, SIGINT, SIGHUP; <see cref="StatusSignals"/> only records them)
@@ -319,11 +321,21 @@ internal static class WorkerProcess
 
             (bool timedOut, string? why) = await WaitForSessionAsync(client, timeoutMinutes, v2).ConfigureAwait(false);
             MarkStop(v2, state);
-            if (why is not null || !v2.EndedOnItsOwn)
+            bool finalTurn = false;
+            if (v2.FinalTurn is { } turn)
+            {
+                // W2: closed first (a cap reached from now on sends nothing), the lock and the steer under way settle
+                // (each call is time-limited), so no steer reaches the session after the stop below; a turn that started
+                // stops the session whatever way it ended (step 5).
+                await turn.CloseAsync().ConfigureAwait(false);
+                finalTurn = turn.Started;
+            }
+
+            if (why is not null || !v2.EndedOnItsOwn || finalTurn)
             {
                 // Set before the stop: a stop that throws is not run a second time, the catch goes to the bare interrupt.
                 stopTried = true;
-                await v2.Stop(client, why ?? "the run ended without the session's own end").ConfigureAwait(false);
+                await v2.Stop(client, why ?? (finalTurn ? "the budget cap's final turn ended" : "the run ended without the session's own end")).ConfigureAwait(false);
             }
 
             stopped = true;
@@ -346,7 +358,13 @@ internal static class WorkerProcess
     /// </summary>
     private static async Task StopAfterFailureAsync(ClientProcess client, V2Drive v2, bool stopTried)
     {
-        if (v2.EndedOnItsOwn)
+        // W2: no lock or steer after this point, and the one under way settles before the stop (CloseAsync never throws).
+        if (v2.FinalTurn is { } turn)
+        {
+            await turn.CloseAsync().ConfigureAwait(false);
+        }
+
+        if (v2.EndedOnItsOwn && v2.FinalTurn is not { Started: true })
         {
             return;
         }

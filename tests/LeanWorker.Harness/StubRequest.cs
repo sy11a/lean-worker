@@ -12,7 +12,7 @@ namespace LeanWorker.Harness;
 /// same kind (an agent turn with tools, or a side call such as a title request). <see cref="ToolCallNumber"/> numbers
 /// the tool call of this turn (its id is <c>call_stub_&lt;n&gt;</c>).
 /// </summary>
-internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey, int ToolCallNumber = 1, JsonArray? Sequenced = null)
+internal sealed partial record StubRequest(StubMarkers Markers, bool CallTool, bool Stream, string Model, string Id, string FailureKey, int ToolCallNumber = 1, JsonArray? Sequenced = null)
 {
     /// <summary>
     /// Reads a request body; null when it is not a JSON object.
@@ -43,10 +43,11 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
         bool stream = request["stream"] is JsonValue s && s.TryGetValue(out bool streamed) && streamed;
         bool tools = request["tools"] is JsonArray { Count: > 0 };
         bool again = markers.ToolSteps is int steps ? toolResults < steps : !afterTool;
-        if (markers.ToolSequence is not null)
+        string? sequence = TurnSequence(markers, messages, lastUser);
+        if (sequence is not null)
         {
             int turns = ToolTurnsAfterLastUser(messages);
-            JsonArray? step = SequenceStep(markers.ToolSequence, turns);
+            JsonArray? step = SequenceStep(WithReportPath(sequence, messages), turns);
             return new StubRequest(markers, CallTool: step is not null, stream, StringOf(request["model"]) ?? HarnessHome.StubModelId,
                 "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture), FailureKey: (tools ? "agent\n" : "side\n") + userText, ToolCallNumber: turns + 1, Sequenced: step);
         }
@@ -59,6 +60,59 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
             "chatcmpl-stub-" + call.ToString(CultureInfo.InvariantCulture),
             FailureKey: (tools ? "agent\n" : "side\n") + userText,
             ToolCallNumber: toolResults + 1);
+    }
+
+    /// <summary>
+    /// The turn's <c>TOOL_SEQ</c>; P3-08: a last user message without a tool marker (the launcher's steer) takes the
+    /// <c>NEXT_SEQ</c> of an earlier one. Null: no sequence.
+    /// </summary>
+    private static string? TurnSequence(StubMarkers markers, JsonArray messages, JsonNode? lastUser) =>
+        markers.ToolSequence ?? (markers.ToolName is null ? EarlierNextSequence(messages, lastUser) : null);
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"(?<path>/[^\s""'`<>]*?/report\.md)", System.Text.RegularExpressions.RegexOptions.None, matchTimeoutMilliseconds: 5000)]
+    private static partial System.Text.RegularExpressions.Regex ReportPathPattern();
+
+    /// <summary>
+    /// The <c>NEXT_SEQ</c> of the latest user message before <paramref name="lastUser"/> that has one, or null.
+    /// </summary>
+    private static string? EarlierNextSequence(JsonArray messages, JsonNode? lastUser)
+    {
+        int last = lastUser is null ? -1 : messages.IndexOf(lastUser);
+        for (int i = last - 1; i >= 0; i--)
+        {
+            if (StringOf(messages[i]?["role"]) is "user" && StubMarkers.NextSequence(TextOf(messages[i]?["content"])) is { } next)
+            {
+                return next;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// <paramref name="sequence"/> with every <c>{REPORT_PATH}</c> replaced by the first absolute path ending in
+    /// <c>/report.md</c> that a message of the request names, latest message first (the launcher's steer names
+    /// <c>&lt;runDir&gt;/report.md</c>); unchanged when none does.
+    /// </summary>
+    private static string WithReportPath(string sequence, JsonArray messages)
+    {
+        const string Placeholder = "{REPORT_PATH}";
+        if (!sequence.Contains(Placeholder, StringComparison.Ordinal))
+        {
+            return sequence;
+        }
+
+        for (int i = messages.Count - 1; i >= 0; i--)
+        {
+            System.Text.RegularExpressions.Match m = ReportPathPattern().Match(TextOf(messages[i]?["content"]));
+            if (m.Success)
+            {
+                string escaped = JsonValue.Create(m.Groups["path"].Value).ToJsonString();
+                return sequence.Replace(Placeholder, escaped[1..^1], StringComparison.Ordinal);
+            }
+        }
+
+        return sequence;
     }
 
     /// <summary>
@@ -128,7 +182,7 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
     {
         JsonObject message = CallTool
             ? new JsonObject { ["role"] = "assistant", ["content"] = null, ["tool_calls"] = ToolCalls() }
-            : new JsonObject { ["role"] = "assistant", ["content"] = StubModel.AnswerText };
+            : new JsonObject { ["role"] = "assistant", ["content"] = Markers.Answer ?? StubModel.AnswerText };
         JsonObject completion = Envelope("chat.completion");
         completion["choices"] = new JsonArray(new JsonObject { ["index"] = 0, ["message"] = message, ["finish_reason"] = Finish });
         if (!Markers.NoUsage)
@@ -147,7 +201,7 @@ internal sealed record StubRequest(StubMarkers Markers, bool CallTool, bool Stre
         yield return Chunk(new JsonObject { ["role"] = "assistant", ["content"] = string.Empty }, finish: null);
         yield return CallTool
             ? Chunk(new JsonObject { ["tool_calls"] = ToolCalls() }, finish: null)
-            : Chunk(new JsonObject { ["content"] = StubModel.AnswerText }, finish: null);
+            : Chunk(new JsonObject { ["content"] = Markers.Answer ?? StubModel.AnswerText }, finish: null);
         yield return Chunk([], Finish);
         if (Markers.NoUsage)
         {

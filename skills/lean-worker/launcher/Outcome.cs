@@ -29,6 +29,39 @@ internal sealed class Outcome
     /// <see cref="Refused"/>'s lines for the result block; empty for a run that has none.
     /// </summary>
     public IReadOnlyList<string> RefusedLines() => Refused?.Lines() ?? [];
+
+    /// <summary>
+    /// W3 (D17): <paramref name="status"/> after the refusal rule. A run with a refused permission request (a v2 run's
+    /// <see cref="Refused"/> not empty) that would end <c>success</c> or <c>wrapped-up</c> ends
+    /// <see cref="RunEnd.PermissionDenied"/>, unless it ended <c>success</c>, at least one gate is configured
+    /// (<paramref name="gates"/>), the gate passed (<paramref name="gateClean"/>: every command clean) and
+    /// <paramref name="report"/> has a <c>## Refused actions</c> section naming each refused <c>{action, resource}</c>
+    /// (<see cref="ReportSections"/>; refusals not itemised exactly are never excused). While the gate is still to run
+    /// on a success (<paramref name="gatePending"/>) the status stays as it is, so the gate runs. No gate configured:
+    /// never excused.
+    /// </summary>
+    public string RefusalStatus(string status, bool gates, bool gatePending, bool gateClean, string report)
+    {
+        if (status is not (RunEnd.Success or RunEnd.WrappedUp) || Refused is not { } refused || refused.Total is 0)
+        {
+            return status;
+        }
+
+        if (gatePending && gates && status is RunEnd.Success)
+        {
+            return status;
+        }
+
+        bool excused = false;
+        if (status is RunEnd.Success && gates && gateClean)
+        {
+            (IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> items, bool exact) = refused.Itemised();
+            excused = exact && ReportSections.CoversRefusals(report, items);
+        }
+
+        return excused ? status : RunEnd.PermissionDenied;
+    }
+
     public long Thinking;
     public string? LastMessageId;
 

@@ -136,11 +136,91 @@ public sealed class SessionMetaTests
     public void Read_refuses_an_unknown_key_and_names_it_and_the_session()
     {
         JsonObject json = WorkerJson();
-        json["blocked"] = true;
+        json["reloadFailed"] = true;
 
         LaunchException ex = Assert.Throws<LaunchException>(() => SessionMeta.Read(json, "ses_one"));
 
-        Assert.Equal("the metadata of session ses_one has the unknown key \"blocked\"", ex.Message);
+        Assert.Equal("the metadata of session ses_one has the unknown key \"reloadFailed\"", ex.Message);
+    }
+
+    // ---- W2: blocked
+
+    [Fact]
+    public void W2_a_worker_blocked_by_the_budget_reads_back_and_writes_blocked_last()
+    {
+        JsonObject json = WorkerJson();
+        json["blocked"] = "budget";
+
+        SessionMeta meta = SessionMeta.Read(json, "ses_one");
+
+        Assert.Equal(SessionMeta.BlockedBudget, meta.Blocked);
+        Assert.Equal(["track", "role", "run", "owner", "generation", "runDir", "blocked"], meta.ToJson().Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.True(JsonNode.DeepEquals(json, meta.ToJson()), meta.ToJson().ToJsonString());
+    }
+
+    [Fact]
+    public void W2_WithBudgetBlock_sets_budget_on_a_worker_and_keeps_every_other_key()
+    {
+        SessionMeta worker = SessionMeta.ForWorker("repo/name", Run, 2, RunDir);
+
+        SessionMeta blocked = worker.WithBudgetBlock();
+
+        Assert.Null(worker.Blocked);
+        Assert.Equal("budget", blocked.Blocked);
+        Assert.Equal(worker with { Blocked = "budget" }, blocked);
+        Assert.Equal(blocked, SessionMeta.Read(blocked.ToJson(), "ses_x"));
+    }
+
+    [Theory]
+    [InlineData("\"wrapup\"")]
+    [InlineData("\"Budget\"")]
+    [InlineData("\"\"")]
+    public void W2_blocked_is_refused_with_any_value_but_budget(string value)
+    {
+        JsonObject json = WorkerJson();
+        json["blocked"] = JsonNode.Parse(value);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => SessionMeta.Read(json, "ses_one"));
+
+        Assert.Contains("blocked is \"budget\" on a worker session only (W2)", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("true")]
+    [InlineData("null")]
+    public void W2_blocked_that_is_not_a_string_is_refused(string value)
+    {
+        JsonObject json = WorkerJson();
+        json["blocked"] = JsonNode.Parse(value);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => SessionMeta.Read(json, "ses_one"));
+
+        Assert.Contains("its \"blocked\" is not a string", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void W2_blocked_on_an_orchestrator_is_refused()
+    {
+        JsonObject json = OrchestratorJson();
+        json["blocked"] = "budget";
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => SessionMeta.Read(json, "ses_one"));
+
+        Assert.Contains("blocked is \"budget\" on a worker session only (W2)", ex.Message, StringComparison.Ordinal);
+        _ = Assert.Throws<LaunchException>(() => SessionMeta.ForOrchestrator("repo", Run, 1, Handoff).WithBudgetBlock());
+    }
+
+    [Fact]
+    public void W2_the_budget_steer_id_is_msg_lw_and_24_hex_of_track_slash_run_slash_budget()
+    {
+        string id = SessionMeta.BudgetSteerId("repo/name", Run);
+
+        Assert.Equal(ExpectedId("msg_lw", "repo/name", Run + "/budget"), id);
+        Assert.Matches("^msg_lw[0-9a-f]{24}$", id);
+        Assert.Equal(id, SessionMeta.BudgetSteerId("repo/name", Run));
+        Assert.NotEqual(SessionMeta.MessageId("repo/name", Run), id, StringComparer.Ordinal);
+        Assert.NotEqual(SessionMeta.BudgetSteerId("repo/name", Run + "x"), id, StringComparer.Ordinal);
+        Assert.NotEqual(SessionMeta.BudgetSteerId("repo/other", Run), id, StringComparer.Ordinal);
     }
 
     [Theory]

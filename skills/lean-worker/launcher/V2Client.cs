@@ -110,6 +110,9 @@ internal sealed class V2Client
     private V2Home? _home;
     private OpencodeVersion? _entry;
 
+    // The floor the worker session was created with: the cap's second lock keeps it ahead of its deny-all (W2).
+    private System.Text.Json.Nodes.JsonArray? _floor;
+
     /// <summary>
     /// The plugin check after the run (m8): why it failed (a plugin outside the pinned set appeared, or the guard is no
     /// longer active, during the run), or null. The run is then never a success.
@@ -143,7 +146,7 @@ internal sealed class V2Client
         live?.SessionCreated(_sessionId);
         using Opencode2Api api = new(_server);
         V2Drive? drive = null;
-        SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, reason => drive?.Request(reason), line => Log(line));
+        SessionFollower follower = Follower(api, meter, outcome, live, reason => drive?.Request(reason));
         V2Stop stop = new(api, _sessionId, line => Log(line));
         drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
             async (target, why) =>
@@ -160,7 +163,8 @@ internal sealed class V2Client
             },
             async (code, token) => await follower.ClientExitedAsync(code, token).ConfigureAwait(false),
             async () => await InterruptQuietlyAsync(api).ConfigureAwait(false),
-            () => follower.End is { Outcome: not SessionEnd.Crashed });
+            () => follower.End is { Outcome: not SessionEnd.Crashed },
+            follower.FinalTurn);
         using V2Drive driven = drive;
         try
         {
@@ -182,8 +186,22 @@ internal sealed class V2Client
     }
 
     /// <summary>
-    /// After the run, the follower stopped: its end, failures and notes kept; the refusals settled (M6: the rejected
-    /// asks no failure joined are counted now); the plugin list checked again (m8).
+    /// The run's follower, with the cap's final turn (W2: the budget wrapup.json written on the follower's thread, the
+    /// metadata block, the permissions lock over the session's floor, one steer, then the one stop, with a deadline)
+    /// that <paramref name="requestStop"/> stops.
+    /// </summary>
+    private SessionFollower Follower(Opencode2Api api, Meter meter, Outcome outcome, RunStatus? live, Action<WorkerStop> requestStop)
+    {
+        SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, requestStop, line => Log(line));
+        follower.FinalTurn = new V2FinalTurn(api, _sessionId, Opencode2Runtime.WorkerMeta(_ownerTrack, _spec.RunDir, _spec.Generation), _floor,
+            _spec.RunDir, () => follower.End is not null, requestStop, line => Log(line), () => meter.WriteBudgetMarkerFile());
+        return follower;
+    }
+
+    /// <summary>
+    /// After the run, the follower stopped: its end, failures and notes kept (a failed step of the cap's final turn
+    /// too); the refusals settled (M6: the rejected asks no failure joined are counted now); the plugin list checked
+    /// again (m8).
     /// </summary>
     private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome)
     {
@@ -202,6 +220,12 @@ internal sealed class V2Client
         if (PluginsAfterRun is { } drift)
         {
             all.Add(drift);
+        }
+
+        // W2: a failed step of the cap's final turn (the run was stopped at once) is named in the summary.
+        if (follower.FinalTurn?.Failure is { } failed)
+        {
+            all.Add(failed);
         }
 
         Notes = all;
@@ -305,6 +329,7 @@ internal sealed class V2Client
         V2WorkerChecks.RefuseProjectPlugins(_workingDirectory);
         await V2WorkerChecks.RefuseSubmodulesAsync(_workingDirectory).ConfigureAwait(false);
         WorkerSessionBody body = Opencode2Runtime.WorkerBody(_spec, sandbox);
+        _floor = body.Permissions;
         FloorV2.CreateSandboxFolders(sandbox);
         string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
             body, instructions, _spec.Generation, CancellationToken.None).ConfigureAwait(false);
@@ -383,6 +408,28 @@ internal sealed class V2Client
         }
 
         return MeteringFailed || error ? "error" : null;
+    }
+
+    /// <summary>
+    /// W2: after the worker step, the worker's own <c>report.md</c> in the run dir (the launcher writes report.md only
+    /// later; the guard lets a blocked session write only that file), read once with the launcher's bounded, no-link
+    /// read (<see cref="ContinueFrom.ReadRunReport"/>); null when there is none, and one the read refuses (a link, not a
+    /// regular file, over 1 MiB) is noted in <paramref name="notes"/> and not used.
+    /// </summary>
+    public string? WorkerReport(List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        string? report = ContinueFrom.RunReportText(_spec.RunDir, out string? problem);
+        if (report is not null)
+        {
+            notes.Add("the report is the worker's own report.md (W2)");
+        }
+        else if (problem is not null)
+        {
+            notes.Add($"the worker's report.md {problem}; it is not used (W2)");
+        }
+
+        return report;
     }
 
     /// <summary>

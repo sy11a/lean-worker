@@ -282,8 +282,10 @@ internal static partial class Commands
             {
                 // A row counts as a success when no gate ran and the worker succeeded, or when the gate ran
                 // and decided clean. Gate rounds that decided continue are in-progress (or stuck/error), not successes.
+                // A clean round counts only when its status is success (the LaunchRun.ContinuesChain rule): a clean
+                // round W3 made permission-denied, or any other after-gate status change, is not a success.
                 int ok = g.Count(r => r["gate"] is JsonObject gate
-                    ? Json.Str(gate, "decision") is GateChain.Clean
+                    ? Json.Str(gate, "decision") is GateChain.Clean && Json.Str(r, "status") is "success"
                     : Json.Str(r, "status") is "success");
                 decimal cost = g.Sum(r => Json.Dec(r, "total_cost_usd") ?? 0);
                 List<decimal> quota = [.. g.Select(r => r["quota_used_pct"] as JsonObject).OfType<JsonObject>().Select(q => q.Select(kv => Json.Dec(q, kv.Key) ?? 0).DefaultIfEmpty(0).Max())];

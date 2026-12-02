@@ -156,6 +156,15 @@ internal sealed class LaunchRun
     public GateContext? GateContext { get; }
     public Gate.GateResult? GateResult { get; private set; }
     public GateOutcome? LastGate { get; private set; }
+
+    /// <summary>
+    /// True when the chain goes on to another round: this round's gate decided <c>continue</c> AND the round ended
+    /// <c>success</c>. A round that ended anything else (W3's <c>permission-denied</c> after a gate with findings, ...)
+    /// ends the chain with its own code, so a later clean round can never hide its refusals (review P3-08 M1). The
+    /// chain loop, the live status's end, the worktree's keep and the result block's gate line all read this one rule.
+    /// </summary>
+    public bool ContinuesChain => LastGate is { Decision: GateChain.Continue } && _status is "success";
+
     public string ChainId { get; private set; } = string.Empty;
     public int Round { get; } = 1;
     public IReadOnlyList<int> Counts { get; private set; } = [];
@@ -289,8 +298,7 @@ internal sealed class LaunchRun
             await OpenStatusAsync().ConfigureAwait(false);
             await WriteSystemAsync().ConfigureAwait(false);
             await ExecuteAsync().ConfigureAwait(false);
-            _status = Status();
-            await RunGateAsync().ConfigureAwait(false);
+            await DecideStatusAsync().ConfigureAwait(false); // W6 order, the gate, then W3 in full
             _live?.Finishing();
             await FinishWorktreeAsync().ConfigureAwait(false);
             await ComputeSummaryStatsAsync().ConfigureAwait(false);
@@ -303,7 +311,7 @@ internal sealed class LaunchRun
             int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 }; // W6 (RunEnd.ExitCode)
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
-            _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), LastGate is { Decision: GateChain.Continue } ? GateChain.Continue : null);
+            _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), ContinuesChain ? GateChain.Continue : null);
             await PrintAsync().ConfigureAwait(false);
             return code;
         }
@@ -399,7 +407,7 @@ internal sealed class LaunchRun
             return;
         }
 
-        if (LastGate is { Decision: GateChain.Continue })
+        if (ContinuesChain)
         {
             // The chain continues: the worktree stays for the next round.
             worktree.KeepForChain();
@@ -1275,6 +1283,7 @@ internal sealed class LaunchRun
         {
             _leftovers = EvidenceBlock.LeftoversUnknown;
             _v2Status = v2.Finish(_outcome, _notes);
+            _workerReport = v2.WorkerReport(_notes);
             return;
         }
 
@@ -1316,7 +1325,8 @@ internal sealed class LaunchRun
     private void RecordKill(bool killed, bool stoppedByMeter, Meter meter)
     {
         _noUsageKilled = stoppedByMeter && meter.NoUsageStopped;
-        _capKilled = killed && !_noUsageKilled;
+        // W2/G12: a run that reached the cap is budget-exceeded even when its final turn ended on its own (no kill).
+        _capKilled = !_noUsageKilled && (killed || meter.CapReached);
     }
 
     /// <summary>
@@ -1632,33 +1642,22 @@ internal sealed class LaunchRun
         }
 
         // Parse feeds the fill gauge with a finished step (C1, C6), so the no-usage streak is current after it, and the
-        // W1 wrap-up is checked against the line right after (wrapup.json before this line's status write).
+        // W1 wrap-up is checked against the line right after (wrapup.json before this line's status write). Whether
+        // this line finished a step (G12's final step is counted by it) the meter reads from the gauge itself.
         Usage? u = runtime.Parse(obj, outcome);
         _ = meter.CheckLine();
-        if (u is null)
-        {
-            // A step without token numbers can carry no usage at all (opencode's step_finish without tokens).
-            if (meter.StopForNoUsage())
-            {
-                return true;
-            }
-
-            live?.OnLine(runtime, obj, usage: false);
-            return false;
-        }
-
-        if (reportedModel is null && u.Model.Length > 0)
+        if (u is not null && reportedModel is null && u.Model.Length > 0)
         {
             reportedModel = u.Model;
         }
-        bool capReached = meter.Add(u.Model.Length > 0 ? u : u with { Model = model });
-        // The cap is checked first (W6: budget-exceeded before no-usage); a step with all-zero numbers is a usage
-        // line and can complete the no-usage streak. At either stop this line's status write is skipped
-        // (finishing and done show the final counters), and the stop goes through the cap path's one kill.
-        bool stop = capReached || meter.StopForNoUsage();
+
+        // A step without token numbers can carry no usage at all (opencode's step_finish without tokens). At a stop
+        // (the cap without a final turn, the final step over, no-usage) this line's status write is skipped (finishing
+        // and done show the final counters), and the stop goes through the stream thread's one kill.
+        bool stop = meter.MeterLine(u is null || u.Model.Length > 0 ? u : u with { Model = model });
         if (!stop)
         {
-            live?.OnLine(runtime, obj, usage: true);
+            live?.OnLine(runtime, obj, usage: u is not null);
         }
 
         return stop;
@@ -2169,7 +2168,7 @@ internal sealed class LaunchRun
 
     /// <summary>
     /// The run's end (W6, in the order of <c>RunEnd.Order</c>): the worker step's (<see cref="WorkerStatus"/>), then
-    /// the wrap-up at the line (W1), then <c>out-of-scope</c>; <c>permission-denied</c> (W3) will come last (P3-08).
+    /// the wrap-up at the line (W1), then <c>out-of-scope</c>, last <c>permission-denied</c> (W3).
     /// </summary>
     private string Status()
     {
@@ -2191,9 +2190,38 @@ internal sealed class LaunchRun
             status = "out-of-scope";
         }
 
-        // W3's slot: permission-denied replaces success and wrapped-up here, after out-of-scope (P3-08).
-        return status;
+        // W3 (D17): a refused permission request replaces success and wrapped-up, after out-of-scope, unless the worker
+        // ended success, at least one gate is configured, every gate passed and the report names each refusal. Before
+        // the gate has run on a success with a gate configured the rule waits (the gate runs only on a success);
+        // DecideStatusAsync decides again after it.
+        return _outcome.RefusalStatus(status, gates: _gates is { Count: > 0 }, gatePending: !_gateDecided,
+            gateClean: LastGate is { Decision: GateChain.Clean }, report: ReportBody());
     }
+
+    // Set once RunGateAsync returned: Status() then applies W3 in full.
+    private bool _gateDecided;
+
+    /// <summary>
+    /// The worker step's status (<see cref="Status"/>), the gate on a success, then the status again with W3 in full
+    /// (the gate runs only on a success, so W3 waits for it there).
+    /// </summary>
+    private async Task DecideStatusAsync()
+    {
+        _status = Status();
+        await RunGateAsync().ConfigureAwait(false);
+        _gateDecided = true;
+        _status = Status();
+    }
+
+    /// <summary>
+    /// The text report.md is written with (before its evidence block): a v2 worker's own <c>report.md</c> when it left
+    /// one (the guard lets a blocked run write only that file, W2; <see cref="V2Client.WorkerReport"/>), else the
+    /// worker's final message.
+    /// </summary>
+    private string ReportBody() => _workerReport ?? _outcome.Report;
+
+    // W2: a v2 worker's own report.md (read once after the worker step), or null.
+    private string? _workerReport;
 
     /// <summary>
     /// The line of the run's fill as the result block shows it ("40%").
@@ -2551,7 +2579,7 @@ internal sealed class LaunchRun
 
     private async Task ComputeSummaryStatsAsync()
     {
-        _report = _outcome.Report;
+        _report = ReportBody();
         Meter meter = NonNull(_meter);
         _calls = meter.Calls();
         _tok = Usage.Totals(_calls, _outcome.Thinking);
@@ -2729,6 +2757,10 @@ internal sealed class LaunchRun
             ["exit_code"] = result.ExitCode,
             ["count"] = result.Count,
             ["decision"] = outcome.Decision,
+            // Whether the chain goes on to another round (ContinuesChain): false on a continue-decision round that
+            // did not end success, so a ledger reader does not take "continue" for "the chain goes on". Additive,
+            // so the run schema version stays (review P3-08r2 finding 2).
+            ["continues"] = ContinuesChain,
             ["error"] = result.Error,
             ["report_path"] = result.ReportPath,
             ["duration_ms"] = (long)result.Duration.TotalMilliseconds,
@@ -2880,9 +2912,19 @@ internal sealed class LaunchRun
         // The commands form adds the per-command breakdown to the continue and stuck lines; clean
         // and error stay the same text either way.
         string? breakdown = outcome.Commands is null ? null : GateRound.Counts(NonNull(_gates), outcome.Commands);
+        if (outcome.Decision is GateChain.Continue && !ContinuesChain)
+        {
+            // M1: the gate had findings, but the round itself did not end success, so the chain ends here.
+            string ended = breakdown is null ? string.Empty : $" ({breakdown})";
+            return string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s){ended}; chain ended: round {_status}");
+        }
+
+        // A clean gate on a round that did not end success (W3 made it permission-denied) names the round's
+        // status, so the line does not read as an all-clear (review P3-08r2 finding 3).
+        string roundStatus = outcome.Decision is GateChain.Clean && _status is not "success" ? $"; round {_status}" : string.Empty;
         return outcome.Decision switch
         {
-            GateChain.Clean => string.Create(ic, $"gate:     clean after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)}"),
+            GateChain.Clean => string.Create(ic, $"gate:     clean after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)}{roundStatus}"),
             GateChain.Continue when breakdown is not null => string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s) ({breakdown}); starting round {(Round + 1).ToString(ic)}"),
             GateChain.Continue => string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s); starting round {(Round + 1).ToString(ic)}"),
             GateChain.Stuck when breakdown is not null => string.Create(ic, $"gate:     STUCK after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)} ({outcome.StuckReason ?? "stuck"}; last: {breakdown})"),

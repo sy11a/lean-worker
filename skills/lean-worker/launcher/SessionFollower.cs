@@ -11,7 +11,8 @@
 // without data.sessionID is one too; on a followed session, a known type missing a field the follower depends on
 // (step.ended without assistantMessageID or valid tokens, a re-read step without valid tokens, ...) is one. Any
 // exception that ends the follower other than the run's own cancellation is one as well (as v1's pump stops the worker
-// in its finally). A metering failure asks for the stop (V2Stop) and the run ends as error.
+// in its finally). A metering failure asks for the stop (V2Stop) and the run ends as error. The budget cap starts the
+// run's final turn (V2FinalTurn, W2: the lock, one steer, the stop after it) instead of asking the stop at once.
 //
 // The end of the run is the root session's end (session.execution.succeeded/failed/interrupted, or outcome on a
 // re-read), never the client's exit; a client that exits while the session is not running (never started) ends the run
@@ -176,6 +177,12 @@ internal sealed class SessionFollower
         await _stopped.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
         return End is null;
     }
+
+    /// <summary>
+    /// W2: the cap's final turn of the run (null: the cap asks the stop at once, as before W2); set before
+    /// <see cref="RunAsync"/>.
+    /// </summary>
+    public V2FinalTurn? FinalTurn { get; set; }
 
     /// <summary>
     /// A metering failure happened (L2: an unknown event type, an event of another shape, the follower stopped by an
@@ -976,6 +983,23 @@ internal sealed class SessionFollower
         if (root)
         {
             RootStep(tokens, raw, finish);
+        }
+
+        if (FinalTurn is { } turn)
+        {
+            // W2: the cap starts the final turn instead of the stop: Reached writes wrapup.json (budget) here, on this
+            // thread, before the lock and the one steer start on a pool thread (m1); the root steps after it are
+            // counted, so a turn that runs on is stopped (V2FinalTurn.MaxSteps), as is one past V2FinalTurn.Deadline.
+            if (cap)
+            {
+                turn.Reached();
+                return true;
+            }
+
+            if (root && turn.Started)
+            {
+                turn.RootStepEnded();
+            }
         }
 
         if (!cap && !(root && _meter.StopForNoUsage()))

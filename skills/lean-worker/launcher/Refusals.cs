@@ -17,7 +17,7 @@
 // tool), counted, and written to the result block and summary.json's "refused" as {action, resources, count}. Every
 // string from the server is escaped and cut to a bound; at most MaxItems items are kept (the count of the rest is still
 // added to Total). The counted keys are never dropped (m10), so a call is never counted twice. The run's status becomes
-// permission-denied in P3-08, not here.
+// permission-denied in LaunchRun.Status() (W3), not here; Itemised gives it the pairs a report must name.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -112,7 +112,7 @@ internal sealed class Refusals
 
                 case "permission.asked" when Json.Str(data, "id") is { } request:
                     {
-                        Track(_asks, request, (Json.Str(data, "action") ?? "?", Strings(data["resources"] as JsonArray), Json.Str(data["source"] as JsonObject, "id")));
+                        Track(_asks, request, (Json.Str(data, "action") ?? UnknownTool, Strings(data["resources"] as JsonArray), Json.Str(data["source"] as JsonObject, "id")));
                         break;
                     }
 
@@ -149,6 +149,39 @@ internal sealed class Refusals
     }
 
     /// <summary>
+    /// W3 (G16): the refused <c>{action, resources}</c> pairs, in the order first seen, and whether they name every
+    /// refusal exactly: false when a refusal was counted beyond <see cref="MaxItems"/> (not itemised) or a text was cut
+    /// at <see cref="MaxText"/>, or an item's real pair is unknown (a placeholder action, <see cref="UnknownAsk"/> or
+    /// <see cref="UnknownTool"/>, or no resource: review P3-08 m4), so no report can be checked against them (W3's "on
+    /// any doubt, not covered"). Read only after the follower stopped, as <see cref="Total"/>.
+    /// </summary>
+    public (IReadOnlyList<(string Action, IReadOnlyList<string> Resources)> Items, bool Exact) Itemised()
+    {
+        lock (_gate)
+        {
+            Settle();
+            bool exact = _items.Sum(i => (long)i.Count) == _total
+                         && _items.TrueForAll(i => !Cut(i.Action) && !i.Resources.Any(r => Cut(r)) && Known(i.Action, i.Resources));
+            return ([.. _items.Select(i => (i.Action, (IReadOnlyList<string>)i.Resources))], exact);
+        }
+
+        static bool Cut(string text) => text.Length == MaxText + 3 && text.EndsWith("...", StringComparison.Ordinal);
+
+        static bool Known(string action, IReadOnlyCollection<string> resources) =>
+            action is not (UnknownAsk or UnknownTool) && resources.Count > 0;
+    }
+
+    /// <summary>
+    /// The action of a rejected ask no <c>permission.asked</c> was matched to (its pair is unknown).
+    /// </summary>
+    internal const string UnknownAsk = "permission";
+
+    /// <summary>
+    /// The action of a refused call whose tool name was never seen (its pair is unknown).
+    /// </summary>
+    internal const string UnknownTool = "?";
+
+    /// <summary>
     /// One line per item for the result block: <c>&lt;action&gt; &lt;resources&gt; (xN)</c>.
     /// </summary>
     public IReadOnlyList<string> Lines()
@@ -172,7 +205,7 @@ internal sealed class Refusals
     {
         (string Action, string[] Resources, string? CallId) ask = _asks.Remove(request, out (string Action, string[] Resources, string? CallId) asked)
             ? asked
-            : ("permission", [], null);
+            : (UnknownAsk, [], null);
 
         // Its call already failed (and was counted): nothing more to count.
         if (ask.CallId is { } call && _counted.Contains("call:" + call))
@@ -228,7 +261,7 @@ internal sealed class Refusals
         }
         else
         {
-            action = _toolNames.TryGetValue(callId, out string? name) ? name : "?";
+            action = _toolNames.TryGetValue(callId, out string? name) ? name : UnknownTool;
             resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
         }
 

@@ -1,0 +1,454 @@
+using System.Net;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace LeanWorker.Tests;
+
+/// <summary>
+/// P3-08 through a whole v2 launch (RunAsyncGolden's in-process run, <see cref="FakeV2Server"/> as the server; spec W2,
+/// W3, W6): a run that reaches the budget is locked (metadata, then permissions), steered once, ends
+/// <c>budget-exceeded</c> (exit 1) and its report is the worker's own <c>report.md</c>; a refused permission request
+/// makes a <c>success</c> <c>permission-denied</c> (exit 1), and the cap wins over it (W6 order); a clean gate and a
+/// report naming the refusal give the success back, one that misses it does not; a worker's <c>report.md</c> the
+/// bounded no-link read refuses (a link, a file over 1 MiB) is noted and not used, and the launcher's own report.md
+/// does not write through the link.
+/// </summary>
+[Collection("launcher-process-state")]
+[UnsupportedOSPlatform("windows")]
+public sealed class Opencode2FinalTurnLaunchTests : IDisposable
+{
+    private const string Track = "repo/oc2";
+    private const string ModelId = "claude-haiku-4-5";
+    private const string WorkerReport = "HANDOFF\n\nThe budget ran out; the report is all that was left to do.";
+
+    private readonly TempDirs _dirs = new();
+
+    public void Dispose() => _dirs.Dispose();
+
+    /// <summary>
+    /// What one session does after the client ran: its events, given the session id and its run dir.
+    /// </summary>
+    private delegate IAsyncEnumerable<JsonObject> Script(FakeV2Server server, string id, string runDir, CancellationToken cancellationToken);
+
+    private sealed record Launched(string RunDir, string Id, int Code, string Stdout, JsonObject Summary, string Report, string Root);
+
+    /// <summary>
+    /// The run client: reads its prompt, touches <paramref name="marker"/> and exits.
+    /// </summary>
+    private void WriteClient(string home, string marker)
+    {
+        string script = Path.Combine(_dirs.Create("lw-oc2-client"), "opencode");
+        File.WriteAllText(script, "#!/bin/sh\ncat >/dev/null\ntouch '" + marker + "'\n");
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        _ = Directory.CreateDirectory(Path.Combine(home, "bin"));
+        _ = File.CreateSymbolicLink(Path.Combine(home, "bin", "opencode"), script);
+    }
+
+    /// <summary>
+    /// The server answers the cap's PATCHes 204 and its steer 200, as 2.4.2 does (HX-M7-session-config).
+    /// </summary>
+    private static void AnswerTheLock(FakeV2Server server) =>
+        server.Before = (request, _) => Task.FromResult(LockAnswer(request));
+
+    private static HttpResponseMessage? LockAnswer(HttpRequestMessage request)
+    {
+        string path = request.RequestUri!.AbsolutePath;
+        if (request.Method == HttpMethod.Patch && path.StartsWith("/api/session/", StringComparison.Ordinal))
+        {
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
+
+        return request.Method == HttpMethod.Post && path.EndsWith("/synthetic", StringComparison.Ordinal)
+            ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{}}")
+            : null;
+    }
+
+    /// <summary>
+    /// The session's events: connected, then once the client ran, <paramref name="script"/>'s (the session shows busy
+    /// until its script ends, then idle).
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> EventsAsync(FakeV2Server server, string marker, Script script,
+                                                                  [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        JsonObject session = server.Sessions[0];
+        string id = session["id"]!.GetValue<string>();
+        string runDir = session["metadata"]!["runDir"]!.GetValue<string>();
+        session["time"]!["busy"] = 1;
+        yield return V2Events.Connected();
+        for (int i = 0; i < 1500 && !File.Exists(marker); i++)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), TimeProvider.System, cancellationToken);
+        }
+
+        await foreach (JsonObject e in script(server, id, runDir, cancellationToken))
+        {
+            if (e["type"]?.GetValue<string>() is "session.execution.succeeded")
+            {
+                session["time"]!["idle"] = 2;
+            }
+
+            yield return e;
+        }
+
+        await Task.Delay(TimeSpan.FromMinutes(2), TimeProvider.System, cancellationToken);
+    }
+
+    /// <summary>
+    /// One v2 launch of <see cref="Track"/> in a worktree, with <paramref name="script"/>'s session.
+    /// </summary>
+    private async Task<Launched> LaunchAsync(Script script, Action<Options>? configure = null, JsonObject? profile = null)
+    {
+        (string repo, string root) = await RunHardeningOpencode2Tests.NewRepoAsync(_dirs);
+        (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
+        Opencode2WorkerSessionTests.WriteValidGlobalConfig(home);
+        _dirs.Track(Path.Combine(Path.GetDirectoryName(repo)!, ".worktrees", Path.GetFileName(repo)));
+        string marker = Path.Combine(_dirs.Create("lw-oc2-mark"), "client-ran");
+        WriteClient(home, marker);
+        if (profile is not null)
+        {
+            RunAsyncGolden.WriteProfile(root, "test", profile);
+        }
+
+        using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
+        AnswerTheLock(server);
+        server.Events = token => EventsAsync(server, marker, script, token);
+        (int code, string stdout) = await RunHardeningOpencode2Tests.LaunchAsync(root, RunHardeningOpencode2Tests.OpencodeSuccess, (config, state), o =>
+        {
+            o.Name = "job";
+            o.Worktree = "oc2-wt";
+            o.WorktreeBase = "HEAD";
+            o.Opencode = "v2";
+            o.OwnerTrack = Track;
+            V2Fixture.Launch(o, server, home);
+            configure?.Invoke(o);
+        });
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+        _seen = [.. server.Requests];
+        return new Launched(runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code, stdout,
+            RunAsyncGolden.Summary(runDir), await File.ReadAllTextAsync(Path.Combine(runDir, "report.md"), TestContext.Current.CancellationToken), root);
+    }
+
+    // The requests of the last launch.
+    private FakeV2Server.Seen[] _seen = [];
+
+    private static string Why(Launched run) =>
+        "exit " + run.Code.ToString(System.Globalization.CultureInfo.InvariantCulture) + ", summary " + run.Summary.ToJsonString() + "\n" + run.Stdout;
+
+    private static string[] Notes(Launched run) => RunAsyncGolden.Notes_(run.Summary);
+
+    // ---- the scripts ----
+
+    private static IEnumerable<JsonObject> Step(string id, string message, long input, string? text = null, string finish = "stop")
+    {
+        yield return V2Events.StepStarted(id, message, ModelId);
+        yield return V2Events.StepEnded(id, message, input, finish);
+        if (text is null)
+        {
+            yield break;
+        }
+
+        yield return V2Events.TextEnded(id, message, text);
+    }
+
+    private static IEnumerable<JsonObject> Refusal(string id, string call, string command)
+    {
+        yield return V2Events.ToolStarted(id, call, "bash");
+        yield return V2Events.Of("session.tool.called", id, new JsonObject { ["id"] = call, ["name"] = "bash", ["assistantMessageID"] = "a", ["input"] = new JsonObject { ["command"] = command } });
+        yield return V2Events.ToolFailed(id, call, "permission.rejected");
+    }
+
+    /// <summary>
+    /// Waits (up to 30 s) until a request <paramref name="seen"/> reached the server.
+    /// </summary>
+    private static async Task UntilSeenAsync(FakeV2Server server, Predicate<FakeV2Server.Seen> seen, CancellationToken cancellationToken)
+    {
+        for (int i = 0; i < 1500; i++)
+        {
+            lock (server.Requests)
+            {
+                if (server.Requests.Exists(seen))
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(20), TimeProvider.System, cancellationToken);
+        }
+    }
+
+    private static bool IsSteer(FakeV2Server.Seen r) => r.Method is "POST" && r.PathAndQuery.EndsWith("/synthetic", StringComparison.Ordinal);
+
+    /// <summary>
+    /// The budget is reached on the first step (30 000 input tokens against $0.01); once <paramref name="until"/> was
+    /// seen (the steer) the worker writes its report.md (the one write the lock allows), then a closing step and the
+    /// session's success.
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> CapAsync(FakeV2Server server, string id, string runDir, bool refusal, Predicate<FakeV2Server.Seen> until,
+                                                               [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        yield return V2Events.Started(id);
+        if (refusal)
+        {
+            foreach (JsonObject e in Refusal(id, "c1", "rm -rf x"))
+            {
+                yield return e;
+            }
+        }
+
+        foreach (JsonObject e in Step(id, "msg_1", 30_000, finish: "tool-calls"))
+        {
+            yield return e;
+        }
+
+        await UntilSeenAsync(server, until, cancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(runDir, "report.md"), WorkerReport + "\n", cancellationToken);
+        foreach (JsonObject e in Step(id, "msg_2", 100, "I wrote the report."))
+        {
+            yield return e;
+        }
+
+        yield return V2Events.Succeeded(id);
+    }
+
+    /// <summary>
+    /// One refused shell call, then a step with <paramref name="text"/> and the session's success; the worker leaves
+    /// <paramref name="leave"/> in its run dir first when given.
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> RefusedAsync(string id, string runDir, string text, bool refusal, Action<string>? leave,
+                                                                   [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await Task.Delay(TimeSpan.Zero, TimeProvider.System, cancellationToken);
+        yield return V2Events.Started(id);
+        if (refusal)
+        {
+            foreach (JsonObject e in Refusal(id, "c1", "rm -rf x"))
+            {
+                yield return e;
+            }
+        }
+
+        leave?.Invoke(runDir);
+        foreach (JsonObject e in Step(id, "msg_1", 1000, text))
+        {
+            yield return e;
+        }
+
+        yield return V2Events.Succeeded(id);
+    }
+
+    // ---- W2: the cap ----
+
+    [Fact]
+    public async Task W2_a_v2_run_at_the_cap_is_locked_steered_once_stopped_and_ends_budget_exceeded_with_the_workers_own_reportAsync()
+    {
+        Launched run = await LaunchAsync((server, id, runDir, token) => CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token), o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+
+        // The lock in order (metadata, permissions), one steer, then nothing more to the session but the stop.
+        string session = "/api/session/" + run.Id;
+        string[] calls = [.. _seen.Select(r => r.Method + " " + r.PathAndQuery)];
+        int metadata = Array.FindIndex(_seen, r => r.Method is "PATCH" && r.Body!.Contains("\"metadata\"", StringComparison.Ordinal));
+        int permissions = Array.FindIndex(_seen, r => r.Method is "PATCH" && r.Body!.Contains("\"permissions\"", StringComparison.Ordinal));
+        int steer = Array.FindIndex(_seen, r => r.Method is "POST" && r.PathAndQuery == session + "/synthetic");
+        Assert.True(metadata >= 0 && metadata < permissions && permissions < steer, string.Join('\n', calls));
+        Assert.Equal(2, _seen.Count(r => r.Method is "PATCH"));
+        _ = Assert.Single(_seen, r => r.PathAndQuery.EndsWith("/synthetic", StringComparison.Ordinal));
+        Assert.Equal(session, _seen[metadata].PathAndQuery);
+        Assert.Equal("budget", JsonNode.Parse(_seen[metadata].Body!)!["metadata"]!["blocked"]!.GetValue<string>());
+        JsonObject steerBody = JsonNode.Parse(_seen[steer].Body!)!.AsObject();
+        Assert.Equal(SessionMeta.BudgetSteerId(Track, Path.GetFileName(run.RunDir)), steerBody["id"]!.GetValue<string>());
+        Assert.Equal("steer", steerBody["delivery"]!.GetValue<string>());
+
+        // The report is the worker's own report.md, with the launcher's evidence block after it.
+        Assert.Equal(RunAsyncGolden.ReportWithEvidence(WorkerReport, run.Summary), run.Report);
+        Assert.Contains("the report is the worker's own report.md (W2)", Notes(run), StringComparer.Ordinal);
+        Assert.DoesNotContain(Notes(run), n => n.Contains("final turn", StringComparison.Ordinal) && n.Contains("failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task W2_a_lock_the_server_refuses_stops_the_run_at_once_and_names_the_failed_stepAsync()
+    {
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = null; // every PATCH answers 404
+            return CapAsync(server, id, runDir, refusal: false, r => r.Method is "PATCH", token);
+        }, o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the metadata PATCH (blocked: budget) failed, so the session was stopped at once (W2, fail closed): ", StringComparison.Ordinal));
+        Assert.DoesNotContain(_seen, r => r.PathAndQuery.EndsWith("/synthetic", StringComparison.Ordinal));
+
+        // Both PATCHes are attempted (review P3-08 m1), metadata first; the note names each failure, the first leading.
+        FakeV2Server.Seen[] patches = [.. _seen.Where(r => r.Method is "PATCH")];
+        Assert.Equal(2, patches.Length);
+        Assert.Contains("\"metadata\"", patches[0].Body, StringComparison.Ordinal);
+        Assert.Contains("\"permissions\"", patches[1].Body, StringComparison.Ordinal);
+        Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the metadata PATCH (blocked: budget) failed", StringComparison.Ordinal)
+                                         && n.Contains("; the budget cap's final turn: the permissions PATCH (deny all but the report write) failed, so the session was stopped at once (W2, fail closed): ", StringComparison.Ordinal));
+    }
+
+    // ---- W3 and the W6 order ----
+
+    [Fact]
+    public async Task W3_a_refused_permission_request_makes_a_success_permission_denied_exit_1Async()
+    {
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE\n\n## Refused actions\n- bash rm -rf x", refusal: true, leave: null, token));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        JsonObject item = Assert.Single(run.Summary["refused"]!.AsArray())!.AsObject();
+        Assert.Equal("bash", item["action"]!.GetValue<string>());
+        Assert.Equal(["rm -rf x"], item["resources"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);
+        Assert.Contains("permission-denied", run.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain(_seen, r => r.Method is "PATCH");
+    }
+
+    [Fact]
+    public async Task W6_the_cap_wins_over_a_refusal_budget_exceeded_firstAsync()
+    {
+        Launched run = await LaunchAsync((server, id, runDir, token) => CapAsync(server, id, runDir, refusal: true, r => IsSteer(r), token), o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        _ = Assert.Single(run.Summary["refused"]!.AsArray());
+    }
+
+    [Fact]
+    public async Task W3_without_a_refusal_the_same_run_is_a_successAsync()
+    {
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: false, leave: null, token));
+
+        Assert.True(run.Code is 0, Why(run));
+        Assert.Equal(RunEnd.Success, run.Summary["status"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("DONE\n\n## Refused actions\n- bash `rm -rf x`: not needed", 0, RunEnd.Success)]
+    [InlineData("DONE\n\n## Refused actions\n- bash", 1, RunEnd.PermissionDenied)]
+    [InlineData("DONE", 1, RunEnd.PermissionDenied)]
+    public async Task W3_a_clean_gate_and_a_report_naming_the_refusal_give_the_success_back_a_report_missing_it_does_notAsync(string text, int exit, string status)
+    {
+        string scratch = _dirs.Create("lw-oc2-gate");
+        string gate = await GateLoopTests.WriteSequenceScriptAsync(scratch, (0, 0));
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, text, refusal: true, leave: null, token), profile: GateLoopTests.GateProfile(gate));
+
+        Assert.True(run.Code == exit, Why(run));
+        Assert.Equal(status, run.Summary["status"]!.GetValue<string>());
+        Assert.Equal(GateChain.Clean, run.Summary["gate"]?["decision"]?.GetValue<string>());
+
+        // A clean final round does not continue the chain (review P3-08r2 finding 2), whatever its status.
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+
+        // The clean line names a round that did not end success, so it does not read as an all-clear (finding 3);
+        // the success's line is the plain clean one.
+        const string Clean = "gate:     clean after 1 round(s), findings 0";
+        Assert.Equal([status is RunEnd.Success ? Clean : Clean + "; round permission-denied"], GateLegacyGoldenTests.GateLines(run.Stdout));
+    }
+
+    /// <summary>
+    /// Review P3-08 M1: round 1 refused a permission request and its gate found something (continue). The round ends
+    /// permission-denied, so the chain ends there: no round 2 (whose clean gate could hide the refusal), exit 1, the live
+    /// status's end without <c>continue</c> and the gate line saying why.
+    /// </summary>
+    [Fact]
+    public async Task M1_a_permission_denied_round_with_a_continue_gate_ends_the_chainAsync()
+    {
+        string scratch = _dirs.Create("lw-oc2-gate");
+        string gate = await GateLoopTests.WriteSequenceScriptAsync(scratch, (1, 3), (0, 0));
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: true, leave: null, token), profile: GateLoopTests.GateProfile(gate));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        Assert.Equal(GateChain.Continue, run.Summary["gate"]?["decision"]?.GetValue<string>());
+
+        // The decision stays "continue", but the chain does not go on (review P3-08r2 finding 2): continues is false in
+        // summary.json and in the ledger's last row.
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+        JsonObject row = JsonNode.Parse((await File.ReadAllLinesAsync(Path.Combine(run.Root, "runs.jsonl"), TestContext.Current.CancellationToken))[^1])!.AsObject();
+        Assert.Equal(GateChain.Continue, row["gate"]?["decision"]?.GetValue<string>());
+        Assert.False(row["gate"]!["continues"]!.GetValue<bool>());
+
+        _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
+        Assert.Equal("1", (await File.ReadAllTextAsync(Path.Combine(scratch, "n"), TestContext.Current.CancellationToken)).Trim());
+        Assert.Contains("gate:     round 1, 3 finding(s); chain ended: round permission-denied", run.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("starting round 2", run.Stdout, StringComparison.Ordinal);
+
+        JsonObject status = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(run.RunDir, RunStatus.FileName), TestContext.Current.CancellationToken))!.AsObject();
+        JsonObject end = status["end"]!.AsObject();
+        Assert.Equal(RunEnd.PermissionDenied, end["status"]?.GetValue<string>());
+        Assert.Equal(1, end["exit_code"]?.GetValue<int>());
+        Assert.False(end.ContainsKey("gate"), status.ToJsonString());
+    }
+
+    /// <summary>
+    /// Review P3-08r2 coverage note: the M1 round in its worktree (named explicitly here, not only through
+    /// <see cref="LaunchAsync"/>'s default). The chain ends, so the worktree is not kept for it (<c>KeepForChain</c>,
+    /// action kept, reason chain): it goes through the normal finish, and a worker that changed nothing leaves an
+    /// empty worktree that is removed.
+    /// </summary>
+    [Fact]
+    public async Task M1_a_permission_denied_round_with_a_continue_gate_does_not_keep_its_worktree_for_the_chainAsync()
+    {
+        string scratch = _dirs.Create("lw-oc2-gate");
+        string gate = await GateLoopTests.WriteSequenceScriptAsync(scratch, (1, 3), (0, 0));
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: true, leave: null, token),
+            o => o.Worktree = "oc2-m1-wt", profile: GateLoopTests.GateProfile(gate));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        Assert.Equal(GateChain.Continue, run.Summary["gate"]?["decision"]?.GetValue<string>());
+        Assert.False(run.Summary["gate"]!["continues"]!.GetValue<bool>());
+
+        JsonObject worktree = run.Summary["worktree"]!.AsObject();
+        Assert.Equal("removed", worktree["action"]?.GetValue<string>());
+        Assert.Equal("empty", worktree["reason"]?.GetValue<string>());
+        Assert.False(Directory.Exists(worktree["path"]!.GetValue<string>()), worktree.ToJsonString());
+        _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
+    }
+
+    // ---- the worker's own report.md, read bounded and without a link ----
+
+    [Fact]
+    public async Task A_worker_report_md_that_is_a_link_is_noted_not_used_and_not_written_throughAsync()
+    {
+        string outside = Path.Combine(_dirs.Create("lw-oc2-outside"), "target.md");
+        await File.WriteAllTextAsync(outside, "SECRET TARGET\n", TestContext.Current.CancellationToken);
+
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: false,
+            leave: dir => File.CreateSymbolicLink(Path.Combine(dir, "report.md"), outside), token));
+
+        Assert.Equal("SECRET TARGET\n", await File.ReadAllTextAsync(outside, TestContext.Current.CancellationToken));
+        Assert.Contains(Notes(run), n => n.StartsWith("the worker's report.md ", StringComparison.Ordinal) && n.EndsWith("; it is not used (W2)", StringComparison.Ordinal));
+        Assert.Equal(RunAsyncGolden.ReportWithEvidence("DONE", run.Summary), run.Report);
+        Assert.False(new FileInfo(Path.Combine(run.RunDir, "report.md")).Attributes.HasFlag(FileAttributes.ReparsePoint), "report.md is still a link");
+    }
+
+    [Fact]
+    public async Task A_worker_report_md_over_the_size_limit_is_noted_and_not_usedAsync()
+    {
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: false,
+            leave: dir => File.WriteAllText(Path.Combine(dir, "report.md"), new string('x', (1024 * 1024) + 1)), token));
+
+        Assert.Contains(Notes(run), n => n.StartsWith("the worker's report.md ", StringComparison.Ordinal) && n.EndsWith("; it is not used (W2)", StringComparison.Ordinal));
+        Assert.Equal(RunAsyncGolden.ReportWithEvidence("DONE", run.Summary), run.Report);
+    }
+
+    [Fact]
+    public async Task A_worker_report_md_in_bounds_is_the_reportAsync()
+    {
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: false,
+            leave: dir => File.WriteAllText(Path.Combine(dir, "report.md"), (char)0xFEFF + "  " + WorkerReport + "\n\n"), token));
+
+        Assert.True(run.Code is 0, Why(run));
+        Assert.Contains("the report is the worker's own report.md (W2)", Notes(run), StringComparer.Ordinal);
+        Assert.Equal(RunAsyncGolden.ReportWithEvidence(WorkerReport, run.Summary), run.Report);
+    }
+}

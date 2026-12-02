@@ -6,7 +6,7 @@
 // broke. The floors are FloorV2.Build's for the fixture's paths (see GuardRig.Fixture).
 
 import { mock } from "node:test"
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -477,6 +477,116 @@ test("blocked: only a write of <runDir>/report.md passes", async () => {
   expect((await g.ev({ action: "edit", resources: [join(fx.runDir, "report.md")] })).effect === undefined, "the report edit was denied")
   expect((await g.ev({ action: "edit", resources: ["a.cs"] })).effect === "deny", "another edit was not denied")
   expect((await g.ev({ action: "shell", resources: ["x"] })).effect === "deny", "shell was not denied")
+})
+
+// ---- blocked by <runDir>/wrapup.json (W1/W2, P3-08) ----
+
+// Runs `fn` with `make()` as <runDir>/wrapup.json (any entry of that name), then removes it so no other case is blocked.
+const withMarker = async (make: (path: string) => void, fn: () => Promise<void>): Promise<void> => {
+  const marker = join(fx.runDir, "wrapup.json")
+  rmSync(marker, { recursive: true, force: true })
+  make(marker)
+  try { await fn() } finally { rmSync(marker, { recursive: true, force: true }) }
+}
+
+// The session is blocked: tools and evaluate refused but the report write.
+const assertBlocked = async (g: any, why: string): Promise<void> => {
+  await throws(() => g.call("read", { filePath: "a.cs" }, why + "-r"), "the run is blocked")
+  await throws(() => g.call("shell", { command: "echo a" }, why + "-s"), "the run is blocked")
+  await throws(() => g.call("write", { filePath: join(fx.worktree, "x.md"), content: "x" }, why + "-w"), "the run is blocked")
+  expect((await g.ev({ action: "edit", resources: ["a.cs"] })).effect === "deny", why + ": an edit in the worktree was not denied")
+  expect((await g.ev({ action: "shell", resources: ["echo a"] })).effect === "deny", why + ": shell was not denied")
+}
+
+test("blocked by wrapup.json: a file, an empty file, a folder, a link and a dangling link each block; the report write still passes", async () => {
+  const makers: Array<[string, (p: string) => void]> = [
+    ["file", (p) => writeFileSync(p, "{\"reason\":\"x\"}")],
+    ["empty file", (p) => writeFileSync(p, "")],
+    ["folder", (p) => mkdirSync(p)],
+    ["link", (p) => symlinkSync(join(fx.worktree, "a.cs"), p)],
+    ["dangling link", (p) => symlinkSync(join(fx.runDir, "no-such-target"), p)],
+  ]
+  let n = 0
+  for (const [kind, make] of makers) {
+    await withMarker(make, async () => {
+      const g = await makeGuard("bash")
+      await assertBlocked(g, kind)
+      await g.run("write", { filePath: join(fx.runDir, "report.md"), content: "r" }, "wm" + n++)
+      expect((await g.ev({ action: "write", resources: [join(fx.runDir, "report.md")] })).effect === undefined, kind + ": the report write was denied")
+    })
+  }
+})
+
+test("blocked by wrapup.json: without it the same session is not blocked", async () => {
+  rmSync(join(fx.runDir, "wrapup.json"), { recursive: true, force: true })
+  const g = await makeGuard("bash")
+  await g.run("read", { filePath: "a.cs" }, "nb1")
+  expect((await g.ev({ action: "edit", resources: ["a.cs"] })).effect === undefined, "an edit in the worktree was denied without the marker")
+})
+
+test("blocked by wrapup.json: an lstat failure other than ENOENT blocks (fail closed)", async () => {
+  // The run dir without search permission: lstat(<runDir>/wrapup.json) fails with EACCES (the session's floor and
+  // runDir stay as they are, so only the marker check sees the failure).
+  rmSync(join(fx.runDir, "wrapup.json"), { recursive: true, force: true })
+  const mode = statSync(fx.runDir).mode & 0o7777
+  chmodSync(fx.runDir, 0o600)
+  try {
+    let code = ""
+    try { lstatSync(join(fx.runDir, "wrapup.json")) } catch (e: any) { code = String(e?.code) }
+    expect(code === "EACCES", "lstat did not fail with EACCES (running as root?): " + code)
+    const g = await makeGuard("bash")
+    await assertBlocked(g, "eacces")
+  } finally {
+    chmodSync(fx.runDir, mode)
+  }
+})
+
+test("blocked: external_directory passes only for the run dir, its /* and /** and the report, by real path", async () => {
+  const link = join(fx.worktree, "run-link")
+  rmSync(link, { force: true })
+  symlinkSync(fx.runDir, link)
+  try {
+    for (const blockedBy of ["metadata", "wrapup.json"]) {
+      const run = async (): Promise<void> => {
+        const g = await makeGuard("bash", {}, blockedBy === "metadata" ? { metadata: { blocked: "budget" } } : {})
+        const report = join(fx.runDir, "report.md")
+        for (const r of [fx.runDir, fx.runDir + "/", fx.runDir + "/*", fx.runDir + "/**", report, link, link + "/*", link + "/**", join(link, "report.md")]) {
+          const e = await g.ev({ action: "external_directory", resources: [r] })
+          expect(e.effect === undefined, `${blockedBy}: external_directory ${r} was ${e.effect}`)
+        }
+        const all = await g.ev({ action: "external_directory", resources: [fx.runDir, fx.runDir + "/**", report] })
+        expect(all.effect === undefined, `${blockedBy}: the three together were ${all.effect}`)
+        for (const resources of [
+          [join(fx.runDir, "sandbox")],
+          [join(fx.runDir, "sandbox") + "/*"],
+          [join(fx.runDir, "other.md")],
+          [fx.runDir + "/x*"],
+          [fx.runDir + "/?"],
+          [fx.runDir + "/*/**"],
+          [join(fx.runDir, "..")],
+          [join(fx.runDir, "..") + "/**"],
+          [fx.worktree],
+          [fx.home],
+          ["/"],
+          ["/*"],
+          ["/**"],
+          ["report.md"],
+          [fx.runDir, "/etc"],
+          [],
+        ]) {
+          const e = await g.ev({ action: "external_directory", resources })
+          expect(e.effect === "deny", `${blockedBy}: external_directory ${JSON.stringify(resources)} was ${e.effect}`)
+        }
+        // Another action on the run dir stays refused.
+        expect((await g.ev({ action: "read", resources: [report] })).effect === "deny", blockedBy + ": a read of the report was not denied")
+        expect((await g.ev({ action: "edit", resources: [join(fx.runDir, "summary.json")] })).effect === "deny", blockedBy + ": an edit of another run dir file was not denied")
+      }
+      if (blockedBy === "metadata") await run()
+      else await withMarker((p) => writeFileSync(p, "{}"), run)
+    }
+  } finally {
+    rmSync(link, { force: true })
+  }
 })
 
 // ---- the lock (M3, N1, F1) ----

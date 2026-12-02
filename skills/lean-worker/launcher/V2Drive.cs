@@ -11,8 +11,16 @@ namespace LeanWorker;
 /// the fallback when that stop itself fails on a launcher failure.
 /// </summary>
 internal sealed class V2Drive(Func<CancellationToken, Task> waitSessionEnded, Func<IStopTarget, string, Task> stop,
-                              Func<int, CancellationToken, Task<bool>> clientExited, Func<Task> interrupt, Func<bool> endedOnItsOwn) : IDisposable
+                              Func<int, CancellationToken, Task<bool>> clientExited, Func<Task> interrupt, Func<bool> endedOnItsOwn,
+                              V2FinalTurn? finalTurn = null) : IDisposable
 {
+    /// <summary>
+    /// W2: the cap's final turn of the run, or null. Once it started, the run's end always runs <see cref="Stop"/>
+    /// (step 5), also after the session ended on its own, and only after its lock and steer are done
+    /// (<see cref="V2FinalTurn.CloseAsync"/>), so no steer reaches the session after the stop.
+    /// </summary>
+    public V2FinalTurn? FinalTurn { get; } = finalTurn;
+
     /// <summary>
     /// Whether the session ended with its own outcome (succeeded, failed, interrupted), not the follower's crashed.
     /// </summary>

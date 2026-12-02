@@ -288,7 +288,8 @@ The launcher knows no specific tool.
      3 × the profile budget) was reached.
    - Error: the gate exited 2, timed out or wrote no readable report, or the trust check fired.
 3. The result block gets a `gate:` line, and each run directory gets `gate.log` and `gate.json`. `summary.json` and
-   `runs.jsonl` get a `gate` object, and `stats` counts a gated run as a success only when the gate was clean.
+   `runs.jsonl` get a `gate` object (its `continues` says whether the chain goes on to another round), and `stats`
+   counts a gated run as a success only when the gate was clean and the run's status is `success`.
 
 ```
 gate:     clean after 2 round(s), findings 2→0

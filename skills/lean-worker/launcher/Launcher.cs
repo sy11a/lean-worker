@@ -39,7 +39,10 @@ internal static class Launcher
 
         LaunchRun run = new(o, gateContext: null);
         int code = await run.RunAsync().ConfigureAwait(false);
-        while (run.LastGate is { Decision: GateChain.Continue })
+        // A round continues the chain only when its gate said so AND the round itself ended success: a round W3 made
+        // permission-denied (or any other non-success) ends the chain with its own code, so a later clean round can
+        // never turn its refusals green (review P3-08 M1).
+        while (run.ContinuesChain)
         {
             // The next round compares against round 1's before-worker trust snapshot and its fixed
             // path list, so nothing that changed on disk since then can become the new baseline.
@@ -54,7 +57,7 @@ internal static class Launcher
                 ChainCostUsd: run.ChainCostUsd,
                 OriginalTask: run.OriginalTask,
                 OriginalName: run.OriginalName,
-                Feedback: run.LastGate.Result,
+                Feedback: run.LastGate?.Result ?? throw new LaunchException("gate chain has no gate result"),
                 Specs: specs,
                 TrustSnapshot: run.TrustSnapshot ?? throw new LaunchException("gate chain has no trust snapshot"),
                 TrustPaths: run.TrustPaths ?? throw new LaunchException("gate chain has no trust paths"),
@@ -70,7 +73,10 @@ internal static class Launcher
 
     /// <summary>
     /// The launcher's exit code after a round: the round's own code, or the gate chain's when the
-    /// round's gate ended the chain (0 clean, 4 stuck, 5 error).
+    /// round's gate ended the chain (4 stuck, 5 error). A clean gate keeps the round's code: 0 for its success, 1 when
+    /// W3 turned the round into permission-denied after the gate (its report did not name every refusal). A continue
+    /// gate keeps the round's code too: the chain loop stops on it only when the round did not end success
+    /// (<see cref="LaunchRun.ContinuesChain"/>), so that code is the round's non-zero one, never 0 (review P3-08 M1).
     /// </summary>
     internal static int ChainExitCode(GateOutcome? lastGate, int code)
     {
@@ -81,7 +87,7 @@ internal static class Launcher
 
         return lastGate.Decision switch
         {
-            GateChain.Clean => 0,
+            GateChain.Clean => code,
             GateChain.Stuck => 4,
             GateChain.Error => 5,
             _ => code,

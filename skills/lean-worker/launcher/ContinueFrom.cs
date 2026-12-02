@@ -164,11 +164,32 @@ internal static class ContinueFrom
         return target;
     }
 
+    /// <summary>
+    /// The report.md in <paramref name="runDir"/> read under <see cref="MissingReport"/>'s rules, through the same read
+    /// (Linux: one descriptor opened without following a link; elsewhere <see cref="ReadByPath"/>): (bytes, null) is
+    /// the report, (null, null) none there, (null, reason) a refusal. W2/W3 read a v2 worker's own report.md with it.
+    /// </summary>
+    internal static (byte[]? Bytes, string? Reason) ReadRunReport(string runDir)
+    {
+        string path = Path.Combine(runDir, ReportFile);
+        return OperatingSystem.IsLinux() ? ReadOnce(path) : ReadByPath(path);
+    }
+
+    /// <summary>
+    /// <see cref="ReadRunReport"/> as trimmed UTF-8 text (a leading byte order mark dropped), or null with
+    /// <paramref name="problem"/> null (none there) or the refusal's reason.
+    /// </summary>
+    internal static string? RunReportText(string runDir, out string? problem)
+    {
+        (byte[]? bytes, problem) = ReadRunReport(runDir);
+        return bytes is null ? null : Json.Utf8.GetString(bytes).TrimStart((char)0xFEFF).Trim();
+    }
+
     private static byte[]? ReadReport(string runDir, out string? problem)
     {
         string path = Path.Combine(runDir, ReportFile);
         string shown = ContextLine.Escape(Path.GetFullPath(path));
-        (byte[]? bytes, string? reason) = OperatingSystem.IsLinux() ? ReadOnce(path) : ReadByPath(path);
+        (byte[]? bytes, string? reason) = ReadRunReport(runDir);
         if (bytes is not null)
         {
             problem = null;
