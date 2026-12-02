@@ -166,6 +166,7 @@ public sealed class StatusCases : IAsyncDisposable
         string orchestrator = await SessionAsync(api, SessionMeta.Orchestrator, "20261202-000000-hxt1-orch", "PROMPT_TOKENS=4 orchestrator step");
         Assert.True(await MeasureRig.WaitOutcomeAsync(api, orchestrator, "succeeded", _end, Cancel), "the orchestrator's step did not succeed");
         (int launched, string runDir) = await _rig.RunAsync("say hi");
+        await _rig.EndLauncherAsync(runDir);
         string worker = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runDir, "status.json"), Cancel))?["session_id"]?.GetValue<string>() ?? "(none)";
         // The wake of the run's end gives the orchestrator a turn: wait for it to be idle again.
         await Task.Delay(TimeSpan.FromSeconds(3), TimeProvider.System, Cancel);
@@ -201,6 +202,7 @@ public sealed class StatusCases : IAsyncDisposable
         OpencodeServer server = await _rig.StartPassingServerAsync();
         using OpencodeApi api = server.Api(directory: null);
         (int launched, string runDir) = await _rig.RunAsync("say hi");
+        await _rig.EndLauncherAsync(runDir);
         string done = await SessionAsync(api, SessionMeta.Worker, "20261202-000000-hxt3-done", "PROMPT_TOKENS=4 a quick step");
         Assert.True(await MeasureRig.WaitOutcomeAsync(api, done, "succeeded", _end, Cancel), "the quick step did not succeed");
         string slow = await SessionAsync(api, SessionMeta.Worker, "20261202-000000-hxt3-slow", "PROMPT_TOKENS=4 SLOW=120 a slow step");
