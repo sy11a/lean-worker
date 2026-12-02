@@ -72,7 +72,9 @@ internal static class V2Fixture
 
     /// <summary>
     /// The seams of a v2 launch that must pass the P3-05 checks: <paramref name="server"/> as the server (listing the
-    /// guard of <paramref name="home"/> active), the guard-pinning accepted list, the sandbox probe answering "runs".
+    /// guard of <paramref name="home"/> active), the guard-pinning accepted list, the sandbox probe answering "runs";
+    /// and the run's wake (P3-09, spec K4) sent once, without the 3 retries 20 s apart, never through a real msg-relay
+    /// (<see cref="WakeSeams.NoWait"/>). A wake test sets its own retries after this.
     /// </summary>
     public static void Launch(Options o, FakeV2Server server, string home)
     {
@@ -82,5 +84,6 @@ internal static class V2Fixture
         o.ServerHandler = server;
         o.AcceptedVersions = Accepted(server.Version);
         o.SandboxProbe = () => null;
+        WakeSeams.NoWait(o);
     }
 }

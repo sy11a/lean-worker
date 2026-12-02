@@ -426,6 +426,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         o.SandboxProbe = () => V2GuardSetup.SandboxProbe();
         // The harness's server is no systemd unit: the listener check expects its process instead (review M2).
         o.ServerListener = Server is null ? null : ListenerIdentity.Process(Server.ProcessId);
+        Relay.Apply(o);
         using IDisposable scope = LaunchEnvironment(Home.Work);
         return await Launcher.RunAsync(o);
     }
@@ -462,6 +463,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         o.OwnerTrack = Track;
         o.SandboxProbe = () => V2GuardSetup.SandboxProbe();
         o.ServerListener = Server is null ? null : ListenerIdentity.Process(Server.ProcessId);
+        Relay.Apply(o);
         configure?.Invoke(o);
         int code;
         using (LaunchEnvironment(Home.Work, extra))
@@ -472,6 +474,12 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         string status = Directory.GetFiles(Records, "status.json", SearchOption.AllDirectories).OrderByDescending(f => File.GetLastWriteTimeUtc(f)).First();
         return (code, Path.GetDirectoryName(status)!);
     }
+
+    /// <summary>
+    /// The msg-relay runner of every launch of the rig (P3-09): it records each call and starts nothing, so a harness
+    /// launch never messages a real relay (the harness may run inside a session whose MSG_RELAY_NAME is set).
+    /// </summary>
+    public RecordingRelay Relay { get; } = new();
 
     /// <summary>
     /// The run's summary.json.

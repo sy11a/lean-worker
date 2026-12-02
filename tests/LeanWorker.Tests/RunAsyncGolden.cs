@@ -137,6 +137,8 @@ internal static partial class RunAsyncGolden
             Directory.SetCurrentDirectory(cleanCwd);
             Console.SetOut(outWriter);
             Options o = new() { TaskFile = Path.Combine(root, "task.md"), RunsRoot = root, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "golden" };
+            // P3-09: a v2 run's wake is sent once with no wait and never through a real msg-relay; a test may set its own.
+            WakeSeams.NoWait(o);
             configure?.Invoke(o);
             // A gate context runs that one round directly (as the launcher's loop would build it), so a test can
             // hand a later round a spec that differs from what profiles.json now says.
