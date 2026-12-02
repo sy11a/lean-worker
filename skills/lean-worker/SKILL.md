@@ -297,15 +297,18 @@ The launcher checks the end states in this order (the first that applies wins): 
   Offer it to the user in one sentence; run it only on their go.
 - `status: budget-exceeded`: the spend reached the budget. The worker's tools were blocked and it got
   one final turn for its report (a `HANDOFF`, in `report.md`), then the launcher stopped it: on opencode 2
-  through one steering message, on the other runtimes one more step under the wrap-up hook (a run
-  without that hook is stopped at once). Read the report, check the state with `git status`, then raise
+  through one steering message (that final turn is cut after three minutes), on the other runtimes one
+  more step under the wrap-up hook (a run without that hook is stopped at once). Read the report, check the state with `git status`, then raise
   the profile's budget or split the task.
 - `status: permission-denied` (exit 1): an opencode 2 run had a permission request refused (the floor or
   the guard said no). `summary.json` (`refused`) and the result block list each refused action with its
   resources. The run stays `permission-denied` unless the worker ended `success`, the profile has at
   least one gate, every gate passed, and the report has a `## Refused actions` section (exactly that
   heading, outside code fences, once) whose list items name each refused action and its resource on one
-  line. Without a gate it is always `permission-denied`. Show the user the list; if a refused command is
+  line, each as a whole word (set off by spaces, backticks or quotes). A refusal whose action or resource
+  is unknown can never be excused. Without a gate it is always `permission-denied`. A gate round that
+  ends `permission-denied` (or any other non-success) ends the gate chain with exit 1, even when its
+  gate asked for another round. Show the user the list; if a refused command is
   needed, add it to the profile's `allowedTools`.
 - `status: no-usage` (exit 1): the launcher stopped the worker after three steps in a row without
   token numbers (the provider sent no usage, or only zeros), so neither its cost nor its context fill

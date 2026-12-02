@@ -987,8 +987,9 @@ internal sealed class SessionFollower
 
         if (FinalTurn is { } turn)
         {
-            // W2: the cap starts the final turn (the lock, one steer) instead of the stop; the root steps after it are
-            // counted, so a turn that runs on is stopped (V2FinalTurn.MaxSteps).
+            // W2: the cap starts the final turn instead of the stop: Reached writes wrapup.json (budget) here, on this
+            // thread, before the lock and the one steer start on a pool thread (m1); the root steps after it are
+            // counted, so a turn that runs on is stopped (V2FinalTurn.MaxSteps), as is one past V2FinalTurn.Deadline.
             if (cap)
             {
                 turn.Reached();

@@ -186,14 +186,15 @@ internal sealed class V2Client
     }
 
     /// <summary>
-    /// The run's follower, with the cap's final turn (W2: the metadata block, the permissions lock over the session's
-    /// floor, one steer, then the one stop) that <paramref name="requestStop"/> stops.
+    /// The run's follower, with the cap's final turn (W2: the budget wrapup.json written on the follower's thread, the
+    /// metadata block, the permissions lock over the session's floor, one steer, then the one stop, with a deadline)
+    /// that <paramref name="requestStop"/> stops.
     /// </summary>
     private SessionFollower Follower(Opencode2Api api, Meter meter, Outcome outcome, RunStatus? live, Action<WorkerStop> requestStop)
     {
         SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, requestStop, line => Log(line));
         follower.FinalTurn = new V2FinalTurn(api, _sessionId, Opencode2Runtime.WorkerMeta(_ownerTrack, _spec.RunDir, _spec.Generation), _floor,
-            _spec.RunDir, () => follower.End is not null, requestStop, line => Log(line));
+            _spec.RunDir, () => follower.End is not null, requestStop, line => Log(line), () => meter.WriteBudgetMarkerFile());
         return follower;
     }
 

@@ -12,8 +12,10 @@
 //   follows from a reader: the report is then not covered at all;
 // - each refused {action, resources} must be named on one list item line of the section (a line starting with "-",
 //   "*" or "+" and a space, or a number with "." or ")" and a space, after any indentation): the action and each
-//   resource literally present (ordinal), the action outside the span of the resource it is paired with; an item
-//   without resources needs its action on a list item line. Continuation lines of an item do not count.
+//   resource literally present (ordinal) on token boundaries (the line's start or end, whitespace, a backtick, a single
+//   or a double quote on each side; review P3-08 m5: "edit" inside "credit" names nothing, and neither does "bash:"),
+//   the action outside the span of the resource it is paired with; an item without resources needs its action on a
+//   list item line. Continuation lines of an item do not count.
 
 namespace LeanWorker;
 
@@ -157,7 +159,7 @@ internal static class ReportSections
     {
         if (resources.Count is 0)
         {
-            return line.Contains(action, StringComparison.Ordinal);
+            return HasToken(line, action);
         }
 
         foreach (string resource in resources)
@@ -172,14 +174,16 @@ internal static class ReportSections
     }
 
     /// <summary>
-    /// The resource is on the line, and the action is too, outside one occurrence of the resource.
+    /// The resource is on the line as a token, and the action is too, outside that occurrence of the resource (review
+    /// P3-08 m5: <c>edit</c> inside "credit" or <c>/etc/x</c> inside <c>/etc/xyz</c> names nothing).
     /// </summary>
     private static bool NamesPair(string line, string action, string resource)
     {
-        for (int at = line.IndexOf(resource, StringComparison.Ordinal); at >= 0; at = line.IndexOf(resource, at + 1, StringComparison.Ordinal))
+        for (int at = TokenAt(line, resource, 0); at >= 0; at = TokenAt(line, resource, at + 1))
         {
-            string rest = $"{line[..at]}\0{line[(at + resource.Length)..]}";
-            if (rest.Contains(action, StringComparison.Ordinal))
+            // The occurrence becomes one space: both its neighbours are already boundaries, so no new token appears.
+            string rest = $"{line[..at]} {line[(at + resource.Length)..]}";
+            if (HasToken(rest, action))
             {
                 return true;
             }
@@ -187,6 +191,35 @@ internal static class ReportSections
 
         return false;
     }
+
+    private static bool HasToken(string line, string token) => TokenAt(line, token, 0) >= 0;
+
+    /// <summary>
+    /// The first index at or after <paramref name="from"/> where <paramref name="token"/> stands on token boundaries:
+    /// the line's start or end, whitespace, a backtick, a single or a double quote on each side; -1 when none. An
+    /// empty token is never found.
+    /// </summary>
+    private static int TokenAt(string line, string token, int from)
+    {
+        if (token.Length is 0)
+        {
+            return -1;
+        }
+
+        for (int at = from > line.Length ? -1 : line.IndexOf(token, from, StringComparison.Ordinal); at >= 0;
+             at = at + 1 > line.Length ? -1 : line.IndexOf(token, at + 1, StringComparison.Ordinal))
+        {
+            int end = at + token.Length;
+            if ((at is 0 || IsBoundary(line[at - 1])) && (end == line.Length || IsBoundary(line[end])))
+            {
+                return at;
+            }
+        }
+
+        return -1;
+    }
+
+    private static bool IsBoundary(char c) => char.IsWhiteSpace(c) || c is '`' or '\'' or '"';
 
     /// <summary>
     /// The line with up to three leading spaces removed (a tab or a fourth space stays: an indented code line).

@@ -188,23 +188,37 @@ internal sealed class Meter(PriceBook prices, string provider, string runDir, de
     /// </summary>
     public void WriteBudgetMarker()
     {
-        lock (_lock)
+        try
         {
-            try
-            {
-                File.WriteAllText(WrapUpFile, new JsonObject
-                {
-                    ["at"] = DateTimeOffset.Now.ToString("o"),
-                    ["spent_usd"] = Spent,
-                    ["budget_usd"] = budget,
-                    ["reason"] = BudgetReason + handoffText,
-                }.ToJsonString(Json.Indented), Json.Utf8);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            WriteBudgetMarkerFile();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            lock (_lock)
             {
                 Notes.Add("the budget cap's final turn: writing wrapup.json failed, so the worker was stopped at once (G12): " + EvidenceBlock.OneLine(ex.Message));
-                throw;
             }
+
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Writes <c>wrapup.json</c> with the budget reason, nothing else (no note): G12's <see cref="WriteBudgetMarker"/>,
+    /// and on v2 the follower thread at the cap, before the final turn's lock (W2, review P3-08 m1: the guard treats the
+    /// marker as blocked, so the gap until the PATCHes land is closed by a local write). Throws when the write fails.
+    /// </summary>
+    public void WriteBudgetMarkerFile()
+    {
+        lock (_lock)
+        {
+            File.WriteAllText(WrapUpFile, new JsonObject
+            {
+                ["at"] = DateTimeOffset.Now.ToString("o"),
+                ["spent_usd"] = Spent,
+                ["budget_usd"] = budget,
+                ["reason"] = BudgetReason + handoffText,
+            }.ToJsonString(Json.Indented), Json.Utf8);
         }
     }
 

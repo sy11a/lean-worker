@@ -156,6 +156,15 @@ internal sealed class LaunchRun
     public GateContext? GateContext { get; }
     public Gate.GateResult? GateResult { get; private set; }
     public GateOutcome? LastGate { get; private set; }
+
+    /// <summary>
+    /// True when the chain goes on to another round: this round's gate decided <c>continue</c> AND the round ended
+    /// <c>success</c>. A round that ended anything else (W3's <c>permission-denied</c> after a gate with findings, ...)
+    /// ends the chain with its own code, so a later clean round can never hide its refusals (review P3-08 M1). The
+    /// chain loop, the live status's end, the worktree's keep and the result block's gate line all read this one rule.
+    /// </summary>
+    public bool ContinuesChain => LastGate is { Decision: GateChain.Continue } && _status is "success";
+
     public string ChainId { get; private set; } = string.Empty;
     public int Round { get; } = 1;
     public IReadOnlyList<int> Counts { get; private set; } = [];
@@ -302,7 +311,7 @@ internal sealed class LaunchRun
             int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 }; // W6 (RunEnd.ExitCode)
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
-            _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), LastGate is { Decision: GateChain.Continue } ? GateChain.Continue : null);
+            _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), ContinuesChain ? GateChain.Continue : null);
             await PrintAsync().ConfigureAwait(false);
             return code;
         }
@@ -398,7 +407,7 @@ internal sealed class LaunchRun
             return;
         }
 
-        if (LastGate is { Decision: GateChain.Continue })
+        if (ContinuesChain)
         {
             // The chain continues: the worktree stays for the next round.
             worktree.KeepForChain();
@@ -2899,6 +2908,13 @@ internal sealed class LaunchRun
         // The commands form adds the per-command breakdown to the continue and stuck lines; clean
         // and error stay the same text either way.
         string? breakdown = outcome.Commands is null ? null : GateRound.Counts(NonNull(_gates), outcome.Commands);
+        if (outcome.Decision is GateChain.Continue && !ContinuesChain)
+        {
+            // M1: the gate had findings, but the round itself did not end success, so the chain ends here.
+            string ended = breakdown is null ? string.Empty : $" ({breakdown})";
+            return string.Create(ic, $"gate:     round {Round.ToString(ic)}, {n.ToString(ic)} finding(s){ended}; chain ended: round {_status}");
+        }
+
         return outcome.Decision switch
         {
             GateChain.Clean => string.Create(ic, $"gate:     clean after {Round.ToString(ic)} round(s), findings {string.Join('→', outcome.Counts)}"),

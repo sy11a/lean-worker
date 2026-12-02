@@ -308,8 +308,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `permissions` array is the other route. It applies mid-run (`HX-M7-session-config`): a tool call already chosen
   in the running step fails `permission.rejected`, and from the next step on the denied tool is not offered.) (D13)
   `unit`, `HX-W2-budget-cap`
-  As built (P3-08), v2 (`V2FinalTurn`): at the cap the follower starts the final turn instead of the stop; on a pool
-  thread the launcher (1) PATCHes the session's `metadata` with `blocked: "budget"` (`SessionMeta` accepts `blocked`,
+  As built (P3-08), v2 (`V2FinalTurn`): at the cap the follower starts the final turn instead of the stop. First, on
+  the follower's own thread, it writes `<runDir>/wrapup.json` with the budget reason (`Meter.WriteBudgetMarkerFile`):
+  the guard treats that marker as blocked, so a tool call chosen before the PATCHes land is refused too (fix 1, m1).
+  Then on a pool thread the launcher (1) PATCHes the session's `metadata` with `blocked: "budget"` (`SessionMeta` accepts `blocked`,
   only `"budget"`, only on a worker), (2) PATCHes its `permissions` with the session's floor followed by `{*, *, deny}`
   and allows of `edit`/`write` of `<runDir>/report.md` and of `external_directory` for the run dir, `<runDir>/*` and
   the report (the run dir lies outside the worktree; each path as written and real; last match wins, so nothing the
@@ -317,10 +319,15 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   id `msg_lw` + 24 hex of SHA-256 of `<track>/<run>/budget`, so a retry never doubles the turn) asking for the report
   with the `HANDOFF` block, unless the session's end was already seen, (4) lets the turn end: the run waits for the
   session's end, and asks the stop once 3 root steps ended after the cap's (the step in flight, the report write, the
-  closing text), (5) stops through the one stop (W5) however the turn ended, the session's own end included. Before
+  closing text), or once `V2FinalTurn.Deadline` (3 minutes) passed after the cap, whatever the steps did (fix 1, m2: a
+  step that never ends does not run on to the run's timeout), (5) stops through the one stop (W5) however the turn
+  ended, the session's own end included. Before
   that stop the final turn is closed: a cap reached later sends nothing, and a lock or steer under way is awaited (each
-  call time-limited), so no steer reaches the session after the stop. A PATCH or steer that fails asks the stop at once
-  (fail closed) and the summary names the failed step. The run is `budget-exceeded` whatever way the turn ended. A
+  call time-limited), so no steer reaches the session after the stop. A marker write, PATCH or steer that fails asks
+  the stop at once (fail closed) and the summary names each failed step; a failed lock step does not skip the others
+  (the marker and both PATCHes are each attempted, fix 1, m1), and the steer is sent only when all of them held. A run
+  dir (as written or real) holding `*`, `?`, `[` or `]` is never written into the lock's patterns: the permissions
+  PATCH is refused and fails closed the same way (fix 1, m9). The run is `budget-exceeded` whatever way the turn ended. A
   `report.md` the worker wrote itself (only possible while blocked) is read once with `ContinueFrom`'s bounded,
   no-link read and becomes the body of the launcher's `report.md`; a refused one (a link, not a regular file, over
   1 MiB) is noted and not used. Not measured: the resource 2.4.2 gives an `external_directory` request for a file
@@ -344,7 +351,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `Refusals.Total` is above 0 (v2 runs; v1 and Claude runs have no `refused` list). The status is decided before the
   gate and again after it: on a `success` with a gate configured the rule waits for the gate (which runs only on a
   `success`), then turns the run `permission-denied` unless the gate's round is clean (every command clean) and the
-  report covers the refusals; a clean gate then keeps the round's exit code (1 for `permission-denied`), not 0. The
+  report covers the refusals; a clean gate then keeps the round's exit code (1 for `permission-denied`), not 0. A
+  round that ends anything but `success` ends the gate chain, whatever its gate decided: the chain goes on only while
+  the gate says `continue` and the round ended `success` (`LaunchRun.ContinuesChain`), and the launcher exits with the
+  non-success round's own code (`Launcher.ChainExitCode`), so a later clean round can never turn an earlier round's
+  refusals green (fix 1, M1); the result block's gate line then reads `chain ended: round <status>`. The
   report is the body the launcher writes to `report.md` (the worker's final message, or its own `report.md`, W2).
   `ReportSections` checks it, closed: the heading is the line `## Refused actions`, exactly, at line start, outside
   fenced code (a fence opens at up to three spaces and three or more backticks or tildes and closes at a line of the
@@ -352,8 +363,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   section runs to the next level-1 or level-2 heading (ATX, or a setext underline, which also takes the line above it
   out); a line outside fences starting with `<` (a possible HTML block) makes the whole report not covered; each
   refused `{action, resources}` must have a list item line (`-`, `*`, `+`, or `N.`/`N)`, then a space) holding the
-  action and each resource literally, the action outside the resource's span; continuation lines do not count.
-  Refusals not itemised exactly (more than `Refusals.MaxItems`, or a text cut at `MaxText`) are never covered.
+  action and each resource literally, each on token boundaries (the line's start or end, whitespace, a backtick, a
+  single or a double quote on each side: `edit` inside "credit" or `/etc/x` inside `/etc/xyz` does not count; fix 1,
+  m5), the action outside the resource's span; continuation lines do not count.
+  Refusals not itemised exactly (more than `Refusals.MaxItems`, a text cut at `MaxText`, or an item whose real pair is
+  unknown: the placeholder action `permission` of an ask no `permission.asked` matched, `?` for a tool never named, or
+  no resource; fix 1, m4) are never covered.
 - **W4** A `--continue-from` run copies the predecessor's `report.md` into its inbox as `previous-report.md`, and
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
   As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id that is not a directory
