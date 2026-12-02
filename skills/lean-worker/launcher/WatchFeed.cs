@@ -139,6 +139,10 @@ internal sealed class WatchFeed : IAsyncDisposable
         {
             return;
         }
+        catch (OperationCanceledException)
+        {
+            // A loop that ended by the cancellation asked for here: the stop this watch requested, not an error.
+        }
 
         _linked?.Dispose();
         _refresh.Dispose();
@@ -295,11 +299,23 @@ internal sealed class WatchFeed : IAsyncDisposable
     /// </summary>
     private async Task EventLoopAsync(CancellationToken token)
     {
-        TimeSpan pause = TimeSpan.FromSeconds(1);
+        // The waits are 1, 2, 4, 8, 16, 30, 30 s; a stream that stayed open longer than the longest wait starts again at 1 s.
+        TimeSpan first = TimeSpan.FromSeconds(1);
+        TimeSpan next = first;
         while (!token.IsCancellationRequested)
         {
             long opened = _reader.Clock.GetTimestamp();
-            string problem = await StreamAsync(token).ConfigureAwait(false);
+            string problem;
+            try
+            {
+                problem = await StreamAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // The watch is over: a read cancelled mid-stream (mid-chunk) is its own request, not a failure.
+                return;
+            }
+
             if (token.IsCancellationRequested)
             {
                 return;
@@ -307,7 +323,8 @@ internal sealed class WatchFeed : IAsyncDisposable
 
             SetEventsProblem(problem);
             RequestRefresh();
-            pause = _reader.Clock.GetElapsedTime(opened) > MaxEventPause ? TimeSpan.FromSeconds(1) : Min(pause * 2, MaxEventPause);
+            TimeSpan pause = _reader.Clock.GetElapsedTime(opened) > MaxEventPause ? first : next;
+            next = Min(pause * 2, MaxEventPause);
             try
             {
                 await _sleep(pause, token).ConfigureAwait(false);

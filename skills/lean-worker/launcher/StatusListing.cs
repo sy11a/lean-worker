@@ -109,7 +109,7 @@ internal static class StatusListing
 
     /// <summary>
     /// Whether a listing with a window lists a row: live, orphaned, unknown, unreadable and
-    /// shared-dir rows always, whatever their age (they are what the operator has to see); ended
+    /// shared-dir rows and rows with a T8 mark always, whatever their age (they are what the operator has to see); ended
     /// rows with a final state (lost and gone included) and legacy rows when they ended (or,
     /// without an end time, started) after the cutoff, or carry no time at all.
     /// </summary>
@@ -120,8 +120,9 @@ internal static class StatusListing
             return true;
         }
 
-        // T8: an undelivered wake is shown whatever its age, until a delivery is recorded.
-        if (r.Marks.Contains(StatusMerge.WakeMark, StringComparer.Ordinal))
+        // T8: a marked row (an undelivered wake until a delivery is recorded, budget-exceeded, no-usage,
+        // permission-denied, a failed reload) is shown whatever its age. Marks are set only by the one table's merge.
+        if (r.Marks.Count > 0)
         {
             return true;
         }
