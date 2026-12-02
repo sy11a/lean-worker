@@ -295,6 +295,95 @@ public sealed class OrchestratorGuardCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// Creates (with the password) a child of <paramref name="parent"/> by <c>POST /api/session</c> with <c>parentID</c>,
+    /// passing no metadata, permissions or location (all three the parent's); its id.
+    /// </summary>
+    private static async Task<string> ChildAsync(OpencodeServer server, string parent)
+    {
+        using OpencodeApi api = server.Api(directory: null);
+        JsonObject body = new()
+        {
+            ["parentID"] = parent,
+            ["agent"] = "build",
+            ["model"] = new JsonObject { ["id"] = V2LaunchRig.ModelId, ["providerID"] = V2LaunchRig.Provider },
+        };
+        OpencodeApi.Answer created = await api.SendAsync(HttpMethod.Post, "/api/session", body, V2LaunchRig.Cancel);
+        Assert.True(created.Status is 200, "POST /api/session (child): " + created);
+        return HookLog.Text(created.Json?["data"]?["id"]) ?? throw new InvalidOperationException("no child session id: " + created);
+    }
+
+    /// <summary>
+    /// What a child's <c>GET /api/session/&lt;id&gt;</c> answer shows: its keys, its <c>parentID</c> (and whether it is
+    /// <paramref name="parent"/>), its metadata and the parent's (and whether they are equal: inherited), its permissions
+    /// and the body itself.
+    /// </summary>
+    private static string ChildAnswer(string childBody, string parentBody, string parent)
+    {
+        JsonNode? childInfo = Data(childBody);
+        string childMeta = childInfo?["metadata"]?.ToJsonString() ?? "null";
+        string parentMeta = Data(parentBody)?["metadata"]?.ToJsonString() ?? "null";
+        string keys = childInfo is JsonObject o ? string.Join(',', o.Select(p => p.Key).Order(StringComparer.Ordinal)) : "(none)";
+        return "keys " + keys + "; parentID " + (childInfo?["parentID"]?.ToJsonString() ?? "(absent)")
+            + " (the parent's id: " + (HookLog.Text(childInfo?["parentID"]) == parent) + ")"
+            + "\nchild metadata " + childMeta + "\nparent metadata " + parentMeta + "\nmetadata inherited (equal to the parent's): " + (childMeta == parentMeta)
+            + "\nchild permissions " + M7Probe.Clip(childInfo?["permissions"]?.ToJsonString() ?? "null", 300)
+            + "\nGET child body: " + M7Probe.Clip(childBody, 1500);
+    }
+
+    /// <summary>
+    /// The <c>data</c> of a JSON answer body, or null when the body is not JSON.
+    /// </summary>
+    private static JsonNode? Data(string body)
+    {
+        try
+        {
+            return JsonNode.Parse(body)?["data"];
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// HX-277-child-guarded (#277 review minor 2): with the password, an orchestrator root session, then a child of it
+    /// through 2.4.2's <c>POST /api/session</c> with <c>parentID</c> set to the orchestrator's id (its
+    /// <c>/openapi.json</c>: the child takes the parent's location, and inherits its metadata and rules when none are
+    /// passed; none are). The child's <c>GET /api/session/&lt;id&gt;</c> answer is written down (its <c>parentID</c> field
+    /// and whether its metadata is the orchestrator's). A <c>touch</c> outside the worktree in the child is guarded as a
+    /// worker or unknown session's (refused, or held in the sandbox): its file does not exist. The parent's own
+    /// <c>touch</c>, run before the child exists, runs (the control).
+    /// </summary>
+    [Fact]
+    public async Task HX_277_child_guardedAsync()
+    {
+        OpencodeServer server = await StartAsync();
+        await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
+        (JsonObject metadata, string sessionId) = Orchestrator("20261202-130000-orchestrator-0000277k");
+        string parent = await SessionAsync(server, sessionId, metadata);
+        // The parent's turn first: a child wakes its parent each time it finishes.
+        string markerParent = Path.Combine(_rig.Home.Root, "277-parent-ran");
+        GuardRun inParent = await TurnAsync(server, events, parent, GuardRun.Seq(GuardRun.Shell("touch " + markerParent)), TimeSpan.FromSeconds(5));
+
+        string child = await ChildAsync(server, parent);
+        (int childStatus, string childBody) = await server.GetAsync("/api/session/" + child, V2LaunchRig.Cancel);
+        (_, string parentBody) = await server.GetAsync("/api/session/" + parent, V2LaunchRig.Cancel);
+        string answer = ChildAnswer(childBody, parentBody, parent);
+
+        string markerChild = Path.Combine(_rig.Home.Root, "277-child-ran");
+        GuardRun inChild = await TurnAsync(server, events, child, GuardRun.Seq(GuardRun.Shell("touch " + markerChild)), TimeSpan.FromSeconds(5));
+
+        GuardRun.Note(nameof(HX_277_child_guardedAsync), "parent " + parent + ", child " + child + "\nGET child " + Text(childStatus) + ": " + answer
+            + "\n\nchild touch (" + Kind(inChild, "touch " + markerChild) + "):\n" + Calls(inChild) + "\nparent touch:\n" + Calls(inParent)
+            + "\nmarkers: child " + File.Exists(markerChild) + ", parent " + File.Exists(markerParent));
+
+        Assert.True(childStatus is 200, "GET the child: " + childBody);
+        Assert.True(ShellCall(inChild, "touch " + markerChild) is not null, "the child made no touch call:\n" + Calls(inChild));
+        Assert.False(File.Exists(markerChild), "the child's touch outside the worktree ran unguarded:\n" + Calls(inChild));
+        Assert.True(File.Exists(markerParent), "the orchestrator's own touch did not run:\n" + Calls(inParent));
+    }
+
+    /// <summary>
     /// One request without any <c>Authorization</c> header: its status and body.
     /// </summary>
     private static async Task<(int Status, string Body)> AnonymousAsync(OpencodeServer server, HttpMethod method, string path, JsonNode? body)

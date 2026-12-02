@@ -473,6 +473,27 @@ to `measure/HX_277_no_password_routesAsync.txt`. Run on `3d2f349` (opencode 2.4.
 (`"Authentication required"`); afterwards the would-be created and imported ids are 404, the worker session's metadata
 and messages are unchanged, the session lists hold only the worker session, and the stub saw no agent call.
 
+## HX-277-child-guarded (#277 review minor 2)
+
+Why: the pass-through treats a session as root when its `parentID` is absent or null. If a child of an orchestrator
+named its parent under another field and inherited the orchestrator's metadata, it would pass. Run
+(`OrchestratorGuardCases`, both plugins loaded): with the password, an orchestrator root session runs a `touch` outside
+the worktree (the control). Then a child is created by `POST /api/session` with `parentID` set to the orchestrator's id
+and no metadata or permissions (2.4.2's `/openapi.json`: the child inherits both), and read back with `GET
+/api/session/<id>`. The child then runs a `touch` outside the worktree. The case expects the child's file to be absent
+(refused or held in the sandbox) and the parent's file to exist. It writes the child's answer to
+`measure/HX_277_child_guardedAsync.txt`.
+
+| Measured | Value |
+| --- | --- |
+| Child `GET` keys | _to fill after the run_ |
+| Child's `parentID` (equal to the orchestrator's id?) | _to fill_ |
+| Child metadata inherited (equal to the parent's?) | _to fill_ |
+| Child's `touch` outside the worktree | _to fill_ (refused / sandboxed, guard message) |
+| Parent's `touch` (control) | _to fill_ |
+
+Run on: _to fill_ (opencode 2.4.2).
+
 ## HX-M7-attach (plan G7, A4)
 
 Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.

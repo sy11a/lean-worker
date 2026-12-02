@@ -840,6 +840,40 @@ test("#277 negatives: a child, runDir null or \"\", another role, a bad handoff,
   await assertClosed(g, "get throws")
 })
 
+// #277 review minor 1: an object whose own keys are `own` and whose prototype holds `inherited` (as code in the server
+// polluting a prototype could make; JSON cannot).
+const inheriting = (inherited: any, own: any): any => Object.assign(Object.create(inherited), own)
+
+const minorHandoff = (): string => join(fx.worktree, ".lean-worker", "handoff.md")
+
+// runDir inherited: the worker path reads it through the prototype and guards the session as a worker (red on HEAD~1,
+// whose own-key check missed it and passed the session).
+test("#277 negatives (review minor 1): an inherited runDir is guarded as a worker", async () => {
+  const g = await makeGuard()
+  g.sessions.set("s1", session("bash", { top: { metadata: inheriting({ runDir: fx.runDir }, { role: "orchestrator", handoff: minorHandoff() }) } }))
+  await assertWorker(g, "runDir inherited")
+})
+
+// The rest carry no runDir, so the worker path finds no absolute runDir and refuses every hook (each red on HEAD~1, which
+// read role, handoff and id through the prototype and took no parent key but parentID, so passed it).
+const minorShapes: Array<[string, () => any]> = [
+  ["role inherited", () => orchestrator({}, { metadata: inheriting({ role: "orchestrator" }, { handoff: minorHandoff() }) })],
+  ["handoff inherited", () => orchestrator({}, { metadata: inheriting({ handoff: minorHandoff() }, { role: "orchestrator" }) })],
+  ["role and handoff inherited", () => orchestrator({}, { metadata: inheriting({ role: "orchestrator", handoff: minorHandoff() }, {}) })],
+  ["id inherited", () => inheriting({ id: "s1" }, orchestrator({}, { id: undefined }))],
+  ["parentId", () => orchestrator({}, { parentId: "ses_parent" })],
+  ["parentId empty", () => orchestrator({}, { parentId: "" })],
+  ["parent", () => orchestrator({}, { parent: "ses_parent" })],
+  ["parent an object", () => orchestrator({}, { parent: { id: "ses_parent" } })],
+]
+for (const [why, shape] of minorShapes) {
+  test(`#277 negatives (review minor 1): ${why} is guarded (fail closed)`, async () => {
+    const g = await makeGuard()
+    g.sessions.set("s1", shape())
+    await assertClosed(g, why)
+  })
+}
+
 // Guarded exactly as a worker: a shell call rewritten into the sandbox and raised once, the lock taken, a command the
 // floor does not allow refused, a read of the password file denied whatever effect it came with, no id refused.
 const assertWorker = async (g: any, why: string): Promise<void> => {

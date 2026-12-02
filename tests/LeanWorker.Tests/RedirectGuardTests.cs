@@ -771,8 +771,10 @@ public sealed class RedirectGuardTests : IDisposable
         // P3-08: the wrapup.json block and the blocked run's external_directory cases ran.
         Assert.Equal(3, results.Keys.Count(k => k.StartsWith("blocked by wrapup.json:", StringComparison.Ordinal)));
         Assert.Contains(results.Keys, k => k.StartsWith("blocked: external_directory", StringComparison.Ordinal));
-        // #277: the root orchestrator pass-through, its negatives and the per-call re-read ran.
-        Assert.Equal(4, results.Keys.Count(k => k.StartsWith("#277 ", StringComparison.Ordinal)));
+        // #277: the root orchestrator pass-through, its negatives and the per-call re-read ran, and the review minor 1
+        // negatives (an inherited runDir, and the eight fail-closed shapes, one case each).
+        Assert.Equal(4, results.Keys.Count(k => k.StartsWith("#277 ", StringComparison.Ordinal) && !k.Contains("(review minor 1)", StringComparison.Ordinal)));
+        Assert.Equal(9, results.Keys.Count(k => k.StartsWith("#277 negatives (review minor 1): ", StringComparison.Ordinal)));
     }
 
     private string BuildCasesScript(IReadOnlyList<(string Label, string Tool, string Command)> cases)
