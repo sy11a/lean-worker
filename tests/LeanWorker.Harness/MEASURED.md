@@ -486,13 +486,14 @@ and no metadata or permissions (2.4.2's `/openapi.json`: the child inherits both
 
 | Measured | Value |
 | --- | --- |
-| Child `GET` keys | _to fill after the run_ |
-| Child's `parentID` (equal to the orchestrator's id?) | _to fill_ |
-| Child metadata inherited (equal to the parent's?) | _to fill_ |
-| Child's `touch` outside the worktree | _to fill_ (refused / sandboxed, guard message) |
-| Parent's `touch` (control) | _to fill_ |
+| Child `GET` keys | `agent, cost, id, location, metadata, model, parentID, permissions, projectID, time, tokens` |
+| Child's `parentID` (equal to the orchestrator's id?) | yes (`parentID`, the orchestrator's id) |
+| Child metadata inherited (equal to the parent's?) | yes: `role: orchestrator`, the same `handoff` |
+| Child's `touch` outside the worktree | refused: `lean-worker-guard: the session cannot be read, so every tool is refused (the session's metadata has no absolute runDir)`; file absent |
+| Parent's `touch` (control) | ran; file present |
 
-Run on: _to fill_ (opencode 2.4.2).
+Run on: `a9578fd` (opencode 2.4.2), passed. A child of an orchestrator carries the orchestrator's metadata and is
+refused every tool by the guard (the operator's root-only decision, #277); the pass-through does not reach it.
 
 ## HX-M7-attach (plan G7, A4)
 
