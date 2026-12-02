@@ -61,8 +61,10 @@ internal static partial class Commands
     internal static PriceBook LoadPrices(Dictionary<string, string?> f) => PriceBook.Load(RunsRoot(f), f.GetValueOrDefault("--prices"));
 
     /// <summary>
-    /// PreToolUse hook: once the launcher has written wrapup.json, deny every tool call with its reason.
-    /// A hook failure must never block the worker; the launcher's budget still applies.
+    /// <c>hook --run-dir &lt;dir&gt;</c>: the worker's PreToolUse hook: once the launcher has written wrapup.json, deny
+    /// every tool call with its reason. A hook failure must never block the worker; the launcher's budget still applies.
+    /// <c>hook session-start</c> (the orchestrator's SessionStart hook, spec T5) is <see cref="SessionStartHook"/>,
+    /// dispatched by Program before this.
     /// </summary>
     public static int Hook(string[] args)
     {

@@ -26,6 +26,8 @@ internal static class Program
         {
             return args.FirstOrDefault() switch
             {
+                // The orchestrator's SessionStart hook (spec T5) never fails its session: always 0 (A3).
+                "hook" when args is [_, "session-start", ..] => await SessionStartHook.RunAsync(args[2..], SessionStartHook.ForHost()).ConfigureAwait(false),
                 "hook" => Commands.Hook(args[1..]),
                 "quota" => Commands.Quota(args[1..]),
                 "cost" => Commands.Cost(args[1..]),

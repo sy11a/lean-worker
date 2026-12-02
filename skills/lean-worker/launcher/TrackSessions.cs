@@ -5,8 +5,9 @@
 // sessions that are not archived is refused (exit 2), as is a cursor that repeats.
 //
 // Live (I3, the opencode side): a root session of the track with role orchestrator that is not archived. 2.4.2 has no
-// "lost" state (SessionInfo), so not archived is the whole test. A Claude record (T5) also holds a track in I3; T5's
-// records do not exist yet (P3-06/T5 builds them), so this check covers opencode sessions only.
+// "lost" state (SessionInfo), so not archived is the whole test. A Claude record (T5) also holds a track in I3: that is
+// ClaudeRecordSource.LiveHolder's check (OrchestratorCommand), and the session-start hook (SessionStartHook) uses this one
+// for the opencode side; this class covers opencode sessions only.
 
 using System.Globalization;
 

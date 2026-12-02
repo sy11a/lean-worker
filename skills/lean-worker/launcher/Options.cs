@@ -78,6 +78,10 @@ internal sealed class Options
 
         Other commands:
           hook --run-dir <dir>       the worker's pre-tool hook (installed by the launcher)
+          hook session-start [--track <repo>[/<name>]]
+                                     the Claude Code SessionStart hook of an orchestrator session: records it as its
+                                     track's orchestrator (<state>/orchestrators/<track@>.json, a `status` row), or
+                                     tells it the track is taken; always exits 0 (install.sh --add-session-hook)
           quota [--provider <name>] [--json] [--max-age <seconds>]
                                      subscription quota of every provider with a quota adapter (e.g. zai-coding-plan)
           cost --claude <session-id|file.jsonl> [--provider <name>] | --opencode <session-id>

@@ -1,0 +1,349 @@
+// `LeanWorker hook session-start [--track <t>]` (spec T5, I2, I3 Claude side, I5; plan P3-11, G8; issue #268): the Claude
+// Code SessionStart hook. It records the session as its track's orchestrator, <state>/orchestrators/<track@>.json =
+// {schema: 1, track, sessionId, pid, transcriptPath, startedAt, startTicks, bootId}, which `status` shows as a row
+// (ClaudeRecordSource) and `opencode2 orchestrator` honours in I3.
+//
+// A SessionStart hook cannot block the session (A3), so it never fails it: every error is one line on stderr and the
+// exit code is 0. Its input is untrusted (SessionStartInput: bounded, strict JSON, each field checked on its own).
+//
+//   - Track (I2): --track, else LEAN_WORKER_TRACK, else the repository name of the hook's cwd
+//     (OrchestratorCommand.DefaultTrackAsync, the opencode side's rule). Not a track (I1), not one a record file can be
+//     named after (RunRecords.TrackProblem), or no git repository: no record.
+//   - pid: the Claude Code process, not this hook's shell (ClaudeAncestor); none found: no record. Off Linux: no record
+//     (the reader could not tell its pid from a reused one). startTicks is that pid's /proc/<pid>/stat starttime, bootId
+//     the current boot id: the reader compares both directly (#268).
+//   - I3 (G8), under an exclusive lock on <state>/orchestrators/<track@>.lock (OrchestratorFiles): an existing record of
+//     the same session (a resume, clear or compact fires the hook again), or one whose pid is not live by the reader's
+//     rule (ClaudeRecordSource.Check: lost or stale), is replaced; a running record of another session, or a live
+//     opencode orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to
+//     OpencodeWait; a server that does not answer is a note in the session's context, not a refusal), takes the track.
+//     A refused session gets no record: the refusal goes into its context (hookSpecificOutput.additionalContext) and to
+//     stderr, and <track@>.taken.<8 hex of SHA-256 of its session id>.json (the record's fields plus takenBy) makes it a
+//     marked row. Every run removes the track's .taken. files whose pid is not live; the new holder's own goes too.
+//   - Files (OrchestratorFiles): the folder 0700, every file 0600, written atomically, never through a link.
+//   - I5: with the record written and CLAUDE_ENV_FILE set, `export LEAN_WORKER_TRACK=<track>` is appended to that file
+//     (the track is I1-valid, so it needs no quoting; never through a link), so the session's worker launches carry it.
+// The v2 server's password is read only by StatusSources.ConnectApiAsync; it never reaches argv, output or a note (a
+// failure is shown by ServerSource.Problem's fixed texts).
+
+using System.Globalization;
+using System.Text.Json.Nodes;
+
+namespace LeanWorker;
+
+internal static class SessionStartHook
+{
+    public const string Usage = "usage: LeanWorker hook session-start [--track <repo>[/<name>]]";
+
+    public const string EnvFileVariable = "CLAUDE_ENV_FILE";
+
+    /// <summary>
+    /// How long the opencode 2 check (I3) may take.
+    /// </summary>
+    public static readonly TimeSpan OpencodeWait = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// What the hook takes from its host, the seam of a test: stdin, stdout, stderr, the environment (the state directory,
+    /// LEAN_WORKER_TRACK, CLAUDE_ENV_FILE), /proc (the pid walk and the boot id), its own pid and the clock; the opencode 2
+    /// check (null: no v2 server is configured; else the live orchestrator session ids of a track), the I2 repository
+    /// rule, and whether this is Linux.
+    /// </summary>
+    internal sealed record Host(Stream Input, TextWriter Output, TextWriter Error, Func<string, string?> Env, ProcFs Proc, int SelfPid, TimeProvider Clock)
+    {
+        public Func<string, CancellationToken, Task<IReadOnlyList<string>>>? Opencode { get; init; }
+
+        public Func<string, Task<string>> RepositoryTrack { get; init; } = async dir => await OrchestratorCommand.DefaultTrackAsync(dir).ConfigureAwait(false);
+
+        public bool Linux { get; init; } = OperatingSystem.IsLinux();
+    }
+
+    /// <summary>
+    /// What one run decided: the track, the files, the record and the boot id it compares with.
+    /// </summary>
+    private sealed record Plan(SessionStartInput Input, string Track, string Folder, string RecordFile, JsonObject Record, string Boot);
+
+    /// <summary>
+    /// This process's host; runtime.json is read here only to know whether a v2 server is configured.
+    /// </summary>
+    public static Host ForHost()
+    {
+        return new Host(Console.OpenStandardInput(), Console.Out, Console.Error, name => Environment.GetEnvironmentVariable(name), ProcFs.Host,
+            Environment.ProcessId, TimeProvider.System)
+        {
+            Opencode = OpencodeForHost(),
+        };
+    }
+
+    private static Func<string, CancellationToken, Task<IReadOnlyList<string>>>? OpencodeForHost()
+    {
+        RuntimeConfig config;
+        try
+        {
+            config = RuntimeConfig.FromEnvironment();
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        {
+            string problem = TerminalText.Clean(ex.Message, 300);
+            return (_, _) => throw new LaunchException("runtime.json cannot be read: " + problem);
+        }
+
+        if (config.Opencode2 is not { } server)
+        {
+            return null;
+        }
+
+        return async (track, token) =>
+        {
+            using Opencode2Api api = await StatusSources.ConnectApiAsync(server, token).ConfigureAwait(false);
+            TrackSessions sessions = await TrackSessions.FindAsync(api, track, token).ConfigureAwait(false);
+            return [.. sessions.Live(SessionMeta.Orchestrator).Select(s => s.Info.Id)];
+        };
+    }
+
+    /// <summary>
+    /// Runs the hook with <paramref name="args"/> (after <c>session-start</c>). Always 0 (A3).
+    /// </summary>
+    public static async Task<int> RunAsync(string[] args, Host host)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        ArgumentNullException.ThrowIfNull(host);
+        List<string> context = [];
+        try
+        {
+            Plan plan = await PlanAsync(args, host).ConfigureAwait(false);
+            string? opencodeHolder = await OpencodeHolderAsync(host, plan.Track, context).ConfigureAwait(false);
+            OrchestratorFiles.EnsureFolder(plan.Folder);
+            // The track's lock, held exclusively; another hook's is waited for up to LockWait, then this run writes nothing.
+            FileStream held = await HeldFile.OpenAsync(OrchestratorFiles.LockPath(plan.Folder, plan.Track), host.Clock, OrchestratorFiles.LockWait,
+                OrchestratorFiles.What, OrchestratorFiles.Rule, CancellationToken.None).ConfigureAwait(false);
+            await using (held.ConfigureAwait(false))
+            {
+                Decide(host, plan, opencodeHolder, context);
+            }
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+                                       or InvalidOperationException or System.Text.Json.JsonException)
+        {
+            Note(host, ex is LaunchException ? ex.Message : "no record written: " + ex.Message);
+        }
+
+        if (context.Count > 0)
+        {
+            await host.Output.WriteLineAsync(new JsonObject
+            {
+                ["hookSpecificOutput"] = new JsonObject
+                {
+                    ["hookEventName"] = "SessionStart",
+                    ["additionalContext"] = string.Join('\n', context),
+                },
+            }.ToJsonString()).ConfigureAwait(false);
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// The budget of the hook's record reads: a file that blocks (a FIFO put there) costs at most 2 s, then reads stale.
+    /// </summary>
+    private static ReadBudget NewBudget() => new(TimeSpan.FromSeconds(2), ReadBudget.DefaultFloor);
+
+    private static void Note(Host host, string text) => host.Error.WriteLine("lean-worker hook session-start: " + TerminalText.Clean(text, 1000));
+
+    /// <summary>
+    /// The input, the track, the files and the record to write; a <see cref="LaunchException"/> when there is to be none.
+    /// </summary>
+    private static async Task<Plan> PlanAsync(string[] args, Host host)
+    {
+        string? trackOption = Parse(args);
+        if (!host.Linux)
+        {
+            throw new LaunchException("no record off Linux (its pid could not be told from a reused one)");
+        }
+
+        SessionStartInput input = SessionStartInput.Read(host.Input, warning => Note(host, warning));
+        string track = await TrackAsync(trackOption, input, host).ConfigureAwait(false);
+        string state = StatusIndex.StateRoot(host.Env)
+            ?? throw new LaunchException($"no record: no state directory is known (HOME, XDG_STATE_HOME and {StatusIndex.StateDirVariable} give no absolute path)");
+        string recordFile = ClaudeRecordSource.RecordPath(state, track)
+            ?? throw new LaunchException($"no record: the track \"{track}\" {RunRecords.TrackProblem(track)}");
+        (int pid, ProcStat stat) = ClaudeAncestor.Of(host.Proc, host.SelfPid)
+            ?? throw new LaunchException($"no record: no Claude Code process found among this hook's first {ClaudeAncestor.MaxHops} ancestors");
+        string boot = host.Proc.BootId() is { Length: <= ClaudeRecordSource.MaxBootId } b && SessionStartInput.PlainId(b)
+            ? b
+            : throw new LaunchException("no record: the boot id cannot be read");
+        JsonObject record = new()
+        {
+            ["schema"] = 1,
+            ["track"] = track,
+            ["sessionId"] = input.SessionId,
+            ["pid"] = pid,
+            ["transcriptPath"] = input.TranscriptPath,
+            ["startedAt"] = RunStatus.Stamp(host.Clock.GetUtcNow()),
+            ["startTicks"] = stat.StartTicks,
+            ["bootId"] = boot,
+        };
+        return new Plan(input, track, Path.GetDirectoryName(recordFile)!, recordFile, record, boot);
+    }
+
+    /// <summary>
+    /// I3 under the track's lock: the record written, or the refusal and the <c>.taken.</c> file.
+    /// </summary>
+    private static void Decide(Host host, Plan plan, string? opencodeHolder, List<string> context)
+    {
+        OrchestratorFiles.RefuseLink(plan.RecordFile);
+        ClaudeRecordSource.Record? existing = StatusFile.Exists(plan.RecordFile) is false
+            ? null
+            : ClaudeRecordSource.ReadFile(plan.RecordFile, host.Proc, plan.Boot, NewBudget());
+        string? holder = null;
+        if (existing is { State: StatusStates.Running, TakenBy: null } && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
+        {
+            holder = string.Create(CultureInfo.InvariantCulture, $"Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}");
+            plan.Record["takenBy"] = existing.SessionId ?? "unknown";
+        }
+        else if (opencodeHolder is not null)
+        {
+            holder = "opencode session " + opencodeHolder;
+            plan.Record["takenBy"] = opencodeHolder;
+        }
+
+        string own = OrchestratorFiles.TakenPath(plan.Folder, plan.Track, plan.Input.SessionId);
+        RemoveDeadTaken(host, plan, holder is null ? own : null);
+        if (holder is not null)
+        {
+            string refusal = $"track {plan.Track} already has a live orchestrator ({holder}); this session is not that track's orchestrator: end it or start it with another track";
+            context.Add(refusal);
+            Note(host, refusal);
+            OrchestratorFiles.WriteAtomic(plan.Folder, own, plan.Record);
+            return;
+        }
+
+        OrchestratorFiles.WriteAtomic(plan.Folder, plan.RecordFile, plan.Record);
+        Note(host, string.Create(CultureInfo.InvariantCulture,
+            $"track {plan.Track}: this session ({plan.Input.SessionId}, pid {plan.Record["pid"]?.GetValue<int>()}, {plan.Input.Source ?? "start"}) is its orchestrator"));
+        AppendEnvFile(host, plan.Track);
+    }
+
+    /// <summary>
+    /// The track's <c>.taken.</c> files whose pid is not live by the reader's rule are removed, and
+    /// <paramref name="alsoRemove"/> (the new holder's own, from an earlier refusal) whatever its pid.
+    /// </summary>
+    private static void RemoveDeadTaken(Host host, Plan plan, string? alsoRemove)
+    {
+        foreach (string file in OrchestratorFiles.TakenFiles(plan.Folder, plan.Track).ToList())
+        {
+            ClaudeRecordSource.Record taken = ClaudeRecordSource.ReadFile(file, host.Proc, plan.Boot, NewBudget());
+            bool dead = taken.TakenBy is not null && string.Equals(taken.Track, plan.Track, StringComparison.Ordinal) && taken.State is not StatusStates.Running;
+            if (dead || string.Equals(file, alsoRemove, StringComparison.Ordinal))
+            {
+                File.Delete(file);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The live opencode orchestrator session of <paramref name="track"/> (I3), or null: none, no v2 server configured, or
+    /// the server could not be checked within <see cref="OpencodeWait"/> (a note in the context then).
+    /// </summary>
+    private static async Task<string?> OpencodeHolderAsync(Host host, string track, List<string> context)
+    {
+        if (host.Opencode is not { } check)
+        {
+            return null;
+        }
+
+        using CancellationTokenSource timeout = new(OpencodeWait, host.Clock);
+        try
+        {
+            IReadOnlyList<string> live = await check(track, timeout.Token).WaitAsync(OpencodeWait, host.Clock, CancellationToken.None).ConfigureAwait(false);
+            return live.Count > 0 ? live[0] : null;
+        }
+        catch (Exception ex) when (ServerSource.Usable(ex, CancellationToken.None))
+        {
+            string why = ex is OperationCanceledException or TimeoutException
+                ? string.Create(CultureInfo.InvariantCulture, $"no answer within {OpencodeWait.TotalSeconds:0} s")
+                : ServerSource.Problem(ex);
+            context.Add($"lean-worker: could not check the opencode server for a live orchestrator of track {track}");
+            Note(host, $"could not check the opencode server ({why})");
+            return null;
+        }
+    }
+
+    private static string? Parse(string[] args)
+    {
+        string? track = null;
+        for (int i = 0; i < args.Length; i += 2)
+        {
+            if (args[i] is "--track" && track is null && i + 1 < args.Length)
+            {
+                track = OwnerKeys.ValidTrack(args[i + 1])
+                    ? args[i + 1]
+                    : throw new LaunchException($"no record: --track needs a track <repo> or <repo>/<name> (I1), got \"{ContextLine.Escape(args[i + 1])}\"");
+                continue;
+            }
+
+            throw new LaunchException(Usage);
+        }
+
+        return track;
+    }
+
+    /// <summary>
+    /// I2: --track, else <see cref="OwnerKeys.TrackVariable"/> (not a track: no record), else the repository name of the
+    /// hook's cwd.
+    /// </summary>
+    private static async Task<string> TrackAsync(string? option, SessionStartInput input, Host host)
+    {
+        if (option is not null)
+        {
+            return option;
+        }
+
+        if (host.Env(OwnerKeys.TrackVariable) is { Length: > 0 } fromEnv)
+        {
+            return OwnerKeys.ValidTrack(fromEnv)
+                ? fromEnv
+                : throw new LaunchException($"no record: {OwnerKeys.TrackVariable} is not a track name <repo> or <repo>/<name> (I1)");
+        }
+
+        if (input.Cwd is not { } cwd)
+        {
+            throw new LaunchException("no record: the hook input has no usable cwd, so the track cannot be told; pass --track or set " + OwnerKeys.TrackVariable);
+        }
+
+        try
+        {
+            return await host.RepositoryTrack(cwd).ConfigureAwait(false);
+        }
+        catch (LaunchException ex)
+        {
+            throw new LaunchException("no record: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// I5: <c>export LEAN_WORKER_TRACK=&lt;track&gt;</c> appended to <see cref="EnvFileVariable"/>'s file when it is set
+    /// (an absolute path; never through a link, only a regular file with one link). A failure is a note.
+    /// </summary>
+    private static void AppendEnvFile(Host host, string track)
+    {
+        if (host.Env(EnvFileVariable) is not { Length: > 0 } file)
+        {
+            return;
+        }
+
+        if (!SessionStartInput.PlainPath(file))
+        {
+            Note(host, $"{OwnerKeys.TrackVariable} not added: {EnvFileVariable} is not an absolute path");
+            return;
+        }
+
+        try
+        {
+            OrchestratorFiles.Append(file, $"export {OwnerKeys.TrackVariable}={track}\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            Note(host, $"{OwnerKeys.TrackVariable} not added to {EnvFileVariable}: {ex.Message}");
+        }
+    }
+}

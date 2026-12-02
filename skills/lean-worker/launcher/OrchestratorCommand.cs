@@ -2,14 +2,16 @@
 // opencode 2 orchestrator by creating its session, never a binary. The track is --track, else the repository's name
 // (I2: the main worktree's directory name, the same from a linked worktree). The checks of a v2 launch run first (the
 // v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9); then I3: a live orchestrator session of the
-// track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2). Else the session is created with
+// track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2), as does a running Claude
+// orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.LiveHolder: the reader's
+// pid rule), checked before the server is reached. Else the session is created with
 // metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's git root
 // (location.directory), confirmed with a get, and its id and the TUI line are printed: 2.4.2 has no `attach`, the TUI
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
 //
-// Not closed here: two starts racing past the I3 check both create a session (each with its own id); a Claude
-// orchestrator's T5 record is not seen yet (TrackSessions).
+// Not closed here: two starts racing past the I3 check both create a session (each with its own id), and a Claude
+// session's hook racing an opencode start can pass both checks (neither holds the other's lock).
 
 using System.Globalization;
 using System.Security.Cryptography;
@@ -30,18 +32,32 @@ internal static class OrchestratorCommand
     /// launch (the verified server, whose fake handler then answers the session calls too, and the checked v2 home),
     /// and the clock of the run id.
     /// </summary>
-    internal sealed record Host(string WorkingDirectory, Func<CancellationToken, Task<(V2Connection Server, V2Home Home)>> Connect, TimeProvider Clock);
+    internal sealed record Host(string WorkingDirectory, Func<CancellationToken, Task<(V2Connection Server, V2Home Home)>> Connect, TimeProvider Clock)
+    {
+        /// <summary>
+        /// The state directory holding the Claude orchestrator records (T5); null: none known, no Claude record checked.
+        /// </summary>
+        public string? StateRoot { get; init; }
+
+        /// <summary>
+        /// The /proc a Claude record's pid and the current boot id are read from.
+        /// </summary>
+        public ProcFs Proc { get; init; } = ProcFs.Host;
+    }
 
     /// <summary>
     /// This process's host: its working directory, runtime.json from the environment, this user's v1 folders, the
-    /// accepted list built into the launcher, and the system clock.
+    /// accepted list built into the launcher, the system clock, the state directory and the real /proc.
     /// </summary>
     public static Host ForHost()
     {
         return new Host(Directory.GetCurrentDirectory(),
             async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), OpencodeVersions.Shipped(),
                 handler: null, listener: null, token).ConfigureAwait(false),
-            TimeProvider.System);
+            TimeProvider.System)
+        {
+            StateRoot = StatusIndex.StateRoot(name => Environment.GetEnvironmentVariable(name)),
+        };
     }
 
     /// <summary>
@@ -64,6 +80,7 @@ internal static class OrchestratorCommand
                 : throw new LaunchException($"{ContextLine.Escape(cwd)} is not inside a git repository; an orchestrator session is placed in its git root");
             string track = trackOption ?? await DefaultTrackAsync(cwd).ConfigureAwait(false);
             string handoff = handoffOption is null ? Path.Combine(root, DefaultHandoff) : Path.GetFullPath(handoffOption, cwd);
+            RefuseClaudeHolder(host, track);
             (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api api = new(server);
             TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
@@ -94,6 +111,21 @@ internal static class OrchestratorCommand
             await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
             return 2;
         }
+    }
+
+    /// <summary>
+    /// I3, the Claude side (plan G8): a running Claude orchestrator record of <paramref name="track"/> (the reader's pid
+    /// rule) refuses the start (exit 2). No state directory known: nothing to check.
+    /// </summary>
+    private static void RefuseClaudeHolder(Host host, string track)
+    {
+        if (host.StateRoot is not { } state || ClaudeRecordSource.LiveHolder(state, track, host.Proc, host.Proc.BootId()) is not { } claude)
+        {
+            return;
+        }
+
+        throw new LaunchException($"track {track} already has a live orchestrator: Claude session {ContextLine.Escape(claude.SessionId ?? "(unknown)")}, pid {claude.Pid?.ToString(CultureInfo.InvariantCulture)} (I3, {ContextLine.Escape(claude.File)}); "
+                                  + "end that session first, or start under another track with --track <repo>/<name>");
     }
 
     /// <summary>

@@ -26,6 +26,7 @@ internal static class StatusMerge
 {
     public const string WakeMark = "wake undelivered";
     public const string ReloadMark = "reload failed";
+    public const string TakenMark = "track-taken";
 
     /// <summary>
     /// The sources besides the index: the server's last snapshot (null: no opencode 2 server is configured), what the
@@ -311,10 +312,13 @@ internal static class StatusMerge
         };
         string name = "claude " + (rec.SessionId ?? Path.GetFileNameWithoutExtension(rec.File));
         string detail = rec.Problem ?? string.Create(CultureInfo.InvariantCulture, $"pid {rec.Pid}");
+        // Plan G8: a session refused by the track's live holder is marked as T8 marks (never cut, "!" in the verdict).
+        List<string> marks = rec.TakenBy is { } holder ? [TakenMark + " (held by " + holder + ")"] : [];
         return new StatusRow("record:" + rec.File, name, rec.State, liveness, Status: null, detail, rec.StartedAt, EndedAt: null,
-            Attention: rec.Problem is not null, Quiet: null)
+            Attention: rec.Problem is not null || marks.Count > 0, Quiet: null)
         {
             Record = rec,
+            Marks = marks,
         };
     }
 
@@ -424,7 +428,7 @@ internal static class StatusMerge
 
         if (r.Record is { } rec)
         {
-            return new Cells(rec.Track ?? "-", "claude", rec.State, "-", Since: null, "-", "-", "-", note);
+            return new Cells(rec.Track ?? "-", "claude", rec.State, "-", Since: null, rec.Fill ?? "-", "-", "-", note);
         }
 
         if (r.Wake is { } w)

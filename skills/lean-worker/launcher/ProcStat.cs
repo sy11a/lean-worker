@@ -24,6 +24,27 @@ internal readonly record struct ProcStat(char State, int Pgrp, int Session, long
     public bool Exited => State is 'Z' or 'X';
 
     /// <summary>
+    /// The parent pid (field 4) and the command name (field 2, without its outer parentheses; the kernel cuts it at 15
+    /// bytes) of a stat line, for the session-start hook's walk (ClaudeAncestor); null when the line does not have the
+    /// shape of a stat line or field 4 is not a pid.
+    /// </summary>
+    public static (int Ppid, string Command)? Parent(string line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+        int open = line.IndexOf('(', StringComparison.Ordinal);
+        int close = line.LastIndexOf(')');
+        if (open < 0 || close < open || Parse(line) is null)
+        {
+            return null;
+        }
+
+        string[] fields = line[(close + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        return int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out int ppid)
+            ? (ppid, line[(open + 1)..close])
+            : null;
+    }
+
+    /// <summary>
     /// Parses a stat line. The command name sits in parentheses and may hold spaces and
     /// parentheses of its own, so the fields are counted after the LAST ')'. Null when the line
     /// does not have the shape of a stat line.

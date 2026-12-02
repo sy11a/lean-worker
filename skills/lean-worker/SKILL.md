@@ -34,6 +34,14 @@ worker.
   with `"runtime": "opencode"`): `opencode` is on PATH and logged in to the provider.
 - The orchestrator does not have to match the worker: a Claude Code session can run opencode workers and
   the other way round.
+- **Claude Code orchestrator hook (optional):** `install.sh` prints a `SessionStart` hook entry
+  (`<launcher> hook session-start`) for `~/.claude/settings.json` and adds it with `--add-session-hook` (backup
+  first, once). With it each Claude Code session records itself as its track's orchestrator (the repository's
+  name, or `LEAN_WORKER_TRACK`): it is a row of `lw status`, its workers carry the track, and a second live
+  session of the same track is told so. If this session's context says "track <t> already has a live
+  orchestrator ...", this session is not that track's orchestrator: tell the user before you delegate (end
+  this session, or start it with another track, `LEAN_WORKER_TRACK=<repo>/<name>`). The hook never blocks a
+  session; its notes go to stderr.
 
 ## 0. Project setup (once per project, then maintained)
 
@@ -440,7 +448,7 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
   undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload; open wakes
   draw this table even without a working server entry. A source that does not answer shows its rows as `stale`; so
   does a session whose waiting could not be checked (note `waiting not checked`, counted in the header), a Claude
-  record whose pid cannot be verified against its `startedAt`, and, in `--watch`, the live runs while the run index
+  record whose pid cannot be verified, and, in `--watch`, the live runs while the run index
   cannot be read (the header says since when). A run whose recorded session belongs to another run notes
   `session mismatch`. In `status --watch` select a row with up/down, then `i` interrupts its session or `m` sends it
   a message; both ask for `y` first, and the session is checked again right before the call (archived, gone or
@@ -449,6 +457,12 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
   once. `q` or Ctrl+C while an action runs waits up to 20 s for its answer (`q` or Ctrl+C again abandons) and prints
   it after the table closes. A `status --watch` started with the v1 table switches to this one when an open wake or
   a Claude record appears.
+- A Claude orchestrator row (role `claude`, from the `SessionStart` hook) is `running` while its Claude Code process
+  lives (the same pid, start time and boot), else `lost`; its fill is read from the session's transcript (C4, `-`
+  when there is no call yet or the model has no `window`), and it shows no step. A session the hook refused because
+  the track was taken is a row of that track marked `! track-taken (held by <session id>)`; it disappears once that
+  session ends and the hook runs again for the track. `opencode2 orchestrator` refuses (exit 2) a track a running
+  Claude record holds.
 
 ## Records
 

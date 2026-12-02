@@ -152,8 +152,8 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   (2.4.2 has no `attach`, `HX-M7-attach`); it starts no binary itself. (D6) `unit`
 - **I3** Starting an orchestrator under a track that already has a live orchestrator session is refused (exit 2).
   Live: an opencode session with that track's metadata and `role: orchestrator` that is not archived (2.4.2 has no
-  `lost` state: `outcome` is `succeeded`, `failed` or `interrupted`), or a Claude record (T5) whose pid is alive
-  (checked once T5's records exist, P3-06). (D6) `unit`, `HX-I3-track-taken`
+  `lost` state: `outcome` is `succeeded`, `failed` or `interrupted`), or a Claude record (T5) that is `running` by
+  the reader's pid rule (T5 as built). (D6) `unit`, `HX-I3-track-taken`
 - **I4** The launcher creates every worker session itself with metadata `{track, role, run, owner, generation,
   runDir}`, where `role` is `worker`, `owner` the launching orchestrator's track, `track` the same owner track (the
   role tells a worker from its orchestrator), `runDir` the run directory's absolute path (plan G6) and `generation`
@@ -191,8 +191,30 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **T4** `lw status --watch` refreshes the table from `GET /api/event` and offers two actions: interrupt a session
   (L4) and send a message (K3). It asks no model. (D7) `unit` (the table model), `HX-T4-watch-actions`
 - **T5** A Claude Code `SessionStart` hook (`LeanWorker hook session-start`) writes
-  `<state>/orchestrators/<track@>.json` = `{schema:1, track, sessionId, pid, transcriptPath, startedAt}`; I3 is
-  checked there. The row's liveness is the pid, its fill is C4. It shows no step or tool. (D8) `unit`
+  `<state>/orchestrators/<track@>.json` = `{schema:1, track, sessionId, pid, transcriptPath, startedAt, startTicks,
+  bootId}`; I3 is checked there. The row's liveness is the pid, its fill is C4. It shows no step or tool. (D8) `unit`
+
+  As built (P3-11): `LeanWorker hook session-start [--track <t>]` reads the hook JSON on stdin (`session_id`,
+  `transcript_path`, `cwd`, `source`; at most 64 KiB of strict JSON, each field checked on its own: ids of
+  `[A-Za-z0-9._-]`, paths absolute, bounded, without control characters) and always exits 0 (A3: every problem is a
+  line on stderr and no record). The track is `--track`, else `LEAN_WORKER_TRACK`, else the repository name of the
+  hook's `cwd` (I2, the rule of `opencode2 orchestrator`); not a track (I1, or a part starting with `.`), or no
+  repository: no record. The pid is the Claude Code process: the first ancestor of the hook process (at most 8) whose
+  command is not `sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `fish`, `busybox`, `env`, `dotnet`, `LeanWorker` or
+  `lean-worker`; none, or off Linux: no record. `startTicks` is that pid's `/proc/<pid>/stat` starttime (field 22),
+  `bootId` the current `/proc/sys/kernel/random/boot_id`. I3 (plan G8) runs under an exclusive lock on
+  `<state>/orchestrators/<track@>.lock`: no record, a record of the same session (a resume, clear or compact fires the
+  hook again) or one that is not `running` by the reader's rule is replaced; a `running` record of another session, or
+  a live opencode orchestrator session of the track (checked only with a v2 server configured, bounded to 3 s; a
+  server that does not answer is a line in the context, not a refusal) takes the track: the hook writes no record,
+  prints `track <t> already has a live orchestrator (...); this session is not that track's orchestrator: end it or
+  start it with another track` as SessionStart `hookSpecificOutput.additionalContext` and to stderr, and writes
+  `<track@>.taken.<8 hex of SHA-256 of its session id>.json` (the record's fields plus `takenBy`, the holder's
+  session id). Each run removes the track's `.taken.` files that are not `running`, and the new holder's own. Files:
+  folder 0700, files 0600, written atomically (a temporary file in the folder, renamed), a link at the folder or a file
+  refused. With the record written and `CLAUDE_ENV_FILE` set, `export LEAN_WORKER_TRACK=<track>` is appended to that
+  file (never through a link), so the session's launches carry the owner track (I5). `install.sh` prints the hook
+  entry and adds it to `~/.claude/settings.json` only with `--add-session-hook` (backup first, jq, once).
 - **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `LEAN_WORKER_STATE_DIR`, else
   `$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<run>` is the run id of the index). Phase 3
   applies it to **v2 runs only** (plan G10): their worktree keeps `.lean-worker/inbox/` only (no `runs/<run>/`, no
@@ -238,12 +260,21 @@ As built (P3-10):
   password-inside-home and V3 pin checks. Without a configured server, a Claude record and an open wake the v1
   table, its `--json` and its goldens are unchanged; an open wake alone (a broken or removed `opencode2` block, the
   case in which wakes are not delivered) draws the one table, so its marks stay visible. The records
-  (`<state>/orchestrators/*.json`, T5) are read, never written: a record that cannot be read (a link, not JSON) or
-  lacks `schema: 1`, `track` or `pid` is a `stale` row with the reason in its note; the pid gives `running` only when
-  it is alive (not a zombie) and its process started no later than the record's `startedAt` (`/proc/<pid>/stat`
-  starttime over `sysconf(_SC_CLK_TCK)` plus `/proc/stat` `btime`, 2 s slack); a later start is a reused pid,
-  `lost`; gone or exited is `lost`; `/proc` that cannot tell, a record without `startedAt`, or any record off Linux
-  is `stale`, never `running` unverified (P3-11 adds start ticks and the boot id to the record). The wake log `<state>/wakes/undelivered.jsonl` (K4) is read without a lock (the writers
+  (`<state>/orchestrators/*.json`, T5) are read, never written by `status`: a record that cannot be read (a link, not
+  JSON) or lacks `schema: 1`, `track` or `pid` is a `stale` row with the reason in its note. A record with `startTicks`
+  and `bootId` (P3-11, issue #268): another boot than the current one is `lost`; the same boot with a live pid (not a
+  zombie) whose `/proc/<pid>/stat` starttime is `startTicks` is `running`, other ticks a reused pid, `lost`; gone or
+  exited is `lost`; no clock is read, so a wall-clock step does not move the result. An older record without them
+  keeps the P3-10 rule: `running` only when the live pid's process started no later than its `startedAt`
+  (`/proc/<pid>/stat` starttime over `sysconf(_SC_CLK_TCK)` plus `/proc/stat` `btime`, 2 s slack), a later start
+  `lost`. `/proc` that cannot tell, a current boot id that cannot be read, an old record without `startedAt`, or any
+  record off Linux is `stale`, never `running` unverified. The fill of a `running` record is C4 over its
+  `transcriptPath` (`ClaudeTranscriptFill`, read under the scan's budget; a path that is not a regular file or cannot
+  be read, no call since the last compaction, no `window` for the model or an invalid `context-line.json` give `-`,
+  never an error row); the row's step is `-`. A `.taken.` file (a session the hook refused) is a row of its track with
+  the attention mark and the note `! track-taken (held by <id>)`; its liveness is the same pid rule.
+  `opencode2 orchestrator` refuses (exit 2) a track whose `<track@>.json` is `running` by this rule, before it
+  reaches the server. The wake log `<state>/wakes/undelivered.jsonl` (K4) is read without a lock (the writers
   hold it only for one append), its last 1 MiB at most; a torn last line is skipped.
 - **Scope** (T1): with a configured server and no `--here`, `--run` or `--owner`, `status` (one-shot, `--json` and
   `--watch`, not `--wait`) reads the index as `--all` and the header names it `whole machine (...)`. `--here` and
@@ -273,7 +304,8 @@ As built (P3-10):
   permission request, or not active with an inbox item), running (active), interrupted or failed (the outcome),
   failed (busy without idle and not active: cut by a restart), idle; running or idle become stale when the waiting
   reads are missing (above). A run without a session keeps the reader's state; an ended one shows idle or failed by
-  its end. The fill of a session row is `-` (C4 for orchestrators comes with P3-11/P3-12).
+  its end. The fill of a session row is `-` (C4 for opencode orchestrators comes with P3-12); a Claude record's is
+  C4 from its transcript (P3-11, above).
 - **T8 marks** (a `!` after the verdict and in the note; a marked row is never cut by the listing's window): a
   `budget-exceeded`, `no-usage` or `permission-denied` run; an undelivered wake (`status.json` `wake: undelivered`,
   `pending` while the launcher is dead, or a `undelivered.jsonl` id without a `delivered` line, unless `status.json`
