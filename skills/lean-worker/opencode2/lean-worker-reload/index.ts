@@ -9,8 +9,8 @@
 // no check, no steer, no refusal (the guard owns workers). A session is classified only from a real answer (an object
 // whose id is the session's and whose metadata is an object); anything else is a failed read. A failed read of a
 // session not known as an orchestrator is not acted on, and a line goes to the log (stderr, which the unit's journal
-// keeps); it is never refused for that. A failed read of a session known as one (its role remembered, or a state of it
-// kept) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
+// keeps); it is never refused for that. A failed read of a session known as one (its role remembered as one, or a state of
+// it written by a check; a state the event subscriber made never counts) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
 //
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
@@ -511,6 +511,11 @@ const setup = async (ctx: any) => {
     return { fill: st.fill, line: st.line, steered: st.steered.has("line"), blockedSince: st.blockedSince, cause: causeOf(st) }
   }
 
+  // A known orchestrator: its role cached as one (from a real answer), or a check has written its state (applied > 0).
+  // A state the subscriber made for an unclassified session never makes it known.
+  const knownOrchestrator = (sessionID: string): boolean =>
+    roles.get(sessionID) === "orchestrator" || (states.get(sessionID)?.applied ?? 0) > 0
+
   const remember = (sessionID: string, role: "orchestrator" | "other"): void => {
     roles.delete(sessionID)
     roles.set(sessionID, role)
@@ -769,7 +774,7 @@ const setup = async (ctx: any) => {
     let info: Info
     try { info = await readInfo(sessionID) } catch (e) {
       // M3: a session known as an orchestrator is blocked (fail closed); any other is not acted on (no worker refused).
-      if (roles.get(sessionID) !== "orchestrator" && !states.has(sessionID)) {
+      if (!knownOrchestrator(sessionID)) {
         log(`session ${sessionID}: its metadata cannot be read, so it is not checked (${message(e)})`)
         return
       }
@@ -893,7 +898,7 @@ const setup = async (ctx: any) => {
       st = states.get(sessionID)
       if (st === undefined || st.applied === 0) {
         // Not proven an orchestrator: untouched (no worker refused). Proven one: fail closed.
-        if (roles.get(sessionID) !== "orchestrator") return
+        if (!knownOrchestrator(sessionID)) return
         throw new Error(`${PREFIX}this orchestrator session could not be checked against its context line (${failed}), so this tool call is refused; the next check decides again`)
       }
     }
