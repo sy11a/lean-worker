@@ -224,9 +224,12 @@ public sealed class ServerSourceTests
 
         string[] inboxes = [.. server.Asked.Where(a => a.EndsWith("/inbox", StringComparison.Ordinal)).Order(StringComparer.Ordinal)];
         Assert.Equal(["/api/session/ses_joined/inbox", "/api/session/ses_tracked/inbox"], inboxes, StringComparer.Ordinal);
-        Assert.Equal(["ses_0tool", "ses_1tool"], snapshot.InboxUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        // m-a: the running session's inbox is not read either: it is recorded unchecked, not counted while it runs.
+        Assert.Equal(["ses_0tool", "ses_1tool", "ses_active"], snapshot.InboxUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
         Assert.Empty(snapshot.PermissionsUnchecked);
         Assert.Equal(2, snapshot.UncheckedCount);
+        Assert.False(snapshot.WaitingUnchecked("ses_active", active: true));
+        Assert.True(snapshot.WaitingUnchecked("ses_active", active: false));
         Assert.Equal(("stale", "stale"), (State(snapshot, "ses_0tool"), State(snapshot, "ses_1tool")));
         Assert.Equal(("idle", "idle", "running"), (State(snapshot, "ses_tracked"), State(snapshot, "ses_joined"), State(snapshot, "ses_active")));
     }
@@ -373,8 +376,10 @@ public sealed class ServerSourceTests
         Assert.Equal("waiting", State(snapshot, "ses_inbox"));
         // M1: the inbox never read may hold an item: never idle with confidence.
         Assert.Equal("stale", State(snapshot, "ses_idle"));
-        Assert.Equal(["ses_idle"], snapshot.InboxUnchecked, StringComparer.Ordinal);
+        // m-a: the running sessions' inboxes (not read) are recorded too; only ses_idle counts while they run.
+        Assert.Equal(["ses_idle", "ses_permission", "ses_running"], snapshot.InboxUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
         Assert.Equal(1, snapshot.UncheckedCount);
+        Assert.Equal("running", State(snapshot, "ses_running"));
         Assert.Equal("lost", State(snapshot, "ses_gone"));
     }
 

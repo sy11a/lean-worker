@@ -24,6 +24,17 @@ internal sealed class StatusServerRig : IAsyncDisposable
     private readonly CancellationTokenSource _end = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
     private readonly List<Task> _calls = [];
 
+    // The watches' host token: ended by the end of the test, or by EndWatches (a line-mode watch has no key to quit).
+    private readonly CancellationTokenSource _host;
+
+    public StatusServerRig() => _host = CancellationTokenSource.CreateLinkedTokenSource(_end.Token);
+
+    /// <summary>
+    /// Ends every watch running as the host's token would (a stop of the process): the watch returns and its call
+    /// gives its output.
+    /// </summary>
+    public void EndWatches() => _host.Cancel();
+
     public StatusIndexRig Idx { get; } = new();
 
     /// <summary>
@@ -93,7 +104,7 @@ internal sealed class StatusServerRig : IAsyncDisposable
         {
             StatusReader reader = new(Idx.Proc.Fs, Idx.Clock, FakeProcRoot.DefaultBoot);
             StatusEnvironment env = new(StatusIndexRig.NoCaller, Idx.Folder) { Sources = sources };
-            StatusHost? host = terminal is null ? null : new StatusHost(async (d, t) => await Task.Delay(Short(d), TimeProvider.System, t), terminal, end);
+            StatusHost? host = terminal is null ? null : new StatusHost(async (d, t) => await Task.Delay(Short(d), TimeProvider.System, t), terminal, _host.Token);
             run = Task.Run(async () => await StatusCommand.RunAsync(args, output, reader, Idx.Root, env, host), end);
             int code = await run.WaitAsync(TimeSpan.FromSeconds(60), TimeProvider.System, end);
             return new Call(code, text.ToString(), err.ToString());
@@ -130,6 +141,7 @@ internal sealed class StatusServerRig : IAsyncDisposable
         }
 
         _ = await Task.WhenAny(Task.WhenAll(calls), Task.Delay(_endWait, TimeProvider.System, CancellationToken.None));
+        _host.Dispose();
         _end.Dispose();
         Idx.Dispose();
     }
