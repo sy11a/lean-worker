@@ -45,6 +45,7 @@ public class OpencodeScratchDirectoryTests
             Directory.SetCurrentDirectory(cleanCwd);
             Console.SetOut(outWriter);
             Options o = new() { TaskFile = taskFile, RunsRoot = runsRoot, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = Guid.NewGuid().ToString("N") };
+            WakeSeams.NoWait(o);
             int code = await Launcher.RunAsync(o);
             return (outWriter.ToString(), code);
         }

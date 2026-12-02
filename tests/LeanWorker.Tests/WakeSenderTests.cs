@@ -7,13 +7,15 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// P3-09 (spec K3, K4, K5, plan A9): one wake's delivery through fake sessions (<see cref="IWakeSessions"/>), a fake
 /// msg-relay runner (<see cref="IWakeRelay"/>) and a clock whose waits take no real time (<see cref="TimerClock"/>). A
-/// first send that lands writes no log line; a failed one writes the undelivered line before the wait for the first
-/// retry, then 3 retries 20 s apart, a later delivery appending the delivered line for the same id. An archived owner
-/// (as read right before the post) is never posted to; a 409 re-resolves the owner to its successor with the same id,
-/// and with no successor the wake stays undelivered; a session list that cannot be read is a failed send, nothing
-/// guessed. The route follows what is found (opencode, else msg-relay to the recorded name, else none); msg-relay is
-/// run with exactly <c>send &lt;name&gt; --text &lt;text&gt;</c>, a name starting with '-' is refused, any end but exit
-/// 0 fails. A cancelled delivery writes its undelivered line and stops.
+/// pending undelivered line is on disk before the first send (review P3-09 m1); a send that lands appends the delivered
+/// line; a failed one writes its undelivered line (with why) before the wait for the first retry, then 3 retries 20 s
+/// apart, a later delivery appending the delivered line for the same id. An archived owner (as read right before the
+/// post) is never posted to and re-resolves to its successor; a 409 is a delivery accepted earlier, sent nothing again
+/// (M1); a session list that cannot be read is a failed send, nothing guessed. The route follows what is found
+/// (opencode, else msg-relay to the recorded name, else none), and once a send saw an orchestrator no later send uses
+/// msg-relay (M2); a caller that found no msg-relay leaves no relay route (M4). msg-relay is run with exactly
+/// <c>send &lt;name&gt; --text &lt;text&gt;</c>, a name starting with '-' is refused, any end but exit 0 fails; the real
+/// runner starts only an absolute path. A cancelled delivery writes its undelivered line and stops.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class WakeSenderTests : IDisposable
@@ -144,11 +146,40 @@ public sealed class WakeSenderTests : IDisposable
     }
 
     private static WakeSender Sender(FakeSessions? sessions, IWakeRelay relay, UndeliveredLog? log, TimeProvider clock, string? relayName = null,
-        int retries = WakeSender.DefaultRetries, string? relayCommand = null, List<string>? notes = null) =>
-        new(sessions, relay, relayCommand, relayName, log, clock, retries, retryWait: null, relayTimeout: null, note: notes is null ? null : line => notes.Add(line));
+        int retries = WakeSender.DefaultRetries, string? relayCommand = null, List<string>? notes = null, string? relayMissing = null)
+    {
+        Action<string>? note = notes is null ? null : line => notes.Add(line);
+        return new(sessions, relay, relayCommand, relayName, log, clock, retries, retryWait: null, relayTimeout: null, note, relayMissing);
+    }
+
+    private static JsonObject[] Parsed(UndeliveredLog log) => [.. LogLines(log).Select(l => JsonNode.Parse(l)!.AsObject())];
+
+    private static string? Str(JsonObject line, string key) => line[key]?.GetValue<string>();
+
+    /// <summary>
+    /// The write-ahead line of <paramref name="wake"/> (review P3-09 m1): undelivered, route and error
+    /// <see cref="WakeSender.Pending"/>, no target, the wake's id, run, status and exit.
+    /// </summary>
+    private static void AssertPendingLine(JsonObject line, Wake wake)
+    {
+        Assert.Equal(
+            (wake.Id, UndeliveredLog.Undelivered, WakeSender.Pending, WakeSender.Pending, wake.Run, wake.Status),
+            (Str(line, "id"), Str(line, "state"), Str(line, "route"), Str(line, "error"), Str(line, "run"), Str(line, "status")));
+        Assert.Null(line["target"]);
+        Assert.Equal(wake.ExitCode, line["exit"]!.GetValue<int>());
+    }
+
+    /// <summary>
+    /// The delivered line of <paramref name="wake"/>: route, target and the send it landed on.
+    /// </summary>
+    private static void AssertDeliveredLine(JsonObject line, Wake wake, string route, string target, int attempt)
+    {
+        Assert.Equal((wake.Id, UndeliveredLog.Delivered, route, target), (Str(line, "id"), Str(line, "state"), Str(line, "route"), Str(line, "target")));
+        Assert.Equal(attempt, line["attempt"]!.GetValue<int>());
+    }
 
     [Fact]
-    public async Task K3_a_wake_delivered_on_the_first_send_writes_no_log_line_and_waits_for_nothingAsync()
+    public async Task K3_a_wake_delivered_on_the_first_send_logs_its_pending_line_then_the_delivered_line_and_waits_for_nothingAsync()
     {
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
@@ -167,8 +198,59 @@ public sealed class WakeSenderTests : IDisposable
         Assert.Equal(("ses_o", wake.Id, wake.Text()), (session, inputId, text));
         Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_o", Error: null), Assert.Single(sender.Attempts));
         Assert.Empty(relay.Calls);
-        Assert.False(File.Exists(log.LogPath), "a log line was written for a wake delivered at once");
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        AssertDeliveredLine(lines[1], wake, WakeSender.Opencode, "ses_o", attempt: 1);
         Assert.Equal(TimeSpan.Zero, clock.Now);
+    }
+
+    [Fact]
+    public async Task Review_m1_the_pending_line_is_on_disk_before_the_first_post_is_madeAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        FakeSessions sessions = new();
+        sessions.Sessions.Add(Orchestrator("ses_o", 1));
+        Wake wake = Sample();
+        List<(string Call, string[] Lines)> seen = [];
+        sessions.OnGet = id => seen.Add(("get " + id, LogLines(log)));
+        sessions.OnSteer = id =>
+        {
+            seen.Add(("post " + id, LogLines(log)));
+            return null;
+        };
+        WakeSender sender = Sender(sessions, new FakeRelay(clock, () => 0), log, clock, RelayName);
+
+        string state = await sender.DeliverAsync(wake, Token);
+
+        Assert.Equal(UndeliveredLog.Delivered, state);
+        Assert.Equal(["get ses_o", "post ses_o"], seen.Select(s => s.Call), StringComparer.Ordinal);
+        Assert.All(seen, s => AssertPendingLine(JsonNode.Parse(Assert.Single(s.Lines))!.AsObject(), wake));
+    }
+
+    [Fact]
+    public async Task Review_m1_the_pending_line_is_on_disk_before_msg_relay_runsAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        string[]? atRelay = null;
+        FakeRelay relay = new(clock, () =>
+        {
+            atRelay = LogLines(log);
+            return atRelay.Length;
+        }, 0);
+        Wake wake = Sample();
+        WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName);
+
+        string state = await sender.DeliverAsync(wake, Token);
+
+        Assert.Equal(UndeliveredLog.Delivered, state);
+        _ = Assert.Single(relay.Calls);
+        AssertPendingLine(JsonNode.Parse(Assert.Single(atRelay!))!.AsObject(), wake);
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertDeliveredLine(lines[1], wake, WakeSender.Relay, RelayName, attempt: 1);
     }
 
     [Fact]
@@ -186,16 +268,17 @@ public sealed class WakeSenderTests : IDisposable
         await inner.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
 
         Assert.Equal(UndeliveredLog.Delivered, state);
-        // Send 1 at 0 s (no line yet); the line is on disk when the first wait starts; sends 2 and 3 at 20 s and 40 s.
-        Assert.Equal([(TimeSpan.Zero, 0), (TimeSpan.FromSeconds(20), 1), (TimeSpan.FromSeconds(40), 1)], relay.Calls.Select(c => (c.At, c.LogLines)));
-        Assert.Equal([(TimeSpan.FromSeconds(20), 1), (TimeSpan.FromSeconds(20), 1)], waits);
-        string[] lines = LogLines(log);
-        Assert.Equal(2, lines.Length);
-        JsonObject failed = JsonNode.Parse(lines[0])!.AsObject();
-        JsonObject delivered = JsonNode.Parse(lines[1])!.AsObject();
+        // Send 1 at 0 s (only the pending line yet); the failure's line is on disk when the first wait starts; sends 2
+        // and 3 at 20 s and 40 s.
+        Assert.Equal([(TimeSpan.Zero, 1), (TimeSpan.FromSeconds(20), 2), (TimeSpan.FromSeconds(40), 2)], relay.Calls.Select(c => (c.At, c.LogLines)));
+        Assert.Equal([(TimeSpan.FromSeconds(20), 2), (TimeSpan.FromSeconds(20), 2)], waits);
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(3, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        JsonObject failed = lines[1];
         Assert.Equal((wake.Id, UndeliveredLog.Undelivered, WakeSender.Relay, RelayName, "msg-relay exited with 1"),
-            (failed["id"]!.GetValue<string>(), failed["state"]!.GetValue<string>(), failed["route"]!.GetValue<string>(), failed["target"]!.GetValue<string>(), failed["error"]!.GetValue<string>()));
-        Assert.Equal((wake.Id, UndeliveredLog.Delivered, 3), (delivered["id"]!.GetValue<string>(), delivered["state"]!.GetValue<string>(), delivered["attempt"]!.GetValue<int>()));
+            (Str(failed, "id"), Str(failed, "state"), Str(failed, "route"), Str(failed, "target"), Str(failed, "error")));
+        AssertDeliveredLine(lines[2], wake, WakeSender.Relay, RelayName, attempt: 3);
         Assert.Equal([false, false, true], sender.Attempts.Select(a => a.Delivered));
         Assert.All(relay.Calls, c => Assert.Equal(wake.Text(), c.Arguments[^1]));
     }
@@ -208,17 +291,21 @@ public sealed class WakeSenderTests : IDisposable
         FakeRelay relay = new(clock, () => LogLines(log).Length, 1);
         List<string> notes = [];
         WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName, notes: notes);
+        Wake wake = Sample();
         string state = string.Empty;
 
-        await clock.RunAsync(async () => state = await sender.DeliverAsync(Sample(), Token));
+        await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
 
         Assert.Equal(UndeliveredLog.Undelivered, state);
         Assert.Equal(3, WakeSender.DefaultRetries);
         Assert.Equal(TimeSpan.FromSeconds(20), WakeSender.DefaultRetryWait);
         Assert.Equal([0, 20, 40, 60], relay.Calls.Select(c => (int)c.At.TotalSeconds));
         Assert.Equal(TimeSpan.FromSeconds(60), clock.Now);
-        string line = Assert.Single(LogLines(log));
-        Assert.Equal(UndeliveredLog.Undelivered, JsonNode.Parse(line)!["state"]!.GetValue<string>());
+        // The pending line, then the failure logged once (not once per send).
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        Assert.Equal((UndeliveredLog.Undelivered, WakeSender.Relay, "msg-relay exited with 1"), (Str(lines[1], "state"), Str(lines[1], "route"), Str(lines[1], "error")));
         Assert.Equal(4, notes.Count(n => n.Contains(" failed (msg-relay " + RelayName + ")", StringComparison.Ordinal)));
     }
 
@@ -246,46 +333,50 @@ public sealed class WakeSenderTests : IDisposable
         Assert.Equal((false, WakeSender.Opencode, "ses_o"), (attempt.Delivered, attempt.Route, attempt.Target));
         Assert.Contains("archived", attempt.Error, StringComparison.Ordinal);
         Assert.Contains("left for the handoff", attempt.Error, StringComparison.Ordinal);
-        _ = Assert.Single(LogLines(log));
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], Sample());
+        Assert.Equal((UndeliveredLog.Undelivered, WakeSender.Opencode, "ses_o"), (Str(lines[1], "state"), Str(lines[1], "route"), Str(lines[1], "target")));
     }
 
     [Fact]
-    public async Task K5_a_409_re_resolves_the_owner_and_the_successor_gets_the_same_idAsync()
+    public async Task M1_a_409_is_a_delivery_accepted_earlier_with_one_post_no_re_resolve_and_one_delivered_lineAsync()
     {
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
         FakeSessions sessions = new();
         sessions.Sessions.Add(Orchestrator("ses_a", 1));
-        // The handoff ran between the listing and the post: the id is already on ses_a's successor's record (409).
+        // The handoff ran between the listing and the post and the id is already on another session's record (409): a
+        // successor is listed by now, and it is not sent the wake again.
         sessions.OnSteer = id =>
         {
-            if (id is not "ses_a")
-            {
-                return null;
-            }
-
             sessions.Archive("ses_a");
             sessions.Sessions.Add(Orchestrator("ses_b", 2));
-            return new LaunchException("POST /api/session/ses_a/synthetic answered 409") { HttpStatus = 409 };
+            return new LaunchException("POST /api/session/" + id + "/synthetic answered 409") { HttpStatus = 409 };
         };
         FakeRelay relay = new(clock, () => 0);
         Wake wake = Sample();
-        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 0);
+        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 3);
         string state = string.Empty;
 
         await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
 
         Assert.Equal(UndeliveredLog.Delivered, state);
-        Assert.Equal(["list", "get ses_a", "post ses_a", "list", "get ses_b", "post ses_b"], sessions.Calls);
-        (string session, string inputId, _) = Assert.Single(sessions.Posts);
-        Assert.Equal(("ses_b", wake.Id), (session, inputId));
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_b", Error: null), Assert.Single(sender.Attempts));
+        Assert.Equal(["list", "get ses_a", "post ses_a"], sessions.Calls);
+        Assert.Empty(sessions.Posts);
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), Assert.Single(sender.Attempts));
+        Assert.Equal("accepted earlier (409)", WakeSender.AcceptedEarlier);
         Assert.Empty(relay.Calls);
-        Assert.False(File.Exists(log.LogPath), "a wake delivered in its first send was logged");
+        Assert.Equal(TimeSpan.Zero, clock.Now);
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        AssertDeliveredLine(lines[1], wake, WakeSender.Opencode, WakeSender.AcceptedEarlier, attempt: 1);
+        _ = Assert.Single(lines, l => Str(l, "state") is UndeliveredLog.Delivered);
     }
 
     [Fact]
-    public async Task K5_a_409_with_no_successor_leaves_the_wake_undelivered_for_the_handoffAsync()
+    public async Task M1_a_409_with_no_successor_is_still_a_delivery_and_nothing_is_sent_againAsync()
     {
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
@@ -299,15 +390,112 @@ public sealed class WakeSenderTests : IDisposable
 
         await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
 
-        Assert.Equal(UndeliveredLog.Undelivered, state);
-        Assert.Empty(sessions.Posts);
-        Assert.Equal(2, sender.Attempts.Count);
-        Assert.All(sender.Attempts, a => Assert.Equal((false, WakeSender.Opencode, "ses_a"), (a.Delivered, a.Route, a.Target)));
-        Assert.Contains("409", sender.Attempts[0].Error, StringComparison.Ordinal);
-        Assert.Contains("no other orchestrator session holds track " + Track, sender.Attempts[0].Error, StringComparison.Ordinal);
+        Assert.Equal(UndeliveredLog.Delivered, state);
+        Assert.Equal(1, sessions.Calls.Count(c => c.StartsWith("post ", StringComparison.Ordinal)));
+        Assert.Equal(1, sessions.Calls.Count(c => c is "list"));
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), Assert.Single(sender.Attempts));
         Assert.Empty(relay.Calls);
-        JsonObject line = JsonNode.Parse(Assert.Single(LogLines(log)))!.AsObject();
-        Assert.Equal((wake.Id, WakeSender.Opencode, "ses_a"), (line["id"]!.GetValue<string>(), line["route"]!.GetValue<string>(), line["target"]!.GetValue<string>()));
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal([UndeliveredLog.Undelivered, UndeliveredLog.Delivered], lines.Select(l => Str(l, "state")), StringComparer.Ordinal);
+        Assert.All(lines, l => Assert.Equal(wake.Id, Str(l, "id")));
+    }
+
+    [Fact]
+    public async Task M1_a_409_from_the_successor_after_an_archived_target_is_a_delivery_accepted_earlierAsync()
+    {
+        TimerClock clock = new();
+        FakeSessions sessions = new();
+        sessions.Sessions.Add(Orchestrator("ses_a", 1));
+        // ses_a is archived by the time of the post (K5: re-resolved), and its successor answers 409.
+        sessions.OnGet = id =>
+        {
+            if (id is not "ses_a")
+            {
+                return;
+            }
+
+            sessions.Archive("ses_a");
+            sessions.Sessions.Add(Orchestrator("ses_b", 2));
+        };
+        sessions.OnSteer = _ => new LaunchException("answered 409") { HttpStatus = 409 };
+        WakeSender sender = Sender(sessions, new FakeRelay(clock, () => 0), NewLog(), clock, RelayName, retries: 0);
+
+        WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
+
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), attempt);
+        Assert.Equal(["list", "get ses_a", "list", "get ses_b", "post ses_b"], sessions.Calls);
+    }
+
+    [Fact]
+    public async Task M2_once_a_send_saw_an_orchestrator_a_later_send_with_none_never_runs_msg_relay_and_the_wake_ends_undeliveredAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        FakeSessions sessions = new();
+        sessions.Sessions.Add(Orchestrator("ses_a", 1));
+        // Send 1 finds ses_a and fails on the post; ses_a is archived with no successor before send 2.
+        sessions.OnSteer = id =>
+        {
+            sessions.Archive(id);
+            return new LaunchException("POST /api/session/" + id + "/synthetic answered 500") { HttpStatus = 500 };
+        };
+        FakeRelay relay = new(clock, () => 0, 0);
+        Wake wake = Sample();
+        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 2);
+        string state = string.Empty;
+
+        await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
+
+        Assert.Equal(UndeliveredLog.Undelivered, state);
+        Assert.Empty(relay.Calls);
+        Assert.Equal(3, sender.Attempts.Count);
+        Assert.Equal((false, WakeSender.Opencode, "ses_a"), (sender.Attempts[0].Delivered, sender.Attempts[0].Route, sender.Attempts[0].Target));
+        Assert.All(sender.Attempts.Skip(1), a =>
+        {
+            Assert.Equal((false, WakeSender.Opencode, null), (a.Delivered, a.Route, a.Target));
+            Assert.Contains("msg-relay is not used", a.Error, StringComparison.Ordinal);
+            Assert.Contains("left for the handoff", a.Error, StringComparison.Ordinal);
+        });
+        Assert.DoesNotContain(Parsed(log), l => Str(l, "route") is WakeSender.Relay);
+    }
+
+    [Fact]
+    public async Task M2_with_no_orchestrator_ever_seen_every_send_goes_through_msg_relay_to_the_recorded_nameAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        FakeSessions sessions = new();
+        FakeRelay relay = new(clock, () => 0, 1, 0);
+        Wake wake = Sample();
+        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 2);
+        string state = string.Empty;
+
+        await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
+
+        Assert.Equal(UndeliveredLog.Delivered, state);
+        Assert.Equal(2, relay.Calls.Count);
+        Assert.All(relay.Calls, c => Assert.Equal(["send", RelayName, "--text", wake.Text()], c.Arguments));
+        Assert.Equal([WakeSender.Relay, WakeSender.Relay], sender.Attempts.Select(a => a.Route), StringComparer.Ordinal);
+        Assert.Equal(["list", "list"], sessions.Calls);
+        AssertDeliveredLine(Parsed(log)[^1], wake, WakeSender.Relay, RelayName, attempt: 2);
+    }
+
+    [Fact]
+    public async Task M4_a_caller_that_found_no_msg_relay_leaves_no_relay_route_and_the_runner_is_never_calledAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        FakeRelay relay = new(clock, () => 0, 0);
+        WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName, retries: 0, relayMissing: "no PATH entry has one");
+
+        string state = await sender.DeliverAsync(Sample(), Token);
+
+        Assert.Equal(UndeliveredLog.Undelivered, state);
+        Assert.Empty(relay.Calls);
+        WakeAttempt attempt = Assert.Single(sender.Attempts);
+        Assert.Equal((false, WakeSender.NoRoute, RelayName), (attempt.Delivered, attempt.Route, attempt.Target));
+        Assert.Contains("no msg-relay may be run: no PATH entry has one", attempt.Error, StringComparison.Ordinal);
+        Assert.Equal(WakeSender.NoRoute, Str(Parsed(log)[^1], "route"));
     }
 
     [Fact]
@@ -329,7 +517,11 @@ public sealed class WakeSenderTests : IDisposable
         WakeAttempt attempt = Assert.Single(sender.Attempts);
         Assert.Equal((false, WakeSender.Opencode, null), (attempt.Delivered, attempt.Route, attempt.Target));
         Assert.Contains("could not be resolved", attempt.Error, StringComparison.Ordinal);
-        _ = Assert.Single(LogLines(log));
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], Sample());
+        Assert.Equal(WakeSender.Opencode, Str(lines[1], "route"));
+        Assert.Contains("could not be resolved", Str(lines[1], "error"), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -480,6 +672,28 @@ public sealed class WakeSenderTests : IDisposable
     }
 
     [Fact]
+    public async Task M4_the_real_runner_never_starts_a_bare_or_relative_commandAsync()
+    {
+        string dir = _dirs.Create("lw-wake-relay");
+        string ran = Path.Combine(dir, "ran");
+        string script = Path.Combine(dir, "msg-relay");
+        await File.WriteAllTextAsync(script, "#!/bin/sh\ntouch '" + ran + "'\nexit 0\n", Token);
+        File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        string relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), script);
+
+        // "sh" is on PATH and "true" would exit 0: neither is started from a bare name; nor is the script by a relative path.
+        int? bare = await new WakeRelay().RunAsync("sh", ["-c", "touch '" + ran + "'"], TimeSpan.FromSeconds(10), Token);
+        int? named = await new WakeRelay().RunAsync("true", [], TimeSpan.FromSeconds(10), Token);
+        int? rel = await new WakeRelay().RunAsync(relative, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
+        int? absolute = await new WakeRelay().RunAsync(script, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
+
+        Assert.False(Path.IsPathFullyQualified(relative), relative);
+        Assert.Equal((null, null, null), (bare, named, rel));
+        Assert.Equal(0, absolute);
+        Assert.True(File.Exists(ran), "the absolute path did not run");
+    }
+
+    [Fact]
     public async Task K4_a_delivery_cancelled_during_the_wait_writes_its_line_once_and_sends_no_moreAsync()
     {
         TimerClock inner = new();
@@ -499,8 +713,11 @@ public sealed class WakeSenderTests : IDisposable
 
         Assert.Equal(UndeliveredLog.Undelivered, state);
         _ = Assert.Single(relay.Calls);
-        JsonObject line = JsonNode.Parse(Assert.Single(LogLines(log)))!.AsObject();
-        Assert.Equal((wake.Id, "msg-relay exited with 1"), (line["id"]!.GetValue<string>(), line["error"]!.GetValue<string>()));
+        // The pending line, then the failure's line once (the stop adds none after it).
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        Assert.Equal((wake.Id, "msg-relay exited with 1"), (Str(lines[1], "id"), Str(lines[1], "error")));
         Assert.Contains(notes, n => n.Contains("cancelled", StringComparison.Ordinal));
         Assert.Equal(TimeSpan.Zero, inner.Now);
     }
@@ -531,10 +748,38 @@ public sealed class WakeSenderTests : IDisposable
         Assert.Equal(UndeliveredLog.Undelivered, state);
         _ = Assert.Single(relay.Calls);
         Assert.Empty(sender.Attempts);
-        JsonObject line = JsonNode.Parse(Assert.Single(LogLines(log)))!.AsObject();
-        Assert.Equal(wake.Id, line["id"]!.GetValue<string>());
-        Assert.Equal(WakeSender.NoRoute, line["route"]!.GetValue<string>());
-        Assert.Contains("stopped before the wake was delivered", line["error"]!.GetValue<string>(), StringComparison.Ordinal);
+        // The pending line was on disk during the send; the stop adds its own line, with why.
+        Assert.Equal(1, relay.Calls[0].LogLines);
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        Assert.Equal(wake.Id, Str(lines[1], "id"));
+        Assert.Equal(WakeSender.NoRoute, Str(lines[1], "route"));
+        Assert.Contains("stopped before the wake was delivered", Str(lines[1], "error"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Review_m1_a_delivery_whose_stop_came_before_it_started_sends_nothing_and_ends_undeliveredAsync()
+    {
+        TimerClock clock = new();
+        UndeliveredLog log = NewLog();
+        FakeSessions sessions = new();
+        sessions.Sessions.Add(Orchestrator("ses_o", 1));
+        FakeRelay relay = new(clock, () => 0, 0);
+        Wake wake = Sample();
+        WakeSender sender = Sender(sessions, relay, log, clock, RelayName);
+        using CancellationTokenSource stop = new();
+        await stop.CancelAsync();
+
+        string state = await sender.DeliverAsync(wake, stop.Token);
+
+        Assert.Equal(UndeliveredLog.Undelivered, state);
+        Assert.Empty(sessions.Calls);
+        Assert.Empty(relay.Calls);
+        JsonObject[] lines = Parsed(log);
+        Assert.Equal(2, lines.Length);
+        AssertPendingLine(lines[0], wake);
+        Assert.Contains("stopped before the wake was delivered", Str(lines[1], "error"), StringComparison.Ordinal);
     }
 
     [Fact]

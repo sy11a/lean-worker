@@ -1,7 +1,5 @@
 using System.Globalization;
-using System.Net;
 using System.Runtime.Versioning;
-using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -15,14 +13,17 @@ namespace LeanWorker.Harness;
 /// answer, answer one post itself, or hold the wake's I7 lookup while the case runs a succession; the retry count and
 /// wait are set through the Options seams only. A turn of the wake is a stub agent call whose body holds the wake's
 /// first line.
+/// Every wake logs its pending line before its first send (review P3-09 m1).
 /// HX-K1-wake: the one orchestrator session gets exactly one turn with the verdict.
 /// HX-K2-wake-retry: the first post reaches the server but its answer is lost; the retry posts the same id and 2.4.2
-/// starts no second turn: one turn, the undelivered line then the delivered line.
+/// starts no second turn: one turn, the pending line, the failure's undelivered line, then the delivered line.
 /// HX-K3-wake-opencode: an archived predecessor and its live successor: only the successor gets the wake.
 /// HX-K5-wake-succession-launcher: a succession between the run's start and its wake (the lookup held until the
-/// successor ran a step and the predecessor was archived) delivers to the successor; and a succession at the post (the
-/// post to the predecessor answered 409, the K2 conflict) re-resolves the owner and the successor gets the same id;
-/// the same id posted to the predecessor then gets 2.4.2's own 409 and no turn.
+/// successor ran a step and the predecessor was archived) delivers to the successor; and a succession at the post
+/// whose successor already holds the wake's id (an earlier send that reached it, its answer lost): 2.4.2 answers the
+/// post to the predecessor 409 (the K2 conflict), which the launcher counts as delivered, accepted earlier (review
+/// P3-09 M1), and sends nothing again; the successor has its one turn, and the same id posted to the predecessor again
+/// gets 409 and no turn.
 /// </summary>
 [Collection(LauncherInProcessDefinition.Name)]
 [UnsupportedOSPlatform("windows")]
@@ -50,8 +51,9 @@ public sealed class WakeCases : IAsyncDisposable
     /// <summary>
     /// The launcher's connection to the real server: every request goes to the server as sent, but
     /// <see cref="BeforeFirstList"/> runs before the first <c>GET /api/session</c> (the wake's I7 lookup) is sent,
-    /// <see cref="AtFirstPost"/> may answer the first synthetic post itself (it is then not sent), and with
-    /// <see cref="LoseFirstAnswer"/> the first synthetic post is sent and its answer replaced by a reset connection.
+    /// <see cref="AtFirstPost"/> runs before the first synthetic post with its session, id and text and may answer it
+    /// itself (it is then not sent), and with <see cref="LoseFirstAnswer"/> the first synthetic post is sent and its
+    /// answer replaced by a reset connection.
     /// </summary>
     private sealed class WakeHandler : HttpMessageHandler
     {
@@ -65,7 +67,7 @@ public sealed class WakeCases : IAsyncDisposable
 
         public Func<Task>? BeforeFirstList { get; init; }
 
-        public Func<string, Task<HttpResponseMessage?>>? AtFirstPost { get; init; }
+        public Func<string, string, string, Task<HttpResponseMessage?>>? AtFirstPost { get; init; }
 
         public bool LoseFirstAnswer { get; init; }
 
@@ -111,9 +113,11 @@ public sealed class WakeCases : IAsyncDisposable
         private async Task<HttpResponseMessage> SyntheticAsync(HttpRequestMessage request, string path, CancellationToken cancellationToken)
         {
             string session = Uri.UnescapeDataString(path.Split('/')[3]);
-            string id = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken))?["id"]?.GetValue<string>() ?? "(none)";
+            JsonNode? body = JsonNode.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+            string id = body?["id"]?.GetValue<string>() ?? "(none)";
+            string text = body?["text"]?.GetValue<string>() ?? string.Empty;
             bool first = Interlocked.Increment(ref _synthetic) is 1;
-            if (first && AtFirstPost is { } at && await at(session) is { } early)
+            if (first && AtFirstPost is { } at && await at(session, id, text) is { } early)
             {
                 Record(new Post(session, id, (int)early.StatusCode));
                 return early;
@@ -242,7 +246,11 @@ public sealed class WakeCases : IAsyncDisposable
         Assert.True(turns is 1, why);
         Assert.Contains(marker + "success, exit 0", _rig.Stub.AgentBodies.First(b => b.Contains(marker, StringComparison.Ordinal)), StringComparison.Ordinal);
         Assert.True(await HoldsAsync(api, orchestrator, marker), "the orchestrator's messages lack the wake; " + why);
-        Assert.False(File.Exists(WakeLog), "a wake delivered at once was logged; " + why);
+        // The pending line (review P3-09 m1), then the delivery on the first send.
+        JsonObject[] lines = await WakeLinesAsync();
+        Assert.Equal(["undelivered", "delivered"], lines.Select(l => l["state"]?.GetValue<string>()), StringComparer.Ordinal);
+        Assert.Equal(WakeSender.Pending, lines[0]["error"]?.GetValue<string>());
+        Assert.Equal((orchestrator, 1), (lines[1]["target"]?.GetValue<string>(), lines[1]["attempt"]?.GetValue<int>()));
         Assert.Empty(_rig.Relay.Calls);
         await _rig.FinishAsync();
     }
@@ -271,11 +279,24 @@ public sealed class WakeCases : IAsyncDisposable
         Assert.True(WakeState(runDir) is "delivered", why);
         Assert.Equal([new Post(orchestrator, id, 0), new Post(orchestrator, id, 200)], handler.Posts);
         Assert.True(turns is 1, "the retry with the same id started a second turn; " + why);
-        string[] lines = [.. (await File.ReadAllLinesAsync(WakeLog, Cancel)).Where(l => l.Length > 0)];
-        Assert.Equal(["undelivered", "delivered"], lines.Select(l => JsonNode.Parse(l)?["state"]?.GetValue<string>()), StringComparer.Ordinal);
-        Assert.All(lines, l => Assert.Equal(id, JsonNode.Parse(l)?["id"]?.GetValue<string>()));
-        Assert.Equal(2, JsonNode.Parse(lines[1])?["attempt"]?.GetValue<int>());
+        // The pending line (review P3-09 m1), the lost answer's undelivered line, then the retry's delivery.
+        JsonObject[] lines = await WakeLinesAsync();
+        Assert.Equal(["undelivered", "undelivered", "delivered"], lines.Select(l => l["state"]?.GetValue<string>()), StringComparer.Ordinal);
+        Assert.All(lines, l => Assert.Equal(id, l["id"]?.GetValue<string>()));
+        Assert.Equal(WakeSender.Pending, lines[0]["error"]?.GetValue<string>());
+        Assert.Equal((WakeSender.Opencode, orchestrator), (lines[1]["route"]?.GetValue<string>(), lines[1]["target"]?.GetValue<string>()));
+        Assert.Equal(2, lines[2]["attempt"]?.GetValue<int>());
         await _rig.FinishAsync();
+    }
+
+    /// <summary>
+    /// The lines of the rig's undelivered.jsonl, parsed (none when it does not exist).
+    /// </summary>
+    private async Task<JsonObject[]> WakeLinesAsync()
+    {
+        return File.Exists(WakeLog)
+            ? [.. (await File.ReadAllLinesAsync(WakeLog, Cancel)).Where(l => l.Length > 0).Select(l => JsonNode.Parse(l)!.AsObject())]
+            : [];
     }
 
     [Fact]
@@ -304,8 +325,9 @@ public sealed class WakeCases : IAsyncDisposable
 
     /// <summary>
     /// HX-K5-wake-succession-launcher. <paramref name="at"/> "lookup": the succession runs while the wake's I7 lookup is
-    /// held (after the run, before the wake); "post": it runs at the first post to the predecessor, which is answered
-    /// 409 with 2.4.2's conflict body instead of being sent.
+    /// held (after the run, before the wake); "post": it runs at the first post to the predecessor, and the wake (its id
+    /// and text) is posted to the successor before that post goes on to 2.4.2, which answers it 409 (review P3-09 M1:
+    /// delivered, accepted earlier, nothing sent again).
     /// </summary>
     [Theory]
     [InlineData("lookup")]
@@ -320,10 +342,14 @@ public sealed class WakeCases : IAsyncDisposable
             ? new WakeHandler { BeforeFirstList = async () => successor = await SuccessionAsync(api, predecessor) }
             : new WakeHandler
             {
-                AtFirstPost = async _ =>
+                AtFirstPost = async (_, id, text) =>
                 {
                     successor = await SuccessionAsync(api, predecessor);
-                    return Conflict();
+                    // An earlier send of this wake that reached the successor (its answer lost): the id is on its record.
+                    OpencodeApi.Answer earlier = await api.SendAsync(HttpMethod.Post, "/api/session/" + successor + "/synthetic",
+                        new JsonObject { ["id"] = id, ["text"] = text, ["delivery"] = "steer" }, Cancel);
+                    Assert.True(earlier.Status is 200, "the earlier send to the successor: " + earlier);
+                    return null;
                 },
             };
 
@@ -334,25 +360,21 @@ public sealed class WakeCases : IAsyncDisposable
         Assert.NotNull(successor);
         int turns = await WakeTurnsAsync(api, successor, marker);
         string why = at + ": " + Describe(code, runDir, handler) + "\nturns " + Text(turns);
-        Post[] expected = at is "lookup" ? [new Post(successor, id, 200)] : [new Post(predecessor, id, 409), new Post(successor, id, 200)];
+        Post[] expected = at is "lookup" ? [new Post(successor, id, 200)] : [new Post(predecessor, id, 409)];
+        string target = at is "lookup" ? successor : WakeSender.AcceptedEarlier;
         Assert.True(code is 0, why);
         Assert.True(WakeState(runDir) is "delivered", why);
         Assert.Equal(expected, handler.Posts);
         Assert.True(turns is 1, why);
         Assert.True(await HoldsAsync(api, successor, marker), "the successor's messages lack the wake; " + why);
         Assert.False(await HoldsAsync(api, predecessor, marker), "the predecessor got the wake; " + why);
-        Assert.False(File.Exists(WakeLog), "a wake delivered in its first send was logged; " + why);
+        // The pending line (review P3-09 m1), then the delivery on the first send: to the successor, or accepted earlier.
+        JsonObject[] lines = await WakeLinesAsync();
+        Assert.True(lines.Length is 2, why);
+        Assert.Equal(["undelivered", "delivered"], lines.Select(l => l["state"]?.GetValue<string>()), StringComparer.Ordinal);
+        Assert.Equal((WakeSender.Opencode, target, 1), (lines[1]["route"]?.GetValue<string>(), lines[1]["target"]?.GetValue<string>(), lines[1]["attempt"]?.GetValue<int>()));
         await AssertSameIdRefusedAsync(api, predecessor, id, marker, why, nameof(HX_K5_wake_succession_launcherAsync) + "_" + at);
         await _rig.FinishAsync();
-    }
-
-    /// <summary>
-    /// 2.4.2's conflict answer to a synthetic id already on another session (HX-K5-wake-succession c).
-    /// </summary>
-    private static HttpResponseMessage Conflict()
-    {
-        string conflict = new JsonObject { ["_tag"] = "ConflictError", ["message"] = "Synthetic input ID conflicts with an existing durable record" }.ToJsonString();
-        return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent(conflict, Encoding.UTF8, "application/json") };
     }
 
     /// <summary>

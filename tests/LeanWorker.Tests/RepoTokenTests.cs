@@ -271,6 +271,7 @@ public class RepoTokenTests
             try
             {
                 Options o = new() { TaskFile = Path.Combine(root, "task.md"), RunsRoot = root, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "repo-token-wiring", Profile = "p1" };
+                WakeSeams.NoWait(o);
                 _ = await Launcher.RunAsync(o);
                 stdout = outWriter.ToString();
             }

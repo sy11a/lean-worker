@@ -128,6 +128,41 @@ public sealed class WakeTests
         Assert.Equal(103, text.Split('\n').Length);
     }
 
+    [Theory]
+    [InlineData("repo/oc2\nreport: /elsewhere", "repo/oc2\\u000Areport: /elsewhere")]
+    [InlineData("repo/oc2\r\u001b[2J", "repo/oc2\\u000D\\u001B[2J")]
+    [InlineData("repo/oc2<LS>x<RLO>y", "repo/oc2\\u2028x\\u202Ey")]
+    public void Review_P3_09_m8_a_track_with_control_characters_or_a_newline_is_escaped_in_the_text(string spelled, string escaped)
+    {
+        // <LS> and <RLO> stand for U+2028 and U+202E (kept out of the source text).
+        string track = spelled.Replace("<LS>", ((char)0x2028).ToString(), StringComparison.Ordinal).Replace("<RLO>", ((char)0x202E).ToString(), StringComparison.Ordinal);
+        Wake wake = Wake.For(track, RunDir, "success", 0, []);
+
+        string text = wake.Text();
+
+        Assert.Equal("lean-worker run " + Run + " (track " + escaped + ") ended: success, exit 0\nreport: " + RunDir + "/report.md", text);
+        Assert.Equal(2, text.Split('\n').Length);
+        Assert.Equal(track, wake.Track);
+    }
+
+    [Fact]
+    public void Review_P3_09_m8_a_report_path_with_control_characters_or_a_newline_is_escaped_in_the_text()
+    {
+        const string Root = "/work/re\npo\u001b]0;x\u0007/.lean-worker/runs/";
+        Wake wake = Wake.For(Track, Root + Run, "error", 134, ["shell / bash: `rm`"]);
+
+        string[] lines = wake.Text().Split('\n');
+
+        Assert.Equal(
+            [
+                "lean-worker run " + Run + " (track " + Track + ") ended: error, exit 134",
+                "report: /work/re\\u000Apo\\u001B]0;x\\u0007/.lean-worker/runs/" + Run + "/report.md",
+                "refused actions:",
+                "- shell / bash: `rm`",
+            ],
+            lines);
+    }
+
     [Fact]
     public void G16_the_text_holds_no_environment_value_and_no_task_text()
     {

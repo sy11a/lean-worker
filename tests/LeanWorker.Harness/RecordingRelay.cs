@@ -8,6 +8,11 @@ namespace LeanWorker.Harness;
 /// </summary>
 internal sealed class RecordingRelay : IWakeRelay
 {
+    /// <summary>
+    /// The msg-relay path the harness lookup answers: absolute, never started (this runner starts nothing).
+    /// </summary>
+    public const string RelayPath = "/nonexistent/lean-worker-harness/msg-relay";
+
     private readonly List<string[]> _calls = [];
 
     public int? Answer { get; set; }
@@ -24,7 +29,8 @@ internal sealed class RecordingRelay : IWakeRelay
     }
 
     /// <summary>
-    /// The wake seams of the launch <paramref name="o"/>: no retry, no wait, this runner.
+    /// The wake seams of the launch <paramref name="o"/>: no retry, no wait, this runner, and a msg-relay lookup that
+    /// answers <see cref="RelayPath"/> without searching the host's PATH (review P3-09 M4).
     /// </summary>
     public void Apply(Options o)
     {
@@ -32,6 +38,7 @@ internal sealed class RecordingRelay : IWakeRelay
         o.WakeRetries = 0;
         o.WakeRetryWait = TimeSpan.Zero;
         o.WakeRelayRunner = this;
+        o.WakeRelayLookup = _ => RelayPath;
     }
 
     public Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)

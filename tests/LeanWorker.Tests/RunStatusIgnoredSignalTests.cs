@@ -185,6 +185,22 @@ public sealed class RunStatusIgnoredSignalTests : IDisposable
     }
 
     [Fact]
+    public void Review_P3_09_m7_the_wake_state_is_written_while_a_recorded_signal_is_held_and_the_record_stays()
+    {
+        _rig.Status.Wake(WakeSender.Pending);
+        Assert.True(_rig.Status.Signalled(PosixSignal.SIGTERM));
+
+        _rig.Status.Wake(UndeliveredLog.Undelivered);
+
+        // Written at once, under the hold: the final state replaces pending and the signal's record is not erased.
+        JsonObject held = _rig.Disk();
+        Assert.Equal(UndeliveredLog.Undelivered, held["wake"]?.GetValue<string>());
+        Assert.Equal("launcher-signalled", held["end"]!["status"]!.GetValue<string>());
+        _timers.Last.Fire();
+        Assert.Equal(UndeliveredLog.Undelivered, _rig.Disk()["wake"]?.GetValue<string>());
+    }
+
+    [Fact]
     public void A_phase_write_after_a_recorded_signal_is_held_back_and_the_timer_writes_its_phase()
     {
         Assert.True(_rig.Status.Signalled(PosixSignal.SIGHUP));

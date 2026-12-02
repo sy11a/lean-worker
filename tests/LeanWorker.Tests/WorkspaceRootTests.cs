@@ -153,6 +153,7 @@ public class WorkspaceRootTests
                 Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", "dummy-test-key");
                 Directory.SetCurrentDirectory(launcherCwd);
                 Options o = new() { TaskFile = ".lean-worker/inbox/wk/task.md", RunsRoot = runsRoot, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "workspace-anchor" };
+                WakeSeams.NoWait(o);
                 _ = await Launcher.RunAsync(o);
             }
             finally
@@ -213,6 +214,7 @@ public class WorkspaceRootTests
                 Directory.SetCurrentDirectory(Directory.CreateDirectory(Path.Combine(repo, "labs", "deep")).FullName);
                 Console.SetOut(outWriter);
                 Options o = new() { TaskFile = ".lean-worker/inbox/wk/task.md", Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "runs-root-anchor", Profile = "p1" };
+                WakeSeams.NoWait(o);
                 code = await Launcher.RunAsync(o);
             }
             finally
@@ -537,6 +539,7 @@ public class WorkspaceRootTests
             Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", "dummy-test-key");
             Directory.SetCurrentDirectory(cwd);
             Console.SetOut(outWriter);
+            WakeSeams.NoWait(o);
             int code = await Launcher.RunAsync(o);
             return (code, outWriter.ToString(), Directory.GetCurrentDirectory());
         }
