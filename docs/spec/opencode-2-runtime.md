@@ -475,6 +475,32 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
 - **K6** The skill text tells orchestrators: launch, end the turn, be woken. `status --wait` is documented for
   scripts only. (D15) `doc`
 
+As built (P3-09):
+- Only v2 runs send a launcher wake (plan G13); v1 and Claude-worker runs keep `sy11a-unit-notify`. In a gate chain
+  only the round that ends the chain wakes. The wake is sent after the result block is printed; the launcher stays
+  up for the retries, and the wake never changes the run's status or exit code. A launch that fails with an exception
+  (exit 2, 8, 9: no result block) sends no wake.
+- `status.json` gets a top-level `wake`: `pending` before the first send, then `delivered` or `undelivered`.
+- One send (K3, K5): the owner is resolved per I7 (`TrackSessions`); the session found is read again right before
+  the post and never posted to when it is archived or gone. A 409, an archived or a missing target is "target
+  changed": the owner is resolved once more in the same send and a different session found gets the same id; none
+  (or the same one) leaves the wake undelivered for the handoff. A server that cannot be listed fails the send.
+- Nothing records which runtime the owner track runs (`owner.runtime` is the launching session's). So the route
+  follows what is found: an orchestrator session of the track gets the synthetic message; with none, msg-relay is
+  run as `msg-relay send <relay name> --text <text>` (argv, no shell, 30 s limit; `runtime.json`'s `wake.relay`, else
+  `msg-relay` on PATH) to the relay name the run recorded (`MSG_RELAY_NAME`), and exit 0 is delivered (A9); with no
+  relay name either, the wake is undelivered (no owner is guessed).
+- The text: `lean-worker run <run> (track <track>) ended: <status>, exit <code>`, `report: <run dir>/report.md`, then
+  `refused actions:` with the result block's lines (at most 100 items, each text cut at 300 characters, the rest
+  counted, as `summary.json`); the whole text is at most 32 KiB. No task text, environment value or password.
+- K4: `<state>/wakes/undelivered.jsonl` (folder 0700, file 0600, a link refused). Lines: `{id, state: "undelivered",
+  track, run, status, exit, report, route, target, error, at}` after the first failed send, flushed to disk before
+  the first retry, and `{id, state: "delivered", track, run, route, target, attempt, at}` when a retry delivers.
+  Appends hold the file exclusively (`flock`, through `FileShare.None`, waited for up to 10 s), and a torn last line
+  is closed first, as `sweep-runs` does for `verdicts.jsonl`.
+- The first SIGTERM, SIGINT or SIGHUP during the retries ends the wake as undelivered (its line written when it was
+  not yet) and the launcher returns the run's own code; a second one takes its default action.
+
 ## 8. Permissions (P)
 
 - **P1** The launcher writes the floor as the ordered v2 `permissions` array of `{action, resource, effect}` (later
@@ -1076,7 +1102,9 @@ until the pilot ends.
     "home": "~/.local/share/lean-worker/opencode2",
     "url": "http://127.0.0.1:4296",              // S2: fixed, not 4096, not 49374
     "passwordFile": "~/.local/state/lean-worker/opencode2/server.password",  // default <state>/opencode2/server.password
-    "unit": "lean-worker-opencode2.service" } }
+    "unit": "lean-worker-opencode2.service" },
+  "wake": {                                      // K3, optional
+    "relay": "~/.local/bin/msg-relay" } }        // absolute (or ~/); default: msg-relay on PATH
 
 // context-line.json
 { "schema": 1,

@@ -313,6 +313,7 @@ internal sealed class LaunchRun
             // take this round's end as the chain's while no later round is seen).
             _live?.Finish(_status, Launcher.ChainExitCode(LastGate, code), ContinuesChain ? GateChain.Continue : null);
             await PrintAsync().ConfigureAwait(false);
+            _ = await V2Client.WakeOwnerAsync(_o, _live, RunDir, (_status, Launcher.ChainExitCode(LastGate, code)), _outcome, (_stderrPath, ContinuesChain)).ConfigureAwait(false);
             return code;
         }
         catch (Exception ex)

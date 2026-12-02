@@ -30,16 +30,24 @@ internal sealed class RuntimeConfig
     /// </summary>
     public const int ManagedServicePort = 49374;
 
-    private static readonly string[] _topKeys = ["schema", "opencodeDefault", "opencode2"];
+    private static readonly string[] _topKeys = ["schema", "opencodeDefault", "opencode2", "wake"];
     private static readonly string[] _opencode2Keys = ["home", "url", "passwordFile", "unit"];
+    private static readonly string[] _wakeKeys = ["relay"];
 
-    private RuntimeConfig(string file, bool present, string opencodeDefault, Opencode2Config? opencode2)
+    private RuntimeConfig(string file, bool present, string opencodeDefault, Opencode2Config? opencode2, string? wakeRelay = null)
     {
         File = file;
         Present = present;
         OpencodeDefault = opencodeDefault;
         Opencode2 = opencode2;
+        WakeRelay = wakeRelay;
     }
+
+    /// <summary>
+    /// <c>wake.relay</c>: the absolute path of the <c>msg-relay</c> command a v2 run's wake to a Claude owner runs (spec
+    /// K3); null when the file names none (the command is then looked up on PATH).
+    /// </summary>
+    public string? WakeRelay { get; }
 
     /// <summary>
     /// The file's path (whether or not it exists).
@@ -117,7 +125,22 @@ internal sealed class RuntimeConfig
                 : throw new LaunchException($"{file}: opencode2 must be an object, got {ContextLine.Kind(doc["opencode2"])}");
         }
 
-        return new RuntimeConfig(file, present: true, opencodeDefault, opencode2);
+        string? wakeRelay = null;
+        if (doc.ContainsKey("wake"))
+        {
+            if (doc["wake"] is not JsonObject wake)
+            {
+                throw new LaunchException($"{file}: wake must be an object, got {ContextLine.Kind(doc["wake"])}");
+            }
+
+            ContextLine.RejectUnknown(wake.Select(kv => kv.Key), _wakeKeys, file, "wake");
+            if (wake.ContainsKey("relay"))
+            {
+                wakeRelay = Expand(Text(wake["relay"], file, "wake.relay"), file, "wake.relay", home);
+            }
+        }
+
+        return new RuntimeConfig(file, present: true, opencodeDefault, opencode2, wakeRelay);
     }
 
     private static Opencode2Config ServerBlock(JsonObject block, string file, Func<string, string?> env, string home)

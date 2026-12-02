@@ -98,6 +98,29 @@ internal sealed class V2Client
     }
 
     /// <summary>
+    /// After the result block (spec K1-K5, plan G13: v1 and Claude-worker runs keep the unit's completion notice, so they get none):
+    /// the wake of the v2 run in <paramref name="runDir"/> that ended with <paramref name="end"/> (its status and the
+    /// launcher's exit code), with its refused actions from <paramref name="outcome"/>, its sends noted next to the run's
+    /// stderr path (<paramref name="round"/>), unless the round's gate goes on to another round (the chain's last round
+    /// wakes). <see cref="RunWake"/> sends it; returns the wake's end state (<c>delivered</c> or <c>undelivered</c>), null
+    /// when there was none. Never throws, and changes neither the status nor the exit code.
+    /// </summary>
+    public static async Task<string?> WakeOwnerAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
+                                                     (string StderrPath, bool ChainGoesOn) round)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        ArgumentNullException.ThrowIfNull(outcome);
+        if (o.Opencode2Server is null || round.ChainGoesOn)
+        {
+            return null;
+        }
+
+        RunWake.Ended ended = new(runDir, end.Status, end.ExitCode, outcome.RefusedLines(), round.StderrPath + ".launcher");
+        string? state = await RunWake.SendAsync(o, live, ended).ConfigureAwait(false);
+        return state;
+    }
+
+    /// <summary>
     /// The note naming the worker session: its id, track and generation (W4).
     /// </summary>
     private string SessionNote() => string.Create(CultureInfo.InvariantCulture, $"opencode 2 session {_sessionId} (track {_ownerTrack}, worker, generation {_spec.Generation})");
