@@ -382,7 +382,8 @@ As built (P3-10):
 - **R1, R2 as built** (P3-12; `skills/lean-worker/opencode2/lean-worker-reload/`, a package folder embedded,
   installed, hashed and checked exactly as `lean-worker-guard`, V3):
   - *Sessions:* only root sessions (no `parentID`) whose `metadata.role` is `orchestrator`; every other session gets
-    no check, no steer and no refusal (the guard owns workers). A session is classified only from a real answer (an
+    no check, no steer and no refusal (the guard owns workers, and passes these root orchestrator sessions through
+    untouched when they carry an absolute `handoff` and no `runDir`, P2, #277). A session is classified only from a real answer (an
     object whose `id` is the session's, with an object `metadata`). A failed read of a session not known as an
     orchestrator is not acted on and a line goes to the plugin's log (the server's stderr); a failed read of one known
     as an orchestrator (its role remembered or its state kept) blocks it with cause `session-read` and one steer.
@@ -752,7 +753,20 @@ As built (P3-09):
   same check, so the guard is known active where the session runs; after the run the same check runs again (a plugin
   dropped into a project plugin folder during the run is hot-loaded), and its failure makes the run an `error`. It
   registers only `tool.hook("execute.before")`, `tool.hook("execute.after")` and `permission.hook("evaluate")`, each
-  checked against its own list first. It reads the session (`ctx.session.get`: `location.directory`,
+  checked against its own list first. **Which sessions it constrains** (the operator's decision, #277): every session
+  but a root orchestrator session. Each of its hooks first reads the session, on every call and before any lock or
+  state (nothing of the answer is kept): a real answer of `ctx.session.get` (an object whose `id` is the call's
+  session id) for a root session (`parentID` absent or null) whose `metadata` is an object with `role: orchestrator`,
+  an absolute string `handoff` and **no `runDir` key** (I2, I4, I6) passes untouched: `execute.before` takes no id
+  and no lock and refuses nothing, `execute.after` releases nothing, `evaluate` leaves the effect as the server set
+  it. Such a session's only constraint is the reload plugin (R1, R2). Every other session (a child session, which
+  inherits its parent's metadata; a session with both `runDir` and `role: orchestrator`; a read that is not such an
+  answer: a throw, another id, a non-object) takes the worker path below unchanged. A session can be made to pass
+  only by whoever holds the server password (a create, a metadata update) or runs code in the server (a plugin): a
+  worker's tool shell runs in the sandbox with the password variables unset and the v2 home and the password file's
+  folder hidden (section 8a), and its server-side file tools are denied both `service.json` files and the password
+  file by the floor (P1) and held to its worktree by real path below. The worker launch's checks above (pinned,
+  active at the session's location, before and after the run) are unchanged. It reads the session (`ctx.session.get`: `location.directory`,
   `metadata.runDir`, `metadata.blocked`, `permissions`) on every call; of the environment it reads only `SHELL`: a
   shell call is refused unless the server's `SHELL` is an absolute path to `bash` or `sh` (the guard's `'\''` quoting
   is POSIX; under fish `\'` would end the wrapped word early), and the unit pins `SHELL=/bin/bash` (S1). A session it
@@ -887,6 +901,15 @@ As built (P3-09):
   counted. The run's status becomes `permission-denied` in P3-08. (D17; replaces #26) `HX-P4-*`
 
 ### 8a. The tool-shell sandbox
+
+The sandbox is a worker's: the guard wraps the shell calls of every session it constrains (P2). A root orchestrator
+session (`role: orchestrator`, an absolute `handoff`, no `runDir`; the operator's decision, #277) is passed through
+untouched, so its tool shells run unsandboxed under the server, as a v1 opencode orchestrator's do; the reload plugin
+is its only constraint. The hiding below is what keeps a worker from making such a session: it holds no password.
+The accepted trade-off: those shells run with `HOME` = the v2 home and can reach the password, so an orchestrator
+steered by a worker's text could change live worker sessions through the API (`blocked`, `permissions`, `runDir`). That
+is no worse in kind than a v1 orchestrator running with the user's uid, and P2's hash checks before and after each run
+still catch a swapped guard.
 
 A tool shell runs under the server (`bash` → `opencode-pty` → server, `HX-M7-tool-env`) with the server's uid,
 environment and `HOME` = the v2 home, and the host's `ptrace_scope` is 0; `/proc/<pid>/environ` needs only

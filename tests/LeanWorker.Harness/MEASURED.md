@@ -448,6 +448,53 @@ command with `unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD;` (b2 above). Eit
 `HOME` = the v2 home can still read the password from `service.json` (both the settings file and the registry
 under `$XDG_STATE_HOME/opencode/`) unless the floor denies reading those paths. That leak was not measured.
 
+## HX-277-no-password-routes (#277, the pass-through's open route 1)
+
+Why: since #277 the guard passes a root session with `role: orchestrator`, an absolute `handoff` and no `runDir`. A
+sandboxed worker shell can reach the server's loopback port, so a session route that answered without the password
+would let a worker make such a session. Run (`OrchestratorGuardCases`, the guard and the reload plugin loaded, `serve
+--service`): a worker session is created with the password; then, **without any `Authorization` header**, `POST
+/api/session` with an orchestrator's metadata, `PATCH /api/session/<id>` giving the worker session an orchestrator's
+metadata, the fork and import routes 2.4.2's `/openapi.json` lists (`POST /api/session/<id>/fork`, `POST
+/api/experimental/session/import`; `fixtures/2.4.2/api.json` lists neither), and `POST /api/session/<id>/prompt`.
+Then, with the password: the created and imported ids are read, the session lists, and the worker session's metadata
+and messages are compared with before; the stub model's requests are counted.
+
+| Route (no password) | Status |
+| --- | --- |
+| `POST /api/session` (orchestrator metadata) | 401 `UnauthorizedError` |
+| `PATCH /api/session/<id>` (orchestrator metadata) | 401 `UnauthorizedError` |
+| `POST /api/session/<id>/fork` | 401 `UnauthorizedError` |
+| `POST /api/experimental/session/import` | 401 `UnauthorizedError` |
+| `POST /api/session/<id>/prompt` | 401 `UnauthorizedError` |
+
+The case expects 401 for each, no session created, imported or changed, and no model request; it writes every status
+to `measure/HX_277_no_password_routesAsync.txt`. Run on `3d2f349` (opencode 2.4.2), passed: every route answered 401
+(`"Authentication required"`); afterwards the would-be created and imported ids are 404, the worker session's metadata
+and messages are unchanged, the session lists hold only the worker session, and the stub saw no agent call.
+
+## HX-277-child-guarded (#277 review minor 2)
+
+Why: the pass-through treats a session as root when its `parentID` is absent or null. If a child of an orchestrator
+named its parent under another field and inherited the orchestrator's metadata, it would pass. Run
+(`OrchestratorGuardCases`, both plugins loaded): with the password, an orchestrator root session runs a `touch` outside
+the worktree (the control). Then a child is created by `POST /api/session` with `parentID` set to the orchestrator's id
+and no metadata or permissions (2.4.2's `/openapi.json`: the child inherits both), and read back with `GET
+/api/session/<id>`. The child then runs a `touch` outside the worktree. The case expects the child's file to be absent
+(refused or held in the sandbox) and the parent's file to exist. It writes the child's answer to
+`measure/HX_277_child_guardedAsync.txt`.
+
+| Measured | Value |
+| --- | --- |
+| Child `GET` keys | `agent, cost, id, location, metadata, model, parentID, permissions, projectID, time, tokens` |
+| Child's `parentID` (equal to the orchestrator's id?) | yes (`parentID`, the orchestrator's id) |
+| Child metadata inherited (equal to the parent's?) | yes: `role: orchestrator`, the same `handoff` |
+| Child's `touch` outside the worktree | refused: `lean-worker-guard: the session cannot be read, so every tool is refused (the session's metadata has no absolute runDir)`; file absent |
+| Parent's `touch` (control) | ran; file present |
+
+Run on: `a9578fd` (opencode 2.4.2), passed. A child of an orchestrator carries the orchestrator's metadata and is
+refused every tool by the guard (the operator's root-only decision, #277); the pass-through does not reach it.
+
 ## HX-M7-attach (plan G7, A4)
 
 Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.
