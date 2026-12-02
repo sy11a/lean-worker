@@ -55,31 +55,10 @@ public sealed class ReloadCases : IAsyncDisposable
     private async Task<OpencodeServer> StartAsync()
     {
         _rig.ListNoPlugin();
-        _rig.PinPlugin(V2WorkerChecks.ReloadName, Opencode2Install.EmbeddedPluginFiles(V2WorkerChecks.ReloadName));
-        _rig.ServerVariables["LEAN_WORKER_BIN"] = Path.Combine(AppContext.BaseDirectory, "LeanWorker");
-        _rig.ServerVariables["LEAN_WORKER_CONFIG_DIR"] = Directory.CreateDirectory(Path.Combine(_rig.Home.Root, "lw-reload-config")).FullName;
-        if (Environment.GetEnvironmentVariable("DOTNET_ROOT") is { Length: > 0 } dotnet)
-        {
-            _rig.ServerVariables["DOTNET_ROOT"] = dotnet;
-        }
-
+        ReloadPin.Pin(_rig);
         _ = Directory.CreateDirectory(Path.GetDirectoryName(Handoff)!);
         OpencodeServer server = await _rig.StartPassingServerAsync();
-        long start = TimeProvider.System.GetTimestamp();
-        string body = string.Empty;
-        while (TimeProvider.System.GetElapsedTime(start) < TimeSpan.FromSeconds(30))
-        {
-            (int status, body) = await server.GetAsync("/api/plugin", V2LaunchRig.Cancel);
-            if (status is 200 && (JsonNode.Parse(body)?["data"] as JsonArray ?? []).Any(p => HookLog.Text(p?["source"]?["path"])?.EndsWith("/" + V2WorkerChecks.ReloadName, StringComparison.Ordinal) is true
-                    && HookLog.Text(p?["state"]?["status"]) is "active"))
-            {
-                return server;
-            }
-
-            await Task.Delay(TimeSpan.FromMilliseconds(500), TimeProvider.System, V2LaunchRig.Cancel);
-        }
-
-        Assert.Fail("the server did not list " + V2WorkerChecks.ReloadName + " active within 30 s: " + body);
+        await ReloadPin.WaitActiveAsync(server);
         return server;
     }
 
