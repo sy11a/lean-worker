@@ -497,13 +497,18 @@ As built (P3-10):
     Present: it must be this predecessor's successor; it is prompted by `ctx.session.synthetic` with the fixed id
     `msg_lw` + 24 hex of SHA-256(successor id + NUL + `succession`), `delivery: "steer"` (to an idle session one call,
     HX-K5 a; a resend of the same id is delivered once), again at most once a minute until its message read lists that
-    id. Then the drive waits for the successor's first finished assistant message in its read (not the event alone);
-    one whose `finish` is `error` or that carries an `error`, or an `idle` message with outcome `failed` before it, is a
-    failed step. Then the predecessor is re-read (an R4 decided meanwhile keeps it live) and archived (`PATCH
-    /api/session/<id> {archived: true}`, a repeat is a no-op), confirmed by `time.archived` in a read.
+    id; the predecessor is re-read right before each prompt post (and before the create POST): a `reloadFailed` found
+    there stops the succession as below. While the read does not list the prompt the drive ends after its post attempt
+    (a wake's turn before the prompt is not the first step). Then the drive waits for the successor's first finished
+    assistant message after the prompt in its read (not the event alone); one whose `finish` is `error` or that carries
+    an `error`, or an `idle` message with outcome `failed` after the prompt and before it, is a failed step. Then the
+    predecessor is re-read (an R4 decided meanwhile keeps it live) and archived (`PATCH /api/session/<id> {archived:
+    true}`, a repeat is a no-op), confirmed by `time.archived` in a read. Once a read showed that first step (a reloaded
+    instance sees it again on its next good read) no failed drive decides any R4 cause: the archive is retried on each
+    drive with no clock (the predecessor stays held, the successor works).
   - *Failures (R4):* `no-handoff` (10 minutes after the line steer, its message's `time.created` when the read lists
     it, else when this plugin instance first saw the line, with no trigger and no successor), `successor-create` (3
-    failed attempts, a session holding the successor's id that is not this predecessor's successor, or a predecessor
+    failed attempts, unless a re-read then finds the successor, whose answer was lost: the drive goes on with it; a session holding the successor's id that is not this predecessor's successor, or a predecessor
     without track, owner, run and an integer generation, decided at the trigger: before it such a session stays
     blocked as at its line), `successor-first-step` (no finished step within 10 minutes of the successor's
     `time.created`, or a failed one). Both waits are 10 minutes unless the server's environment sets
@@ -511,9 +516,17 @@ As built (P3-10):
     seconds; anything else is 600 with a line in the plugin's log. A drive whose read fails (the predecessor, its
     messages, the successor or its messages) counts against the clock of where the succession stands:
     `successor-first-step` from the successor's `time.created` once it was confirmed, `successor-create` from the
-    trigger once seen, `no-handoff` from the line steer before; past it that cause is decided, so a read that keeps
-    failing never holds the session blocked beyond the wait (the metadata write then retries as below). Before the
-    trigger a failed read of the successor's id is only logged and the drive goes on. On any: the predecessor is unblocked at once (no line block
+    trigger once seen (by a read, or by the hooks' marks alone: a handoff write in `execute.after`, then an execution
+    end event), `no-handoff` from the line steer before; past it that cause is decided, so a read that keeps
+    failing never holds the session blocked beyond the wait (the metadata write then retries as below). `no-handoff`
+    is decided only after a read of the successor's id answered 404: a failed read of it throws (before the trigger
+    too), and past the wait the successor is re-read first: found, the drive goes on as after its create (no cause);
+    the re-read failing again, nothing is decided until twice the wait has passed, then `no-handoff` (a successor
+    read that never answers cannot hold the session for good). A session that no longer reads as an orchestrator
+    loses its state and any block (one log line); the guard owns it. A `reloadFailed` found in the predecessor's
+    metadata by a drive (another instance's decision) unblocks it and archives a successor of it that has no
+    finished step after its succession prompt (created, unprompted, or prompted without a first step; best effort,
+    a failure is logged). On any: the predecessor is unblocked at once (no line block
     and no line steer for the rest of its life: a session whose metadata has `reloadFailed` is never at its line, also
     after a reload), then its metadata is re-read and written whole with `reloadFailed: {at: <ISO time>, cause}`
     (`ctx.session.update` replaces the metadata, HX-M7-plugin-api; `PATCH /api/session/<id> {metadata}` when it fails),
@@ -531,8 +544,8 @@ As built (P3-10):
     plugin there (an old instance after a reload keeps its timers). Each drive re-reads the predecessor, the successor
     and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
     and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not
-    measured); then two drives may cross, and a `no-handoff` written while the other creates the successor leaves the
-    successor live and the predecessor unblocked (as `successor-first-step` does). A `reloadFailed` decided but not
+    measured); then two drives may cross; the re-reads of `reloadFailed` before the create and the prompt narrow, but
+    do not close, a `no-handoff` written while the other creates the successor. A `reloadFailed` decided but not
     yet written is lost with a reload; the new instance then drives the session from the start.
   - *Compaction (R5):* `session.hook("compaction")` gets the compaction model request (`sessionID`, `model`,
     `system`, `messages`, `options`, `agent`, `tools`; HX-M7-plugin-api d). Measured on 2.4.2

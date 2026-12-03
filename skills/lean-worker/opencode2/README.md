@@ -27,8 +27,8 @@ hash again before every v2 run.
   `opencode2 orchestrator` refuses unless the server's version entry pins it and `GET /api/plugin` lists it active; a
   worker launch does not need it. P3-13 (R3-R5): once the handoff is written (`execute.after`, or the message read)
   and the turn ended, it creates the successor (`POST /api/session`, deterministic id), prompts it (`synthetic`, fixed
-  id; created with the predecessor's model and agent), waits for its first finished step and archives the
-  predecessor; on no handoff in 10 minutes (`LEAN_WORKER_RELOAD_WAIT_SECONDS`, 5..600, in the server's environment
+  id; created with the predecessor's model and agent), waits for its first finished step after that prompt and
+  archives the predecessor (once that step was seen, a failing archive is retried, never an R4); on no handoff in 10 minutes (`LEAN_WORKER_RELOAD_WAIT_SECONDS`, 5..600, in the server's environment
   sets both waits), a failed create or a failed or missing first step, or reads that keep failing past those waits, it
   unblocks the predecessor and writes `reloadFailed {at, cause}` into its metadata; `session.hook("compaction")` adds
   the handoff's text to the compaction request (2.4.2 ignores a `summary` set there). A timer and a scan of root sessions resume it after a

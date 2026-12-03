@@ -96,9 +96,12 @@
 //    failed create or confirmation is tried again on the next drive, CREATE_ATTEMPTS in all. Present: it must be this
 //    predecessor's successor; it is prompted by ctx.session.synthetic with the fixed id steerId(successor,
 //    "succession") (delivery "steer"; to an idle session it starts one call, HX-K5 a) until its message read lists that
-//    id; then the drive waits for its first finished assistant message in the read (not the event alone); one whose
-//    finish is "error" or that carries an error, or an `idle` message with outcome "failed" before it, is a failed
-//    step. Then the predecessor is archived (PATCH /api/session/<id> {archived: true}, confirmed by GET: time.archived).
+//    id (the predecessor's reloadFailed re-read before each post and before the create POST); while the read does not
+//    list the prompt the drive ends after its post attempt (M2). Then the drive waits for its first finished assistant
+//    message after the prompt in the read (not the event alone); one whose finish is "error" or that carries an error,
+//    or an `idle` message with outcome "failed" after the prompt and before it, is a failed step. Then the predecessor
+//    is archived (PATCH /api/session/<id> {archived: true}, confirmed by GET: time.archived); once that step was seen
+//    (firstStepSeen) no failed drive decides a cause, the archive is retried (M1).
 // 10. R4: no-handoff (FAILURE_WAIT_MS after the line steer, its message's time.created when the read lists it, else the
 //    time this instance saw the line, with no trigger and no successor), successor-create (CREATE_ATTEMPTS failed, or a
 //    session holds the successor's id that is not this one's successor), successor-first-step (no finished step
@@ -107,8 +110,12 @@
 //    a log line). A drive whose read fails (the predecessor, its messages, the successor or its messages) counts against
 //    the clock of where the succession stands: successor-first-step from the successor's time.created once it was
 //    confirmed, successor-create from the trigger once seen, no-handoff from the line steer before; past it that cause
-//    is decided as above, so a server that keeps failing a read never holds the session blocked for longer. Before the
-//    trigger, a failed read of the successor's id is only logged (no successor yet) and the drive goes on. On any: the predecessor's metadata is
+//    is decided as above, so a server that keeps failing a read never holds the session blocked for longer. The hooks'
+//    marks alone start successor-create's clock (m5). no-handoff only after the successor's id read answered 404: a
+//    failed read of it throws, and overdue re-reads it first (found: on as after its create; failing: nothing until
+//    twice the wait, M3 a). A reloadFailed read from the metadata archives a successor without a step after its
+//    prompt (M3 b); after the last failed create a successor read goes on with it (m4); a session read as a
+//    non-orchestrator loses its state and block (M4). On any: the predecessor's metadata is
 //    re-read and written whole with reloadFailed {at (ISO time), cause} (ctx.session.update replaces the metadata,
 //    HX-M7-plugin-api; PATCH /api/session/<id> {metadata} when it fails), confirmed by a re-read, and tried again on the
 //    next drive until it holds; the predecessor is unblocked at once (no line block and no line steer for the rest of its
@@ -306,6 +313,9 @@ type SessionState = {
   steerCreated: number | null
   triggerAt: number | null
   successorAt: number | null
+  // M1: a read of the successor showed a finished step after its succession prompt (a reloaded instance sets it again
+  // from its next good read). From then on no R4 cause is decided by a failed drive: the archive is retried, no clock.
+  firstStepSeen: boolean
 }
 
 // What P3-13 reads (state(sessionId)).
@@ -817,6 +827,12 @@ const setup = async (ctx: any) => {
 
   const blocked = (st: SessionState): boolean => st.atLine || st.failure !== null
 
+  // m5: the hooks' marks alone satisfy R3's trigger (a handoff write, then a turn's end): successor-create's clock
+  // starts here, so a drive whose reads fail is not labelled no-handoff.
+  const hookTrigger = (st: SessionState): void => {
+    if (st.writeSeq > 0 && st.endSeq > st.writeSeq) st.triggerAt ??= now()
+  }
+
   const causeOf = (st: SessionState): Cause | null =>
     st.atLine ? (st.handoff !== null ? "line" : "no-handoff") : st.failure?.cause ?? null
 
@@ -839,8 +855,13 @@ const setup = async (ctx: any) => {
     roles.set(sessionID, role)
     bound(roles, MAX_ROLES)
     if (role === "other") {
+      // M4: a session read as a non-orchestrator loses its state, blocked or not (the guard owns it; a kept block would
+      // refuse its tools forever, since no drive acts on a non-orchestrator).
       const st = states.get(sessionID)
-      if (st !== undefined && !blocked(st)) states.delete(sessionID)
+      if (st !== undefined) {
+        states.delete(sessionID)
+        if (blocked(st)) log(`session ${sessionID}: no longer reads as an orchestrator, so its block (${causeOf(st)}) and state are dropped; the guard owns it`)
+      }
     }
   }
 
@@ -854,7 +875,7 @@ const setup = async (ctx: any) => {
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
         inFlight: new Map(), started: 0, applied: 0, divisor: null, reloadFailed: false, failedWrite: null, done: false,
         lineSince: null, writeSeq: 0, endSeq: 0, createFailures: 0, repostAt: null, promptAt: null,
-        steerCreated: null, triggerAt: null, successorAt: null,
+        steerCreated: null, triggerAt: null, successorAt: null, firstStepSeen: false,
       }
     } else {
       states.delete(sessionID)
@@ -946,6 +967,7 @@ const setup = async (ctx: any) => {
         const st = states.get(sessionID)
         if (st !== undefined && st.atLine && !st.reloadFailed && !st.done) {
           st.endSeq = ++sequence
+          hookTrigger(st)
           kick(sessionID)
         }
         return
@@ -1355,12 +1377,45 @@ const setup = async (ctx: any) => {
   // R4 for a drive that failed (10.): the clock of where the succession stands (successor-first-step once a successor
   // was confirmed, successor-create once the trigger was seen, no-handoff before); past it, that cause is decided.
   // True when it was (the session is then unblocked; its metadata write may still have failed and throw).
+  // M1: never once the successor's first step was seen (the archive is retried on each drive, no clock).
+  // M3 (a): no-handoff only after a re-read finds no successor (404); a found one continues as after its create, a
+  // failing re-read decides nothing until twice the wait has passed (then no-handoff, so a session never stays
+  // blocked for good by a successor read that never answers).
   const overdue = async (sessionID: string, why: string): Promise<boolean> => {
     const st = states.get(sessionID)
-    if (st === undefined || st.done || !st.atLine || st.reloadFailed || st.failedWrite !== null) return false
+    if (st === undefined || st.done || !st.atLine || st.reloadFailed || st.failedWrite !== null || st.firstStepSeen) return false
     const [cause, since]: [ReloadCause, number | null] = st.successorAt !== null ? ["successor-first-step", st.successorAt]
       : st.triggerAt !== null ? ["successor-create", st.triggerAt] : ["no-handoff", st.steerCreated ?? st.lineSince]
     if (since === null || now() - since < failureWaitMs) return false
+    if (cause === "no-handoff") {
+      let found: { info: Info; nextId: string; expected: Record<string, unknown>; h: Inherited; succ: unknown } | null = null
+      try {
+        const info = await readInfo(sessionID)
+        if (!info.orchestrator || info.meta === null || info.archived || info.reloadFailed) return false
+        const h = st.handoff === null ? null : inherited(info.meta, st.handoff)
+        if (h !== null) {
+          const nextId = successorId(h.track, h.run, h.generation + 1)
+          const succ = await readSession(server, nextId)
+          if (succ !== null) found = { info, nextId, expected: successorMeta(sessionID, h), h, succ }
+        }
+      } catch (e) {
+        if (now() - since < 2 * failureWaitMs) {
+          log(`session ${sessionID}: no-handoff is not decided: whether its successor exists could not be read (${clean(message(e))})`)
+          return false
+        }
+        why = `${why}; the successor could not be read either (${clean(message(e))})`
+      }
+      if (found !== null) {
+        log(`session ${sessionID}: its successor ${found.nextId} exists, so no-handoff is not decided; the succession goes on`)
+        try {
+          await afterCreate(sessionID, st, found.info, found.nextId, found.expected, found.h, found.succ)
+        } catch (e) {
+          log(`session ${sessionID}: the succession's step failed (${clean(message(e))}); the next drive tries again`)
+        }
+        // Handled here (logged; any cause afterCreate decided is its own), so the caller logs nothing more.
+        return true
+      }
+    }
     await fail(sessionID, st, cause, `the succession's step kept failing for ${waitText(failureWaitMs)} (${why})`)
     return true
   }
@@ -1452,14 +1507,16 @@ const setup = async (ctx: any) => {
     const st = states.get(sessionID)
     if (st === undefined || st.done || (!st.atLine && st.failedWrite === null)) return
     const info = await readInfo(sessionID)
-    if (!info.orchestrator || info.meta === null) return
+    // M4: no longer an orchestrator: its state (and any block) is dropped, the guard owns it.
+    if (!info.orchestrator) return remember(sessionID, "other")
+    if (info.meta === null) return
     if (info.archived) {
       st.done = true
       log(`session ${sessionID}: archived, so its succession is over`)
       return
     }
     if (st.failedWrite !== null) return await writeFailure(sessionID, st)
-    if (info.reloadFailed) return unblock(sessionID, st, "its metadata already says reloadFailed")
+    if (info.reloadFailed) return await abandon(sessionID, st, info, "its metadata already says reloadFailed")
     const list = await messages(sessionID)
     if (!Array.isArray(list)) throw new Error("the predecessor's messages are not a list")
     const lineId = steerId(sessionID, "line")
@@ -1482,10 +1539,9 @@ const setup = async (ctx: any) => {
         try {
           existing = await readSession(server, nextId)
         } catch (e) {
-          // After the trigger the failure counts against successor-create's clock (the drive's catch, overdue);
-          // before it there is no successor to read, and the line's clock goes on below.
-          if (fired || st.successorAt !== null) throw new Error(`the successor ${nextId} could not be read (${message(e)})`)
-          log(`session ${sessionID}: the successor ${nextId} could not be read (${clean(message(e))}); no trigger yet, so the drive goes on`)
+          // M3 (a): a failed read throws, before the trigger too (another instance may have created the successor):
+          // no-handoff is decided only in a drive whose successor read answered 404, else overdue re-reads it.
+          throw new Error(`the successor ${nextId} could not be read (${message(e)})`)
         }
         if (existing !== null) return await afterCreate(sessionID, st, info, nextId, expected, h, existing)
         if (fired) {
@@ -1528,6 +1584,9 @@ const setup = async (ctx: any) => {
     const body: Record<string, unknown> = { id: nextId, metadata: expected, location: { directory: info.directory } }
     if (from.model !== null) body.model = from.model
     if (from.agent !== null) body.agent = from.agent
+    // M3 (b): an R4 another instance decided meanwhile stops the create (and archives a successor it finds unprompted).
+    const again = await readInfo(sessionID)
+    if (again.reloadFailed) return await abandon(sessionID, st, again, "its metadata says reloadFailed before the successor's create")
     try {
       await sendJson(send, "POST", "/api/session", body, "POST /api/session")
       got = await readSession(server, nextId)
@@ -1535,6 +1594,15 @@ const setup = async (ctx: any) => {
     } catch (e) {
       st.createFailures++
       if (st.createFailures >= CREATE_ATTEMPTS) {
+        // m4: a POST whose answer was lost may have landed: a successor read now goes on after its create.
+        let landed: unknown = null
+        try { landed = await readSession(server, nextId) } catch (e2) {
+          log(`session ${sessionID}: the successor ${nextId} could not be read after its last create (${clean(message(e2))})`)
+        }
+        if (landed !== null) {
+          log(`session ${sessionID}: successor ${nextId} exists after its last create attempt (its answer was lost)`)
+          return await afterCreate(sessionID, st, info, nextId, expected, h, landed)
+        }
         return await fail(sessionID, st, "successor-create", `the successor ${nextId} could not be created (${clean(message(e))}, ${st.createFailures} attempts)`)
       }
       log(`session ${sessionID}: the successor ${nextId} could not be created (${clean(message(e))}); the next drive tries again`)
@@ -1555,31 +1623,88 @@ const setup = async (ctx: any) => {
     const list = await messages(nextId)
     if (!Array.isArray(list)) throw new Error("the successor's messages are not a list")
     const promptId = steerId(nextId, "succession")
-    if (!list.some((m: any) => isObject(m) && m.id === promptId) && (st.promptAt === null || now() - st.promptAt >= REPOST_WAIT_MS)) {
-      st.promptAt = now()
-      try {
-        await postSteer(nextId, promptId, successionText(sessionID, h))
-        log(`session ${sessionID}: successor ${nextId} prompted with the handoff ${h.handoff} (${promptId})`)
-      } catch (e) {
-        st.promptAt = null
-        log(`session ${sessionID}: successor ${nextId} could not be prompted (${clean(message(e))}); the next drive tries again`)
+    const first = afterPrompt(list, promptId)
+    if (first.prompt < 0) {
+      // M2: the prompt is not listed: no step counts yet (a wake's turn is not the succession). The drive ends after
+      // its post attempt; successor-first-step's clock bounds the wait.
+      if (st.promptAt === null || now() - st.promptAt >= REPOST_WAIT_MS) {
+        // M3 (b): an R4 another instance decided meanwhile: no prompt, the unprompted successor archived.
+        const again = await readInfo(sessionID)
+        if (again.reloadFailed) return await abandon(sessionID, st, again, "its metadata says reloadFailed before the succession prompt")
+        st.promptAt = now()
+        try {
+          await postSteer(nextId, promptId, successionText(sessionID, h))
+          log(`session ${sessionID}: successor ${nextId} prompted with the handoff ${h.handoff} (${promptId})`)
+        } catch (e) {
+          st.promptAt = null
+          log(`session ${sessionID}: successor ${nextId} could not be prompted (${clean(message(e))}); the next drive tries again`)
+        }
       }
+      return await firstStepClock(sessionID, st, nextId)
     }
-    const firstAt = list.findIndex((m: any) => isObject(m) && finished(m))
-    const failedIdle = list.findIndex((m: any) => isObject(m) && m.type === "idle" && m.outcome === "failed")
-    if (failedIdle >= 0 && (firstAt < 0 || failedIdle < firstAt)) {
+    if (first.failedIdle >= 0 && (first.step < 0 || first.failedIdle < first.step)) {
       return await fail(sessionID, st, "successor-first-step", `the successor ${nextId}'s first execution failed before a finished step`)
     }
-    if (firstAt >= 0) {
-      const first: any = list[firstAt]
-      if (first.finish === "error" || (first.error !== undefined && first.error !== null)) {
+    if (first.step >= 0) {
+      const step: any = list[first.step]
+      if (!st.firstStepSeen && (step.finish === "error" || (step.error !== undefined && step.error !== null))) {
         return await fail(sessionID, st, "successor-first-step", `the successor ${nextId}'s first step failed`)
       }
+      // M1: from here no failed drive decides a cause; the archive is retried on each drive.
+      st.firstStepSeen = true
       return await archive(sessionID, st, nextId)
     }
+    return await firstStepClock(sessionID, st, nextId)
+  }
+
+  // M2: where the succession prompt is in a successor's messages (-1: not listed), and after it the first finished
+  // assistant step and the first failed idle (-1: none).
+  const afterPrompt = (list: unknown[], promptId: string): { prompt: number; step: number; failedIdle: number } => {
+    const prompt = list.findIndex((m: any) => isObject(m) && m.id === promptId)
+    let step = -1
+    let failedIdle = -1
+    if (prompt >= 0) {
+      for (let i = prompt + 1; i < list.length; i++) {
+        const m: any = list[i]
+        if (!isObject(m)) continue
+        if (step < 0 && finished(m)) step = i
+        if (failedIdle < 0 && m.type === "idle" && m.outcome === "failed") failedIdle = i
+      }
+    }
+    return { prompt, step, failedIdle }
+  }
+
+  // successor-first-step's clock from the successor's create (never once its first step was seen, M1).
+  const firstStepClock = async (sessionID: string, st: SessionState, nextId: string): Promise<void> => {
     const created = st.successorAt
-    if (created !== null && now() - created >= failureWaitMs) {
-      return await fail(sessionID, st, "successor-first-step", `the successor ${nextId} has no finished step ${waitText(failureWaitMs)} after its create`)
+    if (!st.firstStepSeen && created !== null && now() - created >= failureWaitMs) {
+      return await fail(sessionID, st, "successor-first-step", `the successor ${nextId} has no finished step ${waitText(failureWaitMs)} after its create (none after its succession prompt)`)
+    }
+  }
+
+  // M3 (b): R4 found in the predecessor's metadata (another instance's decision): unblocked here, and a successor of
+  // this predecessor that exists without a finished step after its succession prompt (created, unprompted, or
+  // prompted without a first step) is archived, so no second orchestrator stays live. Best effort: a failure is
+  // logged (the predecessor is already unblocked, so no later drive comes back to it).
+  const abandon = async (sessionID: string, st: SessionState, info: Info, why: string): Promise<void> => {
+    unblock(sessionID, st, why)
+    const h = st.handoff === null || info.meta === null ? null : inherited(info.meta, st.handoff)
+    if (h === null) return
+    const nextId = successorId(h.track, h.run, h.generation + 1)
+    try {
+      const succ: any = await readSession(server, nextId)
+      if (!isObject(succ) || succ.id !== nextId || !isObject(succ.metadata) || succ.metadata.predecessor !== sessionID) return
+      if (timeOf(succ.time?.archived) !== null) return
+      const list = await messages(nextId)
+      if (!Array.isArray(list)) throw new Error("the successor's messages are not a list")
+      if (afterPrompt(list, steerId(nextId, "succession")).step >= 0) {
+        log(`session ${sessionID}: its successor ${nextId} already took a step after its prompt, so it is kept`)
+        return
+      }
+      await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(nextId)}`, { archived: true }, "PATCH /api/session/<id>")
+      log(`session ${sessionID}: reloadFailed holds, so its successor ${nextId} (no step after a succession prompt) is archived`)
+    } catch (e) {
+      log(`session ${sessionID}: its successor ${nextId} could not be checked or archived after reloadFailed (${clean(message(e))})`)
     }
   }
 
@@ -1607,6 +1732,7 @@ const setup = async (ctx: any) => {
       const text = typeof status === "string" ? status : typeof status?.status === "string" ? status.status : ""
       if (text === "" || FAILED_STATUSES.has(text.toLowerCase()) || (call?.error !== undefined && call?.error !== null)) return
       st.writeSeq = ++sequence
+      hookTrigger(st)
       log(`session ${sessionID}: its handoff ${st.handoff} was written (${clean(tool, 20)}, ${clean(text, 40)})`)
       kick(sessionID)
     } catch (e) {
