@@ -224,7 +224,7 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(["list", "get ses_o", "post ses_o", "get ses_o"], sessions.Calls);
         (string session, string inputId, string text) = Assert.Single(sessions.Posts);
         Assert.Equal(("ses_o", wake.Id, wake.Text()), (session, inputId, text));
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_o", Error: null), Assert.Single(sender.Attempts));
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_o", Error: null, Posted: true), Assert.Single(sender.Attempts));
         Assert.Empty(relay.Calls);
         JsonObject[] lines = Parsed(log);
         Assert.Equal(2, lines.Length);
@@ -289,7 +289,8 @@ public sealed partial class WakeSenderTests : IDisposable
         UndeliveredLog log = NewLog();
         List<(TimeSpan Due, int LogLines)> waits = [];
         WatchedClock clock = new(inner, due => waits.Add((due, LogLines(log).Length)));
-        FakeRelay relay = new(inner, () => LogLines(log).Length, 1, 1, 0);
+        // #311: exits 3 (no live session) and 2 (usage) prove nothing was delivered, so they are retried.
+        FakeRelay relay = new(inner, () => LogLines(log).Length, 3, 2, 0);
         Wake wake = Sample();
         WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName);
         string state = string.Empty;
@@ -305,7 +306,7 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(3, lines.Length);
         AssertPendingLine(lines[0], wake);
         JsonObject failed = lines[1];
-        Assert.Equal((wake.Id, UndeliveredLog.Undelivered, WakeSender.Relay, RelayName, "msg-relay exited with 1"),
+        Assert.Equal((wake.Id, UndeliveredLog.Undelivered, WakeSender.Relay, RelayName, "msg-relay exited with 3"),
             (Str(failed, "id"), Str(failed, "state"), Str(failed, "route"), Str(failed, "target"), Str(failed, "error")));
         AssertDeliveredLine(lines[2], wake, WakeSender.Relay, RelayName, attempt: 3);
         Assert.Equal([false, false, true], sender.Attempts.Select(a => a.Delivered));
@@ -317,7 +318,7 @@ public sealed partial class WakeSenderTests : IDisposable
     {
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
-        FakeRelay relay = new(clock, () => LogLines(log).Length, 1);
+        FakeRelay relay = new(clock, () => LogLines(log).Length, WakeSender.RelayExitNoLiveSession);
         List<string> notes = [];
         WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName, notes: notes);
         Wake wake = Sample();
@@ -334,7 +335,7 @@ public sealed partial class WakeSenderTests : IDisposable
         JsonObject[] lines = Parsed(log);
         Assert.Equal(2, lines.Length);
         AssertPendingLine(lines[0], wake);
-        Assert.Equal((UndeliveredLog.Undelivered, WakeSender.Relay, "msg-relay exited with 1"), (Str(lines[1], "state"), Str(lines[1], "route"), Str(lines[1], "error")));
+        Assert.Equal((UndeliveredLog.Undelivered, WakeSender.Relay, "msg-relay exited with 3"), (Str(lines[1], "state"), Str(lines[1], "route"), Str(lines[1], "error")));
         Assert.Equal(4, notes.Count(n => n.Contains(" failed (msg-relay " + RelayName + ")", StringComparison.Ordinal)));
     }
 
@@ -395,7 +396,7 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(["list", "get ses_a", "post ses_a"], sessions.Calls);
         Assert.Empty(sessions.Posts);
         // #310: no earlier send of this wake, so no session is read again; the launcher log says the holder is not known.
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a")), Assert.Single(sender.Attempts));
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a"), Posted: true), Assert.Single(sender.Attempts));
         Assert.Contains(notes, n => n.EndsWith("send 1: delivered (opencode accepted earlier (409)); " + FirstPostNote("ses_a"), StringComparison.Ordinal));
         Assert.Equal("accepted earlier (409)", WakeSender.AcceptedEarlier);
         Assert.Empty(relay.Calls);
@@ -425,7 +426,7 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(UndeliveredLog.Delivered, state);
         Assert.Equal(1, sessions.Calls.Count(c => c.StartsWith("post ", StringComparison.Ordinal)));
         Assert.Equal(1, sessions.Calls.Count(c => c is "list"));
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a")), Assert.Single(sender.Attempts));
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a"), Posted: true), Assert.Single(sender.Attempts));
         Assert.Empty(relay.Calls);
         JsonObject[] lines = Parsed(log);
         Assert.Equal([UndeliveredLog.Undelivered, UndeliveredLog.Delivered], lines.Select(l => Str(l, "state")), StringComparer.Ordinal);
@@ -455,7 +456,7 @@ public sealed partial class WakeSenderTests : IDisposable
         WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
 
         // #310: ses_a was not posted to by an earlier send, so it is not read again: the first-post note.
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_b")), attempt);
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_b"), Posted: true), attempt);
         Assert.Equal(["list", "get ses_a", "list", "get ses_b", "post ses_b"], sessions.Calls);
     }
 
@@ -498,7 +499,7 @@ public sealed partial class WakeSenderTests : IDisposable
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
         FakeSessions sessions = new();
-        FakeRelay relay = new(clock, () => 0, 1, 0);
+        FakeRelay relay = new(clock, () => 0, WakeSender.RelayExitNoLiveSession, 0);
         Wake wake = Sample();
         WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 2);
         string state = string.Empty;
@@ -588,7 +589,7 @@ public sealed partial class WakeSenderTests : IDisposable
 
         WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
 
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_b", Error: null), attempt);
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_b", Error: null, Posted: true), attempt);
         Assert.DoesNotContain(sessions.Calls, c => c.EndsWith("ses_a", StringComparison.Ordinal));
     }
 
@@ -655,12 +656,12 @@ public sealed partial class WakeSenderTests : IDisposable
     }
 
     /// <summary>
-    /// A msg-relay that exits non-zero, or could not be started, is a failed send that is sent again (#256: a timeout is
-    /// no longer one of these; see the unknown tests).
+    /// A msg-relay that exits 2 (usage) or 3 (no live session), or could not be started, is a failed send that is sent
+    /// again (#256: a timeout is no longer one of these; #311: nor any other non-zero exit; see the unknown tests).
     /// </summary>
     [Theory]
-    [InlineData(1, "msg-relay exited with 1")]
-    [InlineData(127, "msg-relay exited with 127")]
+    [InlineData(WakeSender.RelayExitUsage, "msg-relay exited with 2")]
+    [InlineData(WakeSender.RelayExitNoLiveSession, "msg-relay exited with 3")]
     [InlineData(null, "could not be started")]
     public async Task A9_a_msg_relay_that_exits_non_zero_or_cannot_start_is_a_failed_send_that_is_sent_againAsync(int? exit, string error)
     {
@@ -742,7 +743,7 @@ public sealed partial class WakeSenderTests : IDisposable
         using CancellationTokenSource stop = new();
         TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
         WatchedClock clock = new(inner, _ => waiting.TrySetResult());
-        FakeRelay relay = new(inner, () => LogLines(log).Length, 1);
+        FakeRelay relay = new(inner, () => LogLines(log).Length, WakeSender.RelayExitNoLiveSession);
         Wake wake = Sample();
         List<string> notes = [];
         WakeSender sender = Sender(sessions: null, relay, log, clock, RelayName, notes: notes);
@@ -758,7 +759,7 @@ public sealed partial class WakeSenderTests : IDisposable
         JsonObject[] lines = Parsed(log);
         Assert.Equal(2, lines.Length);
         AssertPendingLine(lines[0], wake);
-        Assert.Equal((wake.Id, "msg-relay exited with 1"), (Str(lines[1], "id"), Str(lines[1], "error")));
+        Assert.Equal((wake.Id, "msg-relay exited with 3"), (Str(lines[1], "id"), Str(lines[1], "error")));
         Assert.Contains(notes, n => n.Contains("cancelled", StringComparison.Ordinal));
         Assert.Equal(TimeSpan.Zero, inner.Now);
     }
@@ -827,7 +828,7 @@ public sealed partial class WakeSenderTests : IDisposable
     public async Task K4_without_a_state_directory_the_sends_go_on_and_the_missing_log_is_notedAsync()
     {
         TimerClock clock = new();
-        FakeRelay relay = new(clock, () => 0, 1, 0);
+        FakeRelay relay = new(clock, () => 0, WakeSender.RelayExitUsage, 0);
         List<string> notes = [];
         WakeSender sender = Sender(sessions: null, relay, log: null, clock, RelayName, notes: notes);
         string state = string.Empty;
