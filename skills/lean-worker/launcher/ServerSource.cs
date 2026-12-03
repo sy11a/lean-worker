@@ -16,10 +16,14 @@
 //     looked up one by one (GET /api/session/<id>, at most MaxProbes), before the waiting reads, which cover them too;
 //   - for each live orchestrator session (role orchestrator, not archived, with a directory; P3-13): its fill (C1,
 //     OrchestratorReads: the newest finished assistant step over its model's divisor from GET /api/model for its
-//     directory, one model read per directory; at most MaxProbes sessions) and its location's plugin list (R1's location
-//     check: lean-worker-reload active there; at most MaxLocations directories). A check that fails (an answer without
-//     the plugin active, for another location, or an error status) marks the sessions there (ReloadInactive); a read the
-//     deadline or the connection cut is only counted as failed.
+//     directory, one model read per directory; at most MaxProbes sessions, one past the bound shows "-") and its
+//     location's plugin list (R1's location check: lean-worker-reload active there from its pinned folder in the v2
+//     home, the constructor's v2Home; at most MaxLocations directories). A check that fails (an answer without the
+//     plugin active from that folder, for another location, or an error status) marks the sessions there
+//     (ReloadInactive); a live orchestrator whose check did not run (its directory past MaxLocations, the read cut by
+//     the deadline or the connection or its answer not readable, no directory, no v2 home) is marked not checked
+//     (ReloadUnchecked; the cut read is also counted as failed). A session is never in both; one in neither was
+//     checked and the plugin is active there (#295).
 // Every answer is untrusted input: bounded in size by Opencode2Api (MaxBody), parsed strictly (no duplicate key), then
 // checked per field (ServerSession); an answer of the wrong shape for the listing or the active set makes the whole
 // source stale, a wrong item or a failed sub-read only drops that item (counted in the note). The whole read has one
@@ -32,7 +36,12 @@ using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
-internal sealed class ServerSource(IStatusServer server, TimeProvider clock, ServerSource.Limits? limits = null)
+/// <summary>
+/// The source; <paramref name="v2Home"/> is the v2 home (runtime.json's <c>opencode2.home</c>) whose
+/// <c>plugins/lean-worker-reload</c> folder the location check matches; null (not known) leaves every live
+/// orchestrator's check not run (<see cref="ServerSnapshot.ReloadUnchecked"/>).
+/// </summary>
+internal sealed class ServerSource(IStatusServer server, TimeProvider clock, ServerSource.Limits? limits = null, string? v2Home = null)
 {
     /// <summary>
     /// The bounds of one read: its deadline, the pages listed, the per-session reads (inbox, lookups), the permission
@@ -75,7 +84,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             return ServerSnapshot.Stale(deadline.IsCancellationRequested ? "the opencode 2 server did not answer in time" : Problem(ex), clock.GetUtcNow());
         }
 
-        Probes probes = new(_limits, server, token.Token);
+        Probes probes = new(_limits, server, v2Home, token.Token);
         await probes.RunAsync(sessions, active, wanted).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (probes.Failed > 0)
@@ -95,6 +104,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             InboxUnchecked = probes.InboxUnchecked,
             Fills = probes.Fills,
             ReloadInactive = probes.ReloadInactive,
+            ReloadUnchecked = probes.ReloadUnchecked,
         };
     }
 
@@ -196,12 +206,13 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
     /// locations, the inboxes of the sessions not running and the lookups of the ids the listing lacks. Each failure
     /// is counted and drops only its own item.
     /// </summary>
-    private sealed class Probes(Limits limits, IStatusServer server, CancellationToken token)
+    private sealed class Probes(Limits limits, IStatusServer server, string? home, CancellationToken token)
     {
         private readonly object _gate = new();
         private readonly Dictionary<string, HashSet<string>> _permissions = new(StringComparer.Ordinal);
         private readonly HashSet<string> _locationsRead = new(StringComparer.Ordinal);
         private readonly HashSet<string> _inboxRead = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _reloadRead = new(StringComparer.Ordinal);
         private bool _defaultRead;
         private int _failed;
 
@@ -222,6 +233,13 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         /// The live orchestrator sessions whose location does not show the reload plugin active (P3-13).
         /// </summary>
         public HashSet<string> ReloadInactive { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The live orchestrator sessions whose location check did not run (P3-13, #295): their directory past
+        /// <see cref="Limits.MaxLocations"/>, the read cut by the deadline or the connection or its answer not readable,
+        /// no directory, or the v2 home not known. Never in <see cref="ReloadInactive"/> too.
+        /// </summary>
+        public HashSet<string> ReloadUnchecked { get; } = new(StringComparer.Ordinal);
 
         private readonly Dictionary<string, Task<JsonNode?>> _models = new(StringComparer.Ordinal);
 
@@ -265,15 +283,30 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             reads.AddRange(locations.Select(dir => (Func<Task>)(async () => await PermissionsAsync(dir).ConfigureAwait(false))));
             reads.AddRange(inboxes.Select(id => (Func<Task>)(async () => await InboxAsync(id).ConfigureAwait(false))));
 
-            // P3-13: each live orchestrator's fill (at most MaxProbes) and its location's reload plugin check (at most
-            // MaxLocations directories), after the waiting reads in the same workers.
-            List<ServerSession> orchestrators = [.. ranked.Where(s => s.Role is SessionMeta.Orchestrator && !s.Archived && s.Directory is not null)];
+            // P3-13: each live orchestrator's fill (at most MaxProbes; one past the bound has no fill, "-") and its
+            // location's reload plugin check (at most MaxLocations directories; none without the v2 home), after the
+            // waiting reads in the same workers. A live orchestrator whose check did not run is marked not checked.
+            List<ServerSession> live = [.. ranked.Where(s => s.Role is SessionMeta.Orchestrator && !s.Archived)];
+            List<ServerSession> orchestrators = [.. live.Where(s => s.Directory is not null)];
             reads.AddRange(orchestrators.Take(limits.MaxProbes).Select(s => (Func<Task>)(async () => await FillAsync(s).ConfigureAwait(false))));
-            reads.AddRange(orchestrators.Select(s => s.Directory!).Distinct(StringComparer.Ordinal).Take(limits.MaxLocations)
-                .Select(dir => (Func<Task>)(async () => await ReloadAsync(dir, orchestrators).ConfigureAwait(false))));
+            if (home is not null)
+            {
+                reads.AddRange(orchestrators.Select(s => s.Directory!).Distinct(StringComparer.Ordinal).Take(limits.MaxLocations)
+                    .Select(dir => (Func<Task>)(async () => await ReloadAsync(dir, home, orchestrators).ConfigureAwait(false))));
+            }
+
             await Task.WhenAll(Workers(reads)).ConfigureAwait(false);
             lock (_gate)
             {
+                foreach (ServerSession s in live)
+                {
+                    // ReloadInactive holds only sessions of a read directory, so a session is never in both sets.
+                    if (s.Directory is not { } dir || !_reloadRead.Contains(dir))
+                    {
+                        _ = ReloadUnchecked.Add(s.Id);
+                    }
+                }
+
                 foreach ((string id, HashSet<string> requests) in _permissions)
                 {
                     Permissions[id] = requests;
@@ -455,21 +488,29 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         }
 
         /// <summary>
-        /// R1's location check for <paramref name="directory"/> (<see cref="OrchestratorReads.ReloadProblem"/>): an
-        /// answer that fails it, or an error answer of the server, marks every live orchestrator there
-        /// (<see cref="ReloadInactive"/>); a read cut by the deadline or the connection is only counted as failed.
+        /// R1's location check for <paramref name="directory"/> (<see cref="OrchestratorReads.ReloadProblem"/>, the pinned
+        /// folder in <paramref name="v2Home"/>): an answer that fails it, or an error answer of the server, marks every
+        /// live orchestrator there (<see cref="ReloadInactive"/>); a check that ran either way records its directory as
+        /// read. A read cut by the deadline or the connection, or an answer that could not be read, throws (counted as
+        /// failed by the worker) and leaves the directory unread: its orchestrators are marked not checked
+        /// (<see cref="ReloadUnchecked"/>, in <see cref="RunAsync"/>).
         /// </summary>
-        private async Task ReloadAsync(string directory, List<ServerSession> orchestrators)
+        private async Task ReloadAsync(string directory, string v2Home, List<ServerSession> orchestrators)
         {
             string? problem;
             try
             {
                 problem = OrchestratorReads.ReloadProblem(
-                    await server.GetAsync(OrchestratorReads.PluginsPath(directory), "GET /api/plugin (location)", token).ConfigureAwait(false), directory);
+                    await server.GetAsync(OrchestratorReads.PluginsPath(directory), "GET /api/plugin (location)", token).ConfigureAwait(false), directory, v2Home);
             }
             catch (LaunchException ex) when (ex.HttpStatus is not null)
             {
                 problem = "the plugin list answered an error";
+            }
+
+            lock (_gate)
+            {
+                _ = _reloadRead.Add(directory);
             }
 
             if (problem is null)

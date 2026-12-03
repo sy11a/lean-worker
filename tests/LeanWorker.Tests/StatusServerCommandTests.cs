@@ -308,4 +308,30 @@ public sealed class StatusServerCommandTests : IAsyncDisposable
             Assert.DoesNotContain(Secret, text, StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    public async Task The_real_sources_pass_runtime_jsons_opencode2_home_as_the_v2_home_of_the_reload_checkAsync()
+    {
+        // #295: the location check matches <home>/plugins/lean-worker-reload, so status must know the configured home.
+        string config = Idx.Outside();
+        string home = Path.Combine(config, "v2home");
+        JsonObject runtime = new()
+        {
+            ["schema"] = 1,
+            ["opencodeDefault"] = "v1",
+            ["opencode2"] = new JsonObject
+            {
+                ["url"] = "http://127.0.0.1:1",
+                ["home"] = home,
+                ["passwordFile"] = Path.Combine(config, "server.password"),
+            },
+        };
+        await File.WriteAllTextAsync(Path.Combine(config, RuntimeConfig.FileName), runtime.ToJsonString(), Token);
+        using EnvScope env = EnvScope.Clean((ConfigDir.OverrideVariable, config), (StatusIndex.StateDirVariable, Idx.State));
+
+        StatusSources sources = StatusSources.Host(name => Environment.GetEnvironmentVariable(name));
+
+        Assert.True(sources.ServerConfigured);
+        Assert.Equal(home, sources.V2Home);
+    }
 }

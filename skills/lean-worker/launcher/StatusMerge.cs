@@ -302,6 +302,10 @@ internal static class StatusMerge
         {
             marks.Add(OrchestratorReads.ReloadInactiveMark);
         }
+        else if (server.ReloadUnchecked.Contains(s.Id))
+        {
+            marks.Add(OrchestratorReads.ReloadUncheckedMark);
+        }
 
         string detail = "session " + s.Id + (s.Directory is { } dir ? " in " + dir : string.Empty);
         bool ended = liveness is Liveness.Gone;
