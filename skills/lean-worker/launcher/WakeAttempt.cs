@@ -7,6 +7,7 @@ namespace LeanWorker;
 /// that is not sent again (the post landed on a session archived right after it, #255; a msg-relay killed on its time
 /// limit, whose delivery is unknown, #256). <paramref name="Unknown"/>: whether it was delivered cannot be told (#256).
 /// <paramref name="Detail"/>: a note for the launcher log (a delivered post whose session could not be read again,
-/// <c>archived_after: unknown</c>, #255).
+/// <c>archived_after: unknown</c>, #255; a 409 whose earlier target could not be read again, or a 409 on the first post,
+/// #310).
 /// </summary>
 internal sealed record WakeAttempt(bool Delivered, string Route, string? Target, string? Error, bool Final = false, bool Unknown = false, string? Detail = null);
