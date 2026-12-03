@@ -13,12 +13,16 @@ namespace LeanWorker.Tests;
 /// the launcher command and its cache, the one steer and the block at the line, fail closed per cause, the concurrency
 /// rules, the 1000-session bound, the password, and the plugin's own defaults (GET /api/model on a loopback server, the
 /// command as a real script, the line files' real stamps), and the P3-12 review's fixes ("review M2:", "review M3:",
-/// "review minor:"). The cases are grouped by their name's prefix, one fact per group.
+/// "review minor:"). P3-13 (#196 part 2): R3's trigger and succession, R4's three causes, two instances sharing the
+/// drive chain, the resumption by a reloaded instance and by the scan, #279, #282, #283 and R5's compaction hook. The
+/// cases are grouped by their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 {
-    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:", "review M2:", "review M3:", "review minor:"];
+    private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:", "review M2:", "review M3:", "review minor:",
+        "R3 trigger:", "R3 succession:", "R4 no-handoff:", "R4:", "R4 successor-create:", "R4 successor-first-step:", "idempotence:", "resume:", "#279:", "#282:", "#283:", "R5:",
+    ];
 
     /// <summary>
     /// Fails with every case of <paramref name="prefix"/> that did not pass; at least <paramref name="atLeast"/> such
@@ -28,7 +32,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         GuardRig.AssertAllPassed(run.Results.Where(r => r.Key.StartsWith(prefix, StringComparison.Ordinal)).ToDictionary(StringComparer.Ordinal), atLeast);
 
     [Fact]
-    public void The_plugin_loads_with_only_its_two_hooks_node_imports_and_the_state_seam() => AssertGroup("load:", 4);
+    public void The_plugin_loads_with_only_its_four_hooks_node_imports_and_the_state_seam() => AssertGroup("load:", 4);
 
     [Fact]
     public void Only_root_orchestrator_sessions_are_acted_on_workers_children_and_unreadable_metadata_are_untouched() => AssertGroup("scope:", 4);
@@ -77,10 +81,50 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     [Fact]
     public void A_no_step_read_after_a_step_the_unawaited_steer_its_expiry_one_steer_per_cause_the_seams_key_and_the_handoff_length_hold() => AssertGroup("review minor:", 6);
 
+    // ---- P3-13 ----
+
+    [Fact]
+    public void R3_starts_only_after_a_successful_write_of_exactly_the_handoff_that_reads_back_non_empty_and_the_turns_end_from_the_hooks_or_the_read() => AssertGroup("R3 trigger:", 4);
+
+    [Fact]
+    public void R3_creates_the_deterministic_successor_confirms_it_prompts_it_until_listed_waits_for_its_first_step_in_the_read_and_archives_confirmed() => AssertGroup("R3 succession:", 4);
+
+    [Fact]
+    public void R4_no_handoff_after_10_minutes_unblocks_and_writes_reloadFailed_whole_and_confirmed_never_at_the_line_again()
+    {
+        AssertGroup("R4 no-handoff:", 2);
+        AssertGroup("R4:", 1);
+    }
+
+    [Fact]
+    public void R4_successor_create_after_3_failed_attempts_or_a_wrong_successor_and_successor_first_step_unblock_with_their_cause()
+    {
+        AssertGroup("R4 successor-create:", 2);
+        AssertGroup("R4 successor-first-step:", 1);
+    }
+
+    [Fact]
+    public void Two_instances_sharing_the_drive_chain_create_one_successor_and_archive_once() => AssertGroup("idempotence:", 1);
+
+    [Fact]
+    public void A_reloaded_instance_or_the_scan_resumes_the_succession_from_the_servers_state() => AssertGroup("resume:", 2);
+
+    [Fact]
+    public void Issue_279_an_undelivered_line_steer_is_posted_again_with_its_id_after_the_turns_end() => AssertGroup("#279:", 1);
+
+    [Fact]
+    public void Issue_282_a_probe_takes_the_newest_steps_model_and_never_steers() => AssertGroup("#282:", 1);
+
+    [Fact]
+    public void Issue_283_the_session_read_is_bounded_and_falls_back_to_the_servers_get() => AssertGroup("#283:", 1);
+
+    [Fact]
+    public void R5_the_compaction_hook_sets_the_handoff_as_the_summary_only_for_an_orchestrator_with_one() => AssertGroup("R5:", 1);
+
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 63, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 83, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }

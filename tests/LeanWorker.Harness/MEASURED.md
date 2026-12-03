@@ -495,6 +495,46 @@ and no metadata or permissions (2.4.2's `/openapi.json`: the child inherits both
 Run on: `a9578fd` (opencode 2.4.2), passed. A child of an orchestrator carries the orchestrator's metadata and is
 refused every tool by the guard (the operator's root-only decision, #277); the pass-through does not reach it.
 
+## HX-R3-succession (P3-13)
+
+`SuccessionCases.HX_R3_successionAsync`: guard and reload loaded; an orchestrator at 41 % writes its handoff after the
+line steer and its turn ends; the plugin's drive (15 s timer) creates the successor (`ses_lw` + 24 hex of SHA-256 of
+`<track>/<run>#2`), prompts it with the `succession` steer, waits for its first finished step and archives the
+predecessor. To record: the successor's metadata and model (the plugin's create gives none), the predecessor's message
+shapes (the tool part and the `idle` message the read-side trigger assumes), the plugin's lines.
+Not yet run.
+
+## HX-R4-reload-failures (P3-13)
+
+`SuccessionCases.HX_R4_reload_failuresAsync`: only `successor-create` is driven (a wrong session already at the
+successor's id). `no-handoff` and `successor-first-step` wait `FAILURE_WAIT_MS` (10 min, a constant with no environment
+knob); a failed first step would need a model error the stub has no marker for. Not yet run.
+
+## HX-R5-compaction-backstop (P3-13)
+
+`SuccessionCases.HX_R5_compaction_backstopAsync`: `compaction.buffer` as install computes it for the shipped line
+(`"55%"`), a handoff on disk, one step at 50 %. To record: whether native compaction starts, whether the plugin's hook
+sets the handoff as the summary, and whether 2.4.2 still makes a model call for the summary. Not yet run.
+
+## HX-279-steer-at-turn-end (P3-13)
+
+`SuccessionCases.HX_279_steer_at_turn_endAsync`: the crossing step is the turn's last call (no check after it); the
+plugin's drive or scan must post the line steer to the idle session. To record: whether and when it is listed, how many
+times. Not yet run.
+
+## HX-R3-reload-realm (P3-13, route 1)
+
+`SuccessionCases.HX_R3_reload_realmAsync`: a probe dropped into the global plugin folder and the reload plugin's entry
+rewritten unchanged (HX-M7-plugin-load r1, r2). To record: whether the probe sees `Symbol.for("lean-worker-reload.drives")`
+on its `globalThis`, its setup count across reloads, and whether an old instance's hooks still fire (the "at its line"
+lines and steers for one crossing). Not yet run.
+
+## HX-K5-wake-succession-plugin (P3-13)
+
+`SuccessionCases.HX_K5_wake_succession_pluginAsync`: the K5 re-run against the plugin's succession (the predecessor
+archived by the plugin, then a worker run's wake). The held variants of `WakeCases` are not re-run (their handler is
+private and the plugin's 15 s drive gives no chosen moment). Not yet run.
+
 ## HX-M7-attach (plan G7, A4)
 
 Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.

@@ -387,9 +387,21 @@ internal sealed class V2LaunchRig : IAsyncDisposable
                 },
             },
         };
+        if (Compaction is { } buffer)
+        {
+            config["compaction"] = new JsonObject { ["buffer"] = buffer };
+        }
+
         _ = Directory.CreateDirectory(Path.GetDirectoryName(Home.ConfigFile)!);
         File.WriteAllText(Home.ConfigFile, config.ToJsonString() + "\n");
     }
+
+    /// <summary>
+    /// P3-13 (R5): the config's <c>compaction.buffer</c> (<c>"N%"</c>, as <c>opencode2 install</c> writes it) written by
+    /// <see cref="WriteV3Config"/>; null (the default) writes no <c>compaction</c>, as a config written before P3-13. Set
+    /// before the server starts.
+    /// </summary>
+    public string? Compaction { get; set; }
 
     /// <summary>
     /// Waits (up to 30 s) until <paramref name="server"/> lists <see cref="Model"/> in <c>GET /api/model</c> of the case's
