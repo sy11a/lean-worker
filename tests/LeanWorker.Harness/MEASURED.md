@@ -570,7 +570,7 @@ Reload pack R1 (#289, R5 adds only a handoff this session evidently wrote): with
 the plugin rightly logged "is not added: nothing shows this session wrote it" (run at `191bf3e`). The session now writes
 it itself with the `write` tool (`TOOL_SEQ`) in a turn at 10 % before the 50 % turn; below the line on purpose, since
 the message read's completed write part is evidence without the line (R3's written mark needs the session at its
-line, so it is expected absent). To record (TODO(orchestrator, after the run), from `measure/HX_R5_compaction_backstopAsync.txt`):
+line, so it is expected absent). Recorded from `measure/HX_R5_compaction_backstopAsync.txt`:
 Measured (run at `191bf3e` + this harness change, 2026-12-04, 126/126 green):
 - the write's tool part on 2.4.2: `status: completed`, `time {created, ran, completed}` all present
   (`completed` - `created` = 37 ms); `time.completed` is on the tool part itself, not in `state`;
