@@ -489,8 +489,10 @@ As built (P3-10):
     `session.execution.*` end event after the write, or an `idle` message after it in the read. And the file reads back
     non-empty (a regular file, opened without following a final link, at most 64 KiB read). Until then it stays blocked.
   - *Succession (R3, I6):* one step per drive, every step decided from what the server holds. The successor's id is
-    deterministic (I6). Absent and triggered: `POST /api/session {id, metadata, location: {directory}}` (an existing
-    id is answered unchanged, I4), confirmed with `GET /api/session/<id>` (the id, the seven keys, the directory, not
+    deterministic (I6). Absent and triggered: `POST /api/session {id, metadata, location: {directory}, model, agent}`
+    (an existing id is answered unchanged, I4; `model` as 2.4.2's create body's `Model.Ref` `{id, providerID,
+    variant?}` and `agent` as its `Agent.ID`, both taken from the predecessor's newest finished assistant message, else
+    from the predecessor session, each left out when neither names one), confirmed with `GET /api/session/<id>` (the id, the seven keys, the directory, not
     archived, no parent); a failed create or confirmation is tried again on the next drive, 3 attempts in all.
     Present: it must be this predecessor's successor; it is prompted by `ctx.session.synthetic` with the fixed id
     `msg_lw` + 24 hex of SHA-256(successor id + NUL + `succession`), `delivery: "steer"` (to an idle session one call,
@@ -502,8 +504,16 @@ As built (P3-10):
   - *Failures (R4):* `no-handoff` (10 minutes after the line steer, its message's `time.created` when the read lists
     it, else when this plugin instance first saw the line, with no trigger and no successor), `successor-create` (3
     failed attempts, a session holding the successor's id that is not this predecessor's successor, or a predecessor
-    without track, owner, run and an integer generation), `successor-first-step` (no finished step within 10 minutes
-    of the successor's `time.created`, or a failed one). On any: the predecessor is unblocked at once (no line block
+    without track, owner, run and an integer generation, decided at the trigger: before it such a session stays
+    blocked as at its line), `successor-first-step` (no finished step within 10 minutes of the successor's
+    `time.created`, or a failed one). Both waits are 10 minutes unless the server's environment sets
+    `LEAN_WORKER_RELOAD_WAIT_SECONDS` (read as the plugin reads `LEAN_WORKER_BIN`): an integer 5..600 is the wait in
+    seconds; anything else is 600 with a line in the plugin's log. A drive whose read fails (the predecessor, its
+    messages, the successor or its messages) counts against the clock of where the succession stands:
+    `successor-first-step` from the successor's `time.created` once it was confirmed, `successor-create` from the
+    trigger once seen, `no-handoff` from the line steer before; past it that cause is decided, so a read that keeps
+    failing never holds the session blocked beyond the wait (the metadata write then retries as below). Before the
+    trigger a failed read of the successor's id is only logged and the drive goes on. On any: the predecessor is unblocked at once (no line block
     and no line steer for the rest of its life: a session whose metadata has `reloadFailed` is never at its line, also
     after a reload), then its metadata is re-read and written whole with `reloadFailed: {at: <ISO time>, cause}`
     (`ctx.session.update` replaces the metadata, HX-M7-plugin-api; `PATCH /api/session/<id> {metadata}` when it fails),
@@ -524,9 +534,17 @@ As built (P3-10):
     measured); then two drives may cross, and a `no-handoff` written while the other creates the successor leaves the
     successor live and the predecessor unblocked (as `successor-first-step` does). A `reloadFailed` decided but not
     yet written is lost with a reload; the new instance then drives the session from the start.
-  - *Compaction (R5):* `session.hook("compaction")` for an orchestrator whose handoff file reads back non-empty sets
-    the request's `summary` to its text (at most 64 KiB). Whether 2.4.2 then skips the compaction model call is not
-    measured (`HX-R5-compaction-backstop`); nothing depends on it. `opencode2 install` writes `compaction: {buffer:
+  - *Compaction (R5):* `session.hook("compaction")` gets the compaction model request (`sessionID`, `model`,
+    `system`, `messages`, `options`, `agent`, `tools`; HX-M7-plugin-api d). Measured on 2.4.2
+    (`HX-R5-compaction-backstop` on 0067f4f): a `summary` set on it is ignored; the summary model call still runs
+    (5 stub requests, none with the handoff text) and the handoff is not in the session's messages; the summary
+    instruction is the last user message of that call. So the hook, for an orchestrator whose handoff file reads back
+    non-empty (at most 64 KiB, read as R3's read-back), adds the handoff's text, under a line asking the summary to
+    carry it whole, to the request: to `system` (a string: appended; a list of strings, of `{type: "text", text}` or
+    of `{role: "system", content}`: one more entry of that shape), else to `messages` (one user message, in the last
+    message's content shape, before the last). A request of neither shape is left as is, with a log line naming it.
+    Which of the two 2.4.2 forwards to the summary model is for `HX-R5-compaction-backstop` to show; nothing depends on
+    the call being skipped (R5 above assumed it would be; 2.4.2 does not). `opencode2 install` writes `compaction: {buffer:
     "N%"}` into the v2 home config (plan G17), N = floor(100 - 5 - the highest line in percent) over the default and
     every model entry of the operator's and the shipped `context-line.json` (0.40: `"55%"`, compaction at 45 % of the
     window; a line above 0.94 holds N at 1), and prints the string with what it came from. V3's config check allows
