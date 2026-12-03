@@ -9,8 +9,10 @@
 //     then give an older fill or none.
 //   - its location's plugin list (R1's location check, repeated by status, P3-12's "P3-13's watch"):
 //     GET /api/plugin?location[directory]=<directory> must answer for that directory and list lean-worker-reload, a
-//     local plugin from a folder of that name, with state active. Unlike the launch checks it does not compare the
-//     pinned folder or its hash (status skips the V3 pin checks, T1): it tells whether the plugin runs there at all.
+//     local plugin from its pinned folder (<v2 home>/plugins/lean-worker-reload or below it, as the launch checks match
+//     it; a folder of that name elsewhere does not count), with state active. Unlike the launch checks it does not
+//     compare the folder's hash nor refuse other plugins (status skips the V3 pin checks, T1): it tells whether the
+//     plugin runs there at all.
 
 using System.Text.Json.Nodes;
 
@@ -27,6 +29,13 @@ internal static class OrchestratorReads
     /// The mark of an orchestrator row whose location's plugin list does not show the reload plugin active (T8 style).
     /// </summary>
     public const string ReloadInactiveMark = "reload plugin not active here";
+
+    /// <summary>
+    /// The mark of an orchestrator row whose location's plugin list was not checked by the read (its directory past
+    /// <see cref="ServerSource.Limits.MaxLocations"/>, the read cut by the deadline or the connection, an answer that
+    /// could not be read, or the v2 home not known); never shown together with <see cref="ReloadInactiveMark"/>.
+    /// </summary>
+    public const string ReloadUncheckedMark = "reload plugin not checked";
 
     public static string MessagesPath(string id) =>
         "/api/session/" + Uri.EscapeDataString(id) + "/message?order=desc&type=assistant&limit=" + FillPage.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -94,11 +103,20 @@ internal static class OrchestratorReads
         Math.Round(share * 100, 0, MidpointRounding.AwayFromZero).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%";
 
     /// <summary>
-    /// Why a location's plugin list does not show the reload plugin active there, or null when it does.
+    /// Why a location's plugin list does not show the reload plugin active there, or null when it does: a local plugin
+    /// counts only from its pinned folder, its <c>source.path</c> <c>&lt;v2 home&gt;/plugins/lean-worker-reload</c> or below
+    /// it (as <see cref="V2WorkerChecks.CheckPluginList(JsonArray, V2Home, OpencodeVersion, string)"/> matches it); a
+    /// folder of that name anywhere else does not. <paramref name="home"/> is the v2 home (runtime.json's
+    /// <c>opencode2.home</c>); null (not known) matches nothing.
     /// </summary>
-    public static string? ReloadProblem(JsonNode? answer, string directory)
+    public static string? ReloadProblem(JsonNode? answer, string directory, string? home = null)
     {
         ArgumentNullException.ThrowIfNull(directory);
+        if (home is null)
+        {
+            return "the v2 home is not known, so the pinned plugin folder cannot be matched";
+        }
+
         if (answer is not JsonObject o || o["data"] is not JsonArray list)
         {
             return "the plugin list has no data array";
@@ -114,6 +132,7 @@ internal static class OrchestratorReads
             return "the plugin list did not answer for this location";
         }
 
+        string pinned = PinnedReloadFolder(home);
         foreach (JsonObject plugin in list.Take(ServerSource.MaxItems).OfType<JsonObject>())
         {
             if (plugin["source"] is not JsonObject source || Json.Str(source, "type") is not "local" || Json.Str(source, "path") is not { } path)
@@ -121,7 +140,7 @@ internal static class OrchestratorReads
                 continue;
             }
 
-            if (Path.TrimEndingDirectorySeparator(path).Split('/').Contains(V2WorkerChecks.ReloadName, StringComparer.Ordinal)
+            if ((string.Equals(path, pinned, StringComparison.Ordinal) || path.StartsWith(pinned + "/", StringComparison.Ordinal))
                 && Json.Str(plugin["state"] as JsonObject, "status") is "active")
             {
                 return null;
@@ -130,6 +149,13 @@ internal static class OrchestratorReads
 
         return $"{V2WorkerChecks.ReloadName} is not listed active";
     }
+
+    /// <summary>
+    /// The reload plugin's pinned folder in the v2 home <paramref name="home"/>: <c>&lt;home&gt;/plugins/lean-worker-reload</c>
+    /// (<see cref="V2Home.Plugins"/>), without an ending separator.
+    /// </summary>
+    public static string PinnedReloadFolder(string home) =>
+        Path.TrimEndingDirectorySeparator(Path.Combine(home, "plugins", V2WorkerChecks.ReloadName));
 
     /// <summary>
     /// "provider/model" of a <c>Model.Ref</c> (<c>{id, providerID}</c>), or null.

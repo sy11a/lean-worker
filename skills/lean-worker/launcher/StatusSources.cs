@@ -41,6 +41,13 @@ internal sealed class StatusSources
     public ServerSource.Limits Limits { get; init; } = ServerSource.Limits.Default;
 
     /// <summary>
+    /// The v2 home (runtime.json's <c>opencode2.home</c>) whose pinned reload plugin folder the orchestrators' location
+    /// check matches (#295); null (not known, or a test that gives none): every live orchestrator reads "reload plugin
+    /// not checked".
+    /// </summary>
+    public string? V2Home { get; init; }
+
+    /// <summary>
     /// The context line of a Claude record's fill (C4): this user's <c>context-line.json</c> over the shipped one; null
     /// (no fill) when it is invalid or cannot be read. A test gives its own.
     /// </summary>
@@ -80,7 +87,7 @@ internal sealed class StatusSources
             return new StatusSources(connect: null, state, configProblem: null);
         }
 
-        return new StatusSources(async token => await ConnectAsync(server, token).ConfigureAwait(false), state, configProblem: null);
+        return new StatusSources(async token => await ConnectAsync(server, token).ConfigureAwait(false), state, configProblem: null) { V2Home = server.Home };
     }
 
     private static async Task<IStatusServer> ConnectAsync(Opencode2Config server, CancellationToken token) =>
@@ -133,7 +140,7 @@ internal sealed class StatusSources
 
         return server is null
             ? ServerSnapshot.Stale(problem ?? "the opencode 2 server cannot be reached", clock.GetUtcNow())
-            : await new ServerSource(server, clock, Limits).ReadAsync(wanted, cancellationToken).ConfigureAwait(false);
+            : await new ServerSource(server, clock, Limits, V2Home).ReadAsync(wanted, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

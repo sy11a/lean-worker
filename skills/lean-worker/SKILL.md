@@ -462,8 +462,9 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
   whole machine as one table: the runs, the server's sessions and the Claude orchestrator records, with the
   columns track, role, state, step, time in it, fill, cost, verdict and note. A `!` after the verdict marks an
   undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, a failed reload (with its cause),
-  or an opencode orchestrator whose directory does not show the reload plugin active (`reload plugin not active
-  here`); an opencode orchestrator's fill is its newest step's context share; open wakes
+  or an opencode orchestrator whose directory does not show the reload plugin active from its pinned folder (`reload
+  plugin not active here`) or whose directory could not be checked (`reload plugin not checked`; no mark means
+  checked and active); an opencode orchestrator's fill is its newest step's context share; open wakes
   draw this table even without a working server entry. A source that does not answer shows its rows as `stale`; so
   does a session whose waiting could not be checked (note `waiting not checked`, counted in the header), a Claude
   record whose pid cannot be verified, and, in `--watch`, the live runs while the run index

@@ -316,17 +316,23 @@ As built (P3-10):
   one without valid tokens gives none), its five fields over min(`limit.input`, `limit.context`) of that message's own
   model from `GET /api/model` for the session's directory (read once per directory per snapshot); anything missing is
   `-`. The desc order and the type filter are the openapi's, not measured: a server that ignores them gives an older
-  fill or `-`. The same reads check, per live orchestrator directory (at most 16), `GET /api/plugin?location[directory]=`
-  (R1's location check, the reload plugin's name, `active`, the answer for that location; the pinned folder and hash
-  are not compared, as `status` skips V3): a failed check (the plugin not listed active, another location answered, an
-  error status) marks the rows there `! reload plugin not active here`; a read cut by the deadline or the connection
-  is only counted in the header's failed reads.
+  fill or `-`; one past the 64 gets no read and shows `-`. The same reads check, per live orchestrator directory (at
+  most 16), `GET /api/plugin?location[directory]=` (R1's location check: `lean-worker-reload` listed `active` as a
+  local plugin from its pinned folder, a `source.path` of `<v2 home>/plugins/lean-worker-reload` or below it, the v2
+  home being runtime.json's `opencode2.home`, as the launch checks match it; a folder of that name elsewhere does not
+  count; the answer for that location; the folder's hash is not compared, as `status` skips V3): a failed check (the
+  plugin not listed active from that folder, another location answered, an error status) marks the rows there
+  `! reload plugin not active here`; a live orchestrator whose check did not run (its directory past the 16, the read
+  cut by the deadline or the connection or its answer not readable, no directory, the v2 home not known) is marked
+  `! reload plugin not checked` (the cut read also counts in the header's failed reads). A row never has both; a live
+  orchestrator row with neither was checked and the plugin is active where it runs (#295).
 - **T8 marks** (a `!` after the verdict and in the note; a marked row is never cut by the listing's window): a
   `budget-exceeded`, `no-usage` or `permission-denied` run; an undelivered wake (`status.json` `wake: undelivered`,
   `pending` while the launcher is dead, or a `undelivered.jsonl` id without a `delivered` line, unless `status.json`
   says `pending` while the launcher lives); `reloadFailed` in a session's metadata (`! reload failed (<cause>)`, the
   cause from `reloadFailed.cause`, P3-13); a live orchestrator whose location does not show the reload plugin active
-  (`! reload plugin not active here`, P3-13).
+  (`! reload plugin not active here`, P3-13), or whose location check did not run (`! reload plugin not checked`,
+  #295).
 - **Table** (`UnifiedTable`, T2): TRACK, ROLE, STATE, NAME, STEP, TIME, FILL, COST, VERDICT, NOTE. On a terminal the
   width drops FILL, COST, TIME, ROLE, STEP, TRACK, NOTE in that order; STATE, NAME and VERDICT stay; a marked row's
   verdict is fitted to its column less 2 and ` !` appended, so the mark is never cut. Every cell is cleaned

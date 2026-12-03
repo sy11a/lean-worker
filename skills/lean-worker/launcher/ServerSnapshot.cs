@@ -40,9 +40,18 @@ internal sealed record ServerSnapshot(
 
     /// <summary>
     /// The live orchestrator sessions whose location's plugin list (R1's location check, P3-13's watch) failed: the
-    /// reload plugin is not shown active where they run (T8 mark). A check skipped by a bound is not here.
+    /// reload plugin is not shown active where they run (T8 mark). A check that did not run is not here
+    /// (<see cref="ReloadUnchecked"/>).
     /// </summary>
     public IReadOnlySet<string> ReloadInactive { get; init; } = _none;
+
+    /// <summary>
+    /// The live orchestrator sessions whose location check did not run (#295): their directory past the read's bound,
+    /// the read cut by the deadline or the connection or its answer not readable, no directory, or the v2 home not
+    /// known (T8 mark <see cref="OrchestratorReads.ReloadUncheckedMark"/>). Never in <see cref="ReloadInactive"/> too; a
+    /// live orchestrator in neither was checked and the plugin is active where it runs.
+    /// </summary>
+    public IReadOnlySet<string> ReloadUnchecked { get; init; } = _none;
 
     /// <summary>
     /// Whether session <paramref name="id"/> could be waiting unseen: its permission read is missing, or it is not
