@@ -27,7 +27,7 @@ import { mock } from "node:test"
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
 import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const fx: any = JSON.parse(readFileSync(process.argv[2], "utf8"))
@@ -137,6 +137,10 @@ type Opts = {
   scanIntervalMs?: number
   noUpdate?: boolean
   readHandoff?: (path: string, max: number) => string | null
+  // R1 fixes: the handoff's mtime (#289) and the home and v2 home a handoff may not be in (#298).
+  handoffMtime?: (path: string) => number | null
+  home?: string | null
+  v2Home?: string | null
 }
 
 let callNumber = 0
@@ -201,6 +205,9 @@ const make = async (o: Opts = {}) => {
   }
   if (o.failureWaitMs !== undefined) seams.failureWaitMs = o.failureWaitMs
   if (o.readHandoff !== undefined) seams.readHandoff = o.readHandoff
+  if (o.handoffMtime !== undefined) seams.handoffMtime = o.handoffMtime
+  if (o.home !== undefined) seams.home = o.home
+  if (o.v2Home !== undefined) seams.v2Home = o.v2Home
   if (!o.realRun) seams.run = async (file: string, args: string[], env: Record<string, string>) => { r.runs.push({ file, args: [...args], env: { ...env } }); return await r.runAnswer(file, args, env) }
   if (!o.realStamp) seams.stamp = (paths: string[]) => { r.stampPaths = [...paths]; return r.stamp }
   if (!o.realModels) {
@@ -1730,8 +1737,16 @@ test("R4 no-handoff: 10 minutes after the listed line steer without the trigger:
   await r.drive("r4n")
   eq([r.updates.length, r.state("r4n").cause, r.state("r4n").reloadFailed], [0, "line", false], "updates, cause and reloadFailed a moment before")
   await r.refused("shell", { command: "echo x" }, "context line", "r4n")
+  // #290: the reloadFailed marker is posted while the session is still held at its line (before the unblock and the write).
+  const marker = steerIdOf("r4n", "reloadFailed")
+  let atMarker: any = null
+  r.synthetic = async (m: any) => {
+    if (m.id === marker) atMarker = { cause: r.state("r4n").cause, reloadFailed: r.state("r4n").reloadFailed, meta: metaOf(r, "r4n").reloadFailed ?? null }
+    return { data: { id: m.id, type: "synthetic" } }
+  }
   r.clock = 601000
   await r.drive("r4n")
+  eq(atMarker, { cause: "line", reloadFailed: false, meta: null }, "the session when the marker was posted")
   const at = new Date(601000).toISOString()
   eq(r.updates, [{ sessionID: "r4n", metadata: { ...before, reloadFailed: { at, cause: "no-handoff" } } }], "the one metadata write, whole")
   eq(metaOf(r, "r4n"), { ...before, reloadFailed: { at, cause: "no-handoff" } }, "the metadata on the server")
@@ -1745,7 +1760,8 @@ test("R4 no-handoff: 10 minutes after the listed line steer without the trigger:
   await r.end("r4n")
   r.clock += 600000
   await r.drive("r4n")
-  eq([r.state("r4n").cause, r.steers.length, posts(r).length, r.updates.length], [null, 1, 0, 1], "cause, steers, creates and writes after")
+  // #290: the second steer is the reloadFailed marker (the line steer, then the marker), no other.
+  eq([r.state("r4n").cause, r.steers.length, r.steers[0].id, r.steers[1].id, posts(r).length, r.updates.length], [null, 2, steerIdOf("r4n", "line"), marker, 0, 1], "cause, steers (the line steer, then the marker), creates and writes after")
   // A reload reads reloadFailed from the metadata: not at its line either.
   const q = await fresh(r)
   await q.allowed("shell", { command: "echo x" }, "r4n")
@@ -2971,7 +2987,8 @@ const added = (r: any, id: string, where: string): boolean => r.logs.some((l: st
 
 test("R5: the compaction hook adds an orchestrator's handoff text to `system` in each of its shapes (a string, a list of strings, of {type, text}, of {role: system, content}), never sets `summary`, and logs `system`", async () => {
   const r = await make()
-  r.orchestrator("c5", { run: "c5" })
+  // #289's evidence: the session created at 1000 ms (epoch), so the handoff just written (its real mtime) is after it.
+  r.orchestrator("c5", { run: "c5" }, { time: { created: 1000 } })
   writeFileSync(HANDOFF, R5_TEXT)
   const shapes: Array<[string, any, (system: any) => boolean]> = [
     ["a string", "You summarize.", (s) => typeof s === "string" && s.startsWith("You summarize.\n\n") && s.includes(carried(R5_TEXT))],
@@ -2999,6 +3016,8 @@ test("R5: the compaction hook adds an orchestrator's handoff text to `system` in
 test("R5: without a `system` of a known shape the handoff is one user message before the last, in the last message's content shape; neither shape leaves the request as it is with the log line", async () => {
   const r = await make()
   r.orchestrator("m5", { run: "m5" })
+  // #289's evidence: a completed write of the handoff in the session's messages (no time.created, no R3 mark).
+  wroteAndEnded(r, "m5", { filePath: HANDOFF, content: "x" }, "write", "completed", false)
   writeFileSync(HANDOFF, R5_TEXT)
   for (const [label, system] of [["no system", undefined], ["a mixed list", ["a", { type: "text", text: "b" }]], ["a number", 7], ["an object", { text: "x" }]] as Array<[string, any]>) {
     r.logs.length = 0
@@ -3063,6 +3082,352 @@ test("R5: no handoff (empty, white space, missing), a worker, a child, an unusab
   await same(q, "x5", "an unreadable session")
   expect(q.logs.some((l: string) => l.includes("the compaction hook of session x5 failed")), "logs: " + q.logs.join(" | "))
   eq(r.steers.length + q.steers.length, 0, "steers")
+})
+
+// ---- reload pack R1 (#289, #290, #293, #294, #298, #299) ----
+
+const r5Request = (id: string): any => ({ sessionID: id, system: "s", messages: R5_MESSAGES() })
+const notAdded = (id: string): string => `session ${id}: compaction: its handoff ${HANDOFF} is not added: nothing shows this session wrote it`
+
+test("#289: a handoff not newer than the session (or with no mtime) and no write evidence is not added, the log names why; a write part that failed or names another path is no evidence", async () => {
+  const id = "e289n"
+  let mtime: number | null = 500
+  const r = await make({ handoffMtime: () => mtime })
+  r.orchestrator(id, { run: id }, { time: { created: 5000 } })
+  writeFileSync(HANDOFF, R5_TEXT)
+  const none = async (label: string): Promise<void> => {
+    r.logs.length = 0
+    eq(await r.compact(r5Request(id)), r5Request(id), label + ": the request")
+    eq(logged(r, notAdded(id)), 1, label + ": logs " + r.logs.join(" | "))
+    expect(r.logs.some((l: string) => l.includes("no R3 written mark, its mtime not after the session's creation, no completed write or edit")), label + ": the reason " + r.logs.join(" | "))
+  }
+  for (const [label, m] of [["older than the session", 500], ["the session's own time", 5000], ["no mtime", null]] as Array<[string, number | null]>) {
+    mtime = m
+    await none(label)
+  }
+  mtime = 500
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "write", "error", false)
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "edit", "running", false)
+  wroteAndEnded(r, id, { filePath: HANDOFF + ".bak", content: "x" }, "write", "completed", false)
+  wroteAndEnded(r, id, { filePath: HANDOFF }, "read", "completed", false)
+  await none("failed, running, other-path and read parts")
+  // No time.created: the mtime is never compared, and the log says so.
+  const q = await make({ handoffMtime: () => 9e12 })
+  q.orchestrator("e289c", { run: "e289c" })
+  eq(await q.compact(r5Request("e289c")), r5Request("e289c"), "no time.created: the request")
+  expect(q.logs.some((l: string) => l.includes(notAdded("e289c")) && l.includes("no time.created")), "no time.created: logs " + q.logs.join(" | "))
+  eq(r.steers.length + q.steers.length, 0, "steers")
+})
+
+test("#289: each evidence kind adds the handoff (the mtime after time.created, a completed write or edit in the messages, R3's written mark) and the log names it; the carried text no longer says \"newer than\"", async () => {
+  writeFileSync(HANDOFF, R5_TEXT)
+  // The mtime after time.created.
+  const r = await make({ handoffMtime: () => 5001 })
+  r.orchestrator("e289m", { run: "e289m" }, { time: { created: 5000 } })
+  const a = await r.compact(r5Request("e289m"))
+  expect(typeof a.system === "string" && a.system.includes(carried(R5_TEXT)), "mtime: the system " + JSON.stringify(a.system))
+  expect(!a.system.includes("newer than") && a.system.includes("it is the handoff this session wrote before the compaction"), "mtime: the carried text " + JSON.stringify(a.system))
+  expect(r.logs.some((l: string) => l.includes("its mtime is after the session's creation) is added to the request's system")), "mtime: logs " + r.logs.join(" | "))
+  // A completed write or edit in the session's messages (the mtime not after its creation).
+  for (const tool of ["write", "edit"]) {
+    const id = "e289" + tool
+    const p = await make({ handoffMtime: () => 500 })
+    p.orchestrator(id, { run: id }, { time: { created: 5000 } })
+    wroteAndEnded(p, id, { filePath: ".lean-worker/handoff.md", content: "x" }, tool, "completed", false)
+    const b = await p.compact(r5Request(id))
+    expect(b.system.includes(carried(R5_TEXT)), tool + ": the system " + JSON.stringify(b.system))
+    expect(p.logs.some((l: string) => l.includes("a completed write of it in the session's messages) is added to the request's system")), tool + ": logs " + p.logs.join(" | "))
+  }
+  // R3's written mark (execute.after), nothing else: before it not added, after it added.
+  const q = await atLine({ id: "e289r", handoffMtime: () => null, handoff: R5_TEXT })
+  eq(await q.compact(r5Request("e289r")), r5Request("e289r"), "R3 mark: the request before the write")
+  eq(logged(q, notAdded("e289r")), 1, "R3 mark: logs before the write " + q.logs.join(" | "))
+  await q.after("e289r")
+  const c = await q.compact(r5Request("e289r"))
+  expect(c.system.includes(carried(R5_TEXT)), "R3 mark: the system " + JSON.stringify(c.system))
+  expect(q.logs.some((l: string) => l.includes("R3's written mark) is added to the request's system")), "R3 mark: logs " + q.logs.join(" | "))
+})
+
+test("#289: an execute.after status other than \"completed\" (running, pending, succeeded, Completed, an unknown string, {status: running}) is no write: no succession, no R3 mark for R5, logged; a completed one then starts it", async () => {
+  const id = "e289h"
+  const r = await atLine({ id, handoffMtime: () => null, handoff: R5_TEXT })
+  const statuses: any[] = ["running", "pending", "succeeded", "Completed", "weird-status", { status: "running" }]
+  for (const status of statuses) await r.after(id, { filePath: HANDOFF, content: "x" }, "write", status)
+  eq(logged(r, `session ${id}: a write of its handoff ended with status`), statuses.length, "the log lines " + r.logs.join(" | "))
+  await r.end(id)
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).cause], [0, "line"], "creates and cause after the other statuses")
+  eq(await r.compact(r5Request(id)), r5Request(id), "R5: no written mark from them")
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  eq(posts(r).length, 1, "creates after a completed write and the end")
+})
+
+test("#290: the reloadFailed marker (steerId(session, reloadFailed), delivery steer, naming the cause) is posted and logged before the unblock; a failing post still unblocks, writes reloadFailed and is logged", async () => {
+  const id = "f290p"
+  const marker = steerIdOf(id, "reloadFailed")
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  r.clock = 2000
+  await r.drive(id)
+  const m = r.steers.find((s: any) => s.id === marker)
+  expect(m !== undefined && m.sessionID === id && m.delivery === "steer" && m.text.includes("no-handoff"), "the marker " + JSON.stringify(r.steers))
+  const posted = r.logs.findIndex((l: string) => l.includes(`session ${id}: the reloadFailed marker ${marker} (no-handoff) is posted`))
+  const unblocked = r.logs.findIndex((l: string) => l.includes(`session ${id}: unblocked: the reload failed`))
+  expect(posted >= 0 && unblocked > posted, "the marker's log before the unblock's: " + r.logs.join(" | "))
+  // The post failing.
+  const f = "f290f"
+  const q = await atLine({ id: f, failureWaitMs: 1000 })
+  q.synthetic = async (x: any) => { if (x.id === steerIdOf(f, "reloadFailed")) throw new Error("synthetic down"); return { data: { id: x.id } } }
+  q.clock = 2000
+  await q.drive(f)
+  eq([q.state(f).cause, q.state(f).reloadFailed, metaOf(q, f).reloadFailed], [null, true, { at: new Date(2000).toISOString(), cause: "no-handoff" }], "unblocked and written with the marker failing")
+  eq(logged(q, `session ${f}: the reloadFailed marker could not be posted`), 1, "the failure's log " + q.logs.join(" | "))
+  await q.allowed("shell", { command: "echo x" }, f)
+})
+
+test("#290: a fresh instance reading only the marker (metadata without reloadFailed) is never at its line, sends no steer and never starts a succession", async () => {
+  const id = "f290o"
+  const r = await make()
+  r.serveSessions()
+  r.deliver = true
+  r.orchestrator(id, { run: id })
+  writeFileSync(HANDOFF, R5_TEXT)
+  r.message({ id: steerIdOf(id, "reloadFailed"), type: "user", text: "marker", time: { created: 900 } }, id)
+  await r.step(tok(82000), id)
+  await r.check(id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, r.steers.length], [null, true, 0], "cause, reloadFailed and steers over the line")
+  await r.allowed("shell", { command: "echo x" }, id)
+  wroteAndEnded(r, id)
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  eq([posts(r).length, metaOf(r, id).reloadFailed, r.steers.length], [0, undefined, 0], "creates, the metadata and steers after a written handoff")
+  await r.step(tok(150000), id)
+  await r.check(id)
+  eq([r.state(id).cause, r.steers.length], [null, 0], "a later check")
+  await r.allowed("shell", { command: "echo x" }, id)
+})
+
+test("#290: an instance holding the session at its line whose drive reads the marker abandons the succession: unblocked, no create; a reload is not at its line either", async () => {
+  const id = "f290d"
+  const r = await atLine({ id })
+  r.message({ id: steerIdOf(id, "reloadFailed"), type: "user", text: "marker", time: { created: r.clock } }, id)
+  wroteAndEnded(r, id)
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).cause, r.state(id).reloadFailed], [0, null, true], "creates, cause and reloadFailed")
+  eq(logged(r, `session ${id}: unblocked: the reload failed (its reloadFailed marker is in its messages)`), 1, "logs " + r.logs.join(" | "))
+  await r.allowed("shell", { command: "echo x" }, id)
+  const q = await fresh(r)
+  await q.check(id)
+  await q.drive(id)
+  eq([q.state(id).cause, q.state(id).reloadFailed, q.steers.length, posts(r, q).length], [null, true, 0, 0], "the reloaded instance")
+})
+
+test("#293: an invalid track (3 parts, an empty part, a bad character, over 64), run id (bad character, `.`, `..`, `/`, over 196) or owner is successor-create at the trigger and named in no prompt; launcher-shaped values pass", async () => {
+  const bad: Array<[string, any]> = [
+    ["track of 3 parts", { track: "zzq/zzq/zzq" }], ["track with an empty last part", { track: "zzq/" }], ["track with an empty first part", { track: "/zzq" }],
+    ["track with a space", { track: "zzq repo" }], ["track with a semicolon", { track: "zzq;x" }], ["track part of 65", { track: "zzq" + "a".repeat(62) }],
+    ["run with a space", { run: "zzq run" }], ["run .", { run: "." }], ["run ..", { run: ".." }], ["run with a slash", { run: "zzq/r" }],
+    ["run of 197", { run: "zzq" + "r".repeat(194) }], ["owner of 3 parts", { owner: "zzq/zzq/zzq" }], ["owner with a dollar", { owner: "zzq$" }], ["owner empty", { owner: "" }],
+  ]
+  let n = 0
+  for (const [label, meta] of bad) {
+    const id = "t293b" + String(++n)
+    const r = await atLine({ id, meta })
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    eq([posts(r).length, metaOf(r, id).reloadFailed?.cause, r.state(id).cause], [0, "successor-create", null], label)
+    expect(!JSON.stringify(r.steers).includes("zzq"), label + ": a prompt names it: " + JSON.stringify(r.steers))
+  }
+  const good: Array<[string, any]> = [
+    ["a one-part track", { track: "lean-worker", owner: "lean-worker", run: "20261203-211935-rr1t" }],
+    ["a two-part track and owner", { track: "repo/lean_worker.v2", owner: "repo/x", run: "r.1-2_3" }],
+    ["64-character parts and a 196-character run", { track: "a".repeat(64) + "/" + "b".repeat(64), owner: "c".repeat(64), run: "r".repeat(196) }],
+  ]
+  for (const [label, meta] of good) {
+    const id = "t293g" + String(++n)
+    const r = await atLine({ id, meta })
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const created = posts(r)
+    eq([created.length, created[0]?.body?.id, created[0]?.body?.metadata?.track, created[0]?.body?.metadata?.run, created[0]?.body?.metadata?.owner, metaOf(r, id).reloadFailed],
+      [1, successorIdOf(meta.track, meta.run, 2), meta.track, meta.run, meta.owner, undefined], label)
+  }
+})
+
+test("#294: a model with a part over 200 or not a MODEL_NAME, an agent with `/`, a bad character or over 200, a bad variant are left out of the successor's create and logged; valid ones kept", async () => {
+  const fin = (n: string, extra: any): any => assistant("msg_r294" + n, tok(83000), extra)
+  const made = async (id: string, msgs: any[], top: any = {}): Promise<{ b: any; r: any }> => {
+    const r = await atLine({ id, top })
+    for (const m of msgs) r.message({ sessionID: id, ...m }, id)
+    wroteAndEnded(r, id)
+    await r.drive(id)
+    const created = posts(r)
+    eq(created.length, 1, id + ": creates")
+    return { b: created[0].body, r }
+  }
+  const out = (r: any, id: string, what: string): number => logged(r, `session ${id}: the successor's create leaves out ${what}`)
+  const refused: Array<[string, any, any, any, string]> = [
+    ["a model id over 200", { providerID: "p", modelID: "x".repeat(201) }, "plan", undefined, "the newest step's model"],
+    ["a provider over 200", { providerID: "p".repeat(201), modelID: "x" }, "plan", undefined, "the newest step's model"],
+    ["a model id with a space", { providerID: "p", modelID: "x y" }, "plan", undefined, "the newest step's model"],
+    ["a leading dash", "-p/x", "plan", undefined, "the newest step's model"],
+    ["an agent with /", "p3/y", "a/b", { id: "y", providerID: "p3" }, "the newest step's agent"],
+    ["an agent with a space", "p3/y", "a b", { id: "y", providerID: "p3" }, "the newest step's agent"],
+    ["an agent over 200", "p3/y", "a".repeat(201), { id: "y", providerID: "p3" }, "the newest step's agent"],
+  ]
+  let n = 0
+  for (const [label, model, agent, keptModel, what] of refused) {
+    const id = "m294r" + String(++n)
+    const { b, r } = await made(id, [fin(String(n), { model, agent })])
+    const keptAgent = what.endsWith("agent") ? undefined : "plan"
+    eq([b.model, b.agent], [keptModel, keptAgent], label + ": the create's model and agent")
+    eq(out(r, id, what), 1, label + ": logs " + r.logs.join(" | "))
+  }
+  // A bad variant: dropped on its own, the model kept.
+  const v = await made("m294v", [fin("v", { model: { providerID: "p2", modelID: "x", variant: "h i" }, agent: "plan" })])
+  eq([v.b.model, v.b.agent], [{ id: "x", providerID: "p2" }, "plan"], "a bad variant")
+  eq(out(v.r, "m294v", "the newest step's model: its variant"), 1, "a bad variant: logs " + v.r.logs.join(" | "))
+  // The session's agent refused while the step names none.
+  const s = await made("m294s", [fin("s", { model: "p3/y" })], { agent: "a/b" })
+  eq(["agent" in s.b, s.b.model], [false, { id: "y", providerID: "p3" }], "the session's agent refused")
+  eq(out(s.r, "m294s", "the session's agent"), 1, "the session's agent: logs " + s.r.logs.join(" | "))
+  // Valid: 200-character parts, a `/` inside the model id, a 200-character agent and variant.
+  const g = await made("m294g", [fin("g", { model: { providerID: "p".repeat(200), modelID: "m".repeat(200), variant: "v".repeat(200) }, agent: "a".repeat(200) })])
+  eq([g.b.model, g.b.agent], [{ id: "m".repeat(200), providerID: "p".repeat(200), variant: "v".repeat(200) }, "a".repeat(200)], "200-character parts kept")
+  const h = await made("m294h", [fin("h", { model: { providerID: "openrouter", modelID: "anthropic/claude-x.1:beta" }, agent: "build_2.x-y" })])
+  eq([h.b.model, h.b.agent], [{ id: "anthropic/claude-x.1:beta", providerID: "openrouter" }, "build_2.x-y"], "a nested model id and a dotted agent kept")
+  eq(logged(g.r, "leaves out") + logged(h.r, "leaves out"), 0, "nothing logged for valid values")
+})
+
+test("#298: a handoff in the v2 home, a listed ~ folder or file, or behind a link into one is refused (every tool blocked, nothing read or sent); <root>/.lean-worker/handoff.md and docs/handoff/next-session.md are allowed", async () => {
+  const base = join(fx.worktree, "h298")
+  rmSync(base, { force: true, recursive: true })
+  const home = join(base, "home")
+  const v2 = join(base, "v2")
+  const ok = join(base, "ok")
+  const SECRET_298 = "zz-secret-298"
+  const put = (p: string): string => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, SECRET_298 + "\n"); return p }
+  const refused: Array<[string, string, string]> = [
+    ["the v2 home", put(join(v2, "handoff.md")), "inside the opencode 2 home"],
+    ["deep in the v2 home", put(join(v2, ".config", "opencode", "x.md")), "inside the opencode 2 home"],
+    ...[".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".config/opencode", ".local/share/opencode", ".nuget"]
+      .map((f): [string, string, string] => ["~/" + f, put(join(home, f, "handoff.md")), `inside ~/${f}`]),
+    ["~/.netrc", put(join(home, ".netrc")), "is ~/.netrc"],
+    ["~/.git-credentials", put(join(home, ".git-credentials")), "is ~/.git-credentials"],
+  ]
+  mkdirSync(ok, { recursive: true })
+  symlinkSync(join(home, ".ssh"), join(ok, "ssh-link"))
+  symlinkSync(join(home, ".netrc"), join(ok, "netrc.md"))
+  symlinkSync(v2, join(ok, "v2-link"))
+  refused.push(["a folder link into ~/.ssh", join(ok, "ssh-link", "handoff.md"), "inside ~/.ssh"])
+  refused.push(["a file link to ~/.netrc", join(ok, "netrc.md"), "is ~/.netrc"])
+  refused.push(["a folder link into the v2 home", join(ok, "v2-link", "handoff.md"), "inside the opencode 2 home"])
+  let n = 0
+  for (const [label, path, part] of refused) {
+    const id = "p298r" + String(++n)
+    const reads: string[] = []
+    const r = await make({ home, v2Home: v2, handoffMtime: () => 9e12, readHandoff: (p: string) => { reads.push(p); return SECRET_298 } })
+    r.serveSessions()
+    r.deliver = true
+    r.orchestrator(id, { run: id, handoff: path }, { time: { created: 1000 } })
+    await r.step(tok(82000), id)
+    await r.check(id)
+    eq(r.state(id).cause, "no-handoff", label + ": cause")
+    expect(r.steers.length === 1 && r.steers[0].text.includes(part) && r.steers[0].text.includes("(refused: #298)"), label + ": the steer " + JSON.stringify(r.steers))
+    for (const tool of ["read", "write", "edit"]) await r.refused(tool, { filePath: path, content: "x" }, "", id)
+    await r.refused("shell", { command: "echo x" }, "every tool is refused", id)
+    await r.after(id, { filePath: path, content: "x" })
+    wroteAndEnded(r, id, { filePath: path, content: "x" })
+    await r.end(id)
+    await r.drive(id)
+    eq(await r.compact(r5Request(id)), r5Request(id), label + ": the compaction request")
+    eq(logged(r, `session ${id}: compaction: no handoff is added: `), 1, label + ": logs " + r.logs.join(" | "))
+    eq([reads.length, posts(r).length], [0, 0], label + ": handoff reads and creates")
+    expect(!r.texts().includes(SECRET_298) && !JSON.stringify(r.sends).includes(SECRET_298), label + ": the handoff's content reached a log, steer or send")
+  }
+  const docs = join(fx.worktree, "docs", "handoff", "next-session.md")
+  for (const path of [HANDOFF, docs]) {
+    const id = "p298a" + String(++n)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, R5_TEXT)
+    const r = await make({ home, v2Home: v2 })
+    r.serveSessions()
+    r.deliver = true
+    r.orchestrator(id, { run: id, handoff: path }, { time: { created: 1000 } })
+    await r.step(tok(82000), id)
+    await r.check(id)
+    eq(r.state(id).cause, "line", path + ": cause")
+    await r.allowed("write", { filePath: path, content: "x" }, id)
+    await r.allowed("read", { filePath: path }, id)
+    await r.refused("shell", { command: "echo x" }, "", id)
+    const c = await r.compact(r5Request(id))
+    expect(c.system.includes(`<handoff path="${path}">\n${R5_TEXT}\n</handoff>`), path + ": the compaction system " + JSON.stringify(c.system))
+  }
+  rmSync(docs, { force: true })
+})
+
+test("#299: a concurrent writer changing a key between the reloadFailed write and its confirming read is merged and written again (both changes kept); one that keeps changing stops at 3 writes, logged", async () => {
+  const failed = { at: new Date(2000).toISOString(), cause: "no-handoff" }
+  // Once, replacing the metadata whole without reloadFailed (as a writer that read it before this write).
+  const id = "w299m"
+  const r = await atLine({ id, failureWaitMs: 1000, meta: { note: "ours" } })
+  const before = { ...metaOf(r, id) }
+  const update = r.ctx.session.update
+  let writes = 0
+  r.ctx.session.update = async (q: any) => {
+    const answer = await update(q)
+    if (++writes === 1) r.sessions.get(id).metadata = { ...before, note: "theirs", extra: 1 }
+    return answer
+  }
+  r.clock = 2000
+  await r.drive(id)
+  const merged = { ...before, note: "theirs", extra: 1, reloadFailed: failed }
+  eq(r.updates.map((u: any) => u.metadata), [{ ...before, reloadFailed: failed }, merged], "the two writes")
+  eq(metaOf(r, id), merged, "the metadata: their change and reloadFailed")
+  eq([logged(r, `session ${id}: a concurrent writer changed note, extra of its metadata during the reloadFailed write; merged and written again`), logged(r, `session ${id}: reloadFailed {at: ${failed.at}, cause: no-handoff} is in its metadata`)], [1, 1], "logs " + r.logs.join(" | "))
+  await r.drive(id)
+  eq(r.updates.length, 2, "writes after it holds")
+  // A writer that changes a key after every write (keeping reloadFailed): 3 writes, logged, kept.
+  const k = "w299k"
+  const p = await atLine({ id: k, failureWaitMs: 1000 })
+  const pUpdate = p.ctx.session.update
+  let n = 0
+  p.ctx.session.update = async (q: any) => {
+    const answer = await pUpdate(q)
+    const s = p.sessions.get(k)
+    s.metadata = { ...s.metadata, n: ++n }
+    return answer
+  }
+  p.clock = 2000
+  await p.drive(k)
+  eq([p.updates.length, p.updates[2]?.metadata?.n, metaOf(p, k).reloadFailed, metaOf(p, k).n], [3, 2, failed, 3], "writes, the third's merged key and the metadata")
+  eq(logged(p, `session ${k}: a concurrent writer changed n of its metadata after each of 3 reloadFailed writes`), 1, "logs " + p.logs.join(" | "))
+  await p.drive(k)
+  eq(p.updates.length, 3, "no further write")
+  // A writer that keeps replacing it without reloadFailed: 3 writes, an error logged, written on a later drive.
+  const c = "w299c"
+  const q = await atLine({ id: c, failureWaitMs: 1000 })
+  const base = { ...metaOf(q, c) }
+  const qUpdate = q.ctx.session.update
+  let m = 0
+  let on = true
+  q.ctx.session.update = async (x: any) => {
+    const answer = await qUpdate(x)
+    if (on) q.sessions.get(c).metadata = { ...base, n: ++m }
+    return answer
+  }
+  q.clock = 2000
+  await q.drive(c)
+  eq([q.updates.length, metaOf(q, c).reloadFailed, q.state(c).cause, q.state(c).reloadFailed], [3, undefined, null, true], "clobbered: writes, metadata, cause and reloadFailed")
+  expect(logged(q, "does not show reloadFailed after 3 writes") >= 1, "clobbered: logs " + q.logs.join(" | "))
+  on = false
+  q.clock = 3000
+  await q.drive(c)
+  eq([q.updates.length, metaOf(q, c).reloadFailed, metaOf(q, c).n], [4, failed, 3], "clobbered: the later drive's write")
 })
 
 // ---- the message read: the plugin's paged GET /api/session/<id>/message through the `server` seam ----

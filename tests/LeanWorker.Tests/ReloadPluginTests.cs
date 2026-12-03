@@ -38,6 +38,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "succession review m4:", "succession review m5:", "succession review M4:",
         "succession review M1' a:", "succession review M1' b:", "succession review n1:", "succession review n3:", "succession review n5:", "succession review edge:",
         "R4 shared read:", "R4 shared sweep:", "R4 shared check:", "R4 shared reload:", "R4 shared failing sweep:", "R4 shared abandon:", "R4 shared guard:",
+        "#289:", "#290:", "#293:", "#294:", "#298:", "#299:",
     ];
 
     /// <summary>
@@ -217,10 +218,30 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     [Fact]
     public void R4_shared_the_tool_guard_lets_the_next_tool_through_after_an_adopt_with_no_drive_in_between() => AssertGroup("R4 shared guard:", 1);
 
+    // ---- reload pack R1 (#289, #290, #293, #294, #298, #299) ----
+
+    [Fact]
+    public void Issue_289_R5_adds_only_a_handoff_the_session_evidently_wrote_and_only_a_completed_hook_status_is_a_write() => AssertGroup("#289:", 3);
+
+    [Fact]
+    public void Issue_290_the_reloadFailed_marker_is_posted_before_the_unblock_and_read_alone_never_puts_the_session_at_its_line_or_starts_a_succession() => AssertGroup("#290:", 3);
+
+    [Fact]
+    public void Issue_293_an_inherited_track_run_or_owner_the_launcher_would_refuse_is_successor_create_and_named_in_no_prompt() => AssertGroup("#293:", 1);
+
+    [Fact]
+    public void Issue_294_a_successor_model_or_agent_that_is_no_valid_name_is_left_out_of_the_create_and_logged() => AssertGroup("#294:", 1);
+
+    [Fact]
+    public void Issue_298_a_handoff_in_the_v2_home_or_a_secrets_folder_or_behind_a_link_into_one_is_refused() => AssertGroup("#298:", 1);
+
+    [Fact]
+    public void Issue_299_a_concurrent_metadata_change_during_the_reloadFailed_write_is_merged_and_written_again_3_writes_at_most() => AssertGroup("#299:", 1);
+
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 112, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 122, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }
