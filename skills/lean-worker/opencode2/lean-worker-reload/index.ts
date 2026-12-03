@@ -60,11 +60,13 @@
 //    ~/.docker, ~/.kube, ~/.config/gh, ~/.config/opencode, ~/.local/share/opencode, ~/.nuget or
 //    ~/.local/state/lean-worker and is not ~/.netrc, ~/.git-credentials or the server's password file; `~` both the
 //    passwd entry's home (M1: HOME is the v2 home in the server; an unknown passwd home refuses every handoff) and
-//    $HOME: #298, defence in depth) is blocked all the same, and its steer names the missing key; R3 and R5 never read
-//    it. Their read checks the opened file again: its real path (/proc/self/fd/<fd>) on the same list, its link count 1.
+//    $HOME: #298, defence in depth; an existing regular file at it, links followed, with a link count other than 1: m3)
+//    is blocked all the same, and its steer names the missing key; R3 and R5 never read it. Their read checks the opened
+//    file again: its real path (/proc/self/fd/<fd>) on the same list, its link count 1.
 // 6. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
 //    session.tool.failed {type: "unknown"}), except a read, write or edit naming exactly one path, with no `..` part,
-//    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's. A session with
+//    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's and whose
+//    handoff passes 5.'s checks again at that call (m3: a link placed since the check, a hard link). A session with
 //    no usable handoff allows nothing. A session with no state whose role is not known as "other" (after a plugin
 //    reload or a server restart, the state is gone) is checked first: execute.before awaits its session read and one
 //    check (one per session at a time, at most PROBE_TIMEOUT_MS) and then decides; a session that proves to be an
@@ -157,9 +159,10 @@
 //    handoff reached neither that call nor the messages (HX-R5-compaction-backstop on 0067f4f). So for an orchestrator
 //    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) and whose current contents
 //    are its own write (#289, M2: this session's last completed write or edit of the current handoff path, the later of
-//    R3's written mark when it names that path and the newest such tool part of its message read, state.time.end else
-//    its message's time.created; and the file's mtime, by fstat on the descriptor the text is read from, not later than
-//    that + WRITE_MARGIN_MS; the mtime alone is no evidence; otherwise nothing is added, a log line says why), the hook adds the handoff's
+//    R3's written mark when it names that path and the newest such tool part of its message read, the part's own
+//    time.completed (m1; none: no evidence from that part); and the later of the file's mtime and ctime (m2), by fstat
+//    on the descriptor the text is read from, not later than that + WRITE_MARGIN_MS; the mtime alone is no evidence;
+//    otherwise nothing is added, a log line says why), the hook adds the handoff's
 //    text, with a line asking the summary to carry it whole, to the request the summary model sees: to `system` (a
 //    string: appended; a list of strings, of {type: "text", text} or of {role: "system", content}: one more entry of
 //    that shape), else to `messages` (one user message, of the last message's content shape, before the last, which is
@@ -417,9 +420,10 @@ type ReloadState = {
   reloadFailed: boolean; done: boolean
 }
 
-// The handoff file read back: its text and its mtime in ms (null when unknown), or not read (`refused` null: absent,
-// empty or not a regular file; else why the opened file is refused).
-type HandoffRead = { ok: true; text: string; mtime: number | null } | { ok: false; refused: string | null }
+// The handoff file read back: its text, its mtime and its ctime in ms (null when unknown; a seam's read without a
+// ctime counts its mtime only), or not read (`refused` null: absent, empty or not a regular file; else why the opened
+// file is refused).
+type HandoffRead = { ok: true; text: string; mtime: number | null; ctime?: number | null } | { ok: false; refused: string | null }
 
 type Seams = {
   env?: Record<string, string | undefined>
@@ -535,7 +539,7 @@ const successorId = (track: string, run: string, generation: number): string =>
   SESSION_PREFIX + createHash("sha256").update(`${track}/${run}#${generation}`, "utf8").digest("hex").slice(0, 24)
 
 // The handoff file's text: at most `max` bytes of a regular file (opened without following a final link, as O_NOFOLLOW),
-// with its mtime taken by fstat on the same descriptor (#289, minor 7); `refused` null when it is absent, not a regular
+// with its mtime and ctime taken by fstat on the same descriptor (#289, minor 7; m2); `refused` null when it is absent, not a regular
 // file, unreadable, or holds nothing but white space, else why the opened file is refused (#298: minor 4, its real path
 // /proc/self/fd/<fd> is on the deny list `check` runs, or cannot be read; minor 5, a link count other than 1).
 const defaultReadHandoff = (path: string, max: number, check: (real: string) => string | null): HandoffRead => {
@@ -560,7 +564,10 @@ const defaultReadHandoff = (path: string, max: number, check: (real: string) => 
     }
     const text = buffer.subarray(0, used).toString("utf8")
     if (text.trim() === "") return { ok: false, refused: null }
-    return { ok: true, text, mtime: Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null }
+    // m2: the ctime from the same fstat (a rename, utime, chmod or link changes it, and no user can set it); either one
+    // not known gives an unknown mtime, so R5 adds nothing.
+    const known = Number.isFinite(stat.mtimeMs) && Number.isFinite(stat.ctimeMs)
+    return { ok: true, text, mtime: known ? stat.mtimeMs : null, ctime: known ? stat.ctimeMs : null }
   } catch {
     return { ok: false, refused: null }
   } finally {
@@ -743,7 +750,8 @@ type DenyPlaces = { passwdHome: string | null; passwdWhy: string; home: string |
 // Why metadata.handoff cannot be the handoff path, or null when it can: REFUSED_ROOTS, the v2 home, the password file,
 // and REFUSED_HOME_* under both homes (M1: the passwd home, which ignores HOME, and $HOME, as the launcher's
 // V2Home.ThisUsersV1Folders). The path's real path (realOf) and the places' real paths are compared too, so a link into
-// one is refused. The reason names the rule, never the path's content.
+// one is refused; an existing regular file with a link count other than 1 is refused (m3). The reason names the rule,
+// never the path's content.
 const handoffProblem = (h: unknown, places: DenyPlaces): string | null => {
   if (h === undefined || h === null) return "the session's metadata has no \"handoff\" key"
   if (typeof h !== "string" || h === "") return "the session's metadata \"handoff\" is not a non-empty string"
@@ -783,6 +791,19 @@ const handoffProblem = (h: unknown, places: DenyPlaces): string | null => {
   } catch {
     return "the session's metadata \"handoff\" cannot be resolved to a real path"
   }
+  // m3: when the file exists, a regular file (links followed) with a link count other than 1 (a hard link) is refused;
+  // a stat failing other than as absent (ENOENT, ENOTDIR, or ENAMETOOLONG: no file can exist at such a path) is
+  // refused too.
+  let links: number | null = null
+  try {
+    const s = statSync(h)
+    if (s.isFile()) links = s.nlink
+  } catch (e: any) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && e?.code !== "ENAMETOOLONG") {
+      return `the session's metadata "handoff" cannot be checked for hard links (${clean(String(e?.code ?? message(e)), 40)}; refused: #298)`
+    }
+  }
+  if (links !== null && links !== 1) return `the session's metadata "handoff" is a file with ${links} links, not 1 (a hard link is refused: #298)`
   return null
 }
 
@@ -899,7 +920,9 @@ const wroteHandoff = (m: any, where: { handoff: string | null; directory: string
     && isObject(p.state) && p.state.status === WRITTEN_STATUS && isHandoffCall(p.name, p.state.input ?? {}, where))
 
 // #289 (M2, R5's evidence): when this session last completed a write or edit of exactly the handoff in its message read:
-// the newest such tool part's state.time.end, else its message's time.created; null when none has a time.
+// the newest such tool part's own time.completed (m1: 2.4.2's Session.Message.Assistant.Tool `time.{created, ran,
+// completed}`; its ToolState.Completed has no time); a part without one is no evidence (no fallback to the message's
+// time); null when none has one.
 const lastHandoffWrite = (messages: unknown, where: { handoff: string | null; directory: string | null }): number | null => {
   if (!Array.isArray(messages)) return null
   let last: number | null = null
@@ -909,7 +932,8 @@ const lastHandoffWrite = (messages: unknown, where: { handoff: string | null; di
       if (!isObject(p) || (p as any).type !== "tool" || typeof (p as any).name !== "string" || !WRITE_TOOLS.has((p as any).name)) continue
       const state: any = (p as any).state
       if (!isObject(state) || state.status !== WRITTEN_STATUS || !isHandoffCall((p as any).name, state.input ?? {}, where)) continue
-      const at = timeOf(state.time?.end) ?? timeOf((m as any).time?.created)
+      const time: any = (p as any).time
+      const at = isObject(time) ? timeOf(time.completed) : null
       if (at !== null && (last === null || at > last)) last = at
     }
   }
@@ -1677,7 +1701,15 @@ const setup = async (ctx: any) => {
     if (adopt(sessionID, st)) kick(sessionID)
     if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
-    if (isHandoffCall(tool, call?.input ?? {}, st)) return
+    if (isHandoffCall(tool, call?.input ?? {}, st)) {
+      // m3: every allowed handoff call runs the deny list again (a link placed since the check) and the link count (a
+      // hard link: handoffProblem's statSync, links followed).
+      const problem = problemOf(st.handoff)
+      if (problem === null) return
+      log(`session ${sessionID}: a ${clean(tool, 20)} of its handoff is refused: ${problem}`)
+      throw new Error(`${PREFIX}this orchestrator session's handoff path is refused now (${problem}), so this ${clean(tool, 20)} is refused`
+        + (st.atLine ? "; end your turn" : ""))
+    }
     if (st.atLine) {
       throw new Error(st.handoff === null
         ? `${PREFIX}this orchestrator session is at its context line and has no usable handoff path (${st.handoffProblem}), so every tool is refused; end your turn`
@@ -2316,8 +2348,9 @@ const setup = async (ctx: any) => {
       const text = read.text
       // #289 (M2): only a handoff whose current contents are this session's own write. This session's last completed
       // write or edit of the current path: R3's written mark (only when it names this path), and the newest completed
-      // write or edit of it in the session's message read (bounded as R1's); the later of the two. The file's mtime
-      // (fstat on the descriptor the text came from) must not be later than that plus WRITE_MARGIN_MS.
+      // write or edit of it in the session's message read (bounded as R1's; the part's time.completed, m1); the later of
+      // the two. The file's mtime and ctime (fstat on the descriptor the text came from, m2) must not be later than that
+      // plus WRITE_MARGIN_MS.
       const mark = states.get(sessionID)?.written ?? null
       let at: number | null = null
       let evidence = ""
@@ -2336,8 +2369,11 @@ const setup = async (ctx: any) => {
         log(`session ${sessionID}: compaction: its handoff ${path} is not added: its modification time is not known, so it cannot be shown to be this session's write`)
         return
       }
-      if (read.mtime > at + WRITE_MARGIN_MS) {
-        log(`session ${sessionID}: compaction: its handoff ${path} is not added: it was modified after this session's last write of it (mtime ${Math.round(read.mtime)} > ${Math.round(at)} + ${WRITE_MARGIN_MS} ms; another writer)`)
+      // m2: the later of mtime and ctime (a file moved or copied over the handoff keeps an old mtime, not an old ctime).
+      const ctime = typeof read.ctime === "number" && Number.isFinite(read.ctime) ? read.ctime : null
+      const changed = ctime === null ? read.mtime : Math.max(read.mtime, ctime)
+      if (changed > at + WRITE_MARGIN_MS) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: it was modified after this session's last write of it (${ctime === null ? "mtime" : "max(mtime, ctime)"} ${Math.round(changed)} > ${Math.round(at)} + ${WRITE_MARGIN_MS} ms; another writer)`)
         return
       }
       const where = carry(request, carriedText(path, text))

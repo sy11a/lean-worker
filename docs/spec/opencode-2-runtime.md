@@ -445,7 +445,7 @@ As built (P3-10):
   - *At the line* (fill >= line): the session stays blocked for its life (P3-13 ends it). One steer per session
     (`ctx.session.synthetic`, `delivery: "steer"`) names `metadata.handoff` and asks for the handoff written there and
     the turn ended; a session without a usable handoff (absolute, at most 4,096 characters, no `..`, no control
-    character, not in a refused folder: #298 below) is blocked from every tool and its steer names the missing key. Each steer's id is `msg_lw` + the first
+    character, not in a refused folder, not a hard link: #298 below) is blocked from every tool and its steer names the missing key. Each steer's id is `msg_lw` + the first
     24 hex of SHA-256(session id + NUL + key), the key `line` or the fail-closed cause, so every plugin instance and
     every retry sends the same id. What keeps a resend (a retry, a plugin reload, a server restart) from a second
     delivery is the server's id dedupe of `synthetic` (MEASURED `HX-R2-steer-repeat`: the same id posted twice, both
@@ -458,7 +458,8 @@ As built (P3-10):
     sent from the `context` hook reaches the next model call, not the one the hook precedes (MEASURED HX-R1); the tools
     of the call in between are already blocked.
   - *Block:* `execute.before` throws for every call but a `read`, `write` or `edit` naming exactly one path, with no
-    `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's.
+    `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's, and
+    whose handoff passes #298's check again at that call (follow-up m3).
   - *Concurrency:* a check reads the cache and writes its result only after its last await, in one synchronous run;
     a check whose result a later-started check of the same session already wrote drops its own; one call is in
     flight per steer key, so overlapping checks send it once; `execute.before` awaits nothing for a session a check
@@ -573,11 +574,14 @@ As built (P3-10):
       is not a write. R5 adds the handoff to the compaction request only when its current contents are this session's
       own write (review round, M2): the time of this session's last completed `write` or `edit` of the *current*
       handoff path is the later of the R3 written mark (which stores the path and the time; a mark of another path is
-      no evidence) and the newest such tool part in the session's message read (bounded as R1's; its `state.time.end`,
-      else its message's `time.created`). The file's mtime, taken with `fstat` on the descriptor the text is read
-      from, must not be later than that time + 2 s. No such write, an unknown mtime, or a later mtime (another
-      session's write, such as a second track's orchestrator in the same repository or a kept successor): nothing is
-      added, and a log line names why. An mtime after the session's `time.created` is no evidence on its own. The added
+      no evidence) and the newest such tool part in the session's message read (bounded as R1's; the part's own
+      `time.completed`, 2.4.2's `Session.Message.Assistant.Tool` `time.{created, ran, completed}`, since its
+      `ToolState.Completed` has no time; a part without `time.completed` is no evidence, with no fallback to the
+      message's time: follow-up m1). The later of the file's mtime and ctime, both taken with `fstat` on the descriptor
+      the text is read from, must not be later than that time + 2 s (follow-up m2: a file moved, copied with `cp -p` or
+      `touch`ed over the handoff keeps an old mtime but gets a new ctime, which no user can set). No such write, an
+      unknown mtime or ctime, or a later one (another session's write, such as a second track's orchestrator in the
+      same repository or a kept successor, or a file moved over it): nothing is added, and a log line names why. An mtime after the session's `time.created` is no evidence on its own. The added
       text no longer claims the handoff is newer than the conversation; it says it is the handoff this session wrote
       before the compaction.
     - *#290 (R4):* a decided failure is made durable before the unblock: first a `synthetic` steer with the fixed id
@@ -609,9 +613,15 @@ As built (P3-10):
       under node (the tests) it is `os.userInfo().homedir` (getpwuid_r). No absolute passwd home: every handoff is
       refused, the reason naming why. Read-back (R3, R5; review minors 4, 5): the opened file's real path
       (`/proc/self/fd/<fd>`) is checked on the same list (unreadable: refused) and a link count other than 1 (a hard
-      link, or a file removed since) is refused; then nothing is read and a log line says why. Not covered: a state
-      folder or password file the operator moved with `LEAN_WORKER_STATE_DIR` or `XDG_STATE_HOME` and runtime.json
-      does not name (the server's environment carries neither). One constant list, defence in depth; the reason names
+      link, or a file removed since) is refused; then nothing is read and a log line says why. The path check itself
+      (follow-up m3) also refuses an existing regular file at the path (links followed) whose link count is not 1, so
+      the R2 steer names it; and R1's guard runs the whole check again for every read, write or edit of the handoff it
+      would allow, refusing the call when it fails (a link placed at the path or a parent folder since the check, a hard
+      link). Not covered: a state folder or password file the operator moved with `LEAN_WORKER_STATE_DIR` or
+      `XDG_STATE_HOME` and runtime.json does not name (the server's environment carries neither); and an operator `HOME`
+      other than the passwd home (follow-up m4): the plugin cannot see it (the server's `HOME` is the v2 home), so the
+      refused `~` places under it are not checked, and `opencode2.passwordFile`'s `~/` is taken against the passwd home,
+      while the launcher (`RuntimeConfig.Expand`) takes it against its own `HOME`, so such a file is not refused either. One constant list, defence in depth; the reason names
       the rule, not the path. `<git root>/.lean-worker/handoff.md` and repository paths such as
       `docs/handoff/next-session.md` stay usable.
     - *#299 (R4):* after the confirming read of the `reloadFailed` write, every key but `reloadFailed` is compared
