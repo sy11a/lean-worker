@@ -119,15 +119,21 @@ public sealed class PluginLoadCases
 
     private static string ConfigFolder(MeasureRig rig) => Path.GetDirectoryName(rig.Home.ConfigFile)!;
 
-    private static string Own(MeasureRig rig, string tag) => Path.Combine(rig.Home.Home, "m7", tag);
+    /// <summary>
+    /// A folder of the temp home (outside the work folder) for the files of way <paramref name="tag"/>.
+    /// </summary>
+    internal static string Own(MeasureRig rig, string tag) => Path.Combine(rig.Home.Home, "m7", tag);
 
-    private static string ProbeLog(MeasureRig rig) => Path.Combine(rig.Home.Home, "m7-load.log");
+    /// <summary>
+    /// The file every probe appends to.
+    /// </summary>
+    internal static string ProbeLog(MeasureRig rig) => Path.Combine(rig.Home.Home, "m7-load.log");
 
     /// <summary>
     /// Writes a probe module to <paramref name="folder"/>/<paramref name="file"/>: it logs <c>evaluated &lt;tag&gt;</c>
     /// when its module runs and <c>setup &lt;tag&gt;</c> with the context's keys when the server calls its setup.
     /// </summary>
-    private static string Probe(MeasureRig rig, string folder, string file, string tag)
+    internal static string Probe(MeasureRig rig, string folder, string file, string tag)
     {
         _ = Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, file);
@@ -160,7 +166,10 @@ public sealed class PluginLoadCases
         File.Delete(Path.Combine(rig.Home.Work, "opencode.json"));
     }
 
-    private static JsonArray PluginRules()
+    /// <summary>
+    /// The shell tool and <c>plugin.use</c> allowed.
+    /// </summary>
+    internal static JsonArray PluginRules()
     {
         JsonArray rules = M7Probe.ShellRules("allow");
         rules.Add(new JsonObject { ["action"] = "plugin.use", ["resource"] = "*", ["effect"] = "allow" });
@@ -220,13 +229,20 @@ public sealed class PluginLoadCases
         return others;
     }
 
-    private static Dictionary<string, int> LogLineCounts(MeasureRig rig) =>
+    /// <summary>
+    /// The line count of each server log file of the temp home (the probe log not counted).
+    /// </summary>
+    internal static Dictionary<string, int> LogLineCounts(MeasureRig rig) =>
         LogFiles(rig).ToDictionary(f => f, f => File.ReadAllLines(f).Length, StringComparer.Ordinal);
 
     private static IEnumerable<string> LogFiles(MeasureRig rig) =>
         Directory.EnumerateFiles(rig.Home.Home, "*.log", SearchOption.AllDirectories).Where(f => !Path.GetFileName(f).StartsWith("m7-", StringComparison.Ordinal));
 
-    private static string NewLogLines(MeasureRig rig, Dictionary<string, int> before, Func<string, bool> keep)
+    /// <summary>
+    /// The log-file lines written since <paramref name="before"/> that <paramref name="keep"/> accepts, each with its
+    /// file name; <c>(none)</c> when there are none.
+    /// </summary>
+    internal static string NewLogLines(MeasureRig rig, Dictionary<string, int> before, Func<string, bool> keep)
     {
         List<string> lines = [];
         foreach (string file in LogFiles(rig))
@@ -472,7 +488,10 @@ public sealed class PluginLoadCases
         return serve;
     }
 
-    private static string[] LogArgs(string serveHelp)
+    /// <summary>
+    /// The log arguments <c>serve --help</c> offers: <c>--print-logs</c> and <c>--log-level</c> at debug.
+    /// </summary>
+    internal static string[] LogArgs(string serveHelp)
     {
         List<string> args = [];
         if (serveHelp.Contains("--print-logs", StringComparison.Ordinal))

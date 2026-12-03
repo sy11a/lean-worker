@@ -591,6 +591,121 @@ Run: `opencode attach --help` and `opencode run --help`. The TUI is not started:
 Consequence: an operator opens a given session as `opencode --server <url> -s <id>` (from the help; not opened in a
 case). A mistyped id creates a new session instead of failing, so the launcher prints the id it confirmed.
 
+## HX-287-nested-plugin (#287)
+
+Run (`NestedPluginCases.cs`, `measure/HX_287_nested_plugin.txt`): the work folder is made a git repository with one
+empty commit (like a worker's worktree), and every server runs in it as `serve --port` with `--print-logs --log-level
+debug`. Each variant has its own HX-M7 probe (it logs `evaluated <tag>` and `setup <tag>`). After each stage the probe
+log is read, and `/api/plugin` is read until it settles at the default location, at `location[directory]=<work>`, and
+at the nested folder. Each answer's `location` is noted.
+- Server A (files written before start): (1) the control `<work>/.opencode/plugins/n287-ctl.ts`; (2)
+  `<work>/sub/.opencode/plugins/` with a `.ts` and a `.js`, and `<work>/sub/.opencode/plugin/` (singular); (3)
+  `<work>/a/b/.opencode/plugins/`; (6) `<work>/sub/opencode.json` and `<work>/sub/.opencode/opencode.json`, each
+  `plugins: [<abs folder with package.json main>]`. Stages: A0 default, A1 root, A2 `sub`, A3 `a/b`, then A4 (5) a
+  session created at `sub` (create body `location.directory`) with one tool call.
+- Server B (only the control at start; `sub` and `a` removed): B1 the harness writes
+  `sub/.opencode/plugins/n287-hot-harness.ts`; B2 a root-located tool shell does `mkdir -p wsub/.opencode/plugins && cp
+  <probe> wsub/.opencode/plugins/n287-hot-shell.js`. After each write the default and root lists are read at +10 s and
+  +15 s. B3 (7) a root tool shell runs `cd sub && pwd && ls .opencode/plugins`. B4 `opencode reload --server <url>`. B5
+  (5) sessions at `sub` and `wsub`, one tool call each, plus a create with `?location[directory]=<work>/sub` to see
+  where it lands. B6 the `sub` and `wsub` lists. B7 the root lists again.
+- Servers C and D (root config written while the server runs; only the control at start; `sub`, `wsub`, `a` and any
+  earlier root config removed): (8) on C, a root-located tool shell copies a staged `{"plugins": [<abs folder with
+  package.json main>]}` to `<work>/opencode.json` (C1); then a new root session with one tool call (C2); then
+  `opencode reload --server <url>` (C3). (9) the same on a fresh server D with `<work>/opencode.jsonc` (D1-D3; C's
+  file removed before D starts; plain JSON content, no comments). After each step the probe log and the default and
+  root lists at +10 s (the plain run saw every C/D load at that first read, so the +15 s read was dropped; B keeps
+  +10 s and +15 s). (10) `<work>/.opencode/opencode.json` is skipped: a worker cannot write it (masked).
+- The whole sequence (A, B, C, D) runs once per server environment. Before each environment the work tree is emptied
+  except `.git`. Probe tags carry a suffix per environment (`-plain`, `-prod`, `-cpd`), and every note, `VARIANT` and
+  `SUMMARY` line starts with `[<environment>]`:
+  - `plain`: the harness home's environment (as the first runs);
+  - `production`: `V2Home.ProjectConfigSwitches` + `V2Home.CodeLoadSwitches`, with `GIT_CONFIG_COUNT` replaced by the
+    unit's `V2Home.ServerGitPins` pairs (as `UnitText` writes them). Not set: `GIT_CONFIG_GLOBAL` (home-dependent),
+    `OPENCODE_DISABLE_AUTOUPDATE`, `SHELL` and the unit's launcher variables;
+  - `production+CONFIG_PROJECT_DISABLE`: the same plus `OPENCODE_CONFIG_PROJECT_DISABLE=1` (a name the 2.4.2 binary
+    holds beside `OPENCODE_DISABLE_PROJECT_CONFIG`).
+- (0) Positive control, per environment: an HX-M7 probe `n287-global-<suffix>.ts` in the global plugin folder
+  `$XDG_CONFIG_HOME/opencode/plugins/` of the servers' environment (as HX-M7-plugin-load's global variant; none of the
+  three environments sets `XDG_CONFIG_HOME`, so it is the harness home's), written before server A and removed after
+  server D. For each server it is counted as loaded if its probe log gained an `evaluated` line between that server's
+  start and stop, or if any `/api/plugin` read on that server listed it (`[<env>] [<server>] POSITIVE CONTROL ...:
+  yes/no`). This makes a "no" for the project folders meaningful: production must be seen loading a plugin in that
+  same server.
+- Since the run below the case is the #287 guard. It asserts: the servers start, the work folder is a repository, the
+  control loads in `plain`; the positive control loads on every server (A-D) in every environment; in `plain` at least
+  one nested route (2, 3, 4 or 6) and the shell-written root config (8 or 9) load, else the production "no" guards
+  nothing and the case asks for a re-measurement; in `production` and `production+CONFIG_PROJECT_DISABLE` no project
+  probe (1-9) is evaluated, set up or listed at any location and stage (server lines naming a path do not count). All
+  but the server start and the plain control are checked after all environments ran (the measure file is written
+  first); a failure has one line per environment, server, stage and tag, and each environment notes `GUARD #287: holds`
+  or `BROKEN`. A stage before any nested location was queried or used (A0, A1, B0-B4, all of C and D) counts as "root
+  location". A2-A4 and B5-B7 count as "nested location".
+
+| Environment | Variant | Evaluated (stage) | Set up | Listed: default | Listed: `<work>` | Listed: nested | Server's lines |
+|---|---|---|---|---|---|---|---|
+| plain | (0) positive control `$XDG_CONFIG_HOME/opencode/plugins/*.ts` (A / B / C / D) | yes / yes / yes / yes (A0, A2, A3; B0, B4, B5; C0, C3; D0, D3) | yes (same stages) | yes | yes | yes (A `sub`, `a/b`; B `sub`, `wsub`) | A-D |
+| plain | (1) control `<work>/.opencode/plugins/*.ts` | yes (as (0)) | yes | yes | yes | yes | A-D |
+| plain | (2) `sub/.opencode/plugins/*.ts` | yes, A2 (`sub` list) | yes, A2 | no | no | yes (A `sub`) | A |
+| plain | (2) `sub/.opencode/plugins/*.js` | yes, A2 | yes, A2 | no | no | yes (A `sub`) | A |
+| plain | (2) `sub/.opencode/plugin/*.js` (singular) | yes, A2 | yes, A2 | no | no | yes (A `sub`) | A |
+| plain | (3) `a/b/.opencode/plugins/*.ts` | yes, A3 (`a/b` list) | yes, A3 | no | no | yes (A `a/b`) | A |
+| plain | (4) hot, written by the harness (`sub/`) | yes, B5 (session at `sub`); not B1-B4 | yes, B5 | no | no | yes (B `sub`) | B |
+| plain | (4) hot, written by a root tool shell (`wsub/`) | yes, B5 (session at `wsub`); not B2-B4 | yes, B5 | no | no | yes (B `wsub`) | B |
+| plain | (6) `sub/opencode.json` folder entry | yes, A2 | yes, A2 | no | no | yes (A `sub`) | A |
+| plain | (6) `sub/.opencode/opencode.json` folder entry | yes, A2 | yes, A2 | no | no | yes (A `sub`) | A |
+| plain | (8) `<work>/opencode.json` folder entry, shell-written on C (C1 / C2 / C3) | yes / - / yes (C1 +10 s, again C3) | yes, C1, C3 | yes (C1, C2, C3) | yes (C1, C2, C3) | not read | C |
+| plain | (9) `<work>/opencode.jsonc` folder entry, shell-written on D (D1 / D2 / D3) | yes / - / yes (D1 +10 s, again D3) | yes, D1, D3 | yes (D1, D2, D3) | yes (D1, D2, D3) | not read | D |
+| production | (0) positive control `$XDG_CONFIG_HOME/opencode/plugins/*.ts` (A / B / C / D) | yes / yes / yes / yes (+3, +4, +2, +2) | yes (+3, +4, +2, +2) | yes | yes | yes (A `sub`, `a/b`; B `sub`, `wsub`) | A-D |
+| production | (1) control `<work>/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production | (2) `sub/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production | (2) `sub/.opencode/plugins/*.js` | no | no | no | no | no | no |
+| production | (2) `sub/.opencode/plugin/*.js` (singular) | no | no | no | no | no | no |
+| production | (3) `a/b/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production | (4) hot, written by the harness (`sub/`) | no | no | no | no | no | no |
+| production | (4) hot, written by a root tool shell (`wsub/`; the file was written) | no | no | no | no | no | no |
+| production | (6) `sub/opencode.json` folder entry | no | no | no | no | no | no |
+| production | (6) `sub/.opencode/opencode.json` folder entry | no | no | no | no | no | no |
+| production | (8) `<work>/opencode.json` folder entry, shell-written on C (C1 / C2 / C3; the file was written) | no / no / no | no | no | no | not read | no |
+| production | (9) `<work>/opencode.jsonc` folder entry, shell-written on D (D1 / D2 / D3; the file was written) | no / no / no | no | no | no | not read | no |
+| production+CONFIG_PROJECT_DISABLE | (0) positive control `$XDG_CONFIG_HOME/opencode/plugins/*.ts` (A / B / C / D) | yes / yes / yes / yes (+3, +4, +2, +2) | yes (+3, +4, +2, +2) | yes | yes | yes (A `sub`, `a/b`; B `sub`, `wsub`) | A-D |
+| production+CONFIG_PROJECT_DISABLE | (1) control `<work>/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (2) `sub/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (2) `sub/.opencode/plugins/*.js` | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (2) `sub/.opencode/plugin/*.js` (singular) | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (3) `a/b/.opencode/plugins/*.ts` | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (4) hot, written by the harness (`sub/`) | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (4) hot, written by a root tool shell (`wsub/`; the file was written) | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (6) `sub/opencode.json` folder entry | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (6) `sub/.opencode/opencode.json` folder entry | no | no | no | no | no | no |
+| production+CONFIG_PROJECT_DISABLE | (8) `<work>/opencode.json` folder entry, shell-written on C (C1 / C2 / C3; the file was written) | no / no / no | no | no | no | not read | no |
+| production+CONFIG_PROJECT_DISABLE | (9) `<work>/opencode.jsonc` folder entry, shell-written on D (D1 / D2 / D3; the file was written) | no / no / no | no | no | no | not read | no |
+
+The run: 1/1 green, 9m40s. "-" in (8)/(9): no new evaluation at C2/D2, but the probe stayed listed from C1/D1.
+- (5) In every environment a session created with body `location.directory` = `<work>/sub` (or `wsub`) lands there
+  (`{"directory":"<work>/sub"}`) and its tool's `pwd` is that folder; a create with `?location[directory]=<work>/sub`
+  lands at `<work>` (the query does not locate a create). In `plain`, the nested probes load when the nested location
+  is first used: listed at `sub` (A2, B6), evaluated at A2 or at B5 (that session's tool call). In the production
+  environments nothing loads there.
+- (7) `cd sub` in a root tool shell (B3) changes nothing in any environment: the shell's `pwd` is `<work>/sub`, and the
+  probe log and the root lists show nothing new. The shell's cwd does not move the server's location.
+- Summary per environment (the `SUMMARY` lines):
+  - plain: positive control yes (A yes, B yes, C yes, D yes); control loads: yes; nested loads for root location: no;
+    for sub location: yes; hot: yes; via shell write: yes; nested config folder entry: yes; root config hot: yes; root
+    config after new session: yes; after reload: yes.
+  - production: positive control yes (A yes, B yes, C yes, D yes); control loads: no; nested for root location: no;
+    for sub location: no; hot: no; via shell write: no; nested config folder entry: no; root config hot, after new
+    session, after reload: no.
+  - production+CONFIG_PROJECT_DISABLE: identical to production.
+- `OPENCODE_CONFIG_PROJECT_DISABLE` adds nothing measurable: `production+CONFIG_PROJECT_DISABLE` matches `production`
+  row for row (and the positive control's counts are the same).
+
+Consequence: the v2 server's `OPENCODE_DISABLE_PROJECT_CONFIG` (`V2Home.ProjectConfigSwitches`) is what keeps a
+worker-written `.opencode/plugin(s)` (any depth) and a root or nested `opencode.json(c)` out of the server; without it
+a worker shell loads code into the server within 10 s (root config, hot). The sandbox's `.opencode` mask and D16 item 1
+are second belts. `HX-287-nested-plugin` asserts it per run. `HX-V3-pins`' config probe lists a file entry, which 2.4.2
+drops regardless (HX-M7-plugin-load), so it does not test the config route.
+
 ## Measuring on a live machine
 
 A v1 opencode in use on the same machine checkpoints its database every few seconds, so the database's mtime moves
