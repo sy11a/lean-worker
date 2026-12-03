@@ -30,7 +30,9 @@ hash again before every v2 run.
   id; created with the predecessor's model and agent), waits for its first finished step after that prompt and
   archives the predecessor (once that step was seen, a failing archive is retried, never an R4); on no handoff in 10 minutes (`LEAN_WORKER_RELOAD_WAIT_SECONDS`, 5..600, in the server's environment
   sets both waits), a failed create or a failed or missing first step, or reads that keep failing past those waits, it
-  unblocks the predecessor and writes `reloadFailed {at, cause}` into its metadata; `session.hook("compaction")` adds
+  unblocks the predecessor and writes `reloadFailed {at, cause}` into its metadata, then archives a successor without
+  a step after its prompt, retried on each drive (one that took its step is kept and logged); the succession marks are
+  shared by every plugin instance and reload in the server process; `session.hook("compaction")` adds
   the handoff's text to the compaction request (2.4.2 ignores a `summary` set there). A timer and a scan of root sessions resume it after a
   reload or restart.
 

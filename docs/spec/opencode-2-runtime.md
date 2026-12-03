@@ -503,9 +503,11 @@ As built (P3-10):
     assistant message after the prompt in its read (not the event alone); one whose `finish` is `error` or that carries
     an `error`, or an `idle` message with outcome `failed` after the prompt and before it, is a failed step. Then the
     predecessor is re-read (an R4 decided meanwhile keeps it live) and archived (`PATCH /api/session/<id> {archived:
-    true}`, a repeat is a no-op), confirmed by `time.archived` in a read. Once a read showed that first step (a reloaded
-    instance sees it again on its next good read) no failed drive decides any R4 cause: the archive is retried on each
-    drive with no clock (the predecessor stays held, the successor works).
+    true}`, a repeat is a no-op), confirmed by `time.archived` in a read. Once a read showed that first step no failed
+    drive decides any R4 cause: each drive goes straight to the archive, retried with no clock and no read of the
+    successor's messages (the predecessor stays held, the successor works). That mark, and R4's clocks below, are
+    succession marks kept in a map under a registered Symbol of `globalThis`, so every plugin instance in the server
+    process and every reload shares them (a server restart loses them).
   - *Failures (R4):* `no-handoff` (10 minutes after the line steer, its message's `time.created` when the read lists
     it, else when this plugin instance first saw the line, with no trigger and no successor), `successor-create` (3
     failed attempts, unless a re-read then finds the successor, whose answer was lost: the drive goes on with it; a session holding the successor's id that is not this predecessor's successor, or a predecessor
@@ -522,17 +524,25 @@ As built (P3-10):
     is decided only after a read of the successor's id answered 404: a failed read of it throws (before the trigger
     too), and past the wait the successor is re-read first: found, the drive goes on as after its create (no cause);
     the re-read failing again, nothing is decided until twice the wait has passed, then `no-handoff` (a successor
-    read that never answers cannot hold the session for good). A session that no longer reads as an orchestrator
-    loses its state and any block (one log line); the guard owns it. A `reloadFailed` found in the predecessor's
-    metadata by a drive (another instance's decision) unblocks it and archives a successor of it that has no
-    finished step after its succession prompt (created, unprompted, or prompted without a first step; best effort,
-    a failure is logged). On any: the predecessor is unblocked at once (no line block
+    read that never answers cannot hold the session for good). Likewise `successor-first-step` by a failed drive is
+    decided only after a re-read of the successor's messages: a step after its prompt there sets the first-step mark
+    and decides nothing; the re-read failing, nothing is decided until twice the wait. A session that no longer reads
+    as an orchestrator loses its state and any block (one log line); the guard owns it. A `reloadFailed` found in the
+    predecessor's metadata (another instance's decision, read by a drive, a check or the archive's re-read) unblocks
+    it. On any: the predecessor is unblocked at once (no line block
     and no line steer for the rest of its life: a session whose metadata has `reloadFailed` is never at its line, also
     after a reload), then its metadata is re-read and written whole with `reloadFailed: {at: <ISO time>, cause}`
     (`ctx.session.update` replaces the metadata, HX-M7-plugin-api; `PATCH /api/session/<id> {metadata}` when it fails),
-    confirmed by a re-read and written again on the next drive until it holds. No retry of the succession. A
-    successor created before the failure stays: `status` then shows two live orchestrators of the track (the
-    predecessor marked `! reload failed (<cause>)`), I3 refuses a new start, and K3 wakes the higher generation.
+    confirmed by a re-read and written again on the next drive until it holds. No retry of the succession. Then the
+    sweep: after any R4 (this instance's own cause or another's `reloadFailed`) a shared "sweep pending" mark keeps
+    the predecessor driven, unblocked throughout, until a read shows its successor at 404, not this predecessor's
+    successor, archived, or with a finished step after its succession prompt. A successor created unprompted, or
+    prompted without a step, is archived (`PATCH /api/session/<id> {archived: true}`, confirmed by `time.archived` in
+    a read). A failed sweep is tried again on each drive; the 15 s timer and the scan drive a pending sweep (the scan
+    although the metadata says `reloadFailed`), and a check that unblocks on `reloadFailed` drives at once. A successor
+    that already took its step stays, with a log line naming both: `status` then shows two live orchestrators of the
+    track (the predecessor marked `! reload failed (<cause>)`), I3 refuses a new start, and K3 wakes the higher
+    generation. An archived successor whose first step is still running is not stopped (that turn may finish).
   - *#279:* while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and
     the line steer's id not listed posts the line steer again with the same id (`msg_lw` + SHA-256(id + NUL + `line`));
     listed means delivered. At most once a minute per plugin instance.
@@ -541,7 +551,8 @@ As built (P3-10):
     steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
     and a handoff write in `execute.after` drive at once. Drives of one session never overlap within the server
     process: they are chained on a map under a registered Symbol of `globalThis`, shared by every instance of the
-    plugin there (an old instance after a reload keeps its timers). Each drive re-reads the predecessor, the successor
+    plugin there (an old instance after a reload keeps its timers), as are the succession marks (R4's clocks, the
+    first-step mark, the sweep). Each drive re-reads the predecessor, the successor
     and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
     and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not
     measured); then two drives may cross; the re-reads of `reloadFailed` before the create and the prompt narrow, but
