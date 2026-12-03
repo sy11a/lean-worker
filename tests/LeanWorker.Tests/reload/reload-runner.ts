@@ -26,7 +26,7 @@
 import { mock } from "node:test"
 import { createHash } from "node:crypto"
 import { createServer } from "node:http"
-import { chmodSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -136,11 +136,15 @@ type Opts = {
   scanFirstMs?: number
   scanIntervalMs?: number
   noUpdate?: boolean
-  readHandoff?: (path: string, max: number) => string | null
-  // R1 fixes: the handoff's mtime (#289) and the home and v2 home a handoff may not be in (#298).
+  // A string (or null), or the plugin's HandoffRead ({ok: true, text, mtime} or {ok: false, refused}).
+  readHandoff?: (path: string, max: number) => any
+  // R1 fixes: the handoff's mtime (#289) and the home and v2 home a handoff may not be in (#298); round 2: the passwd
+  // home (M1: null refuses every handoff) and the server's password file (minor 5).
   handoffMtime?: (path: string) => number | null
   home?: string | null
   v2Home?: string | null
+  passwdHome?: string | null
+  passwordFile?: string | null
 }
 
 let callNumber = 0
@@ -208,6 +212,8 @@ const make = async (o: Opts = {}) => {
   if (o.handoffMtime !== undefined) seams.handoffMtime = o.handoffMtime
   if (o.home !== undefined) seams.home = o.home
   if (o.v2Home !== undefined) seams.v2Home = o.v2Home
+  if (o.passwdHome !== undefined) seams.passwdHome = o.passwdHome
+  if (o.passwordFile !== undefined) seams.passwordFile = o.passwordFile
   if (!o.realRun) seams.run = async (file: string, args: string[], env: Record<string, string>) => { r.runs.push({ file, args: [...args], env: { ...env } }); return await r.runAnswer(file, args, env) }
   if (!o.realStamp) seams.stamp = (paths: string[]) => { r.stampPaths = [...paths]; return r.stamp }
   if (!o.realModels) {
@@ -1511,11 +1517,18 @@ const fresh = async (r: any, o: Opts = {}): Promise<any> => {
 }
 
 // In the message read only: a completed write (or `tool`) of `input` by an assistant message, then the turn's end (an
-// idle message), as /message lists them.
-const wroteAndEnded = (r: any, id: string, input: any = { filePath: HANDOFF, content: "x" }, tool = "write", status = "completed", ended = true): void => {
-  r.message({ id: "msg_wr" + String(++messageNumber).padStart(6, "0"), type: "assistant", sessionID: id, content: [{ type: "tool", name: tool, state: { status, input } }] }, id)
+// idle message), as /message lists them. `times` (#289, M2): the part's state.time.end and the message's time.created.
+const wroteAndEnded = (r: any, id: string, input: any = { filePath: HANDOFF, content: "x" }, tool = "write", status = "completed", ended = true, times: { end?: number; created?: number } = {}): void => {
+  const state: any = { status, input }
+  if (times.end !== undefined) state.time = { start: times.end, end: times.end }
+  const m: any = { id: "msg_wr" + String(++messageNumber).padStart(6, "0"), type: "assistant", sessionID: id, content: [{ type: "tool", name: tool, state }] }
+  if (times.created !== undefined) m.time = { created: times.created }
+  r.message(m, id)
   if (ended) r.message({ id: "msg_idle" + String(++messageNumber).padStart(6, "0"), type: "idle", outcome: "succeeded" }, id)
 }
+
+// A file's real mtime in ms (#289, M2: R5 compares the evidence's write time with it, 2 s margin).
+const mtimeOf = (p: string): number => statSync(p).mtimeMs
 
 // The successor's first finished step in its message list.
 const successorStep = (r: any, next: string, extra: any = {}): void => {
@@ -2987,9 +3000,11 @@ const added = (r: any, id: string, where: string): boolean => r.logs.some((l: st
 
 test("R5: the compaction hook adds an orchestrator's handoff text to `system` in each of its shapes (a string, a list of strings, of {type, text}, of {role: system, content}), never sets `summary`, and logs `system`", async () => {
   const r = await make()
-  // #289's evidence: the session created at 1000 ms (epoch), so the handoff just written (its real mtime) is after it.
+  // #289's evidence (M2): a completed write of the handoff in the session's messages whose state.time.end is the file's
+  // real mtime (the mtime after time.created alone is no evidence any more).
   r.orchestrator("c5", { run: "c5" }, { time: { created: 1000 } })
   writeFileSync(HANDOFF, R5_TEXT)
+  wroteAndEnded(r, "c5", { filePath: HANDOFF, content: "x" }, "write", "completed", false, { end: mtimeOf(HANDOFF) })
   const shapes: Array<[string, any, (system: any) => boolean]> = [
     ["a string", "You summarize.", (s) => typeof s === "string" && s.startsWith("You summarize.\n\n") && s.includes(carried(R5_TEXT))],
     ["an empty string", "", (s) => typeof s === "string" && s.startsWith(PREFIX) && s.includes(carried(R5_TEXT))],
@@ -3007,6 +3022,7 @@ test("R5: the compaction hook adds an orchestrator's handoff text to `system` in
   }
   // At most 64 KiB of the handoff.
   writeFileSync(HANDOFF, "a".repeat(70000))
+  wroteAndEnded(r, "c5", { filePath: HANDOFF, content: "x" }, "write", "completed", false, { end: mtimeOf(HANDOFF) })
   const big = await r.compact({ sessionID: "c5", system: "s" })
   expect(big.system.includes(carried("a".repeat(65536))) && !big.system.includes("a".repeat(65537)), "the handoff's bound: " + String(big.system.length) + " characters")
   expect(!("summary" in big), "a summary is set for 70000 bytes")
@@ -3016,9 +3032,10 @@ test("R5: the compaction hook adds an orchestrator's handoff text to `system` in
 test("R5: without a `system` of a known shape the handoff is one user message before the last, in the last message's content shape; neither shape leaves the request as it is with the log line", async () => {
   const r = await make()
   r.orchestrator("m5", { run: "m5" })
-  // #289's evidence: a completed write of the handoff in the session's messages (no time.created, no R3 mark).
-  wroteAndEnded(r, "m5", { filePath: HANDOFF, content: "x" }, "write", "completed", false)
+  // #289's evidence: a completed write of the handoff in the session's messages (no session time.created, no R3 mark),
+  // its message's time.created the file's real mtime (M2).
   writeFileSync(HANDOFF, R5_TEXT)
+  wroteAndEnded(r, "m5", { filePath: HANDOFF, content: "x" }, "write", "completed", false, { created: mtimeOf(HANDOFF) })
   for (const [label, system] of [["no system", undefined], ["a mixed list", ["a", { type: "text", text: "b" }]], ["a number", 7], ["an object", { text: "x" }]] as Array<[string, any]>) {
     r.logs.length = 0
     const request: any = { sessionID: "m5", messages: R5_MESSAGES() }
@@ -3089,63 +3106,131 @@ test("R5: no handoff (empty, white space, missing), a worker, a child, an unusab
 const r5Request = (id: string): any => ({ sessionID: id, system: "s", messages: R5_MESSAGES() })
 const notAdded = (id: string): string => `session ${id}: compaction: its handoff ${HANDOFF} is not added: nothing shows this session wrote it`
 
-test("#289: a handoff not newer than the session (or with no mtime) and no write evidence is not added, the log names why; a write part that failed or names another path is no evidence", async () => {
+test("#289: with no write evidence a handoff is not added whatever its mtime (older, the session's own time, after time.created, none), the log names why; a write part that failed, names another path or has no time is no evidence", async () => {
   const id = "e289n"
   let mtime: number | null = 500
-  const r = await make({ handoffMtime: () => mtime })
+  // M2: the mtime as the plugin's own reader gives it (fstat on the read's descriptor), through the HandoffRead seam.
+  const r = await make({ readHandoff: () => ({ ok: true, text: R5_TEXT, mtime }) })
   r.orchestrator(id, { run: id }, { time: { created: 5000 } })
-  writeFileSync(HANDOFF, R5_TEXT)
+  const reason = "no R3 written mark, no completed write or edit of it with a time in the session's messages read"
   const none = async (label: string): Promise<void> => {
     r.logs.length = 0
     eq(await r.compact(r5Request(id)), r5Request(id), label + ": the request")
     eq(logged(r, notAdded(id)), 1, label + ": logs " + r.logs.join(" | "))
-    expect(r.logs.some((l: string) => l.includes("no R3 written mark, its mtime not after the session's creation, no completed write or edit")), label + ": the reason " + r.logs.join(" | "))
+    expect(r.logs.some((l: string) => l.includes(reason)), label + ": the reason " + r.logs.join(" | "))
   }
-  for (const [label, m] of [["older than the session", 500], ["the session's own time", 5000], ["no mtime", null]] as Array<[string, number | null]>) {
+  // M2: the mtime alone, after time.created included, is no evidence.
+  for (const [label, m] of [["older than the session", 500], ["the session's own time", 5000], ["after time.created", 5001], ["far after time.created", 9e12], ["no mtime", null]] as Array<[string, number | null]>) {
     mtime = m
     await none(label)
   }
-  mtime = 500
-  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "write", "error", false)
-  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "edit", "running", false)
-  wroteAndEnded(r, id, { filePath: HANDOFF + ".bak", content: "x" }, "write", "completed", false)
-  wroteAndEnded(r, id, { filePath: HANDOFF }, "read", "completed", false)
+  mtime = 5001
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "write", "error", false, { end: 5000 })
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "edit", "running", false, { end: 5000 })
+  wroteAndEnded(r, id, { filePath: HANDOFF + ".bak", content: "x" }, "write", "completed", false, { end: 5000 })
+  wroteAndEnded(r, id, { filePath: HANDOFF }, "read", "completed", false, { end: 5000 })
   await none("failed, running, other-path and read parts")
-  // No time.created: the mtime is never compared, and the log says so.
-  const q = await make({ handoffMtime: () => 9e12 })
+  // M2: a completed write of the handoff with neither state.time.end nor its message's time.created has no write time.
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "write", "completed", false)
+  await none("a completed write without a time")
+  // No time.created on the session either: still nothing.
+  const q = await make({ readHandoff: () => ({ ok: true, text: R5_TEXT, mtime: 9e12 }) })
   q.orchestrator("e289c", { run: "e289c" })
   eq(await q.compact(r5Request("e289c")), r5Request("e289c"), "no time.created: the request")
-  expect(q.logs.some((l: string) => l.includes(notAdded("e289c")) && l.includes("no time.created")), "no time.created: logs " + q.logs.join(" | "))
+  expect(q.logs.some((l: string) => l.includes(notAdded("e289c")) && l.includes(reason)), "no time.created: logs " + q.logs.join(" | "))
   eq(r.steers.length + q.steers.length, 0, "steers")
 })
 
-test("#289: each evidence kind adds the handoff (the mtime after time.created, a completed write or edit in the messages, R3's written mark) and the log names it; the carried text no longer says \"newer than\"", async () => {
+test("#289: each evidence kind adds the handoff (a completed write or edit in the messages by its state.time.end or its message's time.created, R3's written mark), the file read by the plugin's own reader, and the log names it; the carried text no longer says \"newer than\"", async () => {
   writeFileSync(HANDOFF, R5_TEXT)
-  // The mtime after time.created.
-  const r = await make({ handoffMtime: () => 5001 })
-  r.orchestrator("e289m", { run: "e289m" }, { time: { created: 5000 } })
-  const a = await r.compact(r5Request("e289m"))
-  expect(typeof a.system === "string" && a.system.includes(carried(R5_TEXT)), "mtime: the system " + JSON.stringify(a.system))
-  expect(!a.system.includes("newer than") && a.system.includes("it is the handoff this session wrote before the compaction"), "mtime: the carried text " + JSON.stringify(a.system))
-  expect(r.logs.some((l: string) => l.includes("its mtime is after the session's creation) is added to the request's system")), "mtime: logs " + r.logs.join(" | "))
-  // A completed write or edit in the session's messages (the mtime not after its creation).
+  // A completed write or edit in the session's messages, its write time the part's state.time.end, else its message's
+  // time.created (M2); the file's real mtime within 2 s of it (here 1 s after).
   for (const tool of ["write", "edit"]) {
-    const id = "e289" + tool
-    const p = await make({ handoffMtime: () => 500 })
-    p.orchestrator(id, { run: id }, { time: { created: 5000 } })
-    wroteAndEnded(p, id, { filePath: ".lean-worker/handoff.md", content: "x" }, tool, "completed", false)
-    const b = await p.compact(r5Request(id))
-    expect(b.system.includes(carried(R5_TEXT)), tool + ": the system " + JSON.stringify(b.system))
-    expect(p.logs.some((l: string) => l.includes("a completed write of it in the session's messages) is added to the request's system")), tool + ": logs " + p.logs.join(" | "))
+    for (const kind of ["state.time.end", "time.created"]) {
+      const id = "e289" + tool + (kind === "time.created" ? "c" : "e")
+      const p = await make()
+      p.orchestrator(id, { run: id }, { time: { created: 5000 } })
+      const at = mtimeOf(HANDOFF) - 1000
+      wroteAndEnded(p, id, { filePath: ".lean-worker/handoff.md", content: "x" }, tool, "completed", false, kind === "time.created" ? { created: at } : { end: at })
+      const b = await p.compact(r5Request(id))
+      expect(typeof b.system === "string" && b.system.includes(carried(R5_TEXT)), tool + ", " + kind + ": the system " + JSON.stringify(b.system))
+      expect(!b.system.includes("newer than") && b.system.includes("it is the handoff this session wrote before the compaction"), tool + ": the carried text " + JSON.stringify(b.system))
+      expect(p.logs.some((l: string) => l.includes("a completed write of it in the session's messages, not modified since) is added to the request's system")), tool + ", " + kind + ": logs " + p.logs.join(" | "))
+    }
   }
-  // R3's written mark (execute.after), nothing else: before it not added, after it added.
-  const q = await atLine({ id: "e289r", handoffMtime: () => null, handoff: R5_TEXT })
+  // R3's written mark (execute.after) at the file's real mtime (the `now` seam), nothing else: before it not added,
+  // after it added.
+  const q = await atLine({ id: "e289r", handoff: R5_TEXT })
   eq(await q.compact(r5Request("e289r")), r5Request("e289r"), "R3 mark: the request before the write")
   eq(logged(q, notAdded("e289r")), 1, "R3 mark: logs before the write " + q.logs.join(" | "))
+  q.clock = mtimeOf(HANDOFF)
   await q.after("e289r")
   const c = await q.compact(r5Request("e289r"))
   expect(c.system.includes(carried(R5_TEXT)), "R3 mark: the system " + JSON.stringify(c.system))
-  expect(q.logs.some((l: string) => l.includes("R3's written mark) is added to the request's system")), "R3 mark: logs " + q.logs.join(" | "))
+  expect(q.logs.some((l: string) => l.includes("R3's written mark, not modified since) is added to the request's system")), "R3 mark: logs " + q.logs.join(" | "))
+})
+
+// M2 (#289): the write time is this session's last write of the current handoff path; the mtime may be at most 2 s
+// after it. Through the HandoffRead seam, so the mtime is exact.
+test("#289: M2: a handoff whose mtime is more than 2 s after this session's last write (another writer) is not added, at 2 s it is; the later of the R3 mark and the message read counts; an R3 mark of another path is no evidence; an unknown mtime adds nothing", async () => {
+  let mtime: number | null = 0
+  const seam = { readHandoff: (): any => ({ ok: true, text: R5_TEXT, mtime }) }
+  const modified = (id: string, path = HANDOFF): string => `session ${id}: compaction: its handoff ${path} is not added: it was modified after this session's last write of it`
+  // The R3 mark at 10000.
+  const id = "m289a"
+  const r = await atLine({ id, ...seam })
+  r.clock = 10000
+  await r.after(id)
+  for (const [label, m, add] of [["at the mark", 10000, true], ["2 s after", 12000, true], ["2001 ms after", 12001, false], ["an hour after", 10000 + 3600000, false]] as Array<[string, number, boolean]>) {
+    mtime = m
+    r.logs.length = 0
+    const c = await r.compact(r5Request(id))
+    if (add) expect(typeof c.system === "string" && c.system.includes(carried(R5_TEXT)) && logged(r, "R3's written mark, not modified since) is added") === 1, label + ": " + r.logs.join(" | "))
+    else {
+      eq(c, r5Request(id), label + ": the request")
+      eq(logged(r, modified(id)), 1, label + ": logs " + r.logs.join(" | "))
+    }
+  }
+  // A later write in the message read (state.time.end 20000) moves the write time: 22000 added, 22001 not.
+  wroteAndEnded(r, id, { filePath: HANDOFF, content: "x" }, "write", "completed", false, { end: 20000 })
+  mtime = 22000
+  r.logs.length = 0
+  expect((await r.compact(r5Request(id))).system.includes(carried(R5_TEXT)) && logged(r, "a completed write of it in the session's messages, not modified since) is added") === 1, "the later message write: " + r.logs.join(" | "))
+  mtime = 22001
+  r.logs.length = 0
+  eq(await r.compact(r5Request(id)), r5Request(id), "past the later message write: the request")
+  eq(logged(r, modified(id)), 1, "past the later message write: logs " + r.logs.join(" | "))
+  // An unknown mtime: nothing added, the log says why.
+  mtime = null
+  r.logs.length = 0
+  eq(await r.compact(r5Request(id)), r5Request(id), "no mtime: the request")
+  eq(logged(r, `session ${id}: compaction: its handoff ${HANDOFF} is not added: its modification time is not known`), 1, "no mtime: logs " + r.logs.join(" | "))
+  // By the message read alone: state.time.end, and a message's time.created (no state.time.end), each 2 s margin.
+  for (const [kind, times] of [["state.time.end", { end: 30000 }], ["time.created", { created: 30000 }]] as Array<[string, any]>) {
+    const mid = "m289" + (kind === "time.created" ? "c" : "e")
+    const p = await make(seam)
+    p.orchestrator(mid, { run: mid }, { time: { created: 1000 } })
+    wroteAndEnded(p, mid, { filePath: HANDOFF, content: "x" }, "write", "completed", false, times)
+    mtime = 32000
+    expect((await p.compact(r5Request(mid))).system.includes(carried(R5_TEXT)), kind + ": added at 2 s " + p.logs.join(" | "))
+    mtime = 32001
+    p.logs.length = 0
+    eq(await p.compact(r5Request(mid)), r5Request(mid), kind + ": the request at 2001 ms")
+    eq(logged(p, modified(mid)), 1, kind + ": logs " + p.logs.join(" | "))
+  }
+  // minor 6: the R3 mark names the handoff the hook saw written; the session's handoff then names another path: the
+  // mark is no evidence for it (mtime equal to the mark's time).
+  const o = "m289o"
+  const other = join(fx.worktree, "docs", "handoff", "other-289.md")
+  const q = await atLine({ id: o, ...seam })
+  q.clock = 40000
+  await q.after(o)
+  q.sessions.get(o).metadata.handoff = other
+  mtime = 40000
+  q.logs.length = 0
+  eq(await q.compact(r5Request(o)), r5Request(o), "a mark of another path: the request")
+  eq(logged(q, `session ${o}: compaction: its handoff ${other} is not added: nothing shows this session wrote it (R3's written mark is of another path`), 1, "a mark of another path: logs " + q.logs.join(" | "))
+  eq(r.steers.filter((s: any) => s.id !== steerIdOf(id, "line")).length + q.steers.filter((s: any) => s.id !== steerIdOf(o, "line")).length, 0, "steers besides the line steers")
 })
 
 test("#289: an execute.after status other than \"completed\" (running, pending, succeeded, Completed, an unknown string, {status: running}) is no write: no succession, no R3 mark for R5, logged; a completed one then starts it", async () => {
@@ -3274,6 +3359,8 @@ test("#294: a model with a part over 200 or not a MODEL_NAME, an agent with `/`,
     ["a model id over 200", { providerID: "p", modelID: "x".repeat(201) }, "plan", undefined, "the newest step's model"],
     ["a provider over 200", { providerID: "p".repeat(201), modelID: "x" }, "plan", undefined, "the newest step's model"],
     ["a model id with a space", { providerID: "p", modelID: "x y" }, "plan", undefined, "the newest step's model"],
+    // minor 8: 200-character parts, but the whole name 401 characters (over 400).
+    ["a whole model name of 401 characters", { providerID: "p".repeat(200), modelID: "m".repeat(200) }, "plan", undefined, "the newest step's model"],
     ["a leading dash", "-p/x", "plan", undefined, "the newest step's model"],
     ["an agent with /", "p3/y", "a/b", { id: "y", providerID: "p3" }, "the newest step's agent"],
     ["an agent with a space", "p3/y", "a b", { id: "y", providerID: "p3" }, "the newest step's agent"],
@@ -3295,9 +3382,10 @@ test("#294: a model with a part over 200 or not a MODEL_NAME, an agent with `/`,
   const s = await made("m294s", [fin("s", { model: "p3/y" })], { agent: "a/b" })
   eq(["agent" in s.b, s.b.model], [false, { id: "y", providerID: "p3" }], "the session's agent refused")
   eq(out(s.r, "m294s", "the session's agent"), 1, "the session's agent: logs " + s.r.logs.join(" | "))
-  // Valid: 200-character parts, a `/` inside the model id, a 200-character agent and variant.
-  const g = await made("m294g", [fin("g", { model: { providerID: "p".repeat(200), modelID: "m".repeat(200), variant: "v".repeat(200) }, agent: "a".repeat(200) })])
-  eq([g.b.model, g.b.agent], [{ id: "m".repeat(200), providerID: "p".repeat(200), variant: "v".repeat(200) }, "a".repeat(200)], "200-character parts kept")
+  // Valid: a 200-character part in a 400-character whole name (minor 8), a `/` inside the model id, a 200-character
+  // agent and variant.
+  const g = await made("m294g", [fin("g", { model: { providerID: "p".repeat(200), modelID: "m".repeat(199), variant: "v".repeat(200) }, agent: "a".repeat(200) })])
+  eq([g.b.model, g.b.agent], [{ id: "m".repeat(199), providerID: "p".repeat(200), variant: "v".repeat(200) }, "a".repeat(200)], "a 400-character name with a 200-character part kept")
   const h = await made("m294h", [fin("h", { model: { providerID: "openrouter", modelID: "anthropic/claude-x.1:beta" }, agent: "build_2.x-y" })])
   eq([h.b.model, h.b.agent], [{ id: "anthropic/claude-x.1:beta", providerID: "openrouter" }, "build_2.x-y"], "a nested model id and a dotted agent kept")
   eq(logged(g.r, "leaves out") + logged(h.r, "leaves out"), 0, "nothing logged for valid values")
@@ -3364,10 +3452,136 @@ test("#298: a handoff in the v2 home, a listed ~ folder or file, or behind a lin
     await r.allowed("write", { filePath: path, content: "x" }, id)
     await r.allowed("read", { filePath: path }, id)
     await r.refused("shell", { command: "echo x" }, "", id)
+    // #289 (M2): R5's evidence, a completed write of it in the message read at the file's real mtime.
+    wroteAndEnded(r, id, { filePath: path, content: "x" }, "write", "completed", false, { end: mtimeOf(path) })
     const c = await r.compact(r5Request(id))
     expect(c.system.includes(`<handoff path="${path}">\n${R5_TEXT}\n</handoff>`), path + ": the compaction system " + JSON.stringify(c.system))
   }
   rmSync(docs, { force: true })
+})
+
+// A handoff `path` refused at the check (#298, round 2): cause no-handoff, the one steer naming `part`; with write
+// evidence at the mtime the read seam answers, R5 reads nothing and adds nothing.
+const refusedAtCheck = async (id: string, o: Opts, path: string, part: string, label: string): Promise<void> => {
+  const reads: string[] = []
+  const r = await make({ ...o, readHandoff: (p: string) => { reads.push(p); return { ok: true, text: "zz-secret-298", mtime: 1000 } } })
+  r.serveSessions()
+  r.deliver = true
+  r.orchestrator(id, { run: id, handoff: path }, { time: { created: 1000 } })
+  await r.step(tok(82000), id)
+  await r.check(id)
+  eq(r.state(id)?.cause, "no-handoff", label + ": cause")
+  expect(r.steers.length === 1 && r.steers[0].text.includes(part), label + ": the steer " + JSON.stringify(r.steers))
+  wroteAndEnded(r, id, { filePath: path, content: "x" }, "write", "completed", false, { end: 1000 })
+  eq(await r.compact(r5Request(id)), r5Request(id), label + ": the compaction request")
+  eq(reads.length, 0, label + ": handoff reads")
+  expect(!r.texts().includes("zz-secret-298"), label + ": the handoff's content reached a log or steer")
+}
+
+test("#298: M1 and minor 5: with $HOME a fake v2 home, a handoff under the passwd home's .ssh, .netrc, .git-credentials, .config/gh or .local/state/lean-worker is refused; so are /proc, /sys, /dev, the state folder under $HOME and the server's password file (the seam's and runtime.json's); an unknown passwd home refuses every handoff, naming why", async () => {
+  const base = join(fx.worktree, "h298m")
+  rmSync(base, { force: true, recursive: true })
+  const phome = join(base, "phome")
+  const v2 = join(base, "v2")
+  const home2 = join(base, "home2")
+  const put = (p: string): string => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, "zz-secret-298\n"); return p }
+  mkdirSync(v2, { recursive: true })
+  // M1: $HOME is the v2 home (as in the server), the operator's real home only in the passwd entry.
+  const m1: Opts = { home: v2, v2Home: v2, passwdHome: phome }
+  const pwFile = put(join(base, "ok", "server.pw"))
+  const cfg = join(base, "cfg")
+  mkdirSync(cfg, { recursive: true })
+  writeFileSync(join(cfg, "runtime.json"), JSON.stringify({ opencode2: { passwordFile: "~/secrets/server.pw" } }))
+  const env = { LEAN_WORKER_BIN: BIN, LEAN_WORKER_CONFIG_DIR: cfg, OPENCODE_PASSWORD: SECRET, OPENCODE_SERVER_PASSWORD: SECRET, PATH: "/usr/bin:/bin" }
+  const cases: Array<[string, Opts, string, string]> = [
+    ["passwd ~/.ssh", m1, put(join(phome, ".ssh", "handoff.md")), "inside ~/.ssh (refused: #298)"],
+    ["passwd ~/.netrc", m1, put(join(phome, ".netrc")), "is ~/.netrc (refused: #298)"],
+    ["passwd ~/.git-credentials", m1, put(join(phome, ".git-credentials")), "is ~/.git-credentials (refused: #298)"],
+    ["passwd ~/.config/gh", m1, put(join(phome, ".config", "gh", "hosts.yml")), "inside ~/.config/gh (refused: #298)"],
+    ["passwd ~/.local/state/lean-worker", m1, put(join(phome, ".local", "state", "lean-worker", "opencode2", "server.password")), "inside ~/.local/state/lean-worker (refused: #298)"],
+    ["$HOME ~/.local/state/lean-worker", { home: home2, v2Home: v2, passwdHome: phome }, put(join(home2, ".local", "state", "lean-worker", "opencode2", "server.password")), "inside ~/.local/state/lean-worker (refused: #298)"],
+    ["/proc/self/environ", m1, "/proc/self/environ", "inside /proc (refused: #298)"],
+    ["/sys", m1, "/sys/kernel/handoff.md", "inside /sys (refused: #298)"],
+    ["/dev/null", m1, "/dev/null", "inside /dev (refused: #298)"],
+    ["the passwordFile seam's file", { ...m1, passwordFile: pwFile }, pwFile, "is the server's password file (refused: #298)"],
+    ["runtime.json's passwordFile (~/ the passwd home)", { ...m1, env }, put(join(phome, "secrets", "server.pw")), "is the server's password file (refused: #298)"],
+    ["no passwd home", { home: v2, v2Home: v2, passwdHome: null }, HANDOFF, "the operator's home (its passwd entry) is not known (the test's passwd home is null)"],
+    ["a relative passwd home", { home: v2, v2Home: v2, passwdHome: "home/admin" }, HANDOFF, "the operator's home (its passwd entry) is not known (not an absolute path)"],
+  ]
+  let n = 0
+  for (const [label, o, path, part] of cases) await refusedAtCheck("p298m" + String(++n), o, path, part, label)
+  // The same paths with M1's homes swapped back (the passwd home elsewhere) are not refused for that home: the
+  // passwd home is what is checked, not a fixed folder.
+  const r = await make({ home: v2, v2Home: v2, passwdHome: home2, readHandoff: () => null })
+  r.serveSessions()
+  r.orchestrator("p298mx", { run: "p298mx", handoff: join(phome, ".ssh", "handoff.md") })
+  await r.step(tok(82000), "p298mx")
+  await r.check("p298mx")
+  eq(r.state("p298mx")?.cause, "line", "the passwd home elsewhere: cause")
+})
+
+test("#298: minor 4 and 5 at the read (the plugin's own reader): a hard link (link count 2) and a folder link turned into ~/.ssh after the check are not read by R3 or R5, logged; the link count back at 1 is read", async () => {
+  const base = join(fx.worktree, "h298d")
+  rmSync(base, { force: true, recursive: true })
+  const home = join(base, "home")
+  const SECRET_298 = "zz-secret-298d"
+  const put = (p: string, text = SECRET_298 + "\n"): string => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); return p }
+  const setup = async (id: string, path: string): Promise<any> => {
+    const r = await make({ home })
+    r.serveSessions()
+    r.deliver = true
+    r.orchestrator(id, { run: id, handoff: path })
+    await r.step(tok(82000), id)
+    await r.check(id)
+    eq(r.state(id)?.cause, "line", id + ": cause")
+    return r
+  }
+  // A hard link: the handoff file has a second name (link count 2).
+  const hard = put(join(base, "ok", "hard.md"))
+  linkSync(hard, join(base, "ok", "hard-2.md"))
+  const h = "p298h"
+  const r = await setup(h, hard)
+  wroteAndEnded(r, h, { filePath: hard, content: "x" }, "write", "completed", false, { end: mtimeOf(hard) })
+  eq(await r.compact(r5Request(h)), r5Request(h), "a hard link: the compaction request")
+  eq(logged(r, `session ${h}: compaction: its handoff ${hard} is not added: the opened handoff file has 2 links, not 1`), 1, "a hard link: R5's log " + r.logs.join(" | "))
+  // The clock stays (a jump to the real epoch would pass R4's wait and end the reload).
+  await r.after(h, { filePath: hard, content: "x" })
+  await r.end(h)
+  await r.drive(h)
+  eq(posts(r).length, 0, "a hard link: creates")
+  expect(logged(r, `session ${h}: its handoff ${hard} was written but is not read: the opened handoff file has 2 links, not 1`) >= 1, "a hard link: R3's log " + r.logs.join(" | "))
+  expect(!r.texts().includes(SECRET_298) && !JSON.stringify(r.sends).includes(SECRET_298), "a hard link: the content reached a log, steer or send")
+  // The second name removed: the same file is read and the succession goes on.
+  rmSync(join(base, "ok", "hard-2.md"))
+  await r.drive(h)
+  eq(posts(r).length, 1, "the link count back at 1: creates")
+  // minor 4: the handoff behind a folder link into an allowed folder at the check; the link turned into ~/.ssh before
+  // R3's read (while the successor is looked up). The opened file's real path (/proc/self/fd/<fd>) is in ~/.ssh.
+  put(join(home, ".ssh", "handoff.md"))
+  put(join(base, "real", "handoff.md"), R5_TEXT)
+  const link = join(base, "ok", "swap")
+  symlinkSync(join(base, "real"), link)
+  const path = join(link, "handoff.md")
+  const s = "p298s"
+  const q = await setup(s, path)
+  // Installed before the write and the end: the end event already kicks a drive.
+  const serve = q.serve
+  let swapped = false
+  q.serve = async (p: string, signal: AbortSignal): Promise<Response> => {
+    if (!swapped && p.startsWith("/api/session/") && !p.startsWith(`/api/session/${s}`)) {
+      swapped = true
+      rmSync(link)
+      symlinkSync(join(home, ".ssh"), link)
+    }
+    return await serve(p, signal)
+  }
+  await q.after(s, { filePath: path, content: "x" })
+  await q.end(s)
+  await q.drive(s)
+  expect(swapped, "the successor was not looked up before the read: " + q.paths.join(" | "))
+  eq(posts(q).length, 0, "a link turned into ~/.ssh: creates")
+  expect(q.logs.some((l: string) => l.includes(`session ${s}: its handoff ${path} was written but is not read: the opened handoff file's real path is refused: `) && l.includes("inside ~/.ssh")), "a link turned into ~/.ssh: R3's log " + q.logs.join(" | "))
+  expect(!q.texts().includes(SECRET_298) && !JSON.stringify(q.sends).includes(SECRET_298), "a link turned into ~/.ssh: the content reached a log, steer or send")
 })
 
 test("#299: a concurrent writer changing a key between the reloadFailed write and its confirming read is merged and written again (both changes kept); one that keeps changing stops at 3 writes, logged", async () => {

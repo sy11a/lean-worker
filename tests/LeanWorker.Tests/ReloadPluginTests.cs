@@ -221,7 +221,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     // ---- reload pack R1 (#289, #290, #293, #294, #298, #299) ----
 
     [Fact]
-    public void Issue_289_R5_adds_only_a_handoff_the_session_evidently_wrote_and_only_a_completed_hook_status_is_a_write() => AssertGroup("#289:", 3);
+    public void Issue_289_R5_adds_only_a_handoff_the_session_evidently_wrote_and_only_a_completed_hook_status_is_a_write() => AssertGroup("#289:", 4);
 
     [Fact]
     public void Issue_290_the_reloadFailed_marker_is_posted_before_the_unblock_and_read_alone_never_puts_the_session_at_its_line_or_starts_a_succession() => AssertGroup("#290:", 3);
@@ -233,7 +233,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void Issue_294_a_successor_model_or_agent_that_is_no_valid_name_is_left_out_of_the_create_and_logged() => AssertGroup("#294:", 1);
 
     [Fact]
-    public void Issue_298_a_handoff_in_the_v2_home_or_a_secrets_folder_or_behind_a_link_into_one_is_refused() => AssertGroup("#298:", 1);
+    public void Issue_298_a_handoff_in_the_v2_home_or_a_secrets_folder_or_behind_a_link_into_one_is_refused() => AssertGroup("#298:", 3);
 
     [Fact]
     public void Issue_299_a_concurrent_metadata_change_during_the_reloadFailed_write_is_merged_and_written_again_3_writes_at_most() => AssertGroup("#299:", 1);
