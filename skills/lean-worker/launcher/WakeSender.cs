@@ -10,7 +10,9 @@
 // A 409 means the wake was already accepted, by another session (MEASURED.md HX-K5 b, c: the same id to the same
 // session is a 200 with no second turn, to another one a 409): an earlier send of this wake reached a predecessor whose
 // answer was lost. That is a delivery (route opencode, target AcceptedEarlier) and nothing is sent again (review P3-09
-// M1). A server that cannot be listed fails the send (nothing is guessed from it).
+// M1), unless (#310) a session an earlier send of this wake posted to or tried is archived when it is read again: the
+// wake then sits on that archived predecessor, so it is undelivered (archived after the post, as #255) and not sent
+// again. A server that cannot be listed fails the send (nothing is guessed from it).
 //
 // The route is chosen once per wake (review P3-09 M2): nothing records which runtime the owner track runs (the run
 // records the launching session's runtime only), so the first send that sees an orchestrator session of the track (found,
@@ -229,7 +231,7 @@ internal sealed class WakeSender
             if (owner is not null)
             {
                 _orchestratorSeen = true;
-                return await SteerAsync(sessions, wake, owner.Info.Id, cancellationToken).ConfigureAwait(false);
+                return await SteerAsync(sessions, wake, owner.Info.Id, EarlierTargets(), cancellationToken).ConfigureAwait(false);
             }
 
             if (!_orchestratorSeen && !_archivedUnlisted)
@@ -263,14 +265,15 @@ internal sealed class WakeSender
     /// <summary>
     /// The opencode route: the post to <paramref name="id"/>; a 409 is a delivery accepted earlier (M1); an archived or
     /// gone target re-resolves the owner once and sends to a different session found (K5), else the send fails and the
-    /// wake waits for the handoff.
+    /// wake waits for the handoff. <paramref name="earlier"/>: the sessions earlier sends of this wake posted to or tried
+    /// (#310, read again on a 409).
     /// </summary>
-    private static async Task<WakeAttempt> SteerAsync(IWakeSessions sessions, Wake wake, string id, CancellationToken cancellationToken)
+    private static async Task<WakeAttempt> SteerAsync(IWakeSessions sessions, Wake wake, string id, IReadOnlyList<string> earlier, CancellationToken cancellationToken)
     {
-        (Post result, string? error) = await PostAsync(sessions, wake, id, cancellationToken).ConfigureAwait(false);
+        (Post result, string? error, string? holder) = await PostAsync(sessions, wake, id, earlier, cancellationToken).ConfigureAwait(false);
         if (result is not Post.Changed)
         {
-            return Answered(result, id, error, error ?? "not delivered");
+            return Answered(result, holder ?? id, error, error ?? "not delivered");
         }
 
         TrackSession? successor;
@@ -289,23 +292,46 @@ internal sealed class WakeSender
         }
 
         string next = successor.Info.Id;
-        (Post again, string? failure) = await PostAsync(sessions, wake, next, cancellationToken).ConfigureAwait(false);
-        return Answered(again, next, failure, $"{failure} (after {error})");
+        // #310: the Changed path's 409 is read against the same earlier targets (the archived id itself was not posted to
+        // in this send, so it is one only when an earlier send posted to it).
+        (Post again, string? failure, string? held) = await PostAsync(sessions, wake, next, earlier, cancellationToken).ConfigureAwait(false);
+        return Answered(again, held ?? next, failure, $"{failure} (after {error})");
+    }
+
+    /// <summary>
+    /// The opencode sessions earlier sends of this wake posted to or tried (#310): route opencode with a session id (not
+    /// the accepted-earlier marker), distinct, in order; at most the sends made.
+    /// </summary>
+    private List<string> EarlierTargets()
+    {
+        List<string> targets = [];
+        foreach (WakeAttempt made in _attempts)
+        {
+            if (made.Route is Opencode && made.Target is { Length: > 0 } target && target is not AcceptedEarlier
+                && !targets.Contains(target, StringComparer.Ordinal))
+            {
+                targets.Add(target);
+            }
+        }
+
+        return targets;
     }
 
     /// <summary>
     /// The attempt a post to <paramref name="id"/> that did not change target makes: <paramref name="text"/> is the
     /// post's own text (the detail of a delivery, the reason of an archived-after), <paramref name="failed"/> why a
-    /// failed one failed.
+    /// failed one failed. For an archived-after, <paramref name="id"/> is the archived session the wake sits on.
     /// </summary>
     private static WakeAttempt Answered(Post result, string id, string? text, string failed)
     {
         return result switch
         {
             Post.Delivered => new WakeAttempt(Delivered: true, Opencode, id, Error: null, Detail: text),
-            Post.AcceptedEarlier => Sent(Opencode, AcceptedEarlier),
+            // #310: the detail is the launcher-log note (a 409 on the first post, or an earlier target not read again).
+            Post.AcceptedEarlier => new WakeAttempt(Delivered: true, Opencode, AcceptedEarlier, Error: null, Detail: text),
             // #255: the post landed on a session archived right after it; never sent again (a resend to the successor
-            // would be a 409, read as accepted earlier), left for the handoff (K5).
+            // would be a 409, read as accepted earlier), left for the handoff (K5). #310: a 409 whose earlier target is
+            // archived now is the same.
             Post.ArchivedAfter => new WakeAttempt(Delivered: false, Opencode, id, text ?? ArchivedAfterReason, Final: true),
             _ => Fail(Opencode, id, failed),
         };
@@ -340,29 +366,31 @@ internal sealed class WakeSender
 
     /// <summary>
     /// The session <paramref name="id"/> read once more, then the synthetic post, then (#255) the session read again;
-    /// with why when it was not delivered, or the note of a delivery whose re-read failed.
+    /// with why when it was not delivered, or the note of a delivery whose re-read failed. On a 409 (#310) the sessions
+    /// in <paramref name="earlier"/> are read again; Holder is the archived one an archived-after names, else null.
     /// </summary>
-    private static async Task<(Post Result, string? Error)> PostAsync(IWakeSessions sessions, Wake wake, string id, CancellationToken cancellationToken)
+    private static async Task<(Post Result, string? Error, string? Holder)> PostAsync(IWakeSessions sessions, Wake wake, string id, IReadOnlyList<string> earlier, CancellationToken cancellationToken)
     {
         try
         {
             SessionInfo? session = await sessions.GetSessionAsync(id, cancellationToken).ConfigureAwait(false);
             if (session is null)
             {
-                return (Post.Changed, $"session {id} is gone");
+                return (Post.Changed, $"session {id} is gone", null);
             }
 
             if (session.Archived)
             {
-                return (Post.Changed, $"session {id} is archived and is never sent a wake (K3)");
+                return (Post.Changed, $"session {id} is archived and is never sent a wake (K3)", null);
             }
         }
         catch (Exception ex) when (Failed(ex, cancellationToken))
         {
             // #259: a 409 on the read is no delivery.
-            return (Post.Failed, ex.Message);
+            return (Post.Failed, ex.Message, null);
         }
 
+        bool conflict = false;
         try
         {
             await sessions.SteerAsync(id, wake.Id, wake.Text(), cancellationToken).ConfigureAwait(false);
@@ -370,15 +398,76 @@ internal sealed class WakeSender
         catch (LaunchException ex) when (ex.HttpStatus is 409 && string.Equals(ex.Tag, ConflictTag, StringComparison.Ordinal))
         {
             // M1, #259: only the measured conflict (the id is on another session) is a delivery accepted earlier.
-            return (Post.AcceptedEarlier, null);
+            conflict = true;
         }
         catch (Exception ex) when (Failed(ex, cancellationToken))
         {
             // Any other 409 (another _tag, or none) fails the send like any other answer.
-            return (Post.Failed, ex.Message);
+            return (Post.Failed, ex.Message, null);
         }
 
-        return await ReadAfterAsync(sessions, id, cancellationToken).ConfigureAwait(false);
+        if (conflict)
+        {
+            return await ConflictAsync(sessions, id, earlier, cancellationToken).ConfigureAwait(false);
+        }
+
+        (Post after, string? note) = await ReadAfterAsync(sessions, id, cancellationToken).ConfigureAwait(false);
+        return (after, note, null);
+    }
+
+    /// <summary>
+    /// #310: a 409 ConflictError from <paramref name="id"/>: the wake's id is on another session. Each session in
+    /// <paramref name="earlier"/> (but <paramref name="id"/>, which by HX-K5 does not hold it) is read again, in order,
+    /// with the same bounded read: one archived now holds the wake on an archived predecessor (the succession took it
+    /// after an earlier post whose answer was lost), so the wake is <see cref="Post.ArchivedAfter"/>, as #255. None
+    /// archived: accepted earlier. A read that fails (also a stop during it) with none archived keeps the delivery, with
+    /// <c>archived_after: unknown</c> for the launcher log. No earlier target (a 409 on the first post: the id came from
+    /// an earlier launcher process of the same round) keeps the delivery, with a launcher-log note.
+    /// </summary>
+    private static async Task<(Post Result, string? Error, string? Holder)> ConflictAsync(IWakeSessions sessions, string id, IReadOnlyList<string> earlier, CancellationToken cancellationToken)
+    {
+        string? unread = null;
+        bool any = false;
+        foreach (string target in earlier)
+        {
+            if (string.Equals(target, id, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            any = true;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                unread ??= $"session {target} was not read again (the launcher was stopped)";
+                break;
+            }
+
+            try
+            {
+                SessionInfo? held = await sessions.GetSessionAsync(target, cancellationToken).ConfigureAwait(false);
+                if (held is { Archived: true })
+                {
+                    return (Post.ArchivedAfter,
+                        $"{ArchivedAfterReason}: session {target}, which an earlier send of this wake posted to or tried, is archived; the 409 {ConflictTag} came from session {id} (the id is already on another session); left for the handoff (K5)",
+                        target);
+                }
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                // Also a stop during the read: the 409 itself says the id was accepted, so the wake stays delivered
+                // unless another earlier target is found archived.
+                unread ??= $"session {target} could not be read again: {ex.Message}";
+            }
+        }
+
+        if (!any)
+        {
+            return (Post.AcceptedEarlier, $"409 on the first post (session {id}): the earlier holder is not known to this process (#310)", null);
+        }
+
+        return unread is null
+            ? (Post.AcceptedEarlier, null, null)
+            : (Post.AcceptedEarlier, $"archived_after: unknown (409 from session {id}; {unread})", null);
     }
 
     /// <summary>

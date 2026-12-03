@@ -840,6 +840,15 @@ As built (wakes pack, #255-#262):
 - After a 200 on the post the session is read again; archived now, the wake is `undelivered` with the reason
   `archived after the post` and is not sent again (a resend would be a 409); a failed re-read keeps `delivered` with
   `archived_after: unknown` in the launcher log (#255).
+- A 409 `ConflictError` (also from the successor on the target-changed path) reads again, with the same bounded read
+  and in order, every distinct opencode session an earlier send of this wake posted to or tried (route `opencode`, a
+  session id, not `accepted earlier (409)`; at most the sends made; not the session that answered the 409, which by
+  HX-K5 does not hold the id). Any archived: the wake sits on that archived predecessor, so it is `undelivered`, final,
+  with the reason `archived after the post` naming the archived session (the line's target) and the session the 409
+  came from, as #255. None archived: `accepted earlier (409)` as before. A read that fails (or a stop during it) with
+  none found archived keeps `delivered` with `archived_after: unknown` in the launcher log. No earlier target (a 409 on
+  the first post: the id came from an earlier launcher process of the same round) keeps `delivered`, with a
+  launcher-log note that the earlier holder is not known to this process (#310).
 - Only the post is inside the 409 catch, and only a 409 whose body's `_tag` is `ConflictError` is "accepted earlier";
   any other 409, or one on the read, fails the send (#259).
 - With no live owner and no earlier sighting, the track's archived `role: orchestrator` root sessions are listed
