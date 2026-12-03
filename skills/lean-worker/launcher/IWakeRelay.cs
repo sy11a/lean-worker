@@ -10,7 +10,8 @@ internal interface IWakeRelay
     /// Runs <paramref name="command"/> (an absolute path; the real runner starts nothing else) with <paramref name="arguments"/> and no
     /// shell, for at most <paramref name="timeout"/>; returns how it ended (<see cref="RelayRun"/>): its exit code (0:
     /// delivered), killed (its process group) at the time limit (#256: whether it delivered is unknown), or not started.
-    /// <paramref name="cancellationToken"/> kills it too and throws.
+    /// <paramref name="cancellationToken"/> kills it too: a relay that had started returns <see cref="RelayRun.KilledOnStop"/>
+    /// (m3: unknown as well); a cancellation before the start may throw.
     /// </summary>
     Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken);
 }

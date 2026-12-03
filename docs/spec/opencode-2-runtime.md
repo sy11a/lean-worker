@@ -822,7 +822,9 @@ As built (P3-09):
   appends `{id, state: "undelivered", track, run, status, exit, report, route: "pending", target: null, error:
   "pending", at}` before its first send; a failed send appends another undelivered line with its route, target and
   error before the first retry; a delivery appends `{id, state: "delivered", track, run, route, target, attempt, at}`.
-  So a wake with no `delivered` line is one `status` shows, also when the launcher was killed mid-send. Every line is
+  So a wake with no `delivered` line is one `status` shows, also when the launcher was killed mid-send (unless its
+  run's `status.json` says `wake: delivered`, #258: the reconcile trusts the run dir's status.json, as status already
+  does; a worker that can write its run dir can hide its own run's undelivered wake from the handoff). Every line is
   flushed to disk. Appends hold the file exclusively (`flock`, through `FileShare.None`, waited for up to 10 s), and a
   torn last line is closed first, as `sweep-runs` does for `verdicts.jsonl`.
 - Stop signals: the wake's handler is registered before the round's end is recorded (before the run's own handlers
@@ -846,13 +848,24 @@ As built (wakes pack, #255-#262):
   msg-relay wake), with one launcher-log note, and the listing is not tried again for that wake.
 - msg-relay runs in its own process group (`setsid --wait`); at the time limit the group is killed and the wake is
   `undelivered` with `unknown: true` and is not run again; a non-zero exit is still retried (#256). The runner
-  reports how the relay ended (`RelayRun`: exited with a code, killed on the time limit, not started).
-- `undelivered.jsonl`: after the open the handle's device and inode must equal an lstat of the path (a regular file
-  with one link), else the append is refused; the append that creates the file fsyncs its folder (#257). The
-  `delivered` line is tried for up to 30 s in all; `status` drops an open wake whose run's `status.json` says
-  `wake: delivered` (#258).
+  reports how the relay ended (`RelayRun`: exited with a code, killed on the time limit, killed on a stop, not
+  started). The group is read once, right after the start, from the still unreaped child (a read kept only when the
+  relay had not exited after it), and that group is finished both after a kill and after a normal exit (what the
+  relay left in it); 0, 1 and the launcher's own group are never signalled. An exit seen at the time limit before any
+  signal is the relay's own exit (0: delivered). A relay that had started and is killed by a stop also ends with
+  `unknown: true` on its stop line, whether or not an earlier failure was logged.
+- `undelivered.jsonl`: on Linux it is opened with `O_NOFOLLOW|O_CREAT`, and the held stream (`FileShare.None`'s
+  `flock`) is opened on that same inode through the descriptor's `/proc/self/fd` entry, so the open never follows a
+  link swapped in after the check (the track lock, T5, opens the same way); after the open the handle's
+  device and inode must equal an lstat of the path (a regular file with one link), else the append is refused; the
+  append that creates the file fsyncs its folder (#257). The `delivered` line is tried for up to 30 s in all;
+  `status` drops an open wake whose run's `status.json` says `wake: delivered` (#258). The reconcile trusts the run
+  dir's `status.json`, as `status` already does; a worker that can write its run dir can hide its own run's
+  undelivered wake from the handoff (accepted, K4).
 - A failed stdout flush does not stop the send; a wake step that fails outright also writes a best-effort
-  undelivered line (route `none`), and the outer catch writes the launcher-log note and the stderr line (#262).
+  undelivered line (route `none`), and the outer catch writes the launcher-log note and the stderr line (#262). The
+  stderr line after an undelivered end is best effort too, so a closed stderr never adds a `route: none` line over
+  the sender's own final line.
 
 ## 8. Permissions (P)
 

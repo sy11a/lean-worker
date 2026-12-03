@@ -83,6 +83,9 @@ internal sealed class WakeSender
     // #260: set when the archived listing reached its bound or failed; the route is then told as before #260.
     private bool _archivedUnlisted;
 
+    // m3: the msg-relay send a stop killed after it had started (it may have delivered); its stop line is unknown.
+    private WakeAttempt? _stopped;
+
     /// <summary>
     /// A sender to the owner sessions of <paramref name="sessions"/> (null: no opencode 2 server to ask), else through
     /// <paramref name="relay"/> running <paramref name="relayCommand"/> (null: <see cref="RelayCommand"/>) to
@@ -125,6 +128,7 @@ internal sealed class WakeSender
     public async Task<string> DeliverAsync(Wake wake, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(wake);
+        _stopped = null;
         // m1: on disk before the first send; a delivery appends its delivered line after it.
         bool ahead = await TryLogAsync(async log =>
             await log.FailedAsync(wake, Pending, target: null, Pending, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
@@ -171,14 +175,34 @@ internal sealed class WakeSender
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _note($"wake {wake.Id}: cancelled (the launcher was stopped) before it was delivered");
-            if (!logged)
-            {
-                _ = await TryLogAsync(async log => await log.FailedAsync(wake, last?.Route ?? NoRoute, last?.Target,
-                    "the launcher was stopped before the wake was delivered", CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
-            }
-
+            await LogStopAsync(wake, logged, last).ConfigureAwait(false);
             return UndeliveredLog.Undelivered;
+        }
+    }
+
+    /// <summary>
+    /// The stop's line of <paramref name="wake"/> (the launcher was stopped mid-send). A msg-relay send the stop killed
+    /// after it had started (m3) may have delivered: its line says <c>unknown: true</c>, whether or not an earlier
+    /// failure was logged (readers keep the last line). Otherwise a plain undelivered line naming the stop, only when no
+    /// failure was logged yet.
+    /// </summary>
+    private async Task LogStopAsync(Wake wake, bool logged, WakeAttempt? last)
+    {
+        if (_stopped is { } stopped)
+        {
+            _stopped = null;
+            _attempts.Add(stopped);
+            _note(Describe(wake, _attempts.Count, stopped));
+            _ = await TryLogAsync(async log => await log.FailedAsync(wake, stopped.Route, stopped.Target,
+                stopped.Error ?? "not delivered", CancellationToken.None, unknown: true).ConfigureAwait(false)).ConfigureAwait(false);
+            return;
+        }
+
+        _note($"wake {wake.Id}: cancelled (the launcher was stopped) before it was delivered");
+        if (!logged)
+        {
+            _ = await TryLogAsync(async log => await log.FailedAsync(wake, last?.Route ?? NoRoute, last?.Target,
+                "the launcher was stopped before the wake was delivered", CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
         }
     }
 
@@ -419,9 +443,30 @@ internal sealed class WakeSender
             { End: RelayRun.Ending.KilledOnTimeLimit } => new WakeAttempt(Delivered: false, Relay, name, string.Create(CultureInfo.InvariantCulture,
                 $"unknown: msg-relay ({_relayCommand}) started and was killed at its time limit of {_relayTimeout.TotalSeconds} s; it may have delivered, so it is not run again"),
                 Final: true, Unknown: true),
+            // m3: started, then killed on a stop: unknown too; the stop itself ends the wake (DeliverAsync logs it).
+            { End: RelayRun.Ending.KilledOnStop } => Stopped(name, cancellationToken),
             { End: RelayRun.Ending.NotStarted } => Fail(Relay, name, $"msg-relay ({_relayCommand}) could not be started"),
             _ => Fail(Relay, name, string.Create(CultureInfo.InvariantCulture, $"msg-relay exited with {run.ExitCode}")),
         };
+    }
+
+    /// <summary>
+    /// m3: a relay that started and was killed on a stop: kept for <see cref="DeliverAsync"/>'s stop line (unknown), and
+    /// the stop rethrown. Without a cancelled <paramref name="cancellationToken"/> (a runner's own end) it is a final
+    /// unknown attempt, as one killed at its time limit.
+    /// </summary>
+    private WakeAttempt Stopped(string name, CancellationToken cancellationToken)
+    {
+        WakeAttempt stopped = new(Delivered: false, Relay, name,
+            $"unknown: msg-relay ({_relayCommand}) started and was killed when the launcher was stopped; it may have delivered, so it is not run again",
+            Final: true, Unknown: true);
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            return stopped;
+        }
+
+        _stopped = stopped;
+        throw new OperationCanceledException(cancellationToken);
     }
 
     /// <summary>

@@ -214,7 +214,9 @@ writes a status file the `status` command reads; read it instead of the run's fi
   The track's opencode 2 orchestrator session gets it as a turn of its own (its successor, after a
   reload); with no such session it goes through msg-relay to the relay name the launch recorded
   (`runtime.json` `wake.relay`, else `msg-relay` on PATH outside the run's repository), but never
-  once an orchestrator session of the track was seen: then it waits for the handoff.
+  once an orchestrator session of the track was seen: then it waits for the handoff. An archived
+  orchestrator session counts as seen, so a track that once had an opencode 2 orchestrator keeps
+  that route and never gets a msg-relay wake again (each such wake ends undelivered and is logged).
   So launch the run with its owner track, end your turn, and act when the wake comes.
 - **opencode 2 orchestrators: the line and the handoff.** In an opencode 2 orchestrator session the
   server's `lean-worker-reload` plugin checks the context fill against the model's line
@@ -235,6 +237,9 @@ writes a status file the `status` command reads; read it instead of the run's fi
   Do not wait inside a turn for an opencode 2 run: the waiter below is for scripts. A wake that is
   still not delivered after its retries is kept in `<state>/wakes/undelivered.jsonl`, the run's
   status file says `wake: undelivered`, and `lw status` still lists the run: read its report there.
+  Two kinds are not retried at all: one whose session was archived right after the post (`archived
+  after the post`), and one marked `unknown: true` (msg-relay killed at its time limit or on a stop,
+  so it may have arrived): check before you act on it twice.
 - **One wake for a batch** of launches that have no wake of their own (detached units, relays).
   One route per launch: a launch you already run with `run_in_background` wakes you itself, so
   leave it out of the waiter. Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after`

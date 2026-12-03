@@ -1,5 +1,6 @@
 // The few libc calls the opencode 2 checks need and .NET does not offer (Linux only; callers check
 // OperatingSystem.IsLinux first): the effective uid, the passwd entry's home, an open that cannot block on a FIFO,
+// an open-or-create that never follows a final link (the state directory's held files),
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
 // link count), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
@@ -16,6 +17,8 @@ internal static partial class NativeMethods
 
     // <fcntl.h> on Linux (the same values on x86_64 and aarch64).
     private const int ORdOnly = 0;
+    private const int ORdWr = 0x2;
+    private const int OCreat = 0x40;
     private const int ONoCtty = 0x100;
     private const int ONonBlock = 0x800;
 
@@ -93,6 +96,20 @@ internal static partial class NativeMethods
     {
         ArgumentNullException.ThrowIfNull(path);
         int fd = open(path, ORdOnly | ONonBlock | ONoCtty | OCloExec | (noFollow ? NoFollowFlag() : 0));
+        return fd >= 0 ? fd : throw Failed("open");
+    }
+
+    /// <summary>
+    /// m4 (#257): opens <paramref name="path"/> readable and writable, made with <paramref name="mode"/> when missing
+    /// (<c>O_CREAT</c>), never through a symlink as the last component (<c>O_NOFOLLOW</c>: <c>ELOOP</c>), with
+    /// <c>O_NONBLOCK</c> (a FIFO swapped in does not block), <c>O_NOCTTY</c> and <c>O_CLOEXEC</c>; no lock is taken.
+    /// Returns the descriptor, which the caller closes. Throws <see cref="IOException"/> naming the errno when the open
+    /// fails.
+    /// </summary>
+    public static int OpenOrCreateNoFollow(string path, int mode)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        int fd = openMode(path, ORdWr | OCreat | ONonBlock | ONoCtty | OCloExec | NoFollowFlag(), (uint)mode);
         return fd >= 0 ? fd : throw Failed("open");
     }
 
@@ -314,6 +331,10 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int open(string pathname, int flags);
+
+    [LibraryImport(LibC, EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int openMode(string pathname, int flags, uint mode);
 
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

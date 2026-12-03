@@ -136,8 +136,10 @@ internal static class RunWake
             state = await Sender(o, api, (command, missing, RelayName(o, live)), log, run.NotePath).DeliverAsync(wake, token).ConfigureAwait(false);
             if (state is UndeliveredLog.Undelivered)
             {
+                // m7: best effort; a closed stderr must not reach the catch below, whose route-none line would replace
+                // the sender's own final line (its route, its reason, its unknown flag).
                 string where = log?.LogPath ?? "no undelivered.jsonl (no state directory)";
-                await Console.Error.WriteLineAsync($"wake: not delivered to track {ContextLine.Escape(track)} (id {wake.Id}); see {ContextLine.Escape(where)} and {ContextLine.Escape(run.NotePath)} (K4)".AsMemory(), CancellationToken.None).ConfigureAwait(false);
+                await ErrorLineAsync($"wake: not delivered to track {ContextLine.Escape(track)} (id {wake.Id}); see {ContextLine.Escape(where)} and {ContextLine.Escape(run.NotePath)} (K4)").ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
