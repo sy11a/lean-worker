@@ -26,18 +26,19 @@ public sealed class WakeLaunchPackTests : IDisposable
 
     /// <summary>
     /// The wake of a fresh run dir sent once through <paramref name="server"/> (<see cref="WakeLaunchRig.V2Options"/>,
-    /// then <paramref name="configure"/>), with Console.Error captured: its end state, the options, the run dir and
-    /// what went to stderr.
+    /// then <paramref name="configure"/>), with Console.Error captured (into <paramref name="stderr"/> when given): its
+    /// end state, the options, the run dir and what went to stderr.
     /// </summary>
     private async Task<(string? State, Options O, string RunDir, string Stderr)> WakeOnceAsync(FakeV2Server server, Action<Options>? configure = null,
-        RunWake.WakeStop? stop = null)
+        RunWake.WakeStop? stop = null, StringWriter? stderr = null)
     {
         Options o = V2Options(_dirs, server);
         configure?.Invoke(o);
         string runDir = Path.Combine(_dirs.Create("lw-wake-runs"), "20261203-090000-pack");
         _ = Directory.CreateDirectory(runDir);
         TextWriter oldError = Console.Error;
-        await using StringWriter error = new();
+        await using StringWriter own = new();
+        StringWriter error = stderr ?? own;
         Console.SetError(error);
         try
         {
@@ -181,5 +182,67 @@ public sealed class WakeLaunchPackTests : IDisposable
         Assert.Contains("wake failed: ", LauncherLog(runDir), StringComparison.Ordinal);
         Assert.Contains("wake: not delivered to track " + Track + ": ", stderr, StringComparison.Ordinal);
         Assert.Contains("see " + Path.Combine(runDir, "stderr.txt.launcher"), stderr, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A stderr whose every write throws (a closed stream); counts the writes tried.
+    /// </summary>
+    private sealed class BrokenErrorWriter : StringWriter
+    {
+        private int _writes;
+
+        public int Writes => Volatile.Read(ref _writes);
+
+        public override void Write(char value) => throw Broken();
+
+        public override void Write(string? value) => throw Broken();
+
+        public override void Write(ReadOnlySpan<char> buffer) => throw Broken();
+
+        public override void WriteLine(string? value) => throw Broken();
+
+        public override void WriteLine(ReadOnlySpan<char> buffer) => throw Broken();
+
+        public override Task WriteLineAsync(string? value) => throw Broken();
+
+        public override Task WriteLineAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default) => throw Broken();
+
+        private IOException Broken()
+        {
+            _ = Interlocked.Increment(ref _writes);
+            return new IOException("test: stderr is closed");
+        }
+    }
+
+    /// <summary>
+    /// A msg-relay runner whose relay is always killed at its time limit (#256: unknown).
+    /// </summary>
+    private sealed class TimeLimitRelay : IWakeRelay
+    {
+        public Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken) =>
+            Task.FromResult(RelayRun.KilledOnTimeLimit);
+    }
+
+    /// <summary>
+    /// Review m7: at an undelivered end, a stderr that throws does not reach the wake step's catch, so the sender's own
+    /// last line (msg-relay, unknown) stays the last one and no route-none line follows it.
+    /// </summary>
+    [Fact]
+    public async Task Review_m7_a_stderr_that_throws_at_an_undelivered_end_leaves_the_senders_unknown_relay_line_lastAsync()
+    {
+        using FakeV2Server server = Server(orchestrator: false);
+        using EnvScope env = EnvScope.Clean((OwnerKeys.RelayNameVariable, "track-relay"));
+        await using BrokenErrorWriter broken = new();
+
+        (string? state, Options o, string runDir, _) = await WakeOnceAsync(server, o => o.WakeRelayRunner = new TimeLimitRelay(), stderr: broken);
+
+        Assert.Equal(UndeliveredLog.Undelivered, state);
+        Assert.True(broken.Writes > 0, "the undelivered end wrote nothing to stderr");
+        JsonObject[] lines = await LinesAsync(o);
+        Assert.DoesNotContain(lines, l => Str(l, "route") is WakeSender.NoRoute);
+        JsonObject last = lines[^1];
+        Assert.Equal((UndeliveredLog.Undelivered, WakeSender.Relay, "track-relay"), (Str(last, "state"), Str(last, "route"), Str(last, "target")));
+        Assert.True(last["unknown"]?.GetValue<bool>(), last.ToJsonString());
+        Assert.DoesNotContain("wake failed: ", LauncherLog(runDir), StringComparison.Ordinal);
     }
 }
