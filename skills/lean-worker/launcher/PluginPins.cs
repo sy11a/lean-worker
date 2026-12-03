@@ -134,7 +134,28 @@ internal static class PluginPins
     /// <c>lsp</c> and <c>snapshots</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
     /// <c>opencode2 install</c> writes no other key.
     /// </summary>
-    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots"];
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "compaction"];
+
+    /// <summary>
+    /// R5 (P3-13): <c>compaction</c>, when present, is exactly <c>{"buffer": "&lt;N&gt;%"}</c> with N from 1 to 99 (the
+    /// measured percent form, HX-M7-plugin-api); any other key of it (<c>auto</c>, <c>prune</c>, ...) or form refuses. A
+    /// config without it (written before P3-13) passes: the reload plugin still checks, only the backstop is missing.
+    /// </summary>
+    private static void CheckCompaction(JsonObject doc, string file)
+    {
+        if (!doc.TryGetPropertyValue("compaction", out JsonNode? node))
+        {
+            return;
+        }
+
+        if (node is JsonObject c && c.Count is 1 && c["buffer"] is JsonValue v && v.GetValueKind() is JsonValueKind.String
+            && v.TryGetValue(out string? buffer) && CompactionBuffer.Percent(buffer) is not null)
+        {
+            return;
+        }
+
+        throw new LaunchException($"{file}: compaction must be exactly {{\"buffer\": \"<1-99>%\"}} (V3, spec R5), got {ContextLine.Shown(node)}; run LeanWorker opencode2 install");
+    }
 
     /// <summary>
     /// The keys <c>opencode.json</c> must hold as exactly <c>false</c> (V3, M5): with them unset the server runs its
@@ -247,6 +268,8 @@ internal static class PluginPins
         {
             CheckList(doc[key], key, home, entry, file);
         }
+
+        CheckCompaction(doc, file);
 
         if (!doc.ContainsKey("provider"))
         {

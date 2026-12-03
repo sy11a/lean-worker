@@ -22,7 +22,8 @@ internal static class Opencode2Command
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
                               into the v2 home of runtime.json's opencode2 block: the package's integrity checked
                               before unpacking, lib/<version>/, the bin/opencode link, the pinned plugin folders, the
-                              global config ("update": "disable"), service.json (port and password, mode 600), the
+                              global config ("update": "disable"; compaction.buffer 5 points above the highest
+                              context line, spec R5), service.json (port and password, mode 600), the
                               password file and .gitconfig (your global git user.name and user.email only); never starts
                               the server
           unit                prints the systemd user unit of the server (serve --service) from runtime.json, or
@@ -253,6 +254,11 @@ internal static class Opencode2Command
         }
 
         b.Append(CultureInfo.InvariantCulture, $"  config    {ContextLine.Escape(r.ConfigFile)} (update disabled, mode 600)\n");
+        if (r.Compaction is { } compaction)
+        {
+            // R5 (plan G17): the install log records the string and what it was computed from.
+            b.Append(CultureInfo.InvariantCulture, $"  compact   {compaction.Describe()}\n");
+        }
         b.Append(CultureInfo.InvariantCulture, $"  service   {ContextLine.Escape(r.ServiceFile)} (port {r.Port}, password {(r.PasswordKept ? "kept" : "created")}, mode 600)\n");
         b.Append(CultureInfo.InvariantCulture, $"  password  {ContextLine.Escape(r.PasswordFile)} (the clients' copy, mode 600)\n");
         b.Append(CultureInfo.InvariantCulture, $"  git       {ContextLine.Escape(r.GitConfig)} (user.name and user.email only)\n");

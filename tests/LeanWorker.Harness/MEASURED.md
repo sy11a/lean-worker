@@ -495,6 +495,90 @@ and no metadata or permissions (2.4.2's `/openapi.json`: the child inherits both
 Run on: `a9578fd` (opencode 2.4.2), passed. A child of an orchestrator carries the orchestrator's metadata and is
 refused every tool by the guard (the operator's root-only decision, #277); the pass-through does not reach it.
 
+## HX-R3-succession (P3-13)
+
+`SuccessionCases.HX_R3_successionAsync`: guard and reload loaded; an orchestrator at 41 % writes its handoff after the
+line steer and its turn ends; the plugin's drive (15 s timer) creates the successor (`ses_lw` + 24 hex of SHA-256 of
+`<track>/<run>#2`), prompts it with the `succession` steer, waits for its first finished step and archives the
+predecessor. To record: the successor's metadata and model (the plugin's create gives none), the predecessor's message
+shapes (the tool part and the `idle` message the read-side trigger assumes), the plugin's lines.
+Run on `cf1aad3` (2026-12-03, 15/15 green): the successor `ses_lwa5c7…` has metadata `{track, role: orchestrator, run, owner, generation: 2, handoff,
+predecessor}`; it was prompted with the `succession` steer (listed, carried by a stub request), finished one step
+(`assistant` finish `stop`, then `idle` outcome `succeeded`), and the predecessor was archived within 120 s. The
+predecessor's write is a `tool` part `{name: write, state: {status: completed, input: {path, content}}}` in an `assistant`
+message with finish `tool-calls`; the turn ends with an `idle` message `{outcome: succeeded}`.
+
+P3-13 fix (`2b290d4`): the create passes the predecessor's `model` (`Model.Ref`) and `agent`. To record:
+- the successor's `model` and `agent` as the server holds them: `{id: glm-5.3, providerID: zai-coding-plan, variant:
+  default}`, agent `build`, the same as the predecessor's (run on `cf1aad3`, 2026-12-03, 15/15 green);
+- the model the successor's stub requests ask for, and whether it is the predecessor's ("the successor uses the
+  predecessor's model: True/False"): the stub requests ask for `glm-5.3`; True;
+- whether 2.4.2 accepted the create with `model` and `agent` (no `successor-create` from a rejected body): accepted; the successor finished a
+  step and the predecessor was archived within 120 s.
+
+## HX-R4-reload-failures (P3-13)
+
+`SuccessionCases.HX_R4_reload_failuresAsync`: only `successor-create` is driven (a wrong session already at the
+successor's id). `no-handoff` and `successor-first-step` wait `FAILURE_WAIT_MS` (10 min, a constant with no environment
+knob); a failed first step would need a model error the stub has no marker for. Run on `cf1aad3` (2026-12-03, 15/15 green): `successor-create` decided
+within 120 s ("ses_lw1518…'s metadata run is not …"), `reloadFailed` written; the session's shell ran again afterwards.
+
+P3-13 fix (`2b290d4`): the rig's server has `LEAN_WORKER_RELOAD_WAIT_SECONDS=5`, and all three causes are driven in one
+server: `successor-create` as before; `no-handoff` (an orchestrator past its line that writes no handoff);
+`successor-first-step` (a predecessor whose hand-made track `hx-succession SLOW=60 r4` puts the stub's `SLOW=60` into
+the successor's prompt only, so its first step takes 60 s). To record:
+- `no-handoff`: decided within the 120 s limit, its `reloadFailed`, the plugin's reason text (`5 seconds`): decided, `reloadFailed {cause:
+  no-handoff}`, reason "no handoff written and turn ended within 5 seconds of the line steer", no handoff on disk (run on `cf1aad3`, 2026-12-03, 15/15 green);
+- `successor-first-step`: the successor created and prompted, decided within the limit, nothing archived: created (generation 2, the
+  predecessor's model and agent), prompted, `reloadFailed {cause: successor-first-step}` "has no finished step 5 seconds
+  after its create"; the predecessor's metadata holds no archive;
+- whether the plugins accepted the hand-made track (no refusal of the predecessor's handoff write): accepted; the handoff write
+  completed and the successor's metadata carries the track as given.
+
+## HX-R5-compaction-backstop (P3-13)
+
+`SuccessionCases.HX_R5_compaction_backstopAsync`: `compaction.buffer` as install computes it for the shipped line
+(`"55%"`), a handoff on disk, one step at 50 %. To record: whether native compaction starts, whether the plugin's hook
+sets the handoff as the summary, and whether 2.4.2 still makes a model call for the summary. Measured: native compaction starts above the line, 2.4.2 ignores a
+hook-set `summary` and still makes the summary model call (below).
+
+P3-13 fix (`2b290d4`): 2.4.2 ignores a hook-set `summary` (the run on `0067f4f`: the summary calls ran, the handoff
+reached neither them nor the messages). The hook now adds the handoff text to the request's `system` or `messages`; the
+case asserts a stub request of the compaction carries it. To record:
+- the branch the plugin's log line names (`system`, `messages` or not added): `system` (run on `cf1aad3`, 2026-12-03, 15/15 green);
+- which stub requests carry the text, and where (the message's index and role): 4 of the turn's 5 requests, i.e. every
+  compaction request (two summary requests and their two template retries), each in message 1 (role `system`); the
+  turn's first request (before compaction) does not;
+- whether the session's messages then hold the text (the stub's summary answer does not echo it): no. Both compactions ended
+  `session.compaction.failed`: the stub's answer does not fill 2.4.2's summary template, so 2.4.2 retries once and then
+  fails the compaction (a stub limit, not the plugin's). Afterwards #279's re-post of the line steer ran (same id).
+
+## HX-279-steer-at-turn-end (P3-13)
+
+`SuccessionCases.HX_279_steer_at_turn_endAsync`: the crossing step is the turn's last call (no check after it); the
+plugin's drive or scan must post the line steer to the idle session. To record: whether and when it is listed, how many
+times. Run on `cf1aad3` (2026-12-03, 15/15 green): the turn made 1 request with no tool call; the plugin logged "its turn ended without the line steer …
+delivered; posted again with the same id", the steer was listed once within 120 s, one stub request carried it, and the
+next check found it listed and did not send it again.
+
+## HX-R3-reload-realm (P3-13, route 1)
+
+`SuccessionCases.HX_R3_reload_realmAsync`: a probe dropped into the global plugin folder and the reload plugin's entry
+rewritten unchanged (HX-M7-plugin-load r1, r2). To record: whether the probe sees `Symbol.for("lean-worker-reload.drives")`
+on its `globalThis`, its setup count across reloads, and whether an old instance's hooks still fire (the "at its line"
+lines and steers for one crossing). Run on `cf1aad3` (2026-12-03, 15/15 green): one realm. The probe was evaluated twice and set up twice, and each time saw
+the reload plugin's `drives` key on its `globalThis` (a `Map`). Rewriting the reload plugin's `index.ts` left it
+`active` in `/api/plugin`. One crossing gave one "at its line" line and one steer; both tool calls after it were
+refused. No second instance's hooks fired.
+
+## HX-K5-wake-succession-plugin (P3-13)
+
+`SuccessionCases.HX_K5_wake_succession_pluginAsync`: the K5 re-run against the plugin's succession (the predecessor
+archived by the plugin, then a worker run's wake). The held variants of `WakeCases` are not re-run (their handler is
+private and the plugin's 15 s drive gives no chosen moment). Run on `cf1aad3` (2026-12-03, 15/15 green): the plugin created, prompted and archived as in
+HX-R3; the worker run exited 0 and its wake was delivered to the successor (`send 1: delivered`), not to the
+predecessor.
+
 ## HX-M7-attach (plan G7, A4)
 
 Run: `opencode attach --help` and `opencode run --help`. The TUI is not started: it needs a terminal.

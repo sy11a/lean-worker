@@ -3,8 +3,9 @@
 // needs its report.md path), an orchestrator carries handoff (R2 reads the handoff path from here); a successor (I6)
 // carries predecessor. Opencode keeps metadata opaque, so a session made by someone else (a TUI's own session, another
 // tool) may hold anything: TrackSessions reads this shape only for sessions whose metadata names the track it looks
-// for. Unknown keys are refused; the keys later slices add (R4's reloadFailed) are added here with them. W2's blocked
-// ("budget", a worker's only) is set by the launcher's PATCH at the cap, never on create.
+// for. Unknown keys are refused. W2's blocked ("budget", a worker's only) is set by the launcher's PATCH at the cap, never
+// on create. R4's reloadFailed ({at, cause}, an orchestrator's only) is written by the reload plugin (P3-13), never by the
+// launcher: it is read so that a track whose reload failed is still found (I3, K3), and kept on a write-back.
 //
 // The session id is chosen by the launcher (I4): "ses_lw" + the first 24 hex digits of SHA-256 of "<track>/<run>", the
 // input and digits of K2's message id ("msg_lw" + the same digits). POST /api/session with an id that exists returns
@@ -22,6 +23,22 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
     /// the guard then refuses every tool but a write of <c>&lt;runDir&gt;/report.md</c>. Null on create.
     /// </summary>
     public string? Blocked { get; init; }
+
+    /// <summary>
+    /// R4: the cause of <c>reloadFailed</c> (<c>no-handoff</c>, <c>successor-create</c>, <c>successor-first-step</c>, or
+    /// what the plugin wrote, at most <see cref="MaxReloadText"/> characters), null when the key is absent or null.
+    /// </summary>
+    public string? ReloadFailedCause { get; init; }
+
+    /// <summary>
+    /// R4: the <c>at</c> of <c>reloadFailed</c> (the plugin writes an ISO 8601 time), null when absent.
+    /// </summary>
+    public string? ReloadFailedAt { get; init; }
+
+    /// <summary>
+    /// The longest <c>reloadFailed</c> text kept (a longer one is cut).
+    /// </summary>
+    public const int MaxReloadText = 100;
 
     /// <summary>
     /// The one value of <see cref="Blocked"/> (W2).
@@ -57,7 +74,7 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
 
     private static readonly HashSet<string> _keys = new(StringComparer.Ordinal)
     {
-        "track", "role", "run", "owner", "generation", "runDir", "handoff", "predecessor", "blocked",
+        "track", "role", "run", "owner", "generation", "runDir", "handoff", "predecessor", "blocked", "reloadFailed",
     };
 
     /// <summary>
@@ -109,24 +126,15 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
             ["owner"] = Owner,
             ["generation"] = Generation,
         };
-        if (RunDir is not null)
+        (string Key, string? Value)[] optional = [("runDir", RunDir), ("handoff", Handoff), ("predecessor", Predecessor), ("blocked", Blocked)];
+        foreach ((string key, string? value) in optional.Where(p => p.Value is not null))
         {
-            o["runDir"] = RunDir;
+            o[key] = value;
         }
 
-        if (Handoff is not null)
+        if (ReloadFailedCause is not null)
         {
-            o["handoff"] = Handoff;
-        }
-
-        if (Predecessor is not null)
-        {
-            o["predecessor"] = Predecessor;
-        }
-
-        if (Blocked is not null)
-        {
-            o["blocked"] = Blocked;
+            o["reloadFailed"] = new JsonObject { ["at"] = ReloadFailedAt, ["cause"] = ReloadFailedCause };
         }
 
         return o;
@@ -155,10 +163,13 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
 
         try
         {
+            (string? at, string? cause) = ReloadFailed(o);
             return Checked(new SessionMeta(Required(o, "track"), Required(o, "role"), Required(o, "run"),
                 Required(o, "owner"), generation, Optional(o, "runDir"), Optional(o, "handoff"), Optional(o, "predecessor"))
             {
                 Blocked = Optional(o, "blocked"),
+                ReloadFailedAt = at,
+                ReloadFailedCause = cause,
             });
         }
         catch (LaunchException ex)
@@ -224,6 +235,28 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
     }
 
     private static bool Absolute(string? path) => path is not null && Path.IsPathFullyQualified(path);
+
+    /// <summary>
+    /// R4's <c>reloadFailed</c>: absent or null is none; an object gives its <c>at</c> and <c>cause</c> (each a string,
+    /// cut at <see cref="MaxReloadText"/>; a cause that is not a string reads <c>unknown</c>); a string is the cause
+    /// itself; any other value reads <c>unknown</c>. Never refused: a track whose reload failed must stay findable (I3, K3).
+    /// </summary>
+    private static (string? At, string? Cause) ReloadFailed(JsonObject o)
+    {
+        if (!o.TryGetPropertyValue("reloadFailed", out JsonNode? node) || node is null)
+        {
+            return (null, null);
+        }
+
+        if (node is not JsonObject failed)
+        {
+            return (null, Text(node) ?? "unknown");
+        }
+
+        return (Text(failed["at"]), Text(failed["cause"]) ?? "unknown");
+
+        static string? Text(JsonNode? n) => n is JsonValue v && v.TryGetValue(out string? s) && s.Length > 0 ? TerminalText.Clean(s, MaxReloadText) : null;
+    }
 
     private static string Required(JsonObject o, string key) =>
         Optional(o, key) ?? throw new LaunchException($"it has no string \"{key}\"");

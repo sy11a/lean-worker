@@ -33,6 +33,18 @@ internal sealed record ServerSnapshot(
     public IReadOnlySet<string> InboxUnchecked { get; init; } = _none;
 
     /// <summary>
+    /// C1 of the live opencode orchestrator sessions (P3-13): the newest finished assistant step's five fields over the
+    /// model's divisor (as the reload plugin computes it), per session; a session missing here shows <c>-</c>.
+    /// </summary>
+    public IReadOnlyDictionary<string, double> Fills { get; init; } = new Dictionary<string, double>(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The live orchestrator sessions whose location's plugin list (R1's location check, P3-13's watch) failed: the
+    /// reload plugin is not shown active where they run (T8 mark). A check skipped by a bound is not here.
+    /// </summary>
+    public IReadOnlySet<string> ReloadInactive { get; init; } = _none;
+
+    /// <summary>
     /// Whether session <paramref name="id"/> could be waiting unseen: its permission read is missing, or it is not
     /// running (<paramref name="active"/>) and its inbox read is missing. Such a session is never called idle or
     /// running with confidence.

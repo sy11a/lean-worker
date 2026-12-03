@@ -75,6 +75,12 @@ internal sealed record ServerSession(string Id)
     public bool ReloadFailed { get; init; }
 
     /// <summary>
+    /// R4: <c>metadata.reloadFailed.cause</c> when it is a string, or <c>reloadFailed</c> itself when it is one (cut at
+    /// <see cref="SessionMeta.MaxReloadText"/>, cleaned for the terminal); null otherwise (the mark then shows no cause).
+    /// </summary>
+    public string? ReloadFailedCause { get; init; }
+
+    /// <summary>
     /// Busy without a later idle: an execution started and has not ended (or was cut by a server restart, S6).
     /// </summary>
     public bool BusyWithoutIdle => Busy is { } busy && (Idle is not { } idle || idle < busy);
@@ -106,6 +112,7 @@ internal sealed record ServerSession(string Id)
     private static ServerSession WithMeta(ServerSession s, JsonObject meta)
     {
         string? runDir = Str(meta, "runDir", MaxPath);
+        JsonNode? failed = meta.TryGetPropertyValue("reloadFailed", out JsonNode? value) ? value : null;
         return s with
         {
             Track = Str(meta, "track", 200) is { } track && OwnerKeys.ValidTrack(track) ? track : null,
@@ -113,7 +120,8 @@ internal sealed record ServerSession(string Id)
             Run = OwnerKeys.RunId(Str(meta, "run", 200)),
             Generation = meta["generation"] is JsonValue g && g.GetValueKind() is JsonValueKind.Number && g.TryGetValue(out int n) && n >= 1 ? n : null,
             RunDir = runDir is not null && Path.IsPathFullyQualified(runDir) ? runDir : null,
-            ReloadFailed = meta.TryGetPropertyValue("reloadFailed", out JsonNode? failed) && failed is not null,
+            ReloadFailed = failed is not null,
+            ReloadFailedCause = (failed is JsonObject f ? Str(f, "cause", 1000) : Str(meta, "reloadFailed", 1000)) is { } cause ? TerminalText.Clean(cause, SessionMeta.MaxReloadText) : null,
         };
     }
 

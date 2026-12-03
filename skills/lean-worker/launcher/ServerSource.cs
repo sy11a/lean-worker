@@ -13,7 +13,13 @@
 //     stopped, it is stale until the next snapshot reads its inbox (m-a). A permission read cut at MaxItems does not
 //     count its location as read (m-b);
 //   - the sessions a run of the index names but the listing does not hold (archived, or unknown: a 404 is lost),
-//     looked up one by one (GET /api/session/<id>, at most MaxProbes), before the waiting reads, which cover them too.
+//     looked up one by one (GET /api/session/<id>, at most MaxProbes), before the waiting reads, which cover them too;
+//   - for each live orchestrator session (role orchestrator, not archived, with a directory; P3-13): its fill (C1,
+//     OrchestratorReads: the newest finished assistant step over its model's divisor from GET /api/model for its
+//     directory, one model read per directory; at most MaxProbes sessions) and its location's plugin list (R1's location
+//     check: lean-worker-reload active there; at most MaxLocations directories). A check that fails (an answer without
+//     the plugin active, for another location, or an error status) marks the sessions there (ReloadInactive); a read the
+//     deadline or the connection cut is only counted as failed.
 // Every answer is untrusted input: bounded in size by Opencode2Api (MaxBody), parsed strictly (no duplicate key), then
 // checked per field (ServerSession); an answer of the wrong shape for the listing or the active set makes the whole
 // source stale, a wrong item or a failed sub-read only drops that item (counted in the note). The whole read has one
@@ -87,6 +93,8 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         {
             PermissionsUnchecked = probes.PermissionsUnchecked,
             InboxUnchecked = probes.InboxUnchecked,
+            Fills = probes.Fills,
+            ReloadInactive = probes.ReloadInactive,
         };
     }
 
@@ -205,6 +213,18 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
         public Dictionary<string, IReadOnlySet<string>> Permissions { get; } = new(StringComparer.Ordinal);
 
+        /// <summary>
+        /// The fills of the live orchestrator sessions (P3-13).
+        /// </summary>
+        public Dictionary<string, double> Fills { get; } = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The live orchestrator sessions whose location does not show the reload plugin active (P3-13).
+        /// </summary>
+        public HashSet<string> ReloadInactive { get; } = new(StringComparer.Ordinal);
+
+        private readonly Dictionary<string, Task<JsonNode?>> _models = new(StringComparer.Ordinal);
+
         public int Failed => Volatile.Read(ref _failed);
 
         /// <summary>
@@ -244,6 +264,13 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             List<Func<Task>> reads = [async () => await PermissionsAsync(directory: null).ConfigureAwait(false)];
             reads.AddRange(locations.Select(dir => (Func<Task>)(async () => await PermissionsAsync(dir).ConfigureAwait(false))));
             reads.AddRange(inboxes.Select(id => (Func<Task>)(async () => await InboxAsync(id).ConfigureAwait(false))));
+
+            // P3-13: each live orchestrator's fill (at most MaxProbes) and its location's reload plugin check (at most
+            // MaxLocations directories), after the waiting reads in the same workers.
+            List<ServerSession> orchestrators = [.. ranked.Where(s => s.Role is SessionMeta.Orchestrator && !s.Archived && s.Directory is not null)];
+            reads.AddRange(orchestrators.Take(limits.MaxProbes).Select(s => (Func<Task>)(async () => await FillAsync(s).ConfigureAwait(false))));
+            reads.AddRange(orchestrators.Select(s => s.Directory!).Distinct(StringComparer.Ordinal).Take(limits.MaxLocations)
+                .Select(dir => (Func<Task>)(async () => await ReloadAsync(dir, orchestrators).ConfigureAwait(false))));
             await Task.WhenAll(Workers(reads)).ConfigureAwait(false);
             lock (_gate)
             {
@@ -386,6 +413,76 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             {
                 Inbox[id] = Math.Min(data.Count, MaxItems);
                 _ = _inboxRead.Add(id);
+            }
+        }
+
+        /// <summary>
+        /// C1 of a live orchestrator session (<see cref="OrchestratorReads.NewestStep"/> over its model's divisor in its
+        /// directory, the model list read once per directory in this snapshot); nothing found leaves it out of
+        /// <see cref="Fills"/> (its cell <c>-</c>).
+        /// </summary>
+        private async Task FillAsync(ServerSession s)
+        {
+            JsonNode? answer = await server.GetAsync(OrchestratorReads.MessagesPath(s.Id), "GET /api/session/<id>/message", token).ConfigureAwait(false);
+            if (OrchestratorReads.NewestStep(answer) is not { } step)
+            {
+                return;
+            }
+
+            Task<JsonNode?> models;
+            lock (_gate)
+            {
+                if (_models.TryGetValue(s.Directory!, out Task<JsonNode?>? cached))
+                {
+                    models = cached;
+                }
+                else
+                {
+                    models = server.GetAsync(OrchestratorReads.ModelsPath(s.Directory!), "GET /api/model", token);
+                    _models[s.Directory!] = models;
+                }
+            }
+
+            if (OrchestratorReads.Share(step.Tokens, ModelLimits.FromApiModel(await models.ConfigureAwait(false), step.Model)) is not { } share)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                Fills[s.Id] = share;
+            }
+        }
+
+        /// <summary>
+        /// R1's location check for <paramref name="directory"/> (<see cref="OrchestratorReads.ReloadProblem"/>): an
+        /// answer that fails it, or an error answer of the server, marks every live orchestrator there
+        /// (<see cref="ReloadInactive"/>); a read cut by the deadline or the connection is only counted as failed.
+        /// </summary>
+        private async Task ReloadAsync(string directory, List<ServerSession> orchestrators)
+        {
+            string? problem;
+            try
+            {
+                problem = OrchestratorReads.ReloadProblem(
+                    await server.GetAsync(OrchestratorReads.PluginsPath(directory), "GET /api/plugin (location)", token).ConfigureAwait(false), directory);
+            }
+            catch (LaunchException ex) when (ex.HttpStatus is not null)
+            {
+                problem = "the plugin list answered an error";
+            }
+
+            if (problem is null)
+            {
+                return;
+            }
+
+            lock (_gate)
+            {
+                foreach (ServerSession s in orchestrators.Where(s => string.Equals(s.Directory, directory, StringComparison.Ordinal)))
+                {
+                    _ = ReloadInactive.Add(s.Id);
+                }
             }
         }
 

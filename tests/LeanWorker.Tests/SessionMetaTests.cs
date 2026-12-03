@@ -135,12 +135,68 @@ public sealed class SessionMetaTests
     [Fact]
     public void Read_refuses_an_unknown_key_and_names_it_and_the_session()
     {
+        // P3-13 accepts reloadFailed (R4), so another key stands for an unknown one.
         JsonObject json = WorkerJson();
-        json["reloadFailed"] = true;
+        json["reloadFailedAt"] = true;
 
         LaunchException ex = Assert.Throws<LaunchException>(() => SessionMeta.Read(json, "ses_one"));
 
-        Assert.Equal("the metadata of session ses_one has the unknown key \"reloadFailed\"", ex.Message);
+        Assert.Equal("the metadata of session ses_one has the unknown key \"reloadFailedAt\"", ex.Message);
+    }
+
+    // ---- R4: reloadFailed (P3-13), written by the reload plugin, read so that the track stays findable
+
+    [Fact]
+    public void R4_reloadFailed_as_the_plugin_writes_it_is_accepted_and_kept_last_on_a_write_back()
+    {
+        JsonObject json = OrchestratorJson();
+        json["reloadFailed"] = new JsonObject { ["at"] = "2026-12-03T00:10:00.000Z", ["cause"] = "no-handoff" };
+
+        SessionMeta meta = SessionMeta.Read(json, "ses_one");
+
+        Assert.Equal("no-handoff", meta.ReloadFailedCause);
+        Assert.Equal("2026-12-03T00:10:00.000Z", meta.ReloadFailedAt);
+        JsonObject back = meta.ToJson();
+        Assert.Equal(["track", "role", "run", "owner", "generation", "handoff", "reloadFailed"], back.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal("{\"at\":\"2026-12-03T00:10:00.000Z\",\"cause\":\"no-handoff\"}", back["reloadFailed"]!.ToJsonString());
+        Assert.Equal(meta, SessionMeta.Read(back, "ses_one"));
+    }
+
+    [Theory]
+    [InlineData("{\"at\":\"t\",\"cause\":\"successor-create\"}", "t", "successor-create")]
+    [InlineData("{\"cause\":\"successor-first-step\"}", null, "successor-first-step")]
+    [InlineData("{\"at\":\"t\",\"cause\":7}", "t", "unknown")]
+    [InlineData("{}", null, "unknown")]
+    [InlineData("\"the handoff could not be read\"", null, "the handoff could not be read")]
+    [InlineData("true", null, "unknown")]
+    [InlineData("3", null, "unknown")]
+    [InlineData("[]", null, "unknown")]
+    [InlineData("null", null, null)]
+    public void R4_any_reloadFailed_value_is_read_never_refused_and_a_null_one_is_none(string value, string? at, string? cause)
+    {
+        JsonObject json = OrchestratorJson();
+        json["reloadFailed"] = JsonNode.Parse(value);
+
+        SessionMeta meta = SessionMeta.Read(json, "ses_one");
+
+        Assert.Equal(at, meta.ReloadFailedAt);
+        Assert.Equal(cause, meta.ReloadFailedCause);
+        Assert.Equal(cause is not null, meta.ToJson().ContainsKey("reloadFailed"));
+    }
+
+    [Fact]
+    public void R4_a_long_or_control_character_cause_is_cut_and_cleaned()
+    {
+        JsonObject json = OrchestratorJson();
+        json["reloadFailed"] = new JsonObject { ["cause"] = "a\u001bb" + new string('x', 300) };
+
+        SessionMeta meta = SessionMeta.Read(json, "ses_one");
+
+        Assert.NotNull(meta.ReloadFailedCause);
+        Assert.Equal(SessionMeta.MaxReloadText, meta.ReloadFailedCause.Length);
+        Assert.EndsWith(TerminalText.CutMark.ToString(), meta.ReloadFailedCause, StringComparison.Ordinal);
+        Assert.DoesNotContain('\u001b', meta.ReloadFailedCause);
+        Assert.StartsWith("a", meta.ReloadFailedCause, StringComparison.Ordinal);
     }
 
     // ---- W2: blocked

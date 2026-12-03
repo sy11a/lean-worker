@@ -83,7 +83,9 @@ public sealed class Opencode2InstallTests : IDisposable
         // opencode.json: update disabled, formatter, lsp and snapshots exactly false (P3-05: M5, F2), the plugin folders
         // listed, mode 600.
         JsonObject config = JsonNode.Parse(await File.ReadAllTextAsync(_rig.ConfigFile, TestContext.Current.CancellationToken))!.AsObject();
-        Assert.Equal(["update", "formatter", "lsp", "snapshots", "plugins"], config.Select(kv => kv.Key), StringComparer.Ordinal);
+        // P3-13 (R5): compaction.buffer last, from the host's context lines.
+        Assert.Equal(["update", "formatter", "lsp", "snapshots", "plugins", "compaction"], config.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Matches("^\\{\"buffer\":\"[1-9][0-9]?%\"\\}$", config["compaction"]!.ToJsonString());
         Assert.Equal("disable", config["update"]!.GetValue<string>());
         Assert.All(PluginPins.OffKeys, k => Assert.Equal(System.Text.Json.JsonValueKind.False, config[k]!.GetValueKind()));
         Assert.Equal([_rig.ProbeFolder], config["plugins"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);

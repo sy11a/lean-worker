@@ -221,7 +221,13 @@ writes a status file the `status` command reads; read it instead of the run's fi
   (`context-line.json`) before every model call. At the line you get one message naming the
   session's handoff path (`metadata.handoff`): write the handoff there (the goal, what is done, what
   is in flight, open decisions, the next step) and end your turn. From then on every tool but
-  reading and writing that file is refused. If `context-line.json` is invalid, the launcher is not
+  reading and writing that file is refused. Once the file is written and your turn has ended, the
+  plugin starts a successor session (the next generation of the track, same handoff path), prompts
+  it to read the handoff, and archives your session after the successor's first step; as the
+  successor, read the handoff first. If no handoff comes within 10 minutes, or the successor cannot
+  be created or fails its first step, your session is unblocked for good and its metadata gets
+  `reloadFailed` (status shows `! reload failed (<cause>)`): tell the operator, hand over by hand.
+  If `context-line.json` is invalid, the launcher is not
   found, the model has no known limit, or the session's last step cannot be read from the server,
   the tools are blocked the same way and the message says
   why: tell the operator and end your turn; the block lifts once it is fixed.
@@ -455,7 +461,9 @@ other commands (same `dotnet run --project "<skill-dir>/launcher" -c Release --`
 - With an opencode 2 server configured (`runtime.json`), `status` without `--here`, `--run` or `--owner` shows the
   whole machine as one table: the runs, the server's sessions and the Claude orchestrator records, with the
   columns track, role, state, step, time in it, fill, cost, verdict and note. A `!` after the verdict marks an
-  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, or a failed reload; open wakes
+  undelivered wake, a `budget-exceeded`, `no-usage` or `permission-denied` run, a failed reload (with its cause),
+  or an opencode orchestrator whose directory does not show the reload plugin active (`reload plugin not active
+  here`); an opencode orchestrator's fill is its newest step's context share; open wakes
   draw this table even without a working server entry. A source that does not answer shows its rows as `stale`; so
   does a session whose waiting could not be checked (note `waiting not checked`, counted in the header), a Claude
   record whose pid cannot be verified, and, in `--watch`, the live runs while the run index

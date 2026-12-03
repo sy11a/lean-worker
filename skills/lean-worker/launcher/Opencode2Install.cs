@@ -65,6 +65,13 @@ internal sealed class Opencode2Install
     public required Func<string, IReadOnlyList<PluginFile>> PluginFiles { get; init; }
 
     /// <summary>
+    /// R5's <c>compaction.buffer</c> (plan G17, <see cref="LeanWorker.CompactionBuffer.ForHost"/>): computed from the
+    /// context lines in use before the first write, so an invalid <c>context-line.json</c> refuses the install. A test
+    /// gives its own.
+    /// </summary>
+    public Func<CompactionBuffer> Compaction { get; init; } = () => CompactionBuffer.ForHost();
+
+    /// <summary>
     /// The install as the shipped launcher runs it: runtime.json from the environment, the embedded list and plugin
     /// sources, the https download, the operator's git.
     /// </summary>
@@ -119,6 +126,7 @@ internal sealed class Opencode2Install
         PluginPins.RefuseUnlistedEntries(home, entry, "the install is refused");
         string gitText = await GitIdentity.ConfigTextAsync(GitConfig).ConfigureAwait(false);
         SortedDictionary<string, IReadOnlyList<PluginFile>> sources = Sources(entry);
+        CompactionBuffer compaction = Compaction();
         CreateFolders(home);
 
         await InstallPackageAsync(version, entry.Integrity, home, cancellationToken).ConfigureAwait(false);
@@ -133,14 +141,17 @@ internal sealed class Opencode2Install
             plugins.Add((name, folder, entry.Plugins[name]));
         }
 
-        bool kept = WriteSettings(home, server, [.. plugins.Select(p => p.Folder)]);
+        bool kept = WriteSettings(home, server, [.. plugins.Select(p => p.Folder)], compaction.Value);
         string gitConfig = Path.Combine(home.Root, PluginPins.GitConfigName);
         V2HomeFiles.WriteAtomic(gitConfig, Json.Utf8.GetBytes(gitText), V2HomeFiles.Mode600);
 
         home.Check();
         PluginPins.Check(home, entry);
         return new Opencode2InstallResult(version, home.Root, home.Lib(version), home.Binary, target, plugins,
-            home.ConfigFile, home.ServiceFile, server.Url.Port, kept, server.PasswordFile, gitConfig, server.Unit);
+            home.ConfigFile, home.ServiceFile, server.Url.Port, kept, server.PasswordFile, gitConfig, server.Unit)
+        {
+            Compaction = compaction,
+        };
     }
 
     /// <summary>
@@ -347,10 +358,11 @@ internal sealed class Opencode2Install
     }
 
     /// <summary>
-    /// Writes the global config (<c>{"update": "disable", "formatter": false, "lsp": false, "snapshots": false, "plugins": [...]}</c>), <c>service.json</c>
+    /// Writes the global config (<c>{"update": "disable", "formatter": false, "lsp": false, "snapshots": false, "plugins": [...]}</c>
+    /// with R5's <c>compaction.buffer</c>), <c>service.json</c>
     /// (<c>{port, password}</c>) and the password file, all mode 600; returns whether the password was kept.
     /// </summary>
-    private static bool WriteSettings(V2Home home, Opencode2Config server, string[] pluginFolders)
+    private static bool WriteSettings(V2Home home, Opencode2Config server, string[] pluginFolders, string buffer)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -364,6 +376,7 @@ internal sealed class Opencode2Install
             ["lsp"] = false,
             ["snapshots"] = false,
             ["plugins"] = new JsonArray([.. pluginFolders.Select(p => (JsonNode?)JsonValue.Create(p))]),
+            ["compaction"] = new JsonObject { ["buffer"] = buffer },
         };
         V2HomeFiles.WriteAtomic(home.ConfigFile, Json.Utf8.GetBytes(config.ToJsonString(Json.Indented) + "\n"), V2HomeFiles.Mode600);
 

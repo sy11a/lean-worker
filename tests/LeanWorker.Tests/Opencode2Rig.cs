@@ -165,8 +165,14 @@ internal sealed class Opencode2Rig : IDisposable
             Download = new LocalDownload(this),
             GitConfig = key => Task.FromResult(Git.GetValueOrDefault(key)),
             PluginFiles = name => PluginSources.TryGetValue(name, out IReadOnlyList<PluginFile>? files) ? files : [],
+            Compaction = Compaction ?? (() => CompactionBuffer.ForHost()),
         };
     }
+
+    /// <summary>
+    /// R5 (P3-13): the install's compaction buffer seam; null keeps the shipped one (the host's context lines).
+    /// </summary>
+    public Func<CompactionBuffer>? Compaction { get; set; }
 
     public async Task<Opencode2InstallResult> RunAsync(string version = Version, OpencodeVersions? versions = null)
     {

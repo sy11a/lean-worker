@@ -14,7 +14,7 @@
 //
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
-// directory), both set by the unit (plan G18); <v2 home>/.config/opencode/service.json ({port, password}) for
+// directory), both set by the unit (plan G18), and LEAN_WORKER_RELOAD_WAIT_SECONDS (R4's two waits, 10.); <v2 home>/.config/opencode/service.json ({port, password}) for
 // GET /api/model and GET /api/session/<id>/message. The password goes only into those calls' Authorization header:
 // never into argv, the log, a steer or an error text. Every server answer is bounded in size and time and read field by
 // field (a field of the wrong type is a failed read).
@@ -77,14 +77,98 @@
 //    unanswered: the id is kept, the mark cleared, and the next check sends the same id again (m5), safe by the
 //    server's id dedupe. A failed call is sent again, with the same id, on the next check.
 //
+// P3-13 (#196 part 2; #279, #282, #283):
+// 8. R3, the trigger: a session at its line (blocked, no reloadFailed) whose handoff was written and whose turn then
+//    ended. Written: a write or edit of exactly the handoff path seen in tool.hook("execute.after") with a status that is
+//    not a failure, or, from the message read (what survives a reload), a tool part of an assistant message after the
+//    crossing step (the first finished step whose fill reached the line; the line steer's message when the fill cannot
+//    be recomputed) with that name, state.status "completed" and the handoff path. Ended: a session.execution.* end
+//    event after the write, or an `idle` message after the write in the read. And the file reads back non-empty
+//    (MAX_HANDOFF_BYTES at most, a regular file). Until then the session stays blocked.
+// 9. R3, the succession (drive(), one step per call, every step decided from what the server holds): the successor's
+//    id is `ses_lw` + 24 hex of SHA-256(`<track>/<run>#<generation + 1>`) of the predecessor's metadata, so a reload,
+//    a second plugin instance or a retry finds the same session. A predecessor whose metadata has no track, owner, run
+//    and integer generation is R4 successor-create at the trigger (before it, it stays blocked as at its line). Absent
+//    and triggered: POST /api/session {id, metadata: {track, role: "orchestrator", run, owner, generation + 1, handoff,
+//    predecessor}, location: {directory}, model, agent} (model {id, providerID, variant} and agent from the predecessor's
+//    newest finished assistant message, else from the predecessor session; each left out when neither names one; an
+//    existing id is answered unchanged, I4), confirmed with GET /api/session/<id> (id, those keys, the directory); a
+//    failed create or confirmation is tried again on the next drive, CREATE_ATTEMPTS in all. Present: it must be this
+//    predecessor's successor; it is prompted by ctx.session.synthetic with the fixed id steerId(successor,
+//    "succession") (delivery "steer"; to an idle session it starts one call, HX-K5 a) until its message read lists that
+//    id (the predecessor's reloadFailed re-read before each post and before the create POST); while the read does not
+//    list the prompt the drive ends after its post attempt (M2). Then the drive waits for its first finished assistant
+//    message after the prompt in the read (not the event alone); one whose finish is "error" or that carries an error,
+//    or an `idle` message with outcome "failed" after the prompt and before it, is a failed step. Then the predecessor
+//    is archived (PATCH /api/session/<id> {archived: true}, confirmed by GET: time.archived); once that step was seen
+//    (firstStepSeen, a succession mark every instance shares, M1') no failed drive decides a cause, and each drive goes
+//    straight to the archive, retried with no clock and no successor message read (M1, n5).
+// 10. R4: no-handoff (FAILURE_WAIT_MS after the line steer, its message's time.created when the read lists it, else the
+//    time this instance saw the line, with no trigger and no successor), successor-create (CREATE_ATTEMPTS failed, or a
+//    session holds the successor's id that is not this one's successor), successor-first-step (no finished step
+//    within FAILURE_WAIT_MS of the successor's time.created, or a failed one). The wait is FAILURE_WAIT_MS, or
+//    LEAN_WORKER_RELOAD_WAIT_SECONDS of the server's environment (an integer 5..600; anything else is the default and
+//    a log line). A drive whose read fails (the predecessor, its messages, the successor or its messages) counts against
+//    the clock of where the succession stands: successor-first-step from the successor's time.created once it was
+//    confirmed, successor-create from the trigger once seen, no-handoff from the line steer before; past it that cause
+//    is decided as above, so a server that keeps failing a read never holds the session blocked for longer. The hooks'
+//    marks alone start successor-create's clock (m5). no-handoff only after the successor's id read answered 404: a
+//    failed read of it throws, and overdue re-reads it first (found: on as after its create; failing: nothing until
+//    twice the wait, M3 a). successor-first-step by a failed drive only after overdue re-read the successor's
+//    messages: a step after its prompt sets firstStepSeen and decides nothing; the re-read failing: nothing until twice
+//    the wait (M1' b). The clocks and firstStepSeen are succession marks in a map under a registered Symbol of
+//    globalThis, shared by every instance and every reload in the server process (M1' a). After the last failed create
+//    a successor read goes on with it (m4); a session read as a non-orchestrator loses its state and block (M4). On
+//    any: the predecessor's metadata is re-read and written whole with reloadFailed {at (ISO time), cause}
+//    (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id> {metadata} when it fails),
+//    confirmed by a re-read, and tried again on the next drive until it holds; the predecessor is unblocked at once (no
+//    line block and no line steer for the rest of its life, also after a reload: a session whose metadata has
+//    reloadFailed is never at its line). No retry of the succession. The sweep (n1, n3): after any R4 (this
+//    instance's own cause, or another's reloadFailed read by a drive, a check or the archive's re-read), a shared
+//    "sweep pending" mark keeps the predecessor driven, unblocked, until a read shows its successor at 404, not its
+//    successor, archived, or with a finished step after its succession prompt (kept: a log line names both
+//    orchestrators, which may then both be live; status shows both, K3 wakes the higher generation); a successor
+//    created unprompted, or prompted without a step, is archived (PATCH {archived: true}, confirmed by a read). A
+//    failed sweep is tried again on each drive; the timer and the scan drive a pending sweep (the scan also when the
+//    metadata says reloadFailed), and a check that unblocks on reloadFailed kicks a drive. One cause per succession
+//    (fix 4): the decided {cause, at} is a shared succession mark set with the sweep's by every decision (fail,
+//    abandon, a check's and the archive's re-read); an instance holding the predecessor at its line adopts it at once
+//    (its tool guard, a check, a drive before any read or sweep): unblocked with that cause, the same {cause, at} kept
+//    as its own write (retried by whichever instance drives while the metadata lacks reloadFailed), never a second
+//    cause. A failing write never holds the sweep back; a failing sweep never keeps an instance blocked.
+// 11. #279: while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and the
+//    line steer's id not listed posts the line steer again with the same id (to an idle session it starts one call),
+//    at most once per REPOST_WAIT_MS per instance; listed means delivered, nothing to do.
+// 12. R5: session.hook("compaction") gets the compaction model request (sessionID, model, system, messages, options,
+//    agent, tools: HX-M7-plugin-api d). 2.4.2 ignores a `summary` set there: the summary model call still runs, and the
+//    handoff reached neither that call nor the messages (HX-R5-compaction-backstop on 0067f4f). So for an orchestrator
+//    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) the hook adds the handoff's
+//    text, with a line asking the summary to carry it whole, to the request the summary model sees: to `system` (a
+//    string: appended; a list of strings, of {type: "text", text} or of {role: "system", content}: one more entry of
+//    that shape), else to `messages` (one user message, of the last message's content shape, before the last, which is
+//    2.4.2's summary instruction). A request of neither shape is left as is, with a log line. Nothing depends on the
+//    call being skipped.
+// 13. #282: a check without a request model takes the session's model, else the model of the newest finished assistant
+//    message of its read; a probe (execute.before's check of a session without a state, or the scan's) never steers.
+//    #283: readInfo bounds ctx.session.get by API_TIMEOUT_MS and, when it fails, reads GET /api/session/<id> through
+//    the plugin's server access.
+// 14. Resumption: a timer drives every session at its line every DRIVE_INTERVAL_MS, and a scan (first after
+//    SCAN_FIRST_MS, then every SCAN_INTERVAL_MS) lists the root sessions not archived and probes each orchestrator
+//    without a state, so an idle predecessor (after a reload or a server restart) is found and driven again. Drives of
+//    one session never overlap: they are chained on a map under a registered Symbol of globalThis, which every instance
+//    of this plugin in the server process shares, as are the succession marks (M1'); each drive re-reads what it
+//    decides on.
+//
 // Concurrency: the context hooks of one session, the subscriber and execute.before interleave only at awaits. A check
 // reads the cache, and writes its result, only after its last await, in one synchronous run: it is numbered when it
 // starts, and its result is dropped when a later-started check of the session already wrote one (so a slow check over an
 // old context-line.json or an old message read cannot undo a newer one). The steer's in-flight mark is set in that same
 // run. execute.before awaits only for a session without a state (6.).
 //
-// State: in memory per plugin instance, keyed by session id, behind state(sessionId) (fill, line, steered,
-// blockedSince, cause), which P3-13 reads to start the succession. A server restart or a plugin reload loses it: the
+// State: in memory per plugin instance (but the succession marks, shared in the process, M1'), keyed by session id,
+// behind state(sessionId) (fill, line, steered,
+// blockedSince, cause). The succession never decides on it alone (its steered false does not mean no steer was posted,
+// a null state does not mean unblocked): each drive re-reads the server. A server restart or a plugin reload loses it: the
 // session's next context hook, or its next tool call, rebuilds it from the message read (a block at the line comes back
 // at that check; its steer is skipped when the message read lists it, else sent again with the same id, which the
 // server's id dedupe delivers once: HX-R2-steer-repeat).
@@ -95,15 +179,47 @@
 import { execFile } from "node:child_process"
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { readFileSync, realpathSync, statSync } from "node:fs"
+import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, constants as fsConstants } from "node:fs"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const PREFIX = "lean-worker-reload: "
-const KNOWN_HOOKS = new Set(["session:context", "tool:execute.before"])
-const HOOKS: ReadonlyArray<readonly [string, string]> = [["session", "context"], ["tool", "execute.before"]]
+const KNOWN_HOOKS = new Set(["session:context", "session:compaction", "tool:execute.before", "tool:execute.after"])
+const HOOKS: ReadonlyArray<readonly [string, string]> = [["session", "context"], ["session", "compaction"], ["tool", "execute.before"], ["tool", "execute.after"]]
 const ORCHESTRATOR = "orchestrator"
 const STEP_ENDED = "session.step.ended"
+// The end of an execution (a turn), any outcome (fixtures/2.4.2/events.json).
+const EXECUTION_ENDS = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
+const SESSION_PREFIX = "ses_lw"
+// R4's two waits: the handoff after the line steer, and the successor's first finished step after its create. The
+// server's environment may set them (whole seconds, WAIT_MIN_SECONDS..WAIT_MAX_SECONDS; anything else: the default).
+const FAILURE_WAIT_MS = 10 * 60 * 1000
+const WAIT_VARIABLE = "LEAN_WORKER_RELOAD_WAIT_SECONDS"
+const WAIT_MIN_SECONDS = 5
+const WAIT_MAX_SECONDS = 600
+// How often a session at its line is driven, when the scan of root sessions first runs and then runs again, how long a
+// #279 re-post of the line steer waits before the next, how often a failed successor create is tried.
+const DRIVE_INTERVAL_MS = 15000
+const SCAN_FIRST_MS = 10000
+const SCAN_INTERVAL_MS = 60000
+const REPOST_WAIT_MS = 60000
+const CREATE_ATTEMPTS = 3
+// The most pages of the scan's session list (50 a page, as the launcher's I7 listing), and the most bytes of an answer
+// of a single session call (create, get, patch, a list page).
+const SCAN_PAGE = 50
+const MAX_SCAN_PAGES = 100
+const MAX_SESSION_BYTES = 4 << 20
+// The most bytes of the handoff file read back (R3's non-empty check) and added to the compaction request (R5).
+const MAX_HANDOFF_BYTES = 64 << 10
+// A tool state that ended without success, as execute.after may report it (R3: such a write never counts).
+const FAILED_STATUSES = new Set(["error", "failed", "failure", "denied", "rejected", "aborted", "cancelled", "canceled", "interrupted"])
+// The key of the drive chains every instance of this plugin in one server process shares (14.).
+const DRIVES = Symbol.for("lean-worker-reload.drives")
+// The key of the succession marks (Marks) every instance of this plugin in one server process shares (M1'), and the
+// most predecessors kept there (the oldest dropped).
+const SUCCESSIONS = Symbol.for("lean-worker-reload.successions")
+const MAX_MARKS = 10000
+type ReloadCause = "no-handoff" | "successor-create" | "successor-first-step"
 const LAUNCHER_VARIABLE = "LEAN_WORKER_BIN"
 const CONFIG_DIR_VARIABLE = "LEAN_WORKER_CONFIG_DIR"
 const PASSWORD_VARIABLES = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
@@ -150,14 +266,25 @@ const V2_HOME = ((): string | null => {
 type Cause = "line" | "no-handoff" | "line-file" | "no-launcher" | "unknown-limit" | "step-read" | "session-read"
 type Tokens = { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
 // The newest finished step of a message read: none yet, its message id and fields, or why it cannot be read.
-type StepRead = { kind: "none" } | { kind: "step"; message: string; tokens: Tokens } | { kind: "bad"; why: string }
+// A step carries the model of its message (#282), null when the message names none.
+type StepRead = { kind: "none" } | { kind: "step"; message: string; tokens: Tokens; model: string | null } | { kind: "bad"; why: string }
 // One GET on the v2 server (the seam under both server reads).
 type Get = (path: string, signal: AbortSignal) => Promise<Response>
+// One call with a JSON body on the v2 server (POST /api/session, PATCH /api/session/<id>): the seam under the succession.
+type Send = (method: string, path: string, body: unknown, signal: AbortSignal) => Promise<Response>
 type Failure = { cause: Cause; why: string }
 type LineResult = { ok: true; line: number } | { ok: false; cause: Cause; why: string }
 type LimitResult = { divisor: number; why: null } | { divisor: null; why: string }
 type RunResult = { code: number | null; stdout: string; stderr: string; error: string | null }
-type Info = { orchestrator: boolean; directory: string; handoff: unknown; model: string | null }
+// A session as readInfo reads it: for an orchestrator also its whole metadata (R4 writes it back whole), whether it
+// is archived, its reloadFailed (any non-null value) and its time.created (null when not a number); its model as the
+// create body's Model.Ref and its agent (the successor's, when its messages name none).
+type ModelRef = { id: string; providerID: string; variant?: string }
+type Info = {
+  orchestrator: boolean; directory: string; handoff: unknown; model: string | null
+  meta: Record<string, unknown> | null; archived: boolean; reloadFailed: boolean; created: number | null
+  ref: ModelRef | null; agent: string | null
+}
 
 type SessionState = {
   // The cache: the last session.step.ended with valid tokens, by its assistant message id (or the last check's step).
@@ -183,10 +310,56 @@ type SessionState = {
   // The number of the last check started, and of the last check whose result was written.
   started: number
   applied: number
+  // The divisor of the last check (R3 recomputes the crossing step from the read with it), null when unknown.
+  divisor: number | null
+  // R4 holds for this session (its metadata says so, or this instance decided it): never at its line again.
+  reloadFailed: boolean
+  // R4 decided here but its metadata write not confirmed yet: the cause and time, written again on the next drive.
+  failedWrite: { cause: ReloadCause; at: string } | null
+  // R3: the succession ended here (the predecessor archived), nothing more to drive.
+  done: boolean
+  // When this instance first saw the session at its line (no-handoff's clock when the read does not list the steer).
+  lineSince: number | null
+  // R3, from the hooks: the sequence number of the last handoff write seen in execute.after, and of the last execution
+  // end event (0: none); the turn ended after the write when endSeq > writeSeq.
+  writeSeq: number
+  endSeq: number
+  // Failed successor creates so far, the time of the last #279 re-post and of the last succession prompt.
+  createFailures: number
+  repostAt: number | null
+  promptAt: number | null
+  // R4's no-handoff clock for a drive whose read fails (10.): the line steer's time.created once a read listed it (the
+  // other clocks are the succession's Marks).
+  steerCreated: number | null
+}
+
+// M1': the succession marks of one predecessor, in a map under SUCCESSIONS that every instance of this plugin in the
+// server process shares, so neither another instance nor a reload loses them (a server restart does).
+type Marks = {
+  // R4's clocks for a drive whose read fails (10.): when an instance first saw the trigger, the successor's
+  // time.created (else when it was first confirmed).
+  triggerAt: number | null
+  successorAt: number | null
+  // The successor's id once confirmed (overdue's re-read, the archive's retry).
+  successor: string | null
+  // M1: a read of the successor showed a finished step after its succession prompt. From then on no R4 cause is
+  // decided by a failed drive, and a drive goes straight to the archive (n5): no clock, no successor message read.
+  firstStepSeen: boolean
+  // n1, n3: an R4 holds (any instance's) and the successor is not settled yet: the predecessor stays driven (its
+  // block lifted) until a read shows the successor at 404, archived (by a read), or with a step after its prompt.
+  sweep: boolean
+  // The R4 decided for this succession (any instance's cause and time, or the one its metadata holds), set with sweep
+  // wherever a decision sets it. Every instance adopts it (one cause, one at): it unblocks a predecessor it holds at its
+  // line at once and writes this reloadFailed when the metadata does not hold one yet; none decides a second cause.
+  decided: { cause: ReloadCause; at: string } | null
 }
 
 // What P3-13 reads (state(sessionId)).
-type ReloadState = { fill: number | null; line: number | null; steered: boolean; blockedSince: number | null; cause: Cause | null }
+// reloadFailed: R4 holds (this instance decided it or read it from the metadata); done: R3 archived the session here.
+type ReloadState = {
+  fill: number | null; line: number | null; steered: boolean; blockedSince: number | null; cause: Cause | null
+  reloadFailed: boolean; done: boolean
+}
 
 type Seams = {
   env?: Record<string, string | undefined>
@@ -203,7 +376,16 @@ type Seams = {
   maxReadBytes?: number
   steerWaitMs?: number
   probeTimeoutMs?: number
-  ready?:(api: { state: (sessionId: string) => ReloadState | null }) => void
+  // The call with a body under the succession (default: the same service.json access as `server`).
+  send?: Send
+  // The handoff file read back (R3, R5): its text, at most `max` bytes, or null when it is not a non-empty regular file.
+  readHandoff?: (path: string, max: number) => string | null
+  // The timers (0 switches one off; a test drives by hand through ready's drive).
+  driveIntervalMs?: number
+  scanFirstMs?: number
+  scanIntervalMs?: number
+  failureWaitMs?: number
+  ready?: (api: { state: (sessionId: string) => ReloadState | null; drive: (sessionId: string) => Promise<void>; scan: () => Promise<void> }) => void
 }
 
 const message = (e: unknown): string => String((e as { message?: unknown })?.message ?? e)
@@ -257,7 +439,7 @@ const newestStep = (messages: unknown): StepRead => {
     if (!finished(m)) continue
     if (!validTokens(m.tokens)) return { kind: "bad", why: `the session's finished step ${clean(m.id, 100)} has no valid tokens` }
     const tokens = tokensOf(m.tokens)
-    if (tokens !== null) return { kind: "step", message: m.id, tokens }
+    if (tokens !== null) return { kind: "step", message: m.id, tokens, model: modelOf(m.model) }
   }
   return { kind: "none" }
 }
@@ -276,6 +458,49 @@ const idsOf = (messages: unknown): Set<string> => {
 const steerId = (sessionID: string, key: string): string =>
   MESSAGE_PREFIX + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
 
+// R3: the successor's id, `ses_lw` + the first 24 hex of SHA-256(`<track>/<run>#<generation>`) (I4's digits, with the
+// generation), the same in every plugin instance and on every retry.
+const successorId = (track: string, run: string, generation: number): string =>
+  SESSION_PREFIX + createHash("sha256").update(`${track}/${run}#${generation}`, "utf8").digest("hex").slice(0, 24)
+
+// The handoff file's text: at most `max` bytes of a regular file (opened without following a final link, as O_NOFOLLOW),
+// or null when it is absent, not a regular file, unreadable, or holds nothing but white space.
+const defaultReadHandoff = (path: string, max: number): string | null => {
+  let fd: number | null = null
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
+    if (!fstatSync(fd).isFile()) return null
+    const buffer = Buffer.alloc(max)
+    let used = 0
+    while (used < max) {
+      const n = readSync(fd, buffer, used, max - used, null)
+      if (n <= 0) break
+      used += n
+    }
+    const text = buffer.subarray(0, used).toString("utf8")
+    return text.trim() === "" ? null : text
+  } catch {
+    return null
+  } finally {
+    if (fd !== null) try { closeSync(fd) } catch { /* closed */ }
+  }
+}
+
+// The path a tool input names (the PATH_KEYS fields), when exactly one distinct string path is named.
+const pathOf = (input: any): string | null => {
+  const paths = new Set<string>()
+  for (const key of PATH_KEYS) {
+    const v = input?.[key]
+    if (v === undefined || v === null) continue
+    if (typeof v !== "string" || v === "") return null
+    paths.add(v)
+  }
+  return paths.size === 1 ? [...paths][0] : null
+}
+
+// A millisecond time of the server (a finite non-negative number), else null.
+const timeOf = (v: unknown): number | null => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null
+
 // "provider/model" of a model reference ({providerID, id} as the create body has it, {providerID, modelID} as
 // GET /api/model has it, or the text itself), or null.
 const modelOf = (m: any): string | null => {
@@ -284,6 +509,76 @@ const modelOf = (m: any): string | null => {
   const provider = typeof m.providerID === "string" ? m.providerID : typeof m.provider?.id === "string" ? m.provider.id : null
   const id = typeof m.modelID === "string" ? m.modelID : typeof m.id === "string" ? m.id : null
   return provider !== null && id !== null ? provider + "/" + id : null
+}
+
+// A model reference as the create body's Model.Ref ({id, providerID, variant?}, fixtures/2.4.2/openapi.json), read as
+// modelOf reads one ("provider/model" split at its first `/`), or null.
+const refOf = (m: any): ModelRef | null => {
+  if (typeof m === "string") {
+    const at = m.indexOf("/")
+    return at > 0 && at < m.length - 1 ? { id: m.slice(at + 1), providerID: m.slice(0, at) } : null
+  }
+  if (m === null || typeof m !== "object") return null
+  const provider = typeof m.providerID === "string" ? m.providerID : typeof m.provider?.id === "string" ? m.provider.id : null
+  const id = typeof m.modelID === "string" ? m.modelID : typeof m.id === "string" ? m.id : null
+  if (provider === null || provider === "" || id === null || id === "") return null
+  const ref: ModelRef = { id, providerID: provider }
+  if (typeof m.variant === "string" && m.variant !== "") ref.variant = m.variant
+  return ref
+}
+
+// An agent id (Agent.ID, a string; or an object's string id or name), or null.
+const agentOf = (a: any): string | null => {
+  const v = typeof a === "string" ? a : typeof a?.id === "string" ? a.id : typeof a?.name === "string" ? a.name : null
+  return v !== null && v !== "" && v.length <= 200 ? v : null
+}
+
+// R4's wait from the server's environment (WAIT_VARIABLE): whole seconds within its bounds; unset is the default, and
+// anything else the default with the reason.
+const waitOf = (raw: string | undefined): { ms: number; problem: string | null } => {
+  if (raw === undefined) return { ms: FAILURE_WAIT_MS, problem: null }
+  if (!/^[0-9]{1,6}$/.test(raw)) return { ms: FAILURE_WAIT_MS, problem: `${WAIT_VARIABLE} ${JSON.stringify(clean(raw, 40))} is not a whole number of seconds` }
+  const seconds = Number(raw)
+  if (seconds < WAIT_MIN_SECONDS || seconds > WAIT_MAX_SECONDS) {
+    return { ms: FAILURE_WAIT_MS, problem: `${WAIT_VARIABLE} ${seconds} is not within ${WAIT_MIN_SECONDS}..${WAIT_MAX_SECONDS} seconds` }
+  }
+  return { ms: seconds * 1000, problem: null }
+}
+
+// A wait as the log and R4's reason name it.
+const waitText = (ms: number): string => ms % 60000 === 0 ? `${ms / 60000} minutes` : `${Math.round(ms / 1000)} seconds`
+
+// R5: the text the compaction request gets (the handoff whole, with what the summary must do with it).
+const carriedText = (path: string, text: string): string =>
+  `${PREFIX}This orchestrator session wrote its handoff to ${path} before this compaction. The summary must carry the `
+  + `handoff below whole, word for word, as the state to resume from; it is newer than anything the conversation says.\n\n`
+  + `<handoff path="${path}">\n${text}\n</handoff>`
+
+// R5: `note` added to the compaction request where the summary model sees it (12.): `system` when its shape is known,
+// else `messages`; which one, or null when neither has a known shape (the request is then left as is).
+const carry = (request: any, note: string): "system" | "messages" | null => {
+  const system = request?.system
+  if (typeof system === "string") {
+    request.system = system === "" ? note : system + "\n\n" + note
+    return "system"
+  }
+  if (Array.isArray(system)) {
+    if (system.every((s: unknown) => typeof s === "string")) { system.push(note); return "system" }
+    if (system.every((s: any) => isObject(s) && s.type === "text" && typeof s.text === "string")) { system.push({ type: "text", text: note }); return "system" }
+    if (system.every((s: any) => isObject(s) && s.role === "system" && typeof s.content === "string")) { system.push({ role: "system", content: note }); return "system" }
+  }
+  const messages = request?.messages
+  if (Array.isArray(messages) && messages.length > 0) {
+    const last: any = messages[messages.length - 1]
+    if (isObject(last) && typeof last.role === "string") {
+      const content = typeof last.content === "string" ? note : Array.isArray(last.content) ? [{ type: "text", text: note }] : null
+      if (content !== null) {
+        messages.splice(messages.length - 1, 0, { role: "user", content })
+        return "messages"
+      }
+    }
+  }
+  return null
 }
 
 // A positive integer, else null (C5: absent, 0, negative or not a number is unknown), as ModelLimits.Count.
@@ -333,15 +628,8 @@ const realOf = (p: string): string => {
 const isHandoffCall = (tool: string, input: any, st: SessionState): boolean => {
   if (st.handoff === null || st.directory === null) return false
   if (!READ_TOOLS.has(tool) && !WRITE_TOOLS.has(tool)) return false
-  const paths = new Set<string>()
-  for (const key of PATH_KEYS) {
-    const v = input?.[key]
-    if (v === undefined || v === null) continue
-    if (typeof v !== "string" || v === "") return false
-    paths.add(v)
-  }
-  if (paths.size !== 1) return false
-  const p = [...paths][0]
+  const p = pathOf(input)
+  if (p === null) return false
   if (p.split(/[\\/]/).includes("..")) return false
   try { return realOf(resolve(st.directory, p)) === realOf(st.handoff) } catch { return false }
 }
@@ -371,24 +659,37 @@ const defaultStamp = (paths: string[]): string => paths.map((p) => {
   }
 }).join("|")
 
-// One GET on the v2 server: `path` with HTTP Basic (user opencode) and the password of the v2 home's service.json. No
-// error text carries the file's content.
-const defaultServer: Get = async (path, signal) => {
+// The port and HTTP Basic header (user opencode) from the v2 home's service.json. No error text carries the file's
+// content.
+const service = (): { port: number; authorization: string } => {
   if (V2_HOME === null) throw new Error("the plugin does not know the v2 home")
   let port: number
   let password: string
   try {
-    const service = JSON.parse(readFileSync(join(V2_HOME, ".config", "opencode", "service.json"), "utf8"))
-    port = service?.port
-    password = service?.password
+    const doc = JSON.parse(readFileSync(join(V2_HOME, ".config", "opencode", "service.json"), "utf8"))
+    port = doc?.port
+    password = doc?.password
   } catch {
     throw new Error("the v2 home's service.json cannot be read as {port, password}")
   }
   if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof password !== "string" || password === "") {
     throw new Error("the v2 home's service.json has no usable port and password")
   }
-  const authorization = "Basic " + Buffer.from("opencode:" + password, "utf8").toString("base64")
+  return { port, authorization: "Basic " + Buffer.from("opencode:" + password, "utf8").toString("base64") }
+}
+
+// One GET on the v2 server: `path` with the service.json credentials.
+const defaultServer: Get = async (path, signal) => {
+  const { port, authorization } = service()
   return await fetch(`http://127.0.0.1:${port}${path}`, { headers: { authorization }, signal })
+}
+
+// One call with a JSON body on the v2 server, with the same credentials.
+const defaultSend: Send = async (method, path, body, signal) => {
+  const { port, authorization } = service()
+  return await fetch(`http://127.0.0.1:${port}${path}`, {
+    method, headers: { authorization, "content-type": "application/json" }, body: JSON.stringify(body ?? {}), signal,
+  })
 }
 
 // `p`, or a rejection naming `what` when `signal` aborts first (a body read that ignores the signal still ends).
@@ -403,12 +704,21 @@ const until = <T>(p: Promise<T>, signal: AbortSignal, what: string): Promise<T> 
 // naming `what`.
 const getJson = async (get: Get, path: string, what: string, signal: AbortSignal, max: number): Promise<{ json: unknown; size: number }> => {
   const answer = await until(Promise.resolve().then(() => get(path, signal)), signal, what)
+  return await bodyJson(answer, what, signal, max, false)
+}
+
+// A call's JSON answer: a 2xx of at most `max` bytes read before `signal` aborts (`empty`: a 2xx without a body, or
+// with an empty one, is null); else an error naming `what`.
+const bodyJson = async (answer: Response, what: string, signal: AbortSignal, max: number, empty: boolean): Promise<{ json: unknown; size: number }> => {
   const body = answer.body
   if (!answer.ok) {
     try { void body?.cancel().catch(() => undefined) } catch { /* nothing to cancel */ }
     throw new Error(`${what} answered ${answer.status}`)
   }
-  if (body === null) throw new Error(`${what} answered no body`)
+  if (body === null) {
+    if (empty) return { json: null, size: 0 }
+    throw new Error(`${what} answered no body`)
+  }
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let size = 0
@@ -424,12 +734,39 @@ const getJson = async (get: Get, path: string, what: string, signal: AbortSignal
     try { void reader.cancel().catch(() => undefined) } catch { /* already closed */ }
     throw e
   }
+  const text = Buffer.concat(chunks).toString("utf8")
+  if (empty && text.trim() === "") return { json: null, size }
   try {
-    return { json: JSON.parse(Buffer.concat(chunks).toString("utf8")), size }
+    return { json: JSON.parse(text), size }
   } catch {
     throw new Error(`${what} answered no JSON`)
   }
 }
+
+// GET /api/session/<id> through the server: the session object (the answer's data, or the answer itself), null for a
+// 404, else an error (bounded by API_TIMEOUT_MS and MAX_SESSION_BYTES).
+const readSession = async (get: Get, sessionID: string): Promise<unknown | null> => {
+  const what = "GET /api/session/<id>"
+  const signal = AbortSignal.timeout(API_TIMEOUT_MS)
+  const answer = await until(Promise.resolve().then(() => get(`/api/session/${encodeURIComponent(sessionID)}`, signal)), signal, what)
+  if (answer.status === 404) {
+    try { void answer.body?.cancel().catch(() => undefined) } catch { /* nothing to cancel */ }
+    return null
+  }
+  const { json } = await bodyJson(answer, what, signal, MAX_SESSION_BYTES, false)
+  const doc: any = json
+  return isObject(doc) && isObject(doc.data) ? doc.data : doc
+}
+
+// One call with a JSON body (bounded by API_TIMEOUT_MS and MAX_SESSION_BYTES): its answer, null when empty.
+const sendJson = async (send: Send, method: string, path: string, body: unknown, what: string): Promise<unknown> => {
+  const signal = AbortSignal.timeout(API_TIMEOUT_MS)
+  const answer = await until(Promise.resolve().then(() => send(method, path, body, signal)), signal, what)
+  return (await bodyJson(answer, what, signal, MAX_SESSION_BYTES, true)).json
+}
+
+// `p`, or a rejection naming `what` after `ms` (a call that ignores its own time; the call itself is not cut).
+const within = <T>(p: Promise<T>, ms: number, what: string): Promise<T> => until(p, AbortSignal.timeout(ms), what)
 
 // GET /api/model for `directory` (C1: the location query).
 const readModels = async (get: Get, directory: string): Promise<unknown> => {
@@ -498,6 +835,41 @@ const setup = async (ctx: any) => {
   const messages = seams.messages ?? ((sessionID: string) => readMessages(server, sessionID, readTimeoutMs, maxReadBytes))
   const steerWaitMs = seams.steerWaitMs ?? STEER_WAIT_MS
   const probeTimeoutMs = seams.probeTimeoutMs ?? PROBE_TIMEOUT_MS
+  const send = seams.send ?? defaultSend
+  const readHandoff = seams.readHandoff ?? defaultReadHandoff
+  const driveIntervalMs = seams.driveIntervalMs ?? DRIVE_INTERVAL_MS
+  const scanFirstMs = seams.scanFirstMs ?? SCAN_FIRST_MS
+  const scanIntervalMs = seams.scanIntervalMs ?? SCAN_INTERVAL_MS
+  // R4's wait (10.): a test's seam, else the server's environment (a bad value: the default and a log line).
+  const failureWaitMs = seams.failureWaitMs ?? ((): number => {
+    const wait = waitOf(env[WAIT_VARIABLE])
+    if (wait.problem !== null) log(`${wait.problem}; R4's waits are ${waitText(wait.ms)}`)
+    return wait.ms
+  })()
+  // The drive chains of every instance in this process (14.): session id -> the last drive's promise.
+  const drives: Map<string, Promise<void>> = ((globalThis as any)[DRIVES] ??= new Map<string, Promise<void>>())
+  // The succession marks of every instance in this process (M1'): predecessor session id -> its Marks.
+  const successions: Map<string, Marks> = ((globalThis as any)[SUCCESSIONS] ??= new Map<string, Marks>())
+  const marksOf = (sessionID: string): Marks => {
+    let mk = successions.get(sessionID)
+    if (mk === undefined) {
+      mk = { triggerAt: null, successorAt: null, successor: null, firstStepSeen: false, sweep: false, decided: null }
+      successions.set(sessionID, mk)
+      bound(successions, MAX_MARKS)
+    }
+    return mk
+  }
+  // The decided R4 of a metadata's reloadFailed {at, cause} (another instance's write), kept as the succession's.
+  const noteDecided = (sessionID: string, meta: Record<string, unknown> | null): void => {
+    const r: any = meta?.reloadFailed
+    if (!isObject(r) || typeof r.at !== "string" || r.at === "") return
+    if (r.cause !== "no-handoff" && r.cause !== "successor-create" && r.cause !== "successor-first-step") return
+    marksOf(sessionID).decided ??= { cause: r.cause, at: r.at }
+  }
+  // This instance's drives waiting in a chain (one per session at a time).
+  const queued = new Set<string>()
+  // The sequence of the hooks' R3 marks (writeSeq, endSeq).
+  let sequence = 0
 
   const states = new Map<string, SessionState>()
   const roles = new Map<string, "orchestrator" | "other">()
@@ -509,13 +881,22 @@ const setup = async (ctx: any) => {
 
   const blocked = (st: SessionState): boolean => st.atLine || st.failure !== null
 
+  // m5: the hooks' marks alone satisfy R3's trigger (a handoff write, then a turn's end): successor-create's clock
+  // starts here, so a drive whose reads fail is not labelled no-handoff.
+  const hookTrigger = (sessionID: string, st: SessionState): void => {
+    if (st.writeSeq > 0 && st.endSeq > st.writeSeq) marksOf(sessionID).triggerAt ??= now()
+  }
+
   const causeOf = (st: SessionState): Cause | null =>
     st.atLine ? (st.handoff !== null ? "line" : "no-handoff") : st.failure?.cause ?? null
 
   const state = (sessionId: string): ReloadState | null => {
     const st = states.get(sessionId)
     if (st === undefined) return null
-    return { fill: st.fill, line: st.line, steered: st.steered.has("line"), blockedSince: st.blockedSince, cause: causeOf(st) }
+    return {
+      fill: st.fill, line: st.line, steered: st.steered.has("line"), blockedSince: st.blockedSince, cause: causeOf(st),
+      reloadFailed: st.reloadFailed, done: st.done,
+    }
   }
 
   // A known orchestrator: its role cached as one (from a real answer), or a check has written its state (applied > 0).
@@ -528,8 +909,13 @@ const setup = async (ctx: any) => {
     roles.set(sessionID, role)
     bound(roles, MAX_ROLES)
     if (role === "other") {
+      // M4: a session read as a non-orchestrator loses its state, blocked or not (the guard owns it; a kept block would
+      // refuse its tools forever, since no drive acts on a non-orchestrator).
       const st = states.get(sessionID)
-      if (st !== undefined && !blocked(st)) states.delete(sessionID)
+      if (st !== undefined) {
+        states.delete(sessionID)
+        if (blocked(st)) log(`session ${sessionID}: no longer reads as an orchestrator, so its block (${causeOf(st)}) and state are dropped; the guard owns it`)
+      }
     }
   }
 
@@ -541,7 +927,9 @@ const setup = async (ctx: any) => {
       st = {
         step: null, directory: null, handoff: null, handoffProblem: null, model: null, fill: null, line: null,
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
-        inFlight: new Map(), started: 0, applied: 0,
+        inFlight: new Map(), started: 0, applied: 0, divisor: null, reloadFailed: false, failedWrite: null, done: false,
+        lineSince: null, writeSeq: 0, endSeq: 0, createFailures: 0, repostAt: null, promptAt: null,
+        steerCreated: null,
       }
     } else {
       states.delete(sessionID)
@@ -557,13 +945,10 @@ const setup = async (ctx: any) => {
     return st
   }
 
-  const readInfo = async (sessionID: string): Promise<Info> => {
-    const api = ctx?.session
-    if (typeof api?.get !== "function") throw new Error("ctx.session.get is missing")
-    let answer: any
-    try { answer = await api.get({ sessionID }) } catch { answer = await api.get(sessionID) }
+  // A session answer read as Info (M3: a classification only from a real answer, the session itself with an object
+  // metadata; anything else throws).
+  const infoOf = (sessionID: string, answer: any): Info => {
     const info = isObject(answer?.data) ? answer.data : answer
-    // M3: a classification only from a real answer (the session itself, with an object metadata); else a failed read.
     if (!isObject(info)) throw new Error("the session's answer is not an object")
     if (info.id !== sessionID) throw new Error("the session's answer is not this session (its id differs)")
     const meta = info.metadata
@@ -571,10 +956,42 @@ const setup = async (ctx: any) => {
     const parent = info.parentID
     const root = parent === undefined || parent === null || parent === ""
     const orchestrator = root && meta.role === ORCHESTRATOR
-    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null }
+    const archived = timeOf(info.time?.archived) !== null
+    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null }
     const directory = info.location?.directory
     if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the orchestrator session has no absolute location.directory")
-    return { orchestrator: true, directory, handoff: meta.handoff, model: modelOf(info.model) }
+    return {
+      orchestrator: true, directory, handoff: meta.handoff, model: modelOf(info.model), meta: { ...meta }, archived,
+      reloadFailed: meta.reloadFailed !== undefined && meta.reloadFailed !== null, created: timeOf(info.time?.created),
+      ref: refOf(info.model), agent: agentOf(info.agent),
+    }
+  }
+
+  // #283: ctx.session.get bounded by API_TIMEOUT_MS; when it fails (a throw, no answer in time, an answer that is not
+  // this session), GET /api/session/<id> through the plugin's server access (a 404 is a failed read too).
+  const readInfo = async (sessionID: string): Promise<Info> => {
+    let first: string
+    const api = ctx?.session
+    if (typeof api?.get === "function") {
+      try {
+        const answer = await within((async () => {
+          try { return await api.get({ sessionID }) } catch { return await api.get(sessionID) }
+        })(), API_TIMEOUT_MS, "ctx.session.get")
+        return infoOf(sessionID, answer)
+      } catch (e) {
+        first = message(e)
+      }
+    } else {
+      first = "ctx.session.get is missing"
+    }
+    let answer: unknown
+    try {
+      answer = await readSession(server, sessionID)
+    } catch (e) {
+      throw new Error(`${first}; GET /api/session/<id> failed too (${message(e)})`)
+    }
+    if (answer === null) throw new Error(`${first}; GET /api/session/<id> answered 404`)
+    return infoOf(sessionID, answer)
   }
 
   // The role of a session recorded by the subscriber, looked up beside the loop (never awaited by it).
@@ -596,7 +1013,20 @@ const setup = async (ctx: any) => {
   // R1, the cache: synchronous, never throws.
   const record = (event: any): void => {
     try {
-      if (String(event?.type ?? "") !== STEP_ENDED) return
+      const type = String(event?.type ?? "")
+      if (EXECUTION_ENDS.has(type)) {
+        // R3: a turn of a session at its line ended; a drive (beside the loop, never awaited) decides on the read.
+        const data = event?.data ?? event?.properties ?? event
+        const sessionID = typeof data?.sessionID === "string" ? data.sessionID : ""
+        const st = states.get(sessionID)
+        if (st !== undefined && st.atLine && !st.reloadFailed && !st.done) {
+          st.endSeq = ++sequence
+          hookTrigger(sessionID, st)
+          kick(sessionID)
+        }
+        return
+      }
+      if (type !== STEP_ENDED) return
       const data = event?.data ?? event?.properties ?? event
       const sessionID = typeof data?.sessionID === "string" && data.sessionID !== "" ? data.sessionID : null
       if (sessionID === null || roles.get(sessionID) === "other") return
@@ -777,7 +1207,8 @@ const setup = async (ctx: any) => {
   }
 
   // R1, the check before a model call (see the header).
-  const check = async (request: any): Promise<void> => {
+  // `probe`: execute.before's or the scan's check (no request model): it may block and refuse, never steer (#282).
+  const check = async (request: any, probe = false): Promise<void> => {
     const sessionID = typeof request?.sessionID === "string" ? request.sessionID : ""
     if (sessionID === "" || roles.get(sessionID) === "other") return
     let info: Info
@@ -792,7 +1223,7 @@ const setup = async (ctx: any) => {
       return conclude(sessionID, known, null, {
         cause: "session-read",
         why: `this session cannot be read through the server (${clean(message(e))}), so its fill is not known`,
-      }, null)
+      }, null, probe)
     }
     if (!info.orchestrator) {
       remember(sessionID, "other")
@@ -801,8 +1232,14 @@ const setup = async (ctx: any) => {
     remember(sessionID, "orchestrator")
     const st = stateFor(sessionID)
     const number = ++st.started
-    const model = modelOf(request?.model) ?? info.model
+    let model = modelOf(request?.model) ?? info.model
     const reading = stepOf(sessionID)
+    if (model === null) {
+      // #282: no request model (a probe) and none on the session (opencode2 orchestrator creates it without one): the
+      // model of the newest finished assistant message.
+      const early = await reading
+      if (early.step.kind === "step") model = early.step.model
+    }
     let read: { step: StepRead; ids: Set<string> | null }
     let line: LineResult
     let limit: LimitResult
@@ -827,6 +1264,12 @@ const setup = async (ctx: any) => {
     st.handoff = problem === null ? info.handoff as string : null
     st.handoffProblem = problem
     st.model = model
+    // R4 holds for the session's life: its metadata's reloadFailed (any instance's decision) never lets it be at its line.
+    if (info.reloadFailed) {
+      if (st.atLine) noteDecided(sessionID, info.meta)
+      st.reloadFailed = true
+    }
+    if (limit.divisor !== null) st.divisor = limit.divisor
     let failure: Failure | null = null
     if (step.kind === "none") {
       // m1: no finished step read. A session that had one: step-read. Else the first call: not checked against the
@@ -849,14 +1292,25 @@ const setup = async (ctx: any) => {
         if (limit.divisor !== null) st.fill = sumOf(tokens) / limit.divisor
       }
     }
-    return conclude(sessionID, st, model, failure, read.ids)
+    return conclude(sessionID, st, model, failure, read.ids, probe)
   }
 
   // The synchronous end of a check (no await): the line, the failure, the block and the steer. `ids`: the ids of the
-  // check's message read, null without one.
-  const conclude = (sessionID: string, st: SessionState, model: string | null, failure: Failure | null, ids: Set<string> | null): void => {
-    if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine) {
+  // check's message read, null without one. `probe`: no steer (#282).
+  const conclude = (sessionID: string, st: SessionState, model: string | null, failure: Failure | null, ids: Set<string> | null, probe: boolean): void => {
+    if (st.reloadFailed && st.atLine) {
+      // R4 (another instance's decision, read from the metadata): unblocked for the rest of its life; its successor
+      // swept by a drive (n1: a check may see it before any drive of this instance does).
+      st.atLine = false
+      log(`session ${sessionID}: its metadata says reloadFailed, so it is no longer held at its line`)
+      marksOf(sessionID).sweep = true
+      kick(sessionID)
+    }
+    // Another instance's decided R4 whose write has not landed yet: adopted (never at its line again, its write retried).
+    if (adopt(sessionID, st)) kick(sessionID)
+    if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine && !st.reloadFailed) {
       st.atLine = true
+      st.lineSince ??= now()
       log(`session ${sessionID}: at its line (${percent(st.fill)} >= ${percent(st.line)} of ${model}); its tools are blocked but for its handoff${st.handoff === null ? " (none usable: every tool)" : ""}`)
     }
     const before = st.failure
@@ -870,6 +1324,7 @@ const setup = async (ctx: any) => {
     if (blocked(st)) st.blockedSince ??= now()
     else st.blockedSince = null
 
+    if (probe) return
     if (st.atLine) steer(sessionID, st, "line", lineText(st), ids)
     else if (st.failure !== null) steer(sessionID, st, st.failure.cause, failureText(st, st.failure), ids)
   }
@@ -879,7 +1334,7 @@ const setup = async (ctx: any) => {
     let running = probing.get(sessionID)
     if (running === undefined) {
       running = (async (): Promise<void> => {
-        try { await check({ sessionID }) } finally { probing.delete(sessionID) }
+        try { await check({ sessionID }, true) } finally { probing.delete(sessionID) }
       })()
       probing.set(sessionID, running)
     }
@@ -911,6 +1366,8 @@ const setup = async (ctx: any) => {
         throw new Error(`${PREFIX}this orchestrator session could not be checked against its context line (${failed}), so this tool call is refused; the next check decides again`)
       }
     }
+    // The succession's R4 decided by any instance: its line block is lifted here at once, before any drive or sweep.
+    if (adopt(sessionID, st)) kick(sessionID)
     if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
     if (isHandoffCall(tool, call?.input ?? {}, st)) return
@@ -930,15 +1387,635 @@ const setup = async (ctx: any) => {
     }
   }
 
+  // ---- P3-13: R3, R4, #279 (see 8.-11. and 14. in the header) ----
+
+  // A drive beside the caller: never awaited, never throws out.
+  const kick = (sessionID: string): void => { void drive(sessionID) }
+
+  // One drive of a session at a time in the whole process (the chain every instance shares); this instance queues at
+  // most one behind it. A drive's every call is bounded, so a chain never stalls for long.
+  const drive = (sessionID: string): Promise<void> => {
+    if (queued.has(sessionID)) return drives.get(sessionID) ?? Promise.resolve()
+    queued.add(sessionID)
+    const prior = drives.get(sessionID) ?? Promise.resolve()
+    const mine: Promise<void> = prior.catch(() => undefined).then(async () => {
+      queued.delete(sessionID)
+      try { await driveOnce(sessionID) } catch (e) {
+        const why = clean(message(e))
+        try {
+          if (!(await overdue(sessionID, why))) log(`session ${sessionID}: the succession's step failed (${why}); the next drive tries again`)
+        } catch (e2) {
+          log(`session ${sessionID}: reloadFailed could not be written (${clean(message(e2))}); the next drive writes it again`)
+        }
+      }
+    }).finally(() => { if (drives.get(sessionID) === mine) drives.delete(sessionID) })
+    drives.set(sessionID, mine)
+    return mine
+  }
+
+  // A synthetic steer with a fixed id, bounded by API_TIMEOUT_MS (the server's id dedupe makes a resend safe).
+  const postSteer = async (sessionID: string, id: string, text: string): Promise<void> => {
+    const synthetic = ctx?.session?.synthetic
+    if (typeof synthetic !== "function") throw new Error("ctx.session.synthetic is missing")
+    await within(Promise.resolve().then(() => synthetic.call(ctx.session, { sessionID, id, text, delivery: "steer" })), API_TIMEOUT_MS, "ctx.session.synthetic")
+  }
+
+  // R4, locally: no line block and no line steer for the rest of the session's life.
+  const unblock = (sessionID: string, st: SessionState, why: string): void => {
+    const was = st.atLine
+    st.reloadFailed = true
+    st.atLine = false
+    st.pending.delete("line")
+    if (!blocked(st)) st.blockedSince = null
+    if (was) log(`session ${sessionID}: unblocked: the reload failed (${clean(why)})`)
+  }
+
+  // Fix 4: the succession's R4 decided by any instance (the shared mark) taken over by this one for a state not yet
+  // reloadFailed: unblocked at once with that cause, and its {cause, at} kept as this instance's failedWrite, so
+  // whichever instance drives writes it (writeFailure leaves a metadata that already holds reloadFailed as is). True
+  // when it adopted. Synchronous: the tool guard, a check and a drive call it before any read or sweep, so neither a
+  // failing read nor a failing sweep keeps the predecessor blocked, and no instance decides a second cause.
+  const adopt = (sessionID: string, st: SessionState): boolean => {
+    const d = successions.get(sessionID)?.decided ?? null
+    if (d === null || st.reloadFailed || st.done) return false
+    st.failedWrite ??= { cause: d.cause, at: d.at }
+    unblock(sessionID, st, `${d.cause}: decided for this succession at ${d.at}`)
+    return true
+  }
+
+  // R4: unblocked at once, then reloadFailed {at, cause} written into the metadata (confirmed; else the next drive
+  // writes it again), then the successor swept (n3: an unprompted one, or one prompted without a step, is archived; a
+  // sweep that fails is tried again on each drive). The succession's cause is the first one decided (fix 4): a decided
+  // mark of another instance is adopted instead of `cause`. The sweep runs although the write failed (it rethrows).
+  const fail = async (sessionID: string, st: SessionState, cause: ReloadCause, why: string): Promise<void> => {
+    const mk = marksOf(sessionID)
+    st.failedWrite ??= mk.decided ?? { cause, at: new Date(now()).toISOString() }
+    mk.decided ??= st.failedWrite
+    const f = st.failedWrite
+    unblock(sessionID, st, f.cause === cause ? `${cause}: ${why}` : `${f.cause}: decided for this succession at ${f.at} (not ${cause}: ${why})`)
+    mk.sweep = true
+    try {
+      await writeFailure(sessionID, st)
+    } finally {
+      await sweepLogged(sessionID, null)
+    }
+  }
+
+  // R4 for a drive that failed (10.): the clock of where the succession stands (successor-first-step once a successor
+  // was confirmed, successor-create once the trigger was seen, no-handoff before); past it, that cause is decided.
+  // True when it was (the session is then unblocked; its metadata write may still have failed and throw).
+  // M1: never once the successor's first step was seen (the archive is retried on each drive, no clock).
+  // M1' (b): successor-first-step only after a re-read of the successor's messages shows no step after its prompt
+  // (any instance's mark, or a step that finished just before a failed read); a step there sets the mark and decides
+  // nothing; the re-read failing decides nothing until twice the wait has passed.
+  // M3 (a): no-handoff only after a re-read finds no successor (404); a found one continues as after its create, a
+  // failing re-read decides nothing until twice the wait has passed (then no-handoff, so a session never stays
+  // blocked for good by a successor read that never answers).
+  const overdue = async (sessionID: string, why: string): Promise<boolean> => {
+    const st = states.get(sessionID)
+    const mk = marksOf(sessionID)
+    // Fix 4: a cause another instance decided for this succession is adopted, never a second one decided here.
+    if (st !== undefined && adopt(sessionID, st)) {
+      await writeFailure(sessionID, st)
+      return true
+    }
+    if (st === undefined || st.done || !st.atLine || st.reloadFailed || st.failedWrite !== null || mk.firstStepSeen) return false
+    const [cause, since]: [ReloadCause, number | null] = mk.successorAt !== null ? ["successor-first-step", mk.successorAt]
+      : mk.triggerAt !== null ? ["successor-create", mk.triggerAt] : ["no-handoff", st.steerCreated ?? st.lineSince]
+    if (since === null || now() - since < failureWaitMs) return false
+    if (cause === "successor-first-step" && mk.successor !== null) {
+      const nextId = mk.successor
+      try {
+        const list = await messages(nextId)
+        if (!Array.isArray(list)) throw new Error("the successor's messages are not a list")
+        const first = afterPrompt(list, steerId(nextId, "succession"))
+        if (first.step >= 0 && !(first.failedIdle >= 0 && first.failedIdle < first.step) && !failedStep(list[first.step])) {
+          mk.firstStepSeen = true
+          log(`session ${sessionID}: successor-first-step is not decided: its successor ${nextId} took a step after its prompt; the archive is retried`)
+          return false
+        }
+      } catch (e) {
+        if (now() - since < 2 * failureWaitMs) {
+          log(`session ${sessionID}: successor-first-step is not decided: whether its successor ${nextId} took a step could not be read (${clean(message(e))})`)
+          return false
+        }
+        why = `${why}; the successor's messages could not be read either (${clean(message(e))})`
+      }
+    }
+    if (cause === "no-handoff") {
+      let found: { info: Info; nextId: string; expected: Record<string, unknown>; h: Inherited; succ: unknown } | null = null
+      try {
+        const info = await readInfo(sessionID)
+        if (!info.orchestrator || info.meta === null || info.archived || info.reloadFailed) return false
+        const h = st.handoff === null ? null : inherited(info.meta, st.handoff)
+        if (h !== null) {
+          const nextId = successorId(h.track, h.run, h.generation + 1)
+          const succ = await readSession(server, nextId)
+          if (succ !== null) found = { info, nextId, expected: successorMeta(sessionID, h), h, succ }
+        }
+      } catch (e) {
+        if (now() - since < 2 * failureWaitMs) {
+          log(`session ${sessionID}: no-handoff is not decided: whether its successor exists could not be read (${clean(message(e))})`)
+          return false
+        }
+        why = `${why}; the successor could not be read either (${clean(message(e))})`
+      }
+      if (found !== null) {
+        log(`session ${sessionID}: its successor ${found.nextId} exists, so no-handoff is not decided; the succession goes on`)
+        try {
+          await afterCreate(sessionID, st, found.info, found.nextId, found.expected, found.h, found.succ)
+        } catch (e) {
+          log(`session ${sessionID}: the succession's step failed (${clean(message(e))}); the next drive tries again`)
+        }
+        // Handled here (logged; any cause afterCreate decided is its own), so the caller logs nothing more.
+        return true
+      }
+    }
+    await fail(sessionID, st, cause, `the succession's step kept failing for ${waitText(failureWaitMs)} (${why})`)
+    return true
+  }
+
+  // R4's metadata write: re-read first and write the whole object (ctx.session.update replaces it; PATCH when that
+  // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) is left as is.
+  const writeFailure = async (sessionID: string, st: SessionState): Promise<void> => {
+    const f = st.failedWrite
+    if (f === null) return
+    const info = await readInfo(sessionID)
+    if (!info.orchestrator || info.meta === null) throw new Error("the predecessor is no longer an orchestrator session, so reloadFailed is not written")
+    if (!info.reloadFailed) {
+      const metadata = { ...info.meta, reloadFailed: { at: f.at, cause: f.cause } }
+      let wrote = false
+      const update = ctx?.session?.update
+      if (typeof update === "function") {
+        try {
+          await within(Promise.resolve().then(() => update.call(ctx.session, { sessionID, metadata })), API_TIMEOUT_MS, "ctx.session.update")
+          wrote = true
+        } catch (e) {
+          log(`session ${sessionID}: ctx.session.update failed (${clean(message(e))}); PATCH /api/session/<id> instead`)
+        }
+      }
+      if (!wrote) await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(sessionID)}`, { metadata }, "PATCH /api/session/<id>")
+      if (!(await readInfo(sessionID)).reloadFailed) throw new Error("the metadata does not show reloadFailed after the write")
+    }
+    st.failedWrite = null
+    log(`session ${sessionID}: reloadFailed {at: ${f.at}, cause: ${f.cause}} is in its metadata`)
+  }
+
+  // R3's trigger in a message read of the predecessor (oldest first), with the hooks' marks (8.).
+  const triggered = (st: SessionState, list: unknown[], steerAt: number): boolean => {
+    let anchor = -1
+    if (st.divisor !== null && st.line !== null) {
+      for (let i = 0; i < list.length; i++) {
+        const m: any = list[i]
+        if (!isObject(m) || !finished(m) || !validTokens(m.tokens)) continue
+        const t = tokensOf(m.tokens)
+        if (t !== null && sumOf(t) / st.divisor >= st.line) { anchor = i; break }
+      }
+    }
+    if (anchor < 0) anchor = steerAt
+    let write = -1
+    if (anchor >= 0) {
+      for (let i = anchor + 1; i < list.length; i++) {
+        const m: any = list[i]
+        if (!isObject(m) || m.type !== "assistant" || !Array.isArray(m.content)) continue
+        const wrote = m.content.some((p: any) => isObject(p) && p.type === "tool" && typeof p.name === "string" && WRITE_TOOLS.has(p.name)
+          && isObject(p.state) && p.state.status === "completed" && isHandoffCall(p.name, p.state.input ?? {}, st))
+        if (wrote) write = i
+      }
+    }
+    const readEnded = write >= 0 && list.slice(write + 1).some((m: any) => isObject(m) && m.type === "idle")
+    const hookEnded = st.writeSeq > 0 && st.endSeq > st.writeSeq
+    return (write >= 0 || st.writeSeq > 0) && (readEnded || hookEnded)
+  }
+
+  // The successor's metadata (I6): the predecessor's track, owner, run and handoff, generation + 1, the predecessor.
+  type Inherited = { track: string; run: string; owner: string; generation: number; handoff: string }
+  const inherited = (meta: Record<string, unknown>, handoff: string): Inherited | null => {
+    const { track, run, owner, generation } = meta as any
+    if (typeof track !== "string" || track === "" || typeof run !== "string" || run === "" || typeof owner !== "string" || owner === "") return null
+    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) return null
+    return { track, run, owner, generation, handoff }
+  }
+  const successorMeta = (sessionID: string, h: Inherited): Record<string, unknown> =>
+    ({ track: h.track, role: ORCHESTRATOR, run: h.run, owner: h.owner, generation: h.generation + 1, handoff: h.handoff, predecessor: sessionID })
+
+  // Why a session answer is not the expected successor, or null.
+  const successorProblem = (answer: any, id: string, expected: Record<string, unknown>, directory: string): string | null => {
+    if (!isObject(answer) || answer.id !== id) return `the answer for ${id} is not that session`
+    const parent = answer.parentID
+    if (!(parent === undefined || parent === null || parent === "")) return `${id} is a child session`
+    if (!isObject(answer.metadata)) return `${id} has no metadata object`
+    for (const [key, value] of Object.entries(expected)) {
+      if (answer.metadata[key] !== value) return `${id}'s metadata ${key} is not ${JSON.stringify(value)}`
+    }
+    if (answer.location?.directory !== directory) return `${id} is not in ${directory}`
+    if (timeOf(answer.time?.archived) !== null) return `${id} is archived`
+    return null
+  }
+
+  const successionText = (sessionID: string, h: Inherited): string =>
+    `${PREFIX}This session continues the work of orchestrator session ${sessionID} (track ${h.track}, generation ${h.generation + 1}), `
+    + `which reached its context line and wrote its handoff. Read ${h.handoff} first, then go on from its next step.`
+
+  // One step of the succession of a session at its line (9.-11.), decided from what the server holds.
+  const driveOnce = async (sessionID: string): Promise<void> => {
+    const st = states.get(sessionID)
+    const mk = successions.get(sessionID)
+    // n1, n3: a sweep pending is driven with or without a state of this instance (after a reload too), unblocked.
+    const sweeping = mk !== undefined && mk.sweep
+    // Fix 4: the succession's decided R4 (any instance's) unblocks a predecessor held here before any read or sweep.
+    if (st !== undefined) adopt(sessionID, st)
+    if (!sweeping && (st === undefined || st.done || (!st.atLine && st.failedWrite === null))) return
+    const info = await readInfo(sessionID)
+    // M4: no longer an orchestrator: its state (and any block) is dropped, the guard owns it.
+    if (!info.orchestrator) {
+      if (sweeping) {
+        mk.sweep = false
+        log(`session ${sessionID}: no longer reads as an orchestrator, so its successor is not swept`)
+      }
+      return remember(sessionID, "other")
+    }
+    if (info.meta === null) return
+    if (sweeping) {
+      if (info.reloadFailed) noteDecided(sessionID, info.meta)
+      if (st !== undefined && info.reloadFailed && st.atLine) unblock(sessionID, st, "its metadata says reloadFailed")
+      if (st !== undefined) adopt(sessionID, st)
+      // Fix 4: a failing write never holds the sweep back (both are tried again on the next drive).
+      if (st !== undefined && st.failedWrite !== null && !info.archived) {
+        try {
+          await writeFailure(sessionID, st)
+        } catch (e) {
+          log(`session ${sessionID}: reloadFailed could not be written (${clean(message(e))}); the next drive writes it again`)
+        }
+      }
+      return await sweepLogged(sessionID, info.meta)
+    }
+    if (st === undefined) return
+    if (info.archived) {
+      st.done = true
+      log(`session ${sessionID}: archived, so its succession is over`)
+      return
+    }
+    if (st.failedWrite !== null) return await writeFailure(sessionID, st)
+    if (info.reloadFailed) return await abandon(sessionID, st, info, "its metadata already says reloadFailed")
+    // n5: the successor's first step was seen (by any instance): straight to the archive, no successor message read.
+    const marks = marksOf(sessionID)
+    if (marks.firstStepSeen && marks.successor !== null) return await archive(sessionID, st, marks.successor)
+    const list = await messages(sessionID)
+    if (!Array.isArray(list)) throw new Error("the predecessor's messages are not a list")
+    const lineId = steerId(sessionID, "line")
+    const steerAt = list.findIndex((m: any) => isObject(m) && m.id === lineId)
+    if (steerAt >= 0) st.steerCreated ??= timeOf((list[steerAt] as any).time?.created)
+    const since = st.steerCreated ?? st.lineSince
+    const fired = triggered(st, list, steerAt)
+    if (fired) marks.triggerAt ??= now()
+    if (st.handoff !== null) {
+      const h = inherited(info.meta, st.handoff)
+      // 9.: the metadata to inherit is checked at the trigger; before it the session stays blocked as at its line
+      // (#279 and no-handoff below still apply).
+      if (h === null && fired) {
+        return await fail(sessionID, st, "successor-create", "the predecessor's metadata has no track, owner, run and integer generation to inherit")
+      }
+      if (h !== null) {
+        const nextId = successorId(h.track, h.run, h.generation + 1)
+        const expected = successorMeta(sessionID, h)
+        let existing: unknown = null
+        try {
+          existing = await readSession(server, nextId)
+        } catch (e) {
+          // M3 (a): a failed read throws, before the trigger too (another instance may have created the successor):
+          // no-handoff is decided only in a drive whose successor read answered 404, else overdue re-reads it.
+          throw new Error(`the successor ${nextId} could not be read (${message(e)})`)
+        }
+        if (existing !== null) return await afterCreate(sessionID, st, info, nextId, expected, h, existing)
+        if (fired) {
+          if (readHandoff(h.handoff, MAX_HANDOFF_BYTES) !== null) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
+          log(`session ${sessionID}: its handoff ${h.handoff} was written but does not read back as a non-empty file`)
+        }
+      }
+    }
+    // #279: the turn ended (the newest message idle) and the line steer is not listed: post it again, same id.
+    const last: any = list.length > 0 ? list[list.length - 1] : null
+    if (steerAt < 0 && isObject(last) && last.type === "idle" && (st.repostAt === null || now() - st.repostAt >= REPOST_WAIT_MS)) {
+      st.repostAt = now()
+      try {
+        await postSteer(sessionID, lineId, lineText(st))
+        log(`session ${sessionID}: its turn ended without the line steer ${lineId} delivered; posted again with the same id`)
+      } catch (e) {
+        log(`session ${sessionID}: the line steer ${lineId} could not be posted again (${clean(message(e))})`)
+      }
+    }
+    if (since !== null && now() - since >= failureWaitMs) {
+      return await fail(sessionID, st, "no-handoff", `no handoff written and turn ended within ${waitText(failureWaitMs)} of the line steer`)
+    }
+  }
+
+  // R3 (9.): the successor's model and agent, from the predecessor's newest finished assistant message, else
+  // from the predecessor session (each on its own; null when neither names one).
+  const lineage = (list: unknown[], info: Info): { model: ModelRef | null; agent: string | null } => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m: any = list[i]
+      if (isObject(m) && finished(m)) return { model: refOf(m.model) ?? info.ref, agent: agentOf(m.agent) ?? info.agent }
+    }
+    return { model: info.ref, agent: info.agent }
+  }
+
+  // R3: the successor created and confirmed (CREATE_ATTEMPTS in all, one per drive), then the next step at once.
+  const createSuccessor = async (sessionID: string, st: SessionState, info: Info, nextId: string, expected: Record<string, unknown>,
+    h: Inherited, list: unknown[]): Promise<void> => {
+    let got: unknown
+    const from = lineage(list, info)
+    const body: Record<string, unknown> = { id: nextId, metadata: expected, location: { directory: info.directory } }
+    if (from.model !== null) body.model = from.model
+    if (from.agent !== null) body.agent = from.agent
+    // M3 (b): an R4 another instance decided meanwhile stops the create (and archives a successor it finds unprompted).
+    const again = await readInfo(sessionID)
+    if (again.reloadFailed) return await abandon(sessionID, st, again, "its metadata says reloadFailed before the successor's create")
+    try {
+      await sendJson(send, "POST", "/api/session", body, "POST /api/session")
+      got = await readSession(server, nextId)
+      if (got === null) throw new Error(`GET /api/session/<id> answered 404 for the new successor ${nextId}`)
+    } catch (e) {
+      st.createFailures++
+      if (st.createFailures >= CREATE_ATTEMPTS) {
+        // m4: a POST whose answer was lost may have landed: a successor read now goes on after its create.
+        let landed: unknown = null
+        try { landed = await readSession(server, nextId) } catch (e2) {
+          log(`session ${sessionID}: the successor ${nextId} could not be read after its last create (${clean(message(e2))})`)
+        }
+        if (landed !== null) {
+          log(`session ${sessionID}: successor ${nextId} exists after its last create attempt (its answer was lost)`)
+          return await afterCreate(sessionID, st, info, nextId, expected, h, landed)
+        }
+        return await fail(sessionID, st, "successor-create", `the successor ${nextId} could not be created (${clean(message(e))}, ${st.createFailures} attempts)`)
+      }
+      log(`session ${sessionID}: the successor ${nextId} could not be created (${clean(message(e))}); the next drive tries again`)
+      return
+    }
+    log(`session ${sessionID}: successor ${nextId} created (generation ${h.generation + 1}, model ${from.model === null ? "-" : clean(from.model.providerID + "/" + from.model.id, 120)}, agent ${from.agent === null ? "-" : clean(from.agent, 60)})`)
+    return await afterCreate(sessionID, st, info, nextId, expected, h, got)
+  }
+
+  // R3 after the create: the successor checked, prompted (until its read lists the prompt), its first finished step
+  // waited for, then the predecessor archived; R4 on a wrong successor, a failed first step or none in time.
+  const afterCreate = async (sessionID: string, st: SessionState, info: Info, nextId: string, expected: Record<string, unknown>,
+    h: Inherited, succ: unknown): Promise<void> => {
+    const problem = successorProblem(succ, nextId, expected, info.directory)
+    if (problem !== null) return await fail(sessionID, st, "successor-create", `the successor's confirmation failed: ${problem}`)
+    // From here a failed read counts against successor-first-step's clock (overdue), in every instance (M1').
+    const mk = marksOf(sessionID)
+    mk.successorAt = timeOf((succ as any).time?.created) ?? mk.successorAt ?? now()
+    mk.successor = nextId
+    const list = await messages(nextId)
+    if (!Array.isArray(list)) throw new Error("the successor's messages are not a list")
+    const promptId = steerId(nextId, "succession")
+    const first = afterPrompt(list, promptId)
+    if (first.prompt < 0) {
+      // M2: the prompt is not listed: no step counts yet (a wake's turn is not the succession). The drive ends after
+      // its post attempt; successor-first-step's clock bounds the wait.
+      if (st.promptAt === null || now() - st.promptAt >= REPOST_WAIT_MS) {
+        // M3 (b): an R4 another instance decided meanwhile: no prompt, the unprompted successor archived.
+        const again = await readInfo(sessionID)
+        if (again.reloadFailed) return await abandon(sessionID, st, again, "its metadata says reloadFailed before the succession prompt")
+        st.promptAt = now()
+        try {
+          await postSteer(nextId, promptId, successionText(sessionID, h))
+          log(`session ${sessionID}: successor ${nextId} prompted with the handoff ${h.handoff} (${promptId})`)
+        } catch (e) {
+          st.promptAt = null
+          log(`session ${sessionID}: successor ${nextId} could not be prompted (${clean(message(e))}); the next drive tries again`)
+        }
+      }
+      return await firstStepClock(sessionID, st, nextId)
+    }
+    if (first.failedIdle >= 0 && (first.step < 0 || first.failedIdle < first.step)) {
+      return await fail(sessionID, st, "successor-first-step", `the successor ${nextId}'s first execution failed before a finished step`)
+    }
+    if (first.step >= 0) {
+      const step: any = list[first.step]
+      if (!mk.firstStepSeen && failedStep(step)) {
+        return await fail(sessionID, st, "successor-first-step", `the successor ${nextId}'s first step failed`)
+      }
+      // M1: from here no failed drive decides a cause; the archive is retried on each drive (every instance's, M1').
+      mk.firstStepSeen = true
+      return await archive(sessionID, st, nextId)
+    }
+    return await firstStepClock(sessionID, st, nextId)
+  }
+
+  // M2: where the succession prompt is in a successor's messages (-1: not listed), and after it the first finished
+  // assistant step and the first failed idle (-1: none).
+  const afterPrompt = (list: unknown[], promptId: string): { prompt: number; step: number; failedIdle: number } => {
+    const prompt = list.findIndex((m: any) => isObject(m) && m.id === promptId)
+    let step = -1
+    let failedIdle = -1
+    if (prompt >= 0) {
+      for (let i = prompt + 1; i < list.length; i++) {
+        const m: any = list[i]
+        if (!isObject(m)) continue
+        if (step < 0 && finished(m)) step = i
+        if (failedIdle < 0 && m.type === "idle" && m.outcome === "failed") failedIdle = i
+      }
+    }
+    return { prompt, step, failedIdle }
+  }
+
+  // A finished step that failed: its finish is "error", or it carries an error.
+  const failedStep = (step: any): boolean => step.finish === "error" || (step.error !== undefined && step.error !== null)
+
+  // successor-first-step's clock from the successor's create (never once its first step was seen, M1).
+  const firstStepClock = async (sessionID: string, st: SessionState, nextId: string): Promise<void> => {
+    const mk = marksOf(sessionID)
+    const created = mk.successorAt
+    if (!mk.firstStepSeen && created !== null && now() - created >= failureWaitMs) {
+      return await fail(sessionID, st, "successor-first-step", `the successor ${nextId} has no finished step ${waitText(failureWaitMs)} after its create (none after its succession prompt)`)
+    }
+  }
+
+  // M3 (b): R4 found in the predecessor's metadata (another instance's decision): unblocked here, and its successor
+  // swept (n1).
+  const abandon = async (sessionID: string, st: SessionState, info: Info, why: string): Promise<void> => {
+    unblock(sessionID, st, why)
+    noteDecided(sessionID, info.meta)
+    marksOf(sessionID).sweep = true
+    await sweepLogged(sessionID, info.meta)
+  }
+
+  // n1, n3: the sweep after any R4 (this instance's own, or another's read from the metadata). The successor of this
+  // predecessor (its id from the metadata's track, run and generation) settles it when a read shows it at 404, not
+  // this predecessor's successor, archived, or with a finished step after its succession prompt (kept: two
+  // orchestrators may be live, the log names both); else (created unprompted, or prompted without a step) it is
+  // archived (PATCH {archived: true}, confirmed by a read's time.archived). Until it settles the sweep stays pending
+  // and each drive tries again (a failure throws). The predecessor stays unblocked throughout.
+  const sweep = async (sessionID: string, meta: Record<string, unknown>): Promise<void> => {
+    const mk = marksOf(sessionID)
+    if (!mk.sweep) return
+    const settled = (line: string): void => {
+      mk.sweep = false
+      log(`session ${sessionID}: ${line}`)
+    }
+    const h = inherited(meta, "")
+    const nextId = mk.successor ?? (h === null ? null : successorId(h.track, h.run, h.generation + 1))
+    if (nextId === null) return settled("reloadFailed holds and its metadata names no successor id (no track, owner, run and integer generation), so no successor is swept")
+    const succ: any = await readSession(server, nextId)
+    if (succ === null) return settled(`reloadFailed holds and its successor ${nextId} does not exist (404), so none is swept`)
+    if (!isObject(succ) || succ.id !== nextId) throw new Error(`the answer for ${nextId} is not that session`)
+    if (!isObject(succ.metadata) || succ.metadata.predecessor !== sessionID) {
+      return settled(`reloadFailed holds and ${nextId} is not its successor, so it is left as is`)
+    }
+    if (timeOf(succ.time?.archived) !== null) return settled(`reloadFailed holds and its successor ${nextId} is archived`)
+    if (!mk.firstStepSeen) {
+      const list = await messages(nextId)
+      if (!Array.isArray(list)) throw new Error("the successor's messages are not a list")
+      if (afterPrompt(list, steerId(nextId, "succession")).step >= 0) mk.firstStepSeen = true
+    }
+    if (mk.firstStepSeen) {
+      return settled(`its successor ${nextId} already took a step after its prompt, so it is kept: two orchestrators may be live, ${sessionID} (reloadFailed, unblocked) and ${nextId}`)
+    }
+    await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(nextId)}`, { archived: true }, "PATCH /api/session/<id>")
+    const after: any = await readSession(server, nextId)
+    if (!isObject(after) || timeOf(after.time?.archived) === null) throw new Error(`the archive of the successor ${nextId} is not confirmed (no time.archived)`)
+    settled(`reloadFailed holds, so its successor ${nextId} (no step after a succession prompt) is archived`)
+  }
+
+  // The sweep, its failure logged (the next drive tries again); `meta` null: the predecessor is read first.
+  const sweepLogged = async (sessionID: string, meta: Record<string, unknown> | null): Promise<void> => {
+    try {
+      if (meta === null) {
+        const info = await readInfo(sessionID)
+        if (!info.orchestrator || info.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session")
+        meta = info.meta
+      }
+      await sweep(sessionID, meta)
+    } catch (e) {
+      log(`session ${sessionID}: its successor could not be swept after reloadFailed (${clean(message(e))}); the next drive tries again`)
+    }
+  }
+
+  // R3's end: the predecessor archived (PATCH, a repeat is a no-op) and confirmed by a read; an R4 decided meanwhile
+  // (its metadata's reloadFailed) keeps it live, and its successor is swept (kept when it took its step).
+  const archive = async (sessionID: string, st: SessionState, nextId: string): Promise<void> => {
+    const again = await readInfo(sessionID)
+    if (again.reloadFailed) {
+      unblock(sessionID, st, "its metadata says reloadFailed")
+      noteDecided(sessionID, again.meta)
+      marksOf(sessionID).sweep = true
+      return await sweepLogged(sessionID, again.meta)
+    }
+    if (!again.archived) await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(sessionID)}`, { archived: true }, "PATCH /api/session/<id>")
+    const after: any = await readSession(server, sessionID)
+    if (!isObject(after) || timeOf(after.time?.archived) === null) throw new Error("the archive is not confirmed (no time.archived)")
+    st.done = true
+    log(`session ${sessionID}: archived; successor ${nextId} took over (R3)`)
+  }
+
+  // R3 from execute.after: a successful write or edit of exactly the handoff by a session at its line (never throws).
+  const after = async (call: any): Promise<void> => {
+    try {
+      const sessionID = typeof call?.sessionID === "string" ? call.sessionID : ""
+      const st = states.get(sessionID)
+      if (st === undefined || !st.atLine || st.reloadFailed || st.done) return
+      const tool = String(call?.tool ?? "")
+      if (!WRITE_TOOLS.has(tool) || !isHandoffCall(tool, call?.input ?? {}, st)) return
+      const status = call?.status
+      const text = typeof status === "string" ? status : typeof status?.status === "string" ? status.status : ""
+      if (text === "" || FAILED_STATUSES.has(text.toLowerCase()) || (call?.error !== undefined && call?.error !== null)) return
+      st.writeSeq = ++sequence
+      hookTrigger(sessionID, st)
+      log(`session ${sessionID}: its handoff ${st.handoff} was written (${clean(tool, 20)}, ${clean(text, 40)})`)
+      kick(sessionID)
+    } catch (e) {
+      log(`execute.after could not be read (${message(e)})`)
+    }
+  }
+
+  // R5: an orchestrator's compaction request gets its handoff's text where the summary model sees it (12.; never
+  // throws; HX-R5 measures the effect).
+  const compaction = async (request: any): Promise<void> => {
+    try {
+      const sessionID = typeof request?.sessionID === "string" ? request.sessionID : ""
+      if (sessionID === "" || roles.get(sessionID) === "other") return
+      const info = await readInfo(sessionID)
+      if (!info.orchestrator) return remember(sessionID, "other")
+      if (handoffProblem(info.handoff) !== null) return
+      const path = info.handoff as string
+      const text = readHandoff(path, MAX_HANDOFF_BYTES)
+      if (text === null) return
+      const where = carry(request, carriedText(path, text))
+      log(where === null
+        ? `session ${sessionID}: compaction: its handoff ${path} is not added: the request has neither a system nor a messages list of a known shape`
+        : `session ${sessionID}: compaction: its handoff ${path} (${text.length} characters) is added to the request's ${where}`)
+    } catch (e) {
+      log(`the compaction hook of session ${String(request?.sessionID ?? "")} failed (${message(e)})`)
+    }
+  }
+
+  // 14.: the root sessions not archived, paged; each orchestrator without a state probed (no steer), each at its line
+  // driven.
+  const scan = async (): Promise<void> => {
+    let query = `?parentID=null&archived=false&limit=${SCAN_PAGE}`
+    const seen = new Set<string>()
+    for (let page = 0; page < MAX_SCAN_PAGES; page++) {
+      const { json } = await getJson(server, "/api/session" + query, "GET /api/session", AbortSignal.timeout(API_TIMEOUT_MS), MAX_SESSION_BYTES)
+      const doc: any = json
+      const items = isObject(doc) ? doc.data : undefined
+      if (!Array.isArray(items)) throw new Error("GET /api/session answered no data list")
+      for (const item of items) {
+        if (!isObject(item) || typeof item.id !== "string" || item.id === "" || seen.has(item.id)) continue
+        seen.add(item.id)
+        const parent = item.parentID
+        const meta = item.metadata
+        if (!(parent === undefined || parent === null || parent === "") || !isObject(meta) || meta.role !== ORCHESTRATOR) continue
+        // n1: a sweep pending is driven although the metadata says reloadFailed.
+        if (successions.get(item.id)?.sweep === true) {
+          kick(item.id)
+          continue
+        }
+        if (timeOf(item.time?.archived) !== null || (meta.reloadFailed !== undefined && meta.reloadFailed !== null)) continue
+        const known = states.get(item.id)
+        if (known === undefined || known.applied === 0) await probe(item.id)
+        const st = states.get(item.id)
+        if (st !== undefined && !st.done && (st.atLine || st.failedWrite !== null)) kick(item.id)
+      }
+      const next = isObject(doc.cursor) ? doc.cursor.next : undefined
+      if (typeof next !== "string" || next === "" || items.length === 0) return
+      query = `?cursor=${encodeURIComponent(next)}&limit=${SCAN_PAGE}`
+    }
+    log(`the scan of root sessions stopped after ${MAX_SCAN_PAGES} pages`)
+  }
+
+  // A loop on a timer (unref'd; 0 switches it off): `run` after `first`, then `interval` after each run ends.
+  const every = (first: number, interval: number, run: () => Promise<void>, what: string): void => {
+    if (interval <= 0) return
+    const schedule = (ms: number): void => {
+      const timer = setTimeout(() => {
+        void (async (): Promise<void> => {
+          try { await run() } catch (e) { log(`${what} failed (${clean(message(e))})`) }
+          schedule(interval)
+        })()
+      }, ms)
+      try { (timer as any)?.unref?.() } catch { /* no unref */ }
+    }
+    schedule(Math.max(0, first))
+  }
+
+  const handlers: Record<string, (x: any) => Promise<void>> = {
+    "session:context": context, "session:compaction": compaction, "tool:execute.before": before, "tool:execute.after": after,
+  }
   for (const [member, name] of HOOKS) {
     if (!KNOWN_HOOKS.has(member + ":" + name)) throw new Error(PREFIX + "unknown hook " + member + "." + name)
     const target = ctx?.[member]
     const register = target?.hook
     if (typeof register !== "function") throw new Error(PREFIX + "ctx." + member + ".hook is missing, so the reload plugin cannot run")
-    register.call(target, name, name === "context" ? context : before)
+    register.call(target, name, handlers[member + ":" + name])
   }
   void follow()
-  seams.ready?.({ state })
+  every(driveIntervalMs, driveIntervalMs, async () => {
+    for (const [id, st] of states) if (!st.done && (st.atLine || st.failedWrite !== null)) kick(id)
+    for (const [id, mk] of successions) if (mk.sweep) kick(id)
+  }, "the drive timer")
+  every(scanFirstMs, scanIntervalMs, scan, "the scan of root sessions")
+  seams.ready?.({ state, drive, scan })
   return {}
 }
 

@@ -14,6 +14,14 @@
 // GET /api/session/<id>/message against a loopback server of this runner (service.json in the fixture's v2 home), the
 // context-line command as a real script, and the line files' real stamps. Every case prints one JSON line
 // {name, ok, message}; the process exits 0 unless the runner itself broke.
+// P3-13 (R3, R4, R5, #279, #282, #283): the fake ctx also has session.update (replaces the metadata) and the
+// session.compaction and tool.execute.after hooks; the `send` seam is a fake server's POST /api/session (an existing id
+// answered unchanged, I4) and PATCH /api/session/<id> ({archived}, {metadata}); r.serveSessions() answers GET
+// /api/session/<id> and the root listing from the sessions; r.deliver lists an accepted synthetic in the session's
+// messages (deduped by id, as the server does); the drive and scan timers are off and a case drives by hand (ready's
+// drive and scan); failureWaitMs and readHandoff are seams. The trigger's message shapes (a tool part {type: "tool",
+// name, state: {status, input}} of an assistant message, an `idle` message with an outcome) are the plugin's reading of
+// 2.4.2; HX-R3-succession measures the real ones.
 
 import { mock } from "node:test"
 import { createHash } from "node:crypto"
@@ -121,6 +129,14 @@ type Opts = {
   // The key the seams are put under (default SEAMS), and a `location` on the ctx (review m9: then they are ignored).
   seamsKey?: symbol
   ctxLocation?: any
+  // P3-13: R4's wait (default: the plugin's 10 min), the drive and scan timers (default off: a case drives by hand),
+  // no ctx.session.update (the PATCH fallback), the real handoff read (default) or a replacement.
+  failureWaitMs?: number
+  driveIntervalMs?: number
+  scanFirstMs?: number
+  scanIntervalMs?: number
+  noUpdate?: boolean
+  readHandoff?: (path: string, max: number) => string | null
 }
 
 let callNumber = 0
@@ -141,6 +157,11 @@ const make = async (o: Opts = {}) => {
     getAnswer: null as ((id: string) => any) | null,
     // The `server` seam: the paths asked and the answer per path.
     paths: [] as string[], serve: null as ((path: string, signal: AbortSignal) => Promise<Response>) | null,
+    // P3-13: the `send` seam's calls (POST /api/session, PATCH /api/session/<id>) and a replacement answer (undefined:
+    // the fake server's own); ctx.session.update's calls and a failure; whether a synthetic is listed in the session's
+    // messages (as the server lists a delivered one, deduped by id).
+    sends: [] as any[], onSend: null as ((method: string, path: string, body: any) => Promise<Response | undefined>) | null,
+    updates: [] as any[], updateFail: null as string | null, updateNoop: false, deliver: false,
   }
   r.runAnswer = (_file: string, args: string[]) => lineAnswer(args[2], r.line)
   const seams: any = {
@@ -150,7 +171,36 @@ const make = async (o: Opts = {}) => {
     steerWaitMs: o.steerWaitMs ?? 5000,
     probeTimeoutMs: o.probeTimeoutMs ?? 2000,
     ready: (api: any) => { r.api = api },
+    driveIntervalMs: o.driveIntervalMs ?? 0,
+    scanFirstMs: o.scanFirstMs ?? 0,
+    scanIntervalMs: o.scanIntervalMs ?? 0,
+    // The fake server's POST /api/session (I4: an existing id answered unchanged) and PATCH /api/session/<id>
+    // ({archived: true} sets time.archived, {metadata} replaces it).
+    send: async (method: string, path: string, body: any, _signal: AbortSignal): Promise<Response> => {
+      r.sends.push({ method, path, body: JSON.parse(JSON.stringify(body ?? null)) })
+      if (r.onSend !== null) {
+        const answer = await r.onSend(method, path, body)
+        if (answer !== undefined) return answer
+      }
+      if (method === "POST" && path === "/api/session") {
+        if (!sessions.has(body.id)) {
+          sessions.set(body.id, { id: body.id, metadata: { ...body.metadata }, location: { ...body.location }, time: { created: r.clock, updated: r.clock } })
+        }
+        return json({ data: sessions.get(body.id) })
+      }
+      const m = /^\/api\/session\/([^/?]+)$/.exec(path)
+      if (method === "PATCH" && m !== null) {
+        const s = sessions.get(decodeURIComponent(m[1]))
+        if (s === undefined) return json({ error: "not found" }, 404)
+        if (body?.archived === true) s.time = { ...(s.time ?? {}), archived: r.clock }
+        if (isObj(body?.metadata)) s.metadata = { ...body.metadata }
+        return json({ data: s })
+      }
+      return json({ error: "no route" }, 404)
+    },
   }
+  if (o.failureWaitMs !== undefined) seams.failureWaitMs = o.failureWaitMs
+  if (o.readHandoff !== undefined) seams.readHandoff = o.readHandoff
   if (!o.realRun) seams.run = async (file: string, args: string[], env: Record<string, string>) => { r.runs.push({ file, args: [...args], env: { ...env } }); return await r.runAnswer(file, args, env) }
   if (!o.realStamp) seams.stamp = (paths: string[]) => { r.stampPaths = [...paths]; return r.stamp }
   if (!o.realModels) {
@@ -193,15 +243,34 @@ const make = async (o: Opts = {}) => {
         if (r.synthetic !== null) {
           const answer = await r.synthetic(m)
           r.delivered.push({ ...m })
+          r.listIt(m)
           return answer
         }
         r.delivered.push({ ...m })
+        r.listIt(m)
         return { data: { id: m.id, type: "synthetic" } }
+      },
+      update: async (q: any) => {
+        r.updates.push(JSON.parse(JSON.stringify(q)))
+        if (r.updateFail !== null) throw new Error(r.updateFail)
+        const s = sessions.get(q?.sessionID)
+        if (s === undefined) throw new Error("no such session")
+        if (!r.updateNoop) s.metadata = { ...q.metadata }
+        return { data: s }
       },
     },
     [o.seamsKey ?? SEAMS]: seams,
   }
   if (o.ctxLocation !== undefined) ctx.location = o.ctxLocation
+  if (o.noUpdate) delete ctx.session.update
+  // P3-13: a synthetic the server accepted is listed in the session's messages when r.deliver (deduped by id), with
+  // the clock as its time.created.
+  r.listIt = (m: any): void => {
+    if (!r.deliver) return
+    const list = r.msgs.get(m.sessionID) ?? []
+    if (!list.some((x: any) => x?.id === m.id)) list.push({ id: m.id, type: "user", text: m.text, time: { created: r.clock } })
+    r.msgs.set(m.sessionID, list)
+  }
   if (!o.noEvents) ctx.event = { subscribe: (_x: any) => { r.subscribes++; return o.stream !== undefined && r.subscribes === 1 ? o.stream() : events.iter() } }
   if (!o.noSessionHook) ctx.session.hook = (name: string, fn: any) => { hooks.set("session:" + name, fn); return { dispose: () => undefined } }
   if (!o.noToolHook) ctx.tool = { hook: (name: string, fn: any) => { hooks.set("tool:" + name, fn); return { dispose: () => undefined } } }
@@ -249,8 +318,44 @@ const make = async (o: Opts = {}) => {
   }
   // Every text the plugin wrote anywhere: logs, steers, refusals seen (the caller adds those).
   r.texts = (): string => JSON.stringify([r.logs, r.steers])
+  // ---- P3-13 ----
+  // The `server` seam answers GET /api/session/<id> from the sessions (404 when absent; r.getFails: 500) and the root
+  // listing GET /api/session?... (one page, not archived).
+  r.getFails = new Set<string>()
+  r.serveSessions = (): void => {
+    r.serve = async (path: string): Promise<Response> => {
+      const m = /^\/api\/session\/([^/?]+)$/.exec(path)
+      if (m !== null) {
+        const id = decodeURIComponent(m[1])
+        if (r.getFails.has(id)) return json({ error: "boom" }, 500)
+        const s = sessions.get(id)
+        return s === undefined ? json({ error: "not found" }, 404) : json({ data: s })
+      }
+      if (path.startsWith("/api/session?")) {
+        const roots = [...sessions.values()].filter((s: any) => (s.parentID ?? null) === null && typeof s.time?.archived !== "number")
+        return json({ data: roots, cursor: null })
+      }
+      return json({ error: "no route" }, 404)
+    }
+  }
+  // tool.hook("execute.after") of a call (default: a completed write of the handoff).
+  r.after = async (id = "s1", input: any = { filePath: HANDOFF, content: "x" }, tool = "write", status: any = "completed", extra: any = {}): Promise<void> => {
+    await hooks.get("tool:execute.after")({ tool, sessionID: id, callID: "call_" + ++callNumber, input, status, ...extra })
+  }
+  // A session.execution.* end event of the session.
+  r.end = async (id = "s1", type = "session.execution.succeeded"): Promise<void> => { events.push({ type, data: { sessionID: id } }); await settle() }
+  // One drive of the session, awaited to its end (after any drive already in its chain).
+  r.drive = async (id = "s1"): Promise<void> => { await r.api.drive(id); await settle() }
+  r.compact = async (request: any): Promise<any> => { await hooks.get("session:compaction")(request); return request }
+  r.sent = (method: string, path?: string): any[] => r.sends.filter((s: any) => s.method === method && (path === undefined || s.path === path))
   return r
 }
+
+const isObj = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v)
+
+// P3-13: the successor's id of R3: ses_lw + the first 24 hex of SHA-256(`<track>/<run>#<generation>`).
+const successorIdOf = (track: string, run: string, generation: number): string =>
+  "ses_lw" + createHash("sha256").update(`${track}/${run}#${generation}`, "utf8").digest("hex").slice(0, 24)
 
 const throwsFrom = async (fn: () => Promise<unknown>, part: string): Promise<void> => {
   try { await fn() } catch (e) {
@@ -270,9 +375,10 @@ const link = (name: string, target: string): string => {
 
 // ---- load ----
 
-test("load: setup registers only session.context and tool.execute.before, returns no hook object and hands state()", async () => {
+test("load: setup registers only session.context, session.compaction, tool.execute.before and tool.execute.after, returns no hook object and hands state()", async () => {
   const r = await make()
-  eq([...r.hooks.keys()].sort(), ["session:context", "tool:execute.before"], "hooks")
+  // P3-13 adds session.compaction (R5) and tool.execute.after (R3's trigger).
+  eq([...r.hooks.keys()].sort(), ["session:compaction", "session:context", "tool:execute.after", "tool:execute.before"], "hooks")
   eq(plugin.id, "lean-worker-reload", "id")
   eq(r.result, {}, "setup's answer")
   expect(typeof r.api?.state === "function", "ready did not hand state()")
@@ -662,7 +768,7 @@ test("R2: at 39 % no steer and no block", async () => {
   await r.step(tok(78000))
   await r.check()
   eq(r.steers.length, 0, "steers")
-  eq(r.state(), { fill: 0.39, line: 0.4, steered: false, blockedSince: null, cause: null }, "state")
+  eq(r.state(), { fill: 0.39, line: 0.4, steered: false, blockedSince: null, cause: null, reloadFailed: false, done: false }, "state")
   await r.allowed("shell", { command: "echo x" })
   await r.allowed("read", { filePath: join(fx.worktree, "a.cs") })
 })
@@ -679,7 +785,7 @@ test("R2: at 41 % exactly one steer (delivery steer, id msg_lw + 24 hex, text na
   expect(/^msg_lw[0-9a-f]{24}$/.test(s.id), "id " + s.id)
   expect(s.text.startsWith(PREFIX) && s.text.includes("Write your handoff now to " + HANDOFF) && s.text.includes("Then end your turn"), "text " + s.text)
   expect(/context is at 4[01]\.\d % of acme\/m's limit, at or above its line of (39\.9|40\.0) %/.test(s.text), "the text does not give fill, line and model: " + s.text)
-  eq(r.state(), { fill: 0.41, line: 0.4, steered: true, blockedSince: 1000, cause: "line" }, "state")
+  eq(r.state(), { fill: 0.41, line: 0.4, steered: true, blockedSince: 1000, cause: "line", reloadFailed: false, done: false }, "state")
   r.clock = 5000
   await r.step(tok(90000))
   await r.check()
@@ -1160,7 +1266,11 @@ test("review M2: after a reload a tool call of a session past its line is refuse
   eq([q.reads, q.state().cause], [["s1"], "line"], "message reads and cause after the tool call's check")
   await q.allowed("write", { filePath: HANDOFF, content: "x" })
   eq(q.reads.length, 1, "message reads after a second tool call (the state is checked: no second wait)")
-  eq(q.steers.map((s: any) => s.id), [steerIdOf("s1", "line")], "the probe's check steers once")
+  // P3-13 (#282): a probe never steers; the next context hook sends the line steer, once.
+  eq(q.steers.length, 0, "the probe's steers")
+  await q.check()
+  await q.check()
+  eq(q.steers.map((s: any) => s.id), [steerIdOf("s1", "line")], "the context hook after the probe steers once")
   // A worker and a plain root session (no metadata) pass, and are not kept as orchestrators.
   q.sessions.set("w1", { id: "w1", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker", runDir: "/x/run", handoff: HANDOFF }, model: MODEL })
   q.sessions.set("n1", { id: "n1", location: { directory: fx.worktree }, model: MODEL })
@@ -1342,7 +1452,7 @@ test("review minor: m9: the seams are taken only from a ctx without `location`, 
   expect(r.api !== null, "the seams under SEAMS on a ctx without location were not used")
   const q = await make({ ctxLocation: { directory: fx.worktree } })
   eq(q.api, null, "the ready seam on a ctx with location")
-  eq([...q.hooks.keys()].sort(), ["session:context", "tool:execute.before"], "hooks on a ctx with location")
+  eq([...q.hooks.keys()].sort(), ["session:compaction", "session:context", "tool:execute.after", "tool:execute.before"], "hooks on a ctx with location")
   const p = await make({ seamsKey: REGISTERED })
   eq(p.api, null, "the ready seam under Symbol.for")
 })
@@ -1361,6 +1471,1598 @@ test("review minor: m10: a handoff of 4097 characters is unusable; of 4096 it is
   await q.step(tok(82000))
   await q.check()
   eq(q.state().cause, "line", "cause with 4096 characters")
+})
+
+// ---- P3-13: R3 (the trigger, the succession), R4, idempotence, resumption, #279, #282, #283, R5 ----
+// Every case uses its own session id and run: the drive chains live on globalThis, shared by every instance of the run.
+
+type LineOpts = Opts & { id?: string; deliver?: boolean; handoff?: string | null; meta?: any; top?: any }
+
+// An orchestrator `id` (run `id` unless meta says otherwise) past its line (41 %) and blocked, the fake server serving
+// the sessions, its line steer listed once delivered (unless deliver is false), the handoff file holding `handoff`
+// (default a short text; null: absent).
+const atLine = async (o: LineOpts = {}): Promise<any> => {
+  const id = o.id ?? "s1"
+  const r = await make(o)
+  r.serveSessions()
+  r.deliver = o.deliver ?? true
+  r.orchestrator(id, { run: id, ...(o.meta ?? {}) }, o.top ?? {})
+  rmSync(HANDOFF, { force: true, recursive: true })
+  if (o.handoff !== null) writeFileSync(HANDOFF, o.handoff ?? "# handoff\nnext: go on\n")
+  await r.step(tok(82000), id)
+  await r.check(id)
+  expect(r.state(id)?.cause === "line", "not at its line: " + JSON.stringify(r.state(id)))
+  return r
+}
+
+// Another instance over the same sessions and messages (a plugin reload), serving them and listing delivered steers.
+const fresh = async (r: any, o: Opts = {}): Promise<any> => {
+  const q = await make({ ...o, share: r })
+  q.serveSessions()
+  q.deliver = true
+  return q
+}
+
+// In the message read only: a completed write (or `tool`) of `input` by an assistant message, then the turn's end (an
+// idle message), as /message lists them.
+const wroteAndEnded = (r: any, id: string, input: any = { filePath: HANDOFF, content: "x" }, tool = "write", status = "completed", ended = true): void => {
+  r.message({ id: "msg_wr" + String(++messageNumber).padStart(6, "0"), type: "assistant", sessionID: id, content: [{ type: "tool", name: tool, state: { status, input } }] }, id)
+  if (ended) r.message({ id: "msg_idle" + String(++messageNumber).padStart(6, "0"), type: "idle", outcome: "succeeded" }, id)
+}
+
+// The successor's first finished step in its message list.
+const successorStep = (r: any, next: string, extra: any = {}): void => {
+  r.message(assistant("msg_sc" + String(++messageNumber).padStart(6, "0"), tok(5000), { sessionID: next, ...extra }), next)
+}
+
+const metaOf = (r: any, id: string): any => r.sessions.get(id)?.metadata
+const promptsTo = (r: any, next: string): any[] => r.steers.filter((s: any) => s.sessionID === next)
+const archives = (...rs: any[]): any[] => rs.flatMap((x: any) => x.sent("PATCH").filter((s: any) => s.body?.archived === true))
+const posts = (...rs: any[]): any[] => rs.flatMap((x: any) => x.sent("POST", "/api/session"))
+
+test("R3 trigger: a completed write of exactly the handoff in execute.after, then the execution's end event, starts the succession; neither alone, nor the end before the write", async () => {
+  const handoffReads: Array<[string, number]> = []
+  const r = await atLine({ id: "r3t1", readHandoff: (p: string, max: number) => { handoffReads.push([p, max]); return "text" } })
+  await r.after("r3t1")
+  await r.drive("r3t1")
+  eq(posts(r).length, 0, "creates after the write alone")
+  await r.end("r3t1")
+  await r.drive("r3t1")
+  eq(posts(r).length, 1, "creates after the write and the end")
+  expect(handoffReads.length > 0 && handoffReads.every(([p, max]) => p === HANDOFF && max === 65536), "the handoff read back: " + JSON.stringify(handoffReads))
+  // The end event before the write: the turn did not end after it.
+  const q = await atLine({ id: "r3t1b" })
+  await q.end("r3t1b")
+  await q.after("r3t1b", { filePath: HANDOFF, oldString: "a", newString: "b" }, "edit")
+  await q.drive("r3t1b")
+  eq(posts(q).length, 0, "creates with the end before the write")
+  await q.end("r3t1b", "session.execution.interrupted")
+  await q.drive("r3t1b")
+  eq(posts(q).length, 1, "creates after an edit and a later (interrupted) end")
+  // The end alone.
+  const p = await atLine({ id: "r3t1c" })
+  await p.end("r3t1c")
+  await p.drive("r3t1c")
+  eq(posts(p).length, 0, "creates after the end alone")
+})
+
+test("R3 trigger: another path, a failed or errored write, a read, a write without a status, or a write before the line never counts", async () => {
+  const r = await atLine({ id: "r3t2" })
+  await r.after("r3t2", { filePath: HANDOFF + ".bak", content: "x" })
+  await r.after("r3t2", { filePath: fx.worktree + "/.lean-worker/x/../handoff.md", content: "x" })
+  for (const status of ["error", "failed", "denied", { status: "error" }, ""]) await r.after("r3t2", { filePath: HANDOFF, content: "x" }, "write", status)
+  await r.after("r3t2", { filePath: HANDOFF, content: "x" }, "write", "completed", { error: "permission denied" })
+  await r.after("r3t2", { filePath: HANDOFF }, "read")
+  await r.after("r3t2", { filePath: HANDOFF, content: "x" }, "shell")
+  await r.end("r3t2")
+  await r.drive("r3t2")
+  eq(posts(r).length, 0, "creates")
+  // In the read: a failed write part, a write of another path, then a turn's end.
+  wroteAndEnded(r, "r3t2", { filePath: HANDOFF }, "write", "error")
+  wroteAndEnded(r, "r3t2", { filePath: HANDOFF + ".bak" })
+  await r.drive("r3t2")
+  eq(posts(r).length, 0, "creates from the read")
+  // Before the line: an execute.after below the line is ignored, and a write part before the crossing step is not after it.
+  const q = await make()
+  q.serveSessions()
+  q.deliver = true
+  q.orchestrator("r3t2b", { run: "r3t2b" })
+  writeFileSync(HANDOFF, "text\n")
+  await q.step(tok(10000), "r3t2b")
+  await q.check("r3t2b")
+  await q.after("r3t2b")
+  wroteAndEnded(q, "r3t2b")
+  await q.step(tok(82000), "r3t2b")
+  await q.check("r3t2b")
+  q.message({ id: "msg_idle_late", type: "idle", outcome: "succeeded" }, "r3t2b")
+  await q.end("r3t2b")
+  await q.drive("r3t2b")
+  eq([q.state("r3t2b").cause, posts(q).length], ["line", 0], "cause and creates with the write before the line")
+})
+
+test("R3 trigger: rebuilt from the message read (a completed write or edit part after the crossing step, an idle message after it): a reloaded instance with no hook marks starts the succession", async () => {
+  for (const tool of ["write", "edit"]) {
+    const id = "r3t3" + tool
+    const r = await atLine({ id })
+    wroteAndEnded(r, id, { filePath: ".lean-worker/handoff.md", content: "x" }, tool)
+    const q = await fresh(r)
+    await q.check(id)
+    eq([q.state(id).cause, q.steers.length], ["line", 0], tool + ": the reloaded instance's cause and steers (the line steer is listed)")
+    await q.drive(id)
+    eq(posts(r, q).length, 1, tool + ": creates by the reloaded instance")
+    // Without the idle message after the write the turn has not ended.
+    const p = await atLine({ id: id + "x" })
+    wroteAndEnded(p, id + "x", { filePath: HANDOFF, content: "x" }, tool, "completed", false)
+    const s = await fresh(p)
+    await s.check(id + "x")
+    await s.drive(id + "x")
+    eq(posts(p, s).length, 0, tool + ": creates without the turn's end")
+  }
+})
+
+test("R3 trigger: a missing, empty, white-space-only or non-file handoff does not start it; written with text, the next drive does", async () => {
+  const r = await atLine({ id: "r3t4", handoff: "" })
+  await r.after("r3t4")
+  await r.end("r3t4")
+  await r.drive("r3t4")
+  eq(posts(r).length, 0, "creates with an empty handoff")
+  expect(r.logs.some((l: string) => l.includes("its handoff " + HANDOFF + " was written but does not read back as a non-empty file")), "logs: " + r.logs.join(" | "))
+  writeFileSync(HANDOFF, "  \n\t\n")
+  await r.drive("r3t4")
+  rmSync(HANDOFF, { force: true })
+  await r.drive("r3t4")
+  mkdirSync(HANDOFF, { recursive: true })
+  await r.drive("r3t4")
+  rmSync(HANDOFF, { force: true, recursive: true })
+  symlinkSync(join(fx.worktree, "a.cs"), HANDOFF)
+  await r.drive("r3t4")
+  rmSync(HANDOFF, { force: true })
+  eq([posts(r).length, r.state("r3t4").cause], [0, "line"], "creates and cause with white space, no file, a folder, a link")
+  writeFileSync(HANDOFF, "# handoff\n")
+  await r.drive("r3t4")
+  eq(posts(r).length, 1, "creates once the handoff holds text")
+})
+
+test("R3 succession: the successor's id, metadata (generation + 1, predecessor, the inherited keys), location and confirming GET; the prompt with the fixed succession id; no archive before its first finished step in the read", async () => {
+  const r = await atLine({ id: "r3s1", meta: { run: "run-s1", generation: 3, owner: "repo/main", note: "not inherited" } })
+  await r.after("r3s1")
+  await r.end("r3s1")
+  await r.drive("r3s1")
+  const next = successorIdOf("repo", "run-s1", 4)
+  eq(posts(r), [{ method: "POST", path: "/api/session", body: {
+    id: next,
+    metadata: { track: "repo", role: "orchestrator", run: "run-s1", owner: "repo/main", generation: 4, handoff: HANDOFF, predecessor: "r3s1" },
+    location: { directory: fx.worktree },
+    // The predecessor session's model (its steps name none), as Model.Ref; no agent named anywhere: left out.
+    model: { id: "m", providerID: "acme" },
+  } }], "the create")
+  const path = "/api/session/" + next
+  eq(r.paths.filter((p: string) => p === path).length >= 2, true, "a GET of the successor before and after the create: " + JSON.stringify(r.paths))
+  const prompts = promptsTo(r, next)
+  eq(prompts.map((s: any) => [s.id, s.delivery]), [[steerIdOf(next, "succession"), "steer"]], "the prompt")
+  expect(prompts[0].text.startsWith(PREFIX) && prompts[0].text.includes("Read " + HANDOFF + " first") && prompts[0].text.includes("r3s1") && prompts[0].text.includes("generation 4"), "prompt " + prompts[0].text)
+  eq([archives(r).length, r.state("r3s1").cause, r.state("r3s1").done], [0, "line", false], "archives, cause and done before the successor's step")
+  // The successor's step.ended event alone (no message in its read) is not its first finished step.
+  await r.event("msg_ev_only", tok(5000), next)
+  await r.drive("r3s1")
+  eq(archives(r).length, 0, "archives after the step event alone")
+  // An unfinished assistant message neither.
+  r.message({ id: "msg_unfinished", type: "assistant", sessionID: next, tokens: tok(100) }, next)
+  await r.drive("r3s1")
+  eq(archives(r).length, 0, "archives after an unfinished message")
+  successorStep(r, next)
+  await r.drive("r3s1")
+  eq(archives(r).map((s: any) => [s.path, s.body]), [["/api/session/r3s1", { archived: true }]], "the archive")
+  expect(typeof r.sessions.get("r3s1").time?.archived === "number", "the predecessor is not archived on the server")
+  eq(r.state("r3s1").done, true, "done")
+  const sent = r.sends.length
+  await r.drive("r3s1")
+  await r.end("r3s1")
+  eq([r.sends.length, posts(r).length, promptsTo(r, next).length], [sent, 1, 1], "sends, creates and prompts after done")
+})
+
+test("R3 succession: the prompt is resent with the same id until the successor's read lists it, at most once a minute; a failed prompt is tried on the next drive", async () => {
+  const r = await atLine({ id: "r3s2" })
+  r.deliver = false
+  await r.after("r3s2")
+  await r.end("r3s2")
+  await r.drive("r3s2")
+  const next = successorIdOf("repo", "r3s2", 2)
+  eq(promptsTo(r, next).length, 1, "prompts after the create")
+  await r.drive("r3s2")
+  eq(promptsTo(r, next).length, 1, "prompts within the minute")
+  r.clock += 60000
+  await r.drive("r3s2")
+  const prompts = promptsTo(r, next)
+  eq([prompts.length, prompts[1].id, prompts[1].text], [2, prompts[0].id, prompts[0].text], "the resend")
+  r.message({ id: prompts[0].id, type: "user", text: prompts[0].text }, next)
+  r.clock += 60000
+  await r.drive("r3s2")
+  eq(promptsTo(r, next).length, 2, "prompts once listed")
+  // A prompt whose call fails is tried again on the next drive, with the same id.
+  const q = await atLine({ id: "r3s2b" })
+  q.synthetic = async (m: any) => { if (m.sessionID !== "r3s2b") throw new Error("busy"); return {} }
+  await q.after("r3s2b")
+  await q.end("r3s2b")
+  await q.drive("r3s2b")
+  const next2 = successorIdOf("repo", "r3s2b", 2)
+  const failed = promptsTo(q, next2).length
+  expect(failed >= 1 && q.delivered.every((m: any) => m.sessionID !== next2), "the failed prompts: " + JSON.stringify(q.steers))
+  q.synthetic = null
+  await q.drive("r3s2b")
+  // Each failed prompt is tried again on the next drive (no minute's wait), always with the same id.
+  const retried = promptsTo(q, next2)
+  eq([retried.length, q.delivered.filter((m: any) => m.sessionID === next2).length], [failed + 1, 1], "prompts and delivered after the retry")
+  expect(retried.every((s: any) => s.id === steerIdOf(next2, "succession")), "the prompt ids: " + JSON.stringify(retried.map((s: any) => s.id)))
+})
+
+test("R3 succession: an archive the read does not confirm is not done, and the next drive archives again", async () => {
+  const r = await atLine({ id: "r3s3" })
+  await r.after("r3s3")
+  await r.end("r3s3")
+  await r.drive("r3s3")
+  successorStep(r, successorIdOf("repo", "r3s3", 2))
+  r.onSend = async (method: string) => method === "PATCH" ? json({ data: {} }) : undefined
+  await r.drive("r3s3")
+  eq([archives(r).length, r.state("r3s3").done], [1, false], "archives and done when the archive does not show")
+  expect(r.logs.some((l: string) => l.includes("the archive is not confirmed")), "logs: " + r.logs.join(" | "))
+  r.onSend = null
+  await r.drive("r3s3")
+  eq([archives(r).length, r.state("r3s3").done], [2, true], "archives and done on the next drive")
+})
+
+test("R3 succession: a session holding the successor's id that is not this predecessor's successor is R4 successor-create, nothing created or archived", async () => {
+  const r = await atLine({ id: "r3s4" })
+  const next = successorIdOf("repo", "r3s4", 2)
+  r.sessions.set(next, { id: next, location: { directory: fx.worktree }, metadata: { track: "repo", role: "orchestrator", run: "r3s4", owner: "repo", generation: 2, handoff: HANDOFF, predecessor: "ses_other" }, time: { created: 1 } })
+  await r.after("r3s4")
+  await r.end("r3s4")
+  await r.drive("r3s4")
+  eq([posts(r).length, archives(r).length, metaOf(r, "r3s4").reloadFailed?.cause, r.state("r3s4").cause], [0, 0, "successor-create", null], "creates, archives, the cause and the block")
+})
+
+// ---- R4 ----
+
+test("R4 no-handoff: 10 minutes after the listed line steer without the trigger: unblocked, reloadFailed {at, cause} written whole and confirmed; a moment less nothing", async () => {
+  const r = await atLine({ id: "r4n", meta: { note: "kept" } })
+  const before = { ...metaOf(r, "r4n") }
+  r.clock = 1000 + 600000 - 1
+  await r.drive("r4n")
+  eq([r.updates.length, r.state("r4n").cause, r.state("r4n").reloadFailed], [0, "line", false], "updates, cause and reloadFailed a moment before")
+  await r.refused("shell", { command: "echo x" }, "context line", "r4n")
+  r.clock = 601000
+  await r.drive("r4n")
+  const at = new Date(601000).toISOString()
+  eq(r.updates, [{ sessionID: "r4n", metadata: { ...before, reloadFailed: { at, cause: "no-handoff" } } }], "the one metadata write, whole")
+  eq(metaOf(r, "r4n"), { ...before, reloadFailed: { at, cause: "no-handoff" } }, "the metadata on the server")
+  eq([r.state("r4n").cause, r.state("r4n").reloadFailed, r.state("r4n").blockedSince], [null, true, null], "cause, reloadFailed and blockedSince")
+  await r.allowed("shell", { command: "echo x" }, "r4n")
+  expect(r.logs.some((l: string) => l.includes("reloadFailed {at: " + at + ", cause: no-handoff} is in its metadata")), "logs: " + r.logs.join(" | "))
+  // Never held at the line again, and no retry: no new steer, no create, no second write.
+  await r.step(tok(150000), "r4n")
+  await r.check("r4n")
+  await r.after("r4n")
+  await r.end("r4n")
+  r.clock += 600000
+  await r.drive("r4n")
+  eq([r.state("r4n").cause, r.steers.length, posts(r).length, r.updates.length], [null, 1, 0, 1], "cause, steers, creates and writes after")
+  // A reload reads reloadFailed from the metadata: not at its line either.
+  const q = await fresh(r)
+  await q.allowed("shell", { command: "echo x" }, "r4n")
+  await q.check("r4n")
+  eq([q.state("r4n").cause, q.state("r4n").reloadFailed, q.steers.length], [null, true, 0], "the reloaded instance's cause, reloadFailed and steers")
+})
+
+test("R4 no-handoff: without the line steer listed the clock is when this instance saw the line", async () => {
+  const r = await atLine({ id: "r4n2", deliver: false, failureWaitMs: 5000 })
+  r.clock = 5999
+  await r.drive("r4n2")
+  eq(r.state("r4n2").cause, "line", "cause before")
+  r.clock = 6000
+  await r.drive("r4n2")
+  eq(metaOf(r, "r4n2").reloadFailed, { at: new Date(6000).toISOString(), cause: "no-handoff" }, "reloadFailed")
+})
+
+test("R4: a failing ctx.session.update falls back to PATCH {metadata}; a write the re-read does not show is written again on the next drive with the first decision's time, unblocked meanwhile", async () => {
+  const r = await atLine({ id: "r4w", failureWaitMs: 1000 })
+  r.updateFail = "down"
+  r.clock = 2000
+  await r.drive("r4w")
+  const patch = r.sent("PATCH", "/api/session/r4w")
+  eq(patch.length, 1, "the PATCH fallback")
+  eq(patch[0].body.metadata.reloadFailed, { at: new Date(2000).toISOString(), cause: "no-handoff" }, "the PATCH's reloadFailed")
+  eq([patch[0].body.metadata.track, patch[0].body.metadata.handoff], ["repo", HANDOFF], "the PATCH writes the whole metadata")
+  eq(metaOf(r, "r4w").reloadFailed?.cause, "no-handoff", "on the server")
+  // Without ctx.session.update at all: PATCH.
+  const p = await atLine({ id: "r4w2", failureWaitMs: 1000, noUpdate: true })
+  p.clock = 2000
+  await p.drive("r4w2")
+  eq(p.sent("PATCH", "/api/session/r4w2").length, 1, "PATCH without ctx.session.update")
+  // A write that does not hold: unblocked at once, written again later with the same at.
+  const q = await atLine({ id: "r4w3", failureWaitMs: 1000 })
+  q.updateNoop = true
+  q.clock = 2000
+  await q.drive("r4w3")
+  eq([q.updates.length, metaOf(q, "r4w3").reloadFailed, q.state("r4w3").cause, q.state("r4w3").reloadFailed], [1, undefined, null, true], "writes, metadata, cause and reloadFailed after a write that did not hold")
+  expect(q.logs.some((l: string) => l.includes("the metadata does not show reloadFailed after the write")), "logs: " + q.logs.join(" | "))
+  await q.allowed("shell", { command: "echo x" }, "r4w3")
+  q.updateNoop = false
+  q.clock = 9000
+  await q.drive("r4w3")
+  eq(metaOf(q, "r4w3").reloadFailed, { at: new Date(2000).toISOString(), cause: "no-handoff" }, "the second write keeps the decision's time")
+  await q.drive("r4w3")
+  eq(q.updates.length, 2, "writes once it holds")
+})
+
+test("R4 successor-create: a create (or its confirming GET) failing on 3 drives unblocks with successor-create; 2 failures do not; no further create", async () => {
+  for (const how of ["the POST fails", "the POST answers but the GET finds nothing"]) {
+    const id = how.startsWith("the POST fails") ? "r4c1" : "r4c2"
+    const r = await atLine({ id })
+    wroteAndEnded(r, id)
+    r.onSend = async (method: string) => method !== "POST" ? undefined : how === "the POST fails" ? json({ error: "boom" }, 500) : json({ data: {} })
+    await r.drive(id)
+    await r.drive(id)
+    eq([posts(r).length, r.state(id).cause, metaOf(r, id).reloadFailed], [2, "line", undefined], how + ": after 2 attempts")
+    await r.drive(id)
+    eq([posts(r).length, r.state(id).cause, metaOf(r, id).reloadFailed?.cause], [3, null, "successor-create"], how + ": after 3 attempts")
+    expect(!r.sessions.has(successorIdOf("repo", id, 2)), how + ": a successor exists")
+    await r.drive(id)
+    eq(posts(r).length, 3, how + ": creates after R4")
+  }
+})
+
+test("R4 successor-create: a predecessor whose metadata has no track, owner, run or integer generation to inherit stays blocked at its line without a cause before the trigger (#279 and no-handoff still apply) and is successor-create once the trigger fires", async () => {
+  for (const [label, meta] of [["generation text", { generation: "1" }], ["no owner", { owner: "" }], ["no track", { track: "" }], ["no run", { run: "" }], ["generation 0", { generation: 0 }]] as Array<[string, any]>) {
+    const id = "r4m" + label.replace(/ /g, "")
+    // Before the trigger: blocked as at its line; the undelivered line steer is posted again after the turn's end
+    // (#279); no-handoff after the wait.
+    const r = await atLine({ id, meta, deliver: false, failureWaitMs: 1000 })
+    await r.drive(id)
+    eq([posts(r).length, metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed], [0, undefined, "line", false], label + ": before the trigger")
+    await r.refused("shell", { command: "echo x" }, "context line", id)
+    r.message({ id: "msg_idle" + id, type: "idle", outcome: "succeeded" }, id)
+    await r.drive(id)
+    eq([r.steers.length, r.steers[1]?.id], [2, steerIdOf(id, "line")], label + ": #279's re-post")
+    r.clock = 2000
+    await r.drive(id)
+    eq([posts(r).length, metaOf(r, id).reloadFailed?.cause, r.state(id).cause], [0, "no-handoff", null], label + ": no-handoff after the wait")
+    // The trigger fires: successor-create, nothing created.
+    const q = await atLine({ id: id + "t", meta })
+    await q.drive(id + "t")
+    eq([metaOf(q, id + "t").reloadFailed, q.state(id + "t").cause], [undefined, "line"], label + ": a drive before the trigger")
+    await q.after(id + "t")
+    await q.end(id + "t")
+    await q.drive(id + "t")
+    eq([posts(q).length, metaOf(q, id + "t").reloadFailed?.cause, q.state(id + "t").cause], [0, "successor-create", null], label + ": at the trigger")
+  }
+})
+
+test("R4 successor-first-step: none 10 min after the successor's create, a first step that finished with error or carries one, or a failed idle before it: unblocked; no step: the sweep archives the successor (P3-13 fix 3, n3); a step after its prompt: the successor stays, the log names both", async () => {
+  const cases: Array<[string, (r: any, next: string) => void]> = [
+    ["no step in time", (r) => { r.clock += 999 }],
+    ["finish error", (r, next) => successorStep(r, next, { finish: "error" })],
+    ["an error on the step", (r, next) => successorStep(r, next, { error: { name: "APIError", data: { message: "overloaded" } } })],
+    ["a failed idle first", (r, next) => { r.message({ id: "msg_idlef", type: "idle", outcome: "failed" }, next); successorStep(r, next) }],
+  ]
+  let n = 0
+  for (const [label, act] of cases) {
+    const id = "r4f" + String(++n)
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const next = successorIdOf("repo", id, 2)
+    expect(r.sessions.has(next), label + ": no successor")
+    act(r, next)
+    await r.drive(id)
+    if (label === "no step in time") {
+      eq(metaOf(r, id).reloadFailed, undefined, label + ": reloadFailed a moment before")
+      r.clock += 1
+      await r.drive(id)
+    }
+    const swept = label === "no step in time"
+    eq([metaOf(r, id).reloadFailed?.cause, r.state(id).cause, archives(r).map((s: any) => s.path)], ["successor-first-step", null, swept ? ["/api/session/" + next] : []], label + ": cause, block and archives")
+    eq([r.sessions.has(next), typeof r.sessions.get(next)?.time?.archived === "number", typeof r.sessions.get(id).time?.archived === "number"], [true, swept, false], label + ": the successor there, archived, the predecessor archived")
+    if (swept) {
+      eq(logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`), 1, label + ": the sweep's log line")
+    } else {
+      eq(logged(r, `session ${id}: its successor ${next} already took a step after its prompt, so it is kept: two orchestrators may be live, ${id} (reloadFailed, unblocked) and ${next}`), 1, label + ": the log naming both")
+    }
+    await r.allowed("shell", { command: "echo x" }, id)
+  }
+})
+
+// ---- R4: the stalled drive (a drive read that keeps failing counts against the clock of where the succession stands) ----
+
+type StallRead = "the predecessor" | "its messages" | "the successor" | "the successor's messages"
+
+// Makes one of the drive's reads fail (on) or answer again (off): the predecessor's ctx.session.get and its GET
+// fallback, the predecessor's or the successor's message read, the successor's GET.
+const stall = (r: any, id: string, next: string, what: StallRead, on: boolean): void => {
+  const failing = (target: string) => async (x: string): Promise<any> => {
+    if (x === target) throw new Error("the message read failed")
+    return (r.msgs.get(x) ?? []).map((m: any) => ({ ...m }))
+  }
+  if (what === "the predecessor") {
+    r.getThrows = on
+    if (on) r.getFails.add(id); else r.getFails.delete(id)
+  } else if (what === "the successor") {
+    if (on) r.getFails.add(next); else r.getFails.delete(next)
+  } else {
+    r.readMessages = on ? failing(what === "its messages" ? id : next) : null
+  }
+}
+
+// One drive at `at` with the read failing; the drive's own failure is not the case's.
+const stalledDrive = async (r: any, id: string, at: number): Promise<void> => {
+  r.clock = at
+  try { await r.drive(id) } catch { /* the drive's own failure */ }
+}
+
+// Before the wait: still blocked at the line, nothing written; at it: unblocked with `cause`; once the reads answer
+// again, reloadFailed {at: the decision's time, cause} is in the metadata (a failed predecessor read cannot write it
+// before). `wait` is when the cause is decided (the seam's 1000, or 2000: no-handoff while whether a successor exists
+// cannot be read, P3-13 review M3 a); with 2000, a drive at 1x the wait decides nothing either.
+const stalledDecides = async (r: any, id: string, next: string, what: StallRead, from: number, cause: string, label: string, wait = 1000): Promise<void> => {
+  stall(r, id, next, what, true)
+  if (wait > 1000) {
+    await stalledDrive(r, id, from + 1000)
+    eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], ["line", false, undefined], label + ": at 1x the wait")
+  }
+  await stalledDrive(r, id, from + wait - 1)
+  eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], ["line", false, undefined], label + ": a moment before the wait")
+  await r.refused("shell", { command: "echo x" }, "context line", id)
+  await stalledDrive(r, id, from + wait)
+  eq([r.state(id).cause, r.state(id).reloadFailed, r.state(id).blockedSince], [null, true, null], label + ": at the wait")
+  await r.allowed("shell", { command: "echo x" }, id)
+  stall(r, id, next, what, false)
+  r.clock = from + 5000
+  await r.drive(id)
+  eq(metaOf(r, id).reloadFailed, { at: new Date(from + wait).toISOString(), cause }, label + ": reloadFailed")
+  expect(r.logs.some((l: string) => l.includes("unblocked: the reload failed (" + cause)), label + ": logs " + r.logs.join(" | "))
+}
+
+test("R4 stall: before the trigger a drive read that keeps failing is no-handoff by the line steer's clock: its messages at the wait; the predecessor or the successor's GET (whether a successor exists unknown) nothing at the wait, at twice it; blocked before, unblocked and reloadFailed written at it", async () => {
+  for (const [what, wait] of [["the predecessor", 2000], ["its messages", 1000], ["the successor", 2000]] as Array<[StallRead, number]>) {
+    const id = "stn" + what.replace(/[^a-z]/g, "")
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    await stalledDecides(r, id, successorIdOf("repo", id, 2), what, 1000, "no-handoff", "before the trigger, " + what, wait)
+    eq(posts(r).length, 0, what + ": creates")
+    const undecided = r.logs.some((l: string) => l.includes(`session ${id}: no-handoff is not decided: whether its successor exists could not be read`))
+    eq(undecided, wait > 1000, what + ": the log that no-handoff is not decided")
+  }
+})
+
+test("R4 stall: after the trigger with no successor confirmed, a drive read that keeps failing (the predecessor, its messages, the successor's GET) is successor-create by the trigger's clock", async () => {
+  for (const what of ["the predecessor", "its messages", "the successor"] as StallRead[]) {
+    const id = "stc" + what.replace(/[^a-z]/g, "")
+    // An empty handoff: the trigger is seen at 1500, no successor is created.
+    const r = await atLine({ id, failureWaitMs: 1000, handoff: "" })
+    // The end event drives at once: the trigger is seen then.
+    r.clock = 1500
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    eq([posts(r).length, r.state(id).cause], [0, "line"], what + ": the trigger without a create")
+    await stalledDecides(r, id, successorIdOf("repo", id, 2), what, 1500, "successor-create", "after the trigger, " + what)
+  }
+  // The successor's GET failing at the drive that sees the trigger starts the clock there.
+  const q = await atLine({ id: "stcfirst", failureWaitMs: 1000 })
+  stall(q, "stcfirst", successorIdOf("repo", "stcfirst", 2), "the successor", true)
+  q.clock = 1500
+  await q.after("stcfirst")
+  await q.end("stcfirst")
+  await stalledDrive(q, "stcfirst", 1500)
+  await stalledDecides(q, "stcfirst", successorIdOf("repo", "stcfirst", 2), "the successor", 1500, "successor-create", "the successor's GET failing from the trigger")
+  eq(posts(q).length, 0, "creates while the successor's GET fails")
+})
+
+test("R4 stall: once a successor is confirmed, a drive read that keeps failing (the predecessor, its messages, the successor's GET) is successor-first-step by the successor's time.created at the wait, its messages at twice it (P3-13 fix 3, M1' b); the sweep then archives the prompted successor without a step (confirmed), never the predecessor", async () => {
+  for (const [what, wait] of [["the predecessor", 1000], ["its messages", 1000], ["the successor", 1000], ["the successor's messages", 2000]] as Array<[StallRead, number]>) {
+    const id = "stf" + what.replace(/[^a-z]/g, "")
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    r.clock = 1200
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const next = successorIdOf("repo", id, 2)
+    eq([posts(r).length, r.sessions.get(next)?.time?.created], [1, 1200], what + ": the successor created at 1200")
+    await stalledDecides(r, id, next, what, 1200, "successor-first-step", "after the successor, " + what, wait)
+    eq(archives(r).map((s: any) => s.path), ["/api/session/" + next], what + ": the archives (the successor's only)")
+    expect(typeof r.sessions.get(next)?.time?.archived === "number" && typeof r.sessions.get(id).time?.archived !== "number", what + ": the successor archived, the predecessor live")
+    eq(logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`), 1, what + ": the sweep's log line")
+    const undecided = logged(r, `session ${id}: successor-first-step is not decided: whether its successor ${next} took a step could not be read`)
+    eq(undecided > 0, wait > 1000, what + ": the log that successor-first-step is not decided")
+  }
+})
+
+// ---- R4: LEAN_WORKER_RELOAD_WAIT_SECONDS (the `env` seam) ----
+
+const waitEnv = (value: string | undefined): Record<string, string | undefined> => ({
+  LEAN_WORKER_BIN: BIN, LEAN_WORKER_CONFIG_DIR: CONFIG, OPENCODE_PASSWORD: SECRET, OPENCODE_SERVER_PASSWORD: SECRET, PATH: "/usr/bin:/bin",
+  ...(value === undefined ? {} : { LEAN_WORKER_RELOAD_WAIT_SECONDS: value }),
+})
+const waitLogged = (r: any): boolean => r.logs.some((l: string) => l.includes("LEAN_WORKER_RELOAD_WAIT_SECONDS"))
+
+// no-handoff after `waitMs` from the listed line steer (1000): nothing a moment before, decided at it, its reason text.
+const decidesAfter = async (r: any, id: string, waitMs: number, text: string, label: string): Promise<void> => {
+  r.clock = 1000 + waitMs - 1
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed], ["line", undefined], label + ": a moment before the wait")
+  r.clock = 1000 + waitMs
+  await r.drive(id)
+  eq(metaOf(r, id).reloadFailed?.cause, "no-handoff", label + ": at the wait")
+  expect(r.logs.some((l: string) => l.includes("no handoff written and turn ended within " + text + " of the line steer")), label + ": the reason says " + text + ": " + r.logs.join(" | "))
+}
+
+test("R4 wait: LEAN_WORKER_RELOAD_WAIT_SECONDS 5 and 600 are the wait in seconds (said as seconds or minutes); 4, 601, abc and empty are 600 with a log line; unset is 600 silently", async () => {
+  for (const [value, ms, text] of [["5", 5000, "5 seconds"], ["600", 600000, "10 minutes"], ["45", 45000, "45 seconds"], ["120", 120000, "2 minutes"]] as Array<[string, number, string]>) {
+    const id = "wt" + value
+    const r = await atLine({ id, env: waitEnv(value) })
+    expect(!waitLogged(r), value + ": a log line names the variable: " + r.logs.join(" | "))
+    await decidesAfter(r, id, ms, text, value)
+  }
+  let n = 0
+  for (const value of ["4", "601", "abc", "", "5.5", "-5", " 5"]) {
+    const id = "wtbad" + String(++n)
+    const r = await atLine({ id, env: waitEnv(value) })
+    expect(waitLogged(r), JSON.stringify(value) + ": no log line names the variable: " + r.logs.join(" | "))
+    await decidesAfter(r, id, 600000, "10 minutes", JSON.stringify(value))
+  }
+  const u = await atLine({ id: "wtunset", env: waitEnv(undefined) })
+  expect(!waitLogged(u), "unset: a log line names the variable: " + u.logs.join(" | "))
+  await decidesAfter(u, "wtunset", 600000, "10 minutes", "unset")
+})
+
+test("R4 wait: the failureWaitMs seam wins over LEAN_WORKER_RELOAD_WAIT_SECONDS (a bad value is then not even logged); successor-first-step's reason names the wait too", async () => {
+  const r = await atLine({ id: "wtseam", env: waitEnv("600"), failureWaitMs: 1000 })
+  await decidesAfter(r, "wtseam", 1000, "1 seconds", "the seam over 600")
+  const q = await atLine({ id: "wtseam2", env: waitEnv("abc"), failureWaitMs: 1000 })
+  expect(!waitLogged(q), "the seam with abc: a log line names the variable: " + q.logs.join(" | "))
+  const p = await atLine({ id: "wtfs", env: waitEnv("5") })
+  await p.after("wtfs")
+  await p.end("wtfs")
+  await p.drive("wtfs")
+  const next = successorIdOf("repo", "wtfs", 2)
+  expect(p.sessions.has(next), "no successor")
+  p.clock = 1000 + 4999
+  await p.drive("wtfs")
+  eq(metaOf(p, "wtfs").reloadFailed, undefined, "successor-first-step a moment before 5 seconds")
+  p.clock = 1000 + 5000
+  await p.drive("wtfs")
+  eq(metaOf(p, "wtfs").reloadFailed?.cause, "successor-first-step", "successor-first-step at 5 seconds")
+  expect(p.logs.some((l: string) => l.includes("has no finished step 5 seconds after its create")), "the reason: " + p.logs.join(" | "))
+})
+
+// ---- R3: the successor's model and agent ----
+
+// The create body of the case's succession: the predecessor `id` at its line, `msgs` added to its read after the
+// crossing step, then the trigger in the read.
+const createBody = async (id: string, msgs: any[], top: any = {}): Promise<any> => {
+  const r = await atLine({ id, top })
+  for (const m of msgs) r.message({ sessionID: id, ...m }, id)
+  wroteAndEnded(r, id)
+  await r.drive(id)
+  const created = posts(r)
+  eq(created.length, 1, id + ": creates")
+  return created[0].body
+}
+
+test("R3 model: the successor's model and agent come from the predecessor's newest finished assistant message, else from the predecessor session, each on its own, left out when neither names one", async () => {
+  const fin = (n: string, extra: any): any => assistant("msg_md" + n, tok(83000), extra)
+  // Both from the newest finished message (an unfinished newer one and an older finished one do not count).
+  let b = await createBody("md1", [fin("1a", { model: { providerID: "old", modelID: "o" }, agent: "old" }), fin("1b", { model: { providerID: "p2", modelID: "x", variant: "high" }, agent: "plan" }),
+    { id: "msg_md1c", type: "assistant", model: { providerID: "un", modelID: "u" }, agent: "unfinished" }], { agent: "sess" })
+  eq([b.model, b.agent], [{ id: "x", providerID: "p2", variant: "high" }, "plan"], "both from the newest finished message")
+  // The message names the model only: the agent from the session ({id}), and the other way round.
+  b = await createBody("md2", [fin("2", { model: "p3/y" })], { agent: { id: "build" } })
+  eq([b.model, b.agent], [{ id: "y", providerID: "p3" }, "build"], "the model from the message, the agent from the session")
+  b = await createBody("md3", [fin("3", { agent: "review" })])
+  eq([b.model, b.agent], [{ id: "m", providerID: "acme" }, "review"], "the model from the session, the agent from the message")
+  // The newest finished message names neither, an older one does: the session's (not the older message's).
+  b = await createBody("md4", [fin("4a", { model: { providerID: "old", modelID: "o" }, agent: "old" }), fin("4b", {})], { agent: "sess" })
+  eq([b.model, b.agent], [{ id: "m", providerID: "acme" }, "sess"], "the session's when the newest names neither")
+  // Neither names one: both keys left out.
+  b = await createBody("md5", [fin("5", { model: "no-slash", agent: "" })], { model: undefined })
+  eq(["model" in b, "agent" in b], [false, false], "the keys without a model or agent: " + JSON.stringify(b))
+  eq(Object.keys(b), ["id", "metadata", "location"], "the body's keys")
+})
+
+// ---- the P3-13 review's MAJORs (M1-M4) and m4, m5 ("succession review ...") ----
+
+// The successor of `id` as another instance created it (nothing prompted), at the clock.
+const addSuccessor = (r: any, id: string): string => {
+  const next = successorIdOf("repo", id, 2)
+  r.sessions.set(next, { id: next, location: { directory: fx.worktree }, metadata: { track: "repo", role: "orchestrator", run: id, owner: "repo", generation: 2, handoff: HANDOFF, predecessor: id }, time: { created: r.clock } })
+  return next
+}
+// Another instance's R4 written into the predecessor's metadata (once).
+const reloadFailedBy = (r: any, id: string): void => {
+  const s = r.sessions.get(id)
+  if (s.metadata.reloadFailed === undefined) s.metadata = { ...s.metadata, reloadFailed: { at: new Date(r.clock).toISOString(), cause: "successor-first-step" } }
+}
+const delivered = (r: any, next: string): number => r.delivered.filter((m: any) => m.sessionID === next).length
+const logged = (r: any, part: string): number => r.logs.filter((l: string) => l.includes(part)).length
+
+test("succession review M1: once the successor's step after its prompt is listed, an archive whose PATCH fails, does not show or whose confirming GET fails past the wait decides no cause: no reloadFailed, held at the line, retried; done once the archive holds", async () => {
+  const variants: Array<[string, (r: any, id: string) => void]> = [
+    ["the PATCH fails", (r, id) => { r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined }],
+    ["the PATCH does not show", (r, id) => { r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ data: {} }) : undefined }],
+    ["the confirming GET fails", (r, id) => { r.getFails.add(id) }],
+  ]
+  let n = 0
+  for (const [label, breakIt] of variants) {
+    const id = "m1v" + String(++n)
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const next = successorIdOf("repo", id, 2)
+    eq([posts(r).length, promptsTo(r, next).length, r.sessions.get(next)?.time?.created], [1, 1, 1000], label + ": created at 1000 and prompted")
+    successorStep(r, next)
+    breakIt(r, id)
+    // Past the successor's wait (and twice it): the archive fails, no cause is decided.
+    r.clock = 2500
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed, r.state(id).done], [undefined, "line", false, false], label + ": past the wait")
+    expect(logged(r, `session ${id}: the succession's step failed`) >= 1, label + ": the failed archive is not logged: " + r.logs.join(" | "))
+    await r.refused("shell", { command: "echo x" }, "context line", id)
+    if (label !== "the confirming GET fails") {
+      r.clock = 3500
+      await r.drive(id)
+      eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [undefined, "line", false], label + ": past twice the wait")
+    }
+    r.onSend = null
+    r.getFails.delete(id)
+    r.clock = 4000
+    await r.drive(id)
+    eq([r.state(id).done, metaOf(r, id).reloadFailed, r.state(id).reloadFailed], [true, undefined, false], label + ": done once the archive holds")
+    expect(typeof r.sessions.get(id).time?.archived === "number" && typeof r.sessions.get(next).time?.archived !== "number", label + ": the predecessor archived, the successor live")
+  }
+})
+
+test("succession review M2: a step in the successor's read before its prompt is listed (the prompt's post failing) archives nothing; archived once the prompt and a step after it are listed", async () => {
+  const id = "m2p"
+  const r = await atLine({ id })
+  const next = successorIdOf("repo", id, 2)
+  r.synthetic = async (m: any) => { if (m.sessionID === next) throw new Error("busy"); return {} }
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  eq([posts(r).length, delivered(r, next)], [1, 0], "created, the prompt not delivered")
+  // A finished step of the successor (a wake's turn, say) with no succession prompt listed before it.
+  successorStep(r, next)
+  await r.drive(id)
+  eq([archives(r).length, r.state(id).done, r.state(id).cause], [0, false, "line"], "archives, done and cause with a step and no prompt")
+  r.synthetic = null
+  await r.drive(id)
+  eq(delivered(r, next), 1, "the prompt delivered on the retry")
+  await r.drive(id)
+  eq([archives(r).length, r.state(id).done], [0, false], "archives and done with the step listed before the prompt only")
+  successorStep(r, next)
+  await r.drive(id)
+  eq(archives(r).map((s: any) => s.path), ["/api/session/" + id], "the archive after a step following the prompt")
+  eq([r.state(id).done, metaOf(r, id).reloadFailed], [true, undefined], "done, reloadFailed")
+})
+
+test("succession review M2: a failed idle in the successor's read before its succession prompt is not a failed first step: no R4; a step after the prompt archives", async () => {
+  const id = "m2i"
+  const r = await atLine({ id })
+  const next = addSuccessor(r, id)
+  r.message({ id: "msg_idlefm2", type: "idle", outcome: "failed" }, next)
+  await r.drive(id)
+  eq(promptsTo(r, next).map((s: any) => s.id), [steerIdOf(next, "succession")], "the prompt")
+  await r.drive(id)
+  eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed, archives(r).length], [undefined, "line", false, 0], "reloadFailed, cause and archives with a failed idle before the prompt")
+  successorStep(r, next)
+  await r.drive(id)
+  eq([archives(r).length, r.state(id).done, metaOf(r, id).reloadFailed], [1, true, undefined], "archives, done and reloadFailed after the step")
+})
+
+test("succession review M3 a: before the trigger, a successor GET that fails in the drive but answers in the re-read after the wait decides no no-handoff: the existing successor is prompted", async () => {
+  const id = "m3a1"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  // Created by another instance just now (its own successor-first-step clock starts at 2000).
+  r.clock = 2000
+  const next = addSuccessor(r, id)
+  const base = r.serve
+  let failures = 1
+  r.serve = async (path: string, signal: AbortSignal): Promise<Response> => {
+    if (path === "/api/session/" + next && failures > 0) {
+      failures--
+      return json({ error: "boom" }, 500)
+    }
+    return await base(path, signal)
+  }
+  await r.drive(id)
+  eq(failures, 0, "the successor's GET failed once")
+  eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed], [undefined, "line", false], "reloadFailed, cause and reloadFailed")
+  eq(promptsTo(r, next).map((s: any) => s.id), [steerIdOf(next, "succession")], "the successor's prompt")
+  expect(logged(r, `session ${id}: its successor ${next} exists, so no-handoff is not decided`) === 1, "logs: " + r.logs.join(" | "))
+  await r.refused("shell", { command: "echo x" }, "context line", id)
+})
+
+test("succession review M3 a: before the trigger, a successor GET that keeps failing decides nothing at the wait and no-handoff at twice it, the reason saying the successor could not be read", async () => {
+  const id = "m3a2"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  r.getFails.add(successorIdOf("repo", id, 2))
+  for (const at of [2000, 2999]) {
+    r.clock = at
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, r.state(id).cause], [undefined, "line"], "at " + String(at))
+  }
+  expect(logged(r, `session ${id}: no-handoff is not decided: whether its successor exists could not be read`) === 2, "logs: " + r.logs.join(" | "))
+  r.clock = 3000
+  await r.drive(id)
+  eq([metaOf(r, id).reloadFailed, r.state(id).cause], [{ at: new Date(3000).toISOString(), cause: "no-handoff" }, null], "at twice the wait")
+  expect(logged(r, "the successor could not be read either") === 1, "the reason: " + r.logs.join(" | "))
+  eq(posts(r).length, 0, "creates")
+})
+
+test("succession review M3 b: reloadFailed by another instance at the drive's start, before the succession prompt or before the create: no prompt, no create, an unprompted successor archived, the predecessor unblocked", async () => {
+  const shell = { command: "echo x" }
+  // At the drive's start: created, its prompt never delivered.
+  const id = "m3bu1"
+  const r = await atLine({ id })
+  const next = successorIdOf("repo", id, 2)
+  r.synthetic = async (m: any) => { if (m.sessionID === next) throw new Error("busy"); return {} }
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  eq([posts(r).length, delivered(r, next)], [1, 0], "start: created, not prompted")
+  r.synthetic = null
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq([delivered(r, next), r.sent("PATCH", "/api/session/" + next).map((s: any) => s.body)], [0, [{ archived: true }]], "start: prompts and the successor's archive")
+  expect(typeof r.sessions.get(next).time?.archived === "number", "start: the successor is not archived")
+  eq([r.state(id).cause, r.state(id).reloadFailed, archives(r).filter((s: any) => s.path === "/api/session/" + id).length], [null, true, 0], "start: cause, reloadFailed, the predecessor's archive")
+  await r.allowed("shell", shell, id)
+  // Before the prompt: written while the drive reads the (unprompted) successor's messages.
+  const q = await atLine({ id: "m3bu2" })
+  const next2 = addSuccessor(q, "m3bu2")
+  q.readMessages = async (x: string) => {
+    if (x === next2) reloadFailedBy(q, "m3bu2")
+    return (q.msgs.get(x) ?? []).map((m: any) => ({ ...m }))
+  }
+  await q.drive("m3bu2")
+  eq([promptsTo(q, next2).length, q.sent("PATCH", "/api/session/" + next2).map((s: any) => s.body)], [0, [{ archived: true }]], "prompt: prompts and the successor's archive")
+  eq([q.state("m3bu2").cause, q.state("m3bu2").reloadFailed], [null, true], "prompt: cause and reloadFailed")
+  expect(logged(q, "session m3bu2: unblocked: the reload failed (its metadata says reloadFailed before the succession prompt") === 1, "prompt: logs " + q.logs.join(" | "))
+  await q.allowed("shell", shell, "m3bu2")
+  // Before the create: written while the drive reads the predecessor's messages (the trigger in them).
+  const p = await atLine({ id: "m3bu3" })
+  wroteAndEnded(p, "m3bu3")
+  p.readMessages = async (x: string) => {
+    if (x === "m3bu3") reloadFailedBy(p, "m3bu3")
+    return (p.msgs.get(x) ?? []).map((m: any) => ({ ...m }))
+  }
+  await p.drive("m3bu3")
+  eq([posts(p).length, p.sessions.has(successorIdOf("repo", "m3bu3", 2)), p.state("m3bu3").cause, p.state("m3bu3").reloadFailed], [0, false, null, true], "create: creates, a successor, cause and reloadFailed")
+  expect(logged(p, "session m3bu3: unblocked: the reload failed (its metadata says reloadFailed before the successor's create") === 1, "create: logs " + p.logs.join(" | "))
+  await p.allowed("shell", shell, "m3bu3")
+})
+
+test("succession review M3 b: reloadFailed by another instance with the successor prompted but without a step: archived; with a step after its prompt: kept; the predecessor unblocked, never archived", async () => {
+  const id = "m3bp1"
+  const r = await atLine({ id })
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  const next = successorIdOf("repo", id, 2)
+  expect((r.msgs.get(next) ?? []).some((m: any) => m.id === steerIdOf(next, "succession")), "the prompt is not listed")
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq(r.sent("PATCH", "/api/session/" + next).map((s: any) => s.body), [{ archived: true }], "prompted, no step: the successor's archive")
+  eq([r.state(id).cause, r.state(id).reloadFailed, r.sent("PATCH", "/api/session/" + id).length], [null, true, 0], "prompted, no step: cause, reloadFailed, PATCHes of the predecessor")
+  await r.allowed("shell", { command: "echo x" }, id)
+  // A step after the prompt: the successor is kept (it took over), nothing archived.
+  const q = await atLine({ id: "m3bp2" })
+  await q.after("m3bp2")
+  await q.end("m3bp2")
+  await q.drive("m3bp2")
+  const next2 = successorIdOf("repo", "m3bp2", 2)
+  successorStep(q, next2)
+  reloadFailedBy(q, "m3bp2")
+  await q.drive("m3bp2")
+  eq([archives(q).length, q.state("m3bp2").cause, q.state("m3bp2").reloadFailed], [0, null, true], "a step after the prompt: archives, cause, reloadFailed")
+  expect(logged(q, `session m3bp2: its successor ${next2} already took a step after its prompt, so it is kept`) === 1, "logs: " + q.logs.join(" | "))
+  expect(typeof q.sessions.get(next2).time?.archived !== "number" && typeof q.sessions.get("m3bp2").time?.archived !== "number", "an archive on the server")
+})
+
+test("succession review abandon: a failed archive of the abandoned successor (the PATCH fails, or answers without time.archived) is logged and retried on each drive until a read confirms it (P3-13 fix 3, n1); the predecessor stays unblocked, no metadata written", async () => {
+  const variants: Array<[string, (path: string) => Response]> = [
+    ["the PATCH fails", () => json({ error: "boom" }, 500)],
+    ["the PATCH does not show", () => json({ data: {} })],
+  ]
+  let n = 0
+  for (const [label, answer] of variants) {
+    const id = "m3bf" + String(++n)
+    const r = await atLine({ id })
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const next = successorIdOf("repo", id, 2)
+    eq(promptsTo(r, next).length, 1, label + ": prompted")
+    r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? answer(path) : undefined
+    reloadFailedBy(r, id)
+    await r.drive(id)
+    const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+    const failed = `session ${id}: its successor could not be swept after reloadFailed`
+    eq([tries(), logged(r, failed), r.state(id).cause, r.state(id).reloadFailed], [1, 1, null, true], label + ": the archive's PATCH, its log line, cause and reloadFailed")
+    await r.allowed("shell", { command: "echo x" }, id)
+    r.clock += 600000
+    await r.drive(id)
+    eq([tries(), logged(r, failed), r.state(id).cause], [2, 2, null], label + ": retried by the next drive")
+    expect(typeof r.sessions.get(next).time?.archived !== "number", label + ": the successor archived while the PATCH fails")
+    r.onSend = null
+    await r.drive(id)
+    eq([tries(), logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`)], [3, 1], label + ": archived once the PATCH holds")
+    await r.drive(id)
+    await r.drive(id)
+    eq([tries(), r.state(id).cause, r.state(id).reloadFailed, r.updates.length, r.sent("PATCH", "/api/session/" + id).length], [3, null, true, 0, 0], label + ": once confirmed: PATCHes, cause, reloadFailed, metadata writes, the predecessor's PATCHes")
+    expect(typeof r.sessions.get(next).time?.archived === "number" && typeof r.sessions.get(id).time?.archived !== "number", label + ": the successor archived, the predecessor live")
+    await r.allowed("shell", { command: "echo x" }, id)
+  }
+})
+
+test("succession review m4: the third create's POST fails but its session landed: the read after it finds it, no successor-create, the successor is prompted", async () => {
+  const id = "m4c"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const next = successorIdOf("repo", id, 2)
+  let n = 0
+  r.onSend = async (method: string, _path: string, body: any) => {
+    if (method !== "POST") return undefined
+    if (++n === 3) r.sessions.set(body.id, { id: body.id, metadata: { ...body.metadata }, location: { ...body.location }, time: { created: r.clock, updated: r.clock } })
+    return json({ error: "the answer was lost" }, 500)
+  }
+  await r.drive(id)
+  await r.drive(id)
+  eq([posts(r).length, r.sessions.has(next), r.state(id).cause], [2, false, "line"], "after 2 failed creates")
+  await r.drive(id)
+  eq([posts(r).length, metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed], [3, undefined, "line", false], "after the third create landed")
+  eq(promptsTo(r, next).map((s: any) => s.id), [steerIdOf(next, "succession")], "the successor's prompt")
+  expect(logged(r, `session ${id}: successor ${next} exists after its last create attempt`) === 1, "logs: " + r.logs.join(" | "))
+})
+
+test("succession review m5: a hook write then an execution end with every predecessor read failing start successor-create's clock: nothing before the wait from the end, successor-create at it, never no-handoff", async () => {
+  const id = "m5h"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  const next = successorIdOf("repo", id, 2)
+  stall(r, id, next, "the predecessor", true)
+  r.clock = 1500
+  await r.after(id)
+  await r.end(id)
+  await stalledDecides(r, id, next, "the predecessor", 1500, "successor-create", "the hooks' trigger")
+  eq([posts(r).length, logged(r, "unblocked: the reload failed (no-handoff")], [0, 0], "creates and no-handoff")
+})
+
+test("succession review M4: a session at its line read as a non-orchestrator (by a check or a drive) loses its state and block with one log line; its tools are no longer refused", async () => {
+  for (const how of ["check", "drive"]) {
+    const id = "m4r" + how
+    const r = await atLine({ id })
+    await r.refused("shell", { command: "echo x" }, "context line", id)
+    r.sessions.get(id).metadata = { ...metaOf(r, id), role: "worker", runDir: "/x/run" }
+    if (how === "check") await r.check(id)
+    else await r.drive(id)
+    eq(r.state(id), null, how + ": the state")
+    await r.allowed("shell", { command: "echo x" }, id)
+    await r.check(id)
+    await r.drive(id)
+    await r.allowed("shell", { command: "echo x" }, id)
+    eq([r.state(id), logged(r, `session ${id}: no longer reads as an orchestrator, so its block (line) and state are dropped`), r.steers.length], [null, 1, 1], how + ": the state, the log line and steers")
+  }
+})
+
+// ---- P3-13 fix 3: the shared succession marks (M1'), the R4 sweep (n1, n3), the archive straight after a seen step (n5) ----
+
+const isArchived = (r: any, id: string): boolean => typeof r.sessions.get(id)?.time?.archived === "number"
+const sweptLine = (id: string, next: string): string => `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`
+const keptLine = (id: string, next: string): string =>
+  `session ${id}: its successor ${next} already took a step after its prompt, so it is kept: two orchestrators may be live, ${id} (reloadFailed, unblocked) and ${next}`
+const sweepFailed = (id: string): string => `session ${id}: its successor could not be swept after reloadFailed`
+// Every read of the predecessor `id` by `r` failing (on) or answering (off): ctx.session.get and its GET fallback.
+const predecessorReads = (r: any, id: string, on: boolean): void => {
+  r.getThrows = on
+  if (on) r.getFails.add(id); else r.getFails.delete(id)
+}
+// The predecessor at its line, the trigger from the hooks at the clock, the successor created and its prompt listed.
+const prompted = async (id: string, o: LineOpts = {}): Promise<{ r: any; next: string }> => {
+  const r = await atLine({ id, ...o })
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(r).length, promptsTo(r, next).length, delivered(r, next)], [1, 1, 1], id + ": created and prompted")
+  return { r, next }
+}
+
+test("succession review M1' a: once one instance saw the successor's step, another instance (it drove before the step) and a fresh one after a reload, their own reads failing past twice the wait, decide no successor-first-step; either archives once the reads answer", async () => {
+  const id = "m1an"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  // Another instance that drove while the successor had no step: its own view has the successor's clock (1000).
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  await q.check(id)
+  await q.drive(id)
+  eq([q.state(id)?.cause, q.sends.length], ["line", 0], "the other instance at the line, nothing sent")
+  // The first instance sees the step; its archive of the predecessor fails.
+  successorStep(r, next)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
+  r.clock = 1500
+  await r.drive(id)
+  eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [undefined, "line", false], "the first instance after its failed archive")
+  // A fresh instance after a reload (its own marks never saw anything).
+  const p = await fresh(r, { failureWaitMs: 1000 })
+  await p.check(id)
+  for (const [label, x, at] of [["the other instance", q, 2500], ["the reloaded instance", p, 3500]] as Array<[string, any, number]>) {
+    predecessorReads(x, id, true)
+    x.clock = at
+    await x.drive(id)
+    eq([x.state(id).cause, x.state(id).reloadFailed, metaOf(x, id).reloadFailed], ["line", false, undefined], label + ": past twice the wait with its reads failing")
+    expect(logged(x, `session ${id}: the succession's step failed`) >= 1, label + ": the failed drive is not logged: " + x.logs.join(" | "))
+    await x.refused("shell", { command: "echo x" }, "context line", id)
+    predecessorReads(x, id, false)
+  }
+  eq(logged(r, "unblocked: the reload failed") + logged(q, "unblocked: the reload failed") + logged(p, "unblocked: the reload failed"), 0, "an R4 in any instance")
+  await q.drive(id)
+  eq([q.state(id).done, metaOf(q, id).reloadFailed, isArchived(q, id), isArchived(q, next)], [true, undefined, true, false], "the other instance archives the predecessor once its reads answer; the successor live")
+})
+
+test("succession review M1' b: a failed drive past successor-first-step's wait re-reads the successor's messages: a step after its prompt decides nothing (the archive follows); a failed step decides at the wait; that read failing too decides nothing before twice the wait", async () => {
+  // A step listed just before the predecessor's reads fail.
+  const { r, next } = await prompted("m1b1", { failureWaitMs: 1000 })
+  successorStep(r, next)
+  predecessorReads(r, "m1b1", true)
+  for (const at of [2000, 3500]) {
+    r.clock = at
+    await r.drive("m1b1")
+    eq([r.state("m1b1").cause, r.state("m1b1").reloadFailed, metaOf(r, "m1b1").reloadFailed], ["line", false, undefined], "a step in the re-read, at " + String(at))
+  }
+  eq(logged(r, `session m1b1: successor-first-step is not decided: its successor ${next} took a step after its prompt`), 1, "the re-read's log line (then the seen step skips it)")
+  predecessorReads(r, "m1b1", false)
+  await r.drive("m1b1")
+  eq([r.state("m1b1").done, isArchived(r, "m1b1"), isArchived(r, next), metaOf(r, "m1b1").reloadFailed], [true, true, false, undefined], "archived once the reads answer")
+  // A failed step in the re-read: decided at the wait.
+  const f = await prompted("m1b2", { failureWaitMs: 1000 })
+  successorStep(f.r, f.next, { finish: "error" })
+  predecessorReads(f.r, "m1b2", true)
+  f.r.clock = 2000
+  await f.r.drive("m1b2")
+  eq([f.r.state("m1b2").cause, f.r.state("m1b2").reloadFailed], [null, true], "a failed step in the re-read: decided at the wait")
+  // The successor's messages failing too: nothing at 1x the wait, nor a moment before 2x; successor-first-step at 2x.
+  const g = await prompted("m1b3", { failureWaitMs: 1000 })
+  predecessorReads(g.r, "m1b3", true)
+  g.r.readMessages = async (x: string) => {
+    if (x === g.next) throw new Error("the successor's read failed")
+    return (g.r.msgs.get(x) ?? []).map((m: any) => ({ ...m }))
+  }
+  for (const at of [2000, 2999]) {
+    g.r.clock = at
+    await g.r.drive("m1b3")
+    eq([g.r.state("m1b3").cause, g.r.state("m1b3").reloadFailed], ["line", false], "the re-read failing, at " + String(at))
+  }
+  eq(logged(g.r, `session m1b3: successor-first-step is not decided: whether its successor ${g.next} took a step could not be read`), 2, "the undecided log lines")
+  g.r.clock = 3000
+  await g.r.drive("m1b3")
+  eq([g.r.state("m1b3").cause, g.r.state("m1b3").reloadFailed], [null, true], "the re-read failing: decided at twice the wait")
+  expect(logged(g.r, "session m1b3: unblocked: the reload failed (successor-first-step") === 1, "the unblock: " + g.r.logs.join(" | "))
+  predecessorReads(g.r, "m1b3", false)
+  g.r.readMessages = null
+  g.r.clock = 5000
+  await g.r.drive("m1b3")
+  eq(metaOf(g.r, "m1b3").reloadFailed, { at: new Date(3000).toISOString(), cause: "successor-first-step" }, "reloadFailed once the reads answer")
+  eq([isArchived(g.r, g.next), isArchived(g.r, "m1b3"), logged(g.r, sweptLine("m1b3", g.next))], [true, false, 1], "the sweep archives the successor, never the predecessor")
+})
+
+test("succession review n1: a check that reads reloadFailed (another instance's) kicks a drive that sweeps the prompted successor without a step; a failed archive is retried by the next drive until confirmed", async () => {
+  const id = "n1c"
+  const { r, next } = await prompted(id)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  reloadFailedBy(r, id)
+  await r.check(id)
+  await sleep(20)
+  await settle()
+  const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+  expect(tries() >= 1, "the check's drive sent no archive of the successor: " + r.logs.join(" | "))
+  eq([r.state(id).cause, r.state(id).reloadFailed, logged(r, `session ${id}: its metadata says reloadFailed, so it is no longer held at its line`)], [null, true, 1], "the check: cause, reloadFailed, its log line")
+  await r.allowed("shell", { command: "echo x" }, id)
+  r.onSend = null
+  const before = tries()
+  await r.drive(id)
+  eq([tries(), isArchived(r, next), isArchived(r, id), logged(r, sweptLine(id, next))], [before + 1, true, false, 1], "the next drive archives the successor (confirmed)")
+  await r.drive(id)
+  eq(tries(), before + 1, "PATCHes once confirmed")
+})
+
+test("succession review n1: the scan of an instance without a state drives a pending sweep although the predecessor's metadata says reloadFailed; it archives the successor the first instance could not", async () => {
+  const id = "n1s"
+  const { r, next } = await prompted(id)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq([r.sent("PATCH", "/api/session/" + next).length, logged(r, sweepFailed(id)), isArchived(r, next)], [1, 1, false], "the first instance's failed sweep")
+  const q = await make({ share: r })
+  q.serveSessions()
+  await q.api.scan()
+  await sleep(20)
+  await settle()
+  eq([q.sent("PATCH", "/api/session/" + next).length, isArchived(q, next), logged(q, sweptLine(id, next))], [1, true, 1], "the scan's drive: the successor's PATCH, archived, its log line")
+  eq([q.state(id), q.sent("PATCH", "/api/session/" + id).length, isArchived(q, id)], [null, 0, false], "the predecessor: no state, never archived")
+})
+
+test("succession review n3: this instance's own successor-create (the successor's GET failing past the trigger's wait) sweeps the unprompted successor another instance created: retried while its GET fails, archived (confirmed) once it answers", async () => {
+  const id = "n3c"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  const next = addSuccessor(r, id)
+  r.getFails.add(next)
+  r.clock = 1500
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  r.clock = 2499
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed], ["line", undefined], "a moment before the wait")
+  r.clock = 2500
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed?.cause], [null, "successor-create"], "successor-create at the wait")
+  const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+  eq([tries(), logged(r, sweepFailed(id))], [0, 1], "the sweep failing at the decision")
+  r.clock = 3000
+  await r.drive(id)
+  eq([tries(), logged(r, sweepFailed(id)), isArchived(r, next)], [0, 2, false], "retried by the next drive")
+  r.getFails.delete(next)
+  await r.drive(id)
+  eq([tries(), isArchived(r, next), logged(r, sweptLine(id, next))], [1, true, 1], "archived once its GET answers")
+  await r.drive(id)
+  eq([tries(), promptsTo(r, next).length, isArchived(r, id), posts(r).length], [1, 0, false, 0], "afterwards: PATCHes, prompts, the predecessor archived, creates")
+  await r.allowed("shell", { command: "echo x" }, id)
+})
+
+test("succession review n3: this instance's own no-handoff (at twice the wait, the successor's GET failing) sweeps: retried while the GET fails, then settled by a 404 (nothing archived) or the successor archived", async () => {
+  for (const exists of [false, true]) {
+    const id = exists ? "n3hs" : "n3hn"
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    const next = successorIdOf("repo", id, 2)
+    if (exists) addSuccessor(r, id)
+    r.getFails.add(next)
+    r.clock = 3000
+    await r.drive(id)
+    eq([r.state(id).cause, metaOf(r, id).reloadFailed?.cause], [null, "no-handoff"], exists + ": no-handoff at twice the wait")
+    r.clock = 3100
+    await r.drive(id)
+    const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+    eq([tries(), logged(r, sweepFailed(id))], [0, 2], exists + ": the sweep failing, retried")
+    r.getFails.delete(next)
+    await r.drive(id)
+    await r.drive(id)
+    if (exists) {
+      eq([tries(), isArchived(r, next), logged(r, sweptLine(id, next))], [1, true, 1], "exists: archived (confirmed), once")
+    } else {
+      eq([tries(), logged(r, `session ${id}: reloadFailed holds and its successor ${next} does not exist (404), so none is swept`)], [0, 1], "absent: settled by the 404, once")
+    }
+    eq([logged(r, sweepFailed(id)), isArchived(r, id)], [2, false], exists + ": no failure after it settled, the predecessor live")
+  }
+})
+
+test("succession review n3: this instance's own successor-first-step (no step in time) sweeps the prompted successor: its archive failing is retried until the successor takes a step after its prompt: then kept, the log naming both", async () => {
+  const id = "n3f"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  r.clock = 2000
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed?.cause], [null, "successor-first-step"], "decided at the wait")
+  const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+  eq(tries(), 1, "the sweep's archive at the decision")
+  await r.drive(id)
+  eq([tries(), logged(r, sweepFailed(id))], [2, 2], "retried by the next drive")
+  successorStep(r, next)
+  await r.drive(id)
+  eq([tries(), logged(r, keptLine(id, next))], [2, 1], "a step after its prompt: kept, the log names both")
+  r.onSend = null
+  await r.drive(id)
+  eq([tries(), isArchived(r, next), isArchived(r, id), logged(r, keptLine(id, next))], [2, false, false, 1], "settled: no archive of either")
+})
+
+test("succession review n5: once the successor's step after its prompt was seen, each drive goes straight to the archive: no message read of the predecessor or the successor, in this instance or another; done once the archive holds", async () => {
+  const id = "n5a"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  successorStep(r, next)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
+  await r.drive(id)
+  const archiveTries = (): number => r.sent("PATCH", "/api/session/" + id).length
+  eq([archiveTries(), r.state(id).done], [1, false], "the step seen, its archive failing")
+  const reads = r.reads.length
+  r.clock = 5000
+  await r.drive(id)
+  await r.drive(id)
+  eq([r.reads.length, archiveTries(), r.state(id).cause, metaOf(r, id).reloadFailed], [reads, 3, "line", undefined], "two more drives: message reads, archive tries, cause, reloadFailed")
+  const q = await fresh(r)
+  await q.check(id)
+  const own = q.reads.length
+  await q.drive(id)
+  eq([q.reads.length, q.sent("PATCH", "/api/session/" + id).length, q.state(id).done, isArchived(q, id)], [own, 1, true, true], "another instance: message reads, its archive, done")
+  await r.drive(id)
+  eq([r.reads.length, archiveTries(), r.state(id).done, isArchived(r, next)], [reads, 3, true, false], "the first instance: done with no read, the successor live")
+})
+
+// ---- P3-13 fix 4: the succession's decided R4 {cause, at} shared beside the sweep mark, adopted by every instance ----
+
+// A's decision: successor-first-step at 2000.
+const A_AT = new Date(2000).toISOString()
+const A_FAILED = { at: A_AT, cause: "successor-first-step" }
+// The unblock of an instance that adopted the succession's decided cause and time.
+const adoptedLine = (id: string, cause = "successor-first-step", at = A_AT): string => `session ${id}: unblocked: the reload failed (${cause}: decided for this succession at ${at})`
+// A's metadata write (ctx.session.update, then PATCH {metadata}) failing; with archiveFails also its PATCH of `next`.
+const failingWrite = (r: any, id: string, next = "", archiveFails = false): void => {
+  r.updateFail = "update failed"
+  r.onSend = async (method: string, path: string, body: any) =>
+    method === "PATCH" && ((path === "/api/session/" + id && isObj(body?.metadata)) || (archiveFails && path === "/api/session/" + next)) ? json({ error: "boom" }, 500) : undefined
+}
+// The predecessor prompted its successor (no step); B (another instance, unless withB is false) checked it at its line;
+// A decides successor-first-step at 2000 and its reloadFailed write fails (and its archive of the successor too with
+// archiveFails), so the decision is only in the shared marks.
+const decidedByA = async (id: string, archiveFails = false, withB = true): Promise<{ r: any; next: string; b: any }> => {
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  let b: any = null
+  if (withB) {
+    b = await fresh(r, { failureWaitMs: 1000 })
+    await b.check(id)
+    eq(b.state(id)?.cause, "line", id + ": B at its line")
+  }
+  failingWrite(r, id, next, archiveFails)
+  r.clock = 2000
+  await r.drive(id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], [null, true, undefined], id + ": A unblocked, its write failed")
+  expect(logged(r, `session ${id}: ctx.session.update failed`) === 1, id + ": A's log: " + r.logs.join(" | "))
+  return { r, next, b }
+}
+// The drives a guard or a check kicked, run out.
+const kicked = async (): Promise<void> => { await sleep(20); await settle() }
+
+test("succession review edge: instance A's reloadFailed write keeps failing while B holds the predecessor at its line: B is unblocked at once with A's cause and time (its tool guard, no drive), writes A's {cause, at} and decides no cause of its own; a failing sweep in B never blocks B", async () => {
+  for (const successorRead of ["answers", "fails"]) {
+    const id = successorRead === "answers" ? "edga" : "edgf"
+    const fails = successorRead === "fails"
+    // "fails": A's archive of the successor fails too (the sweep stays pending) and B's reads of the successor fail.
+    const { r, next, b } = await decidedByA(id, fails)
+    expect(logged(r, `session ${id}: the succession's step failed`) >= 1, successorRead + ": A's failed drive is not logged: " + r.logs.join(" | "))
+    if (fails) {
+      eq([logged(r, sweepFailed(id)), isArchived(r, next)], [1, false], "fails: A's sweep failed in its own drive")
+      b.getFails.add(next)
+    } else {
+      eq([isArchived(r, next), logged(r, sweptLine(id, next))], [true, 1], "answers: A's own drive swept (archived) the successor while its write failed")
+    }
+    // B's next tool call, no drive of B before it.
+    await b.allowed("shell", { command: "echo x" }, id)
+    eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], successorRead + ": B unblocked at once with A's cause and time")
+    await kicked()
+    eq(metaOf(b, id).reloadFailed, A_FAILED, successorRead + ": B's write (the guard's drive) carries A's {cause, at}")
+    for (const at of [2000, 3000, 1000 + 600000]) {
+      b.clock = at
+      await b.drive(id)
+      eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed], [null, true, A_FAILED], successorRead + ": B after a drive at " + String(at))
+      await b.allowed("shell", { command: "echo x" }, id)
+    }
+    if (fails) {
+      eq([logged(b, sweepFailed(id)), b.sent("PATCH", "/api/session/" + next).length, isArchived(b, next)], [4, 0, false], "fails: the guard's drive and B's three drives each fail the sweep")
+      b.getFails.delete(next)
+      await b.drive(id)
+      eq([b.state(id).cause, b.state(id).reloadFailed, isArchived(b, next), logged(b, sweptLine(id, next))], [null, true, true, 1], "fails: B's sweep settles (the successor archived), B unblocked")
+    } else {
+      eq(b.sent("PATCH", "/api/session/" + next).length, 0, "answers: B sends no archive (A's sweep settled)")
+    }
+    eq([b.updates.length, b.updates[0]?.metadata?.reloadFailed], [1, A_FAILED], successorRead + ": B's one write")
+    eq([logged(b, "unblocked: the reload failed"), logged(b, "(successor-create"), logged(b, "(no-handoff")], [1, 0, 0], successorRead + ": one unblock in B, no second cause")
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, isArchived(r, id), r.state(id).reloadFailed], [A_FAILED, false, true], successorRead + ": A leaves the reloadFailed as is; the predecessor live")
+  }
+})
+
+test("R4 shared read: B, holding the predecessor at its line, adopts A's decided cause before its read of the predecessor, which fails past twice B's wait: unblocked with A's cause and time, no cause of its own; A's {cause, at} written once the read answers", async () => {
+  const id = "r4sr"
+  const { b } = await decidedByA(id)
+  predecessorReads(b, id, true)
+  b.clock = 3500
+  await b.drive(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed, b.updates.length], [null, true, undefined, 0], "B's drive with the predecessor's reads failing")
+  eq([logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [1, 1], "B's one unblock, with A's cause and time")
+  await b.allowed("shell", { command: "echo x" }, id)
+  predecessorReads(b, id, false)
+  b.clock = 4000
+  await b.drive(id)
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [A_FAILED, 1], "A's {cause, at} written by B once the read answers")
+})
+
+test("R4 shared sweep: A's own reloadFailed write failing still sweeps in the same drive: a stepless prompted successor (successor-first-step) or an unprompted one (successor-create) archived and confirmed; the write follows once it succeeds", async () => {
+  // A successor prompted without a step: successor-first-step at 2000.
+  const s = "r4ss"
+  const p = await prompted(s, { failureWaitMs: 1000 })
+  failingWrite(p.r, s)
+  p.r.clock = 2000
+  await p.r.drive(s)
+  eq([p.r.state(s).cause, p.r.state(s).reloadFailed, metaOf(p.r, s).reloadFailed], [null, true, undefined], "stepless: A unblocked, its write failed")
+  const tries = (r: any, next: string): number => r.sent("PATCH", "/api/session/" + next).length
+  eq([tries(p.r, p.next), isArchived(p.r, p.next), logged(p.r, sweptLine(s, p.next))], [1, true, 1], "stepless: archived in the same drive")
+  await p.r.drive(s)
+  eq([tries(p.r, p.next), metaOf(p.r, s).reloadFailed], [1, undefined], "stepless: the next drive (the write failing) sends no archive again")
+  p.r.updateFail = null
+  p.r.onSend = null
+  await p.r.drive(s)
+  eq([metaOf(p.r, s).reloadFailed, isArchived(p.r, s)], [A_FAILED, false], "stepless: the write once it succeeds, the predecessor live")
+  // A successor another instance created (never prompted): successor-create at the trigger's wait, the successor's GET
+  // failing until the first read at the wait.
+  const u = "r4su"
+  const r = await atLine({ id: u, failureWaitMs: 1000 })
+  const next = addSuccessor(r, u)
+  let failNext = true
+  r.getFails = {
+    has: (x: string): boolean => {
+      if (x !== next || !failNext) return false
+      if (r.clock >= 2500) failNext = false
+      return true
+    },
+    add: (): void => undefined,
+    delete: (): void => undefined,
+  }
+  r.clock = 1500
+  await r.after(u)
+  await r.end(u)
+  await r.drive(u)
+  eq([r.state(u).cause, r.state(u).reloadFailed], ["line", false], "unprompted: before the wait")
+  failingWrite(r, u)
+  r.clock = 2500
+  await r.drive(u)
+  eq([r.state(u).cause, r.state(u).reloadFailed, metaOf(r, u).reloadFailed], [null, true, undefined], "unprompted: successor-create, its write failed")
+  eq([tries(r, next), isArchived(r, next), logged(r, sweptLine(u, next)), promptsTo(r, next).length], [1, true, 1, 0], "unprompted: archived in the same drive, never prompted")
+  r.updateFail = null
+  r.onSend = null
+  await r.drive(u)
+  eq([metaOf(r, u).reloadFailed, isArchived(r, u)], [{ at: new Date(2500).toISOString(), cause: "successor-create" }, false], "unprompted: the write once it succeeds")
+})
+
+test("R4 shared check: B's check of the predecessor over its line, while A's decided cause is only in the shared marks (its write failing), adopts it: B not at its line again, no line steer, its tools allowed, A's {cause, at} written by the drive the check kicked", async () => {
+  const id = "r4sc"
+  const { b } = await decidedByA(id)
+  const steers = promptsTo(b, id).length
+  await b.check(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B's check adopted A's cause")
+  await kicked()
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "the check's drive wrote A's {cause, at}")
+  await b.check(id)
+  eq([b.state(id).cause, promptsTo(b, id).length, logged(b, "unblocked: the reload failed")], [null, steers, 1], "a later check: not at its line, no steer, one unblock")
+  await b.allowed("shell", { command: "echo x" }, id)
+})
+
+test("R4 shared reload: a fresh instance after a reload, while A's decided cause is only in the shared marks (its write failing), adopts it: its check and a tool call (with or without a check first) allowed, reloadFailed, A's {cause, at} written once", async () => {
+  const id = "r4sl"
+  const { r } = await decidedByA(id, false, false)
+  const p = await fresh(r, { failureWaitMs: 1000 })
+  await p.check(id)
+  eq([p.state(id).cause, p.state(id).reloadFailed], [null, true], "the reloaded instance's check")
+  await p.allowed("shell", { command: "echo x" }, id)
+  // Another one, its first contact a tool call (the guard's own check).
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  await q.allowed("shell", { command: "echo x" }, id)
+  eq([q.state(id).cause, q.state(id).reloadFailed], [null, true], "the instance whose first contact is a tool call")
+  await kicked()
+  eq([metaOf(p, id).reloadFailed, p.updates.length + q.updates.length], [A_FAILED, 1], "A's {cause, at} written once")
+  eq([logged(p, "(successor-create"), logged(q, "(successor-create"), logged(p, "(no-handoff"), logged(q, "(no-handoff")], [0, 0, 0, 0], "no second cause")
+})
+
+test("R4 shared failing sweep: B's own sweep of the successor (its archive PATCH failing) never blocks B: unblocked with A's cause at each drive (2 s, 3 s, 601 s), sweepFailed logged and retried, settled (archived) once the PATCH answers", async () => {
+  const id = "r4sf"
+  const { next, b } = await decidedByA(id, true)
+  b.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  const tries = (): number => b.sent("PATCH", "/api/session/" + next).length
+  let n = 0
+  for (const at of [2000, 3000, 1000 + 600000]) {
+    n++
+    b.clock = at
+    await b.drive(id)
+    eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, sweepFailed(id)), tries(), isArchived(b, next)], [null, true, n, n, false], "B's drive at " + String(at))
+    await b.allowed("shell", { command: "echo x" }, id)
+  }
+  eq([metaOf(b, id).reloadFailed, logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [A_FAILED, 1, 1], "A's {cause, at} written by B, one unblock")
+  b.onSend = null
+  await b.drive(id)
+  eq([tries(), isArchived(b, next), logged(b, sweptLine(id, next)), b.state(id).cause], [n + 1, true, 1, null], "settled once the PATCH answers")
+  await b.drive(id)
+  eq([tries(), isArchived(b, id)], [n + 1, false], "no archive once settled, the predecessor live")
+})
+
+test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (another instance's) from the metadata, a later R4 of that succession (B's drive, its predecessor reads failing past twice its wait) keeps that cause and at: no write of another", async () => {
+  const id = "r4sa"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  const b = await fresh(r, { failureWaitMs: 1000 })
+  await b.check(id)
+  eq(b.state(id)?.cause, "line", "B at its line")
+  const written = { at: new Date(1200).toISOString(), cause: "no-handoff" }
+  const s = r.sessions.get(id)
+  s.metadata = { ...s.metadata, reloadFailed: written }
+  r.clock = 1200
+  await r.drive(id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, isArchived(r, next)], [null, true, true], "A's abandon: unblocked, the successor swept")
+  predecessorReads(b, id, true)
+  b.clock = 3500
+  await b.drive(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], "B unblocked")
+  predecessorReads(b, id, false)
+  b.clock = 4000
+  await b.drive(id)
+  await b.drive(id)
+  const metadataWrites = (x: any): number => x.updates.length + x.sends.filter((m: any) => m.method === "PATCH" && m.path === "/api/session/" + id && isObj(m.body?.metadata)).length
+  eq([metaOf(b, id).reloadFailed, metadataWrites(r), metadataWrites(b)], [written, 0, 0], "the metadata keeps the cause and at abandon read; no write")
+})
+
+test("R4 shared guard: once A decided (its write failing), B's tool guard (execute.before) lets the next tool through with no drive or check in between, and every later one", async () => {
+  const id = "r4sg"
+  const { b } = await decidedByA(id)
+  await b.allowed("shell", { command: "echo x" }, id)
+  await b.allowed("write", { filePath: "/elsewhere/x.md", content: "x" }, id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B after the guard")
+  await kicked()
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "the guard's drive wrote A's {cause, at}")
+  await b.allowed("shell", { command: "echo y" }, id)
+})
+
+// ---- idempotence and resumption ----
+
+test("idempotence: two instances sharing globalThis's drive chain create one successor, prompt once and archive once, even with a slow create", async () => {
+  const r = await atLine({ id: "idm" })
+  wroteAndEnded(r, "idm")
+  const q = await fresh(r)
+  await q.check("idm")
+  const gate = deferred<void>()
+  r.onSend = async (method: string) => { if (method === "POST") await gate.promise; return undefined }
+  const a = r.api.drive("idm")
+  const b = q.api.drive("idm")
+  await settle()
+  await sleep(20)
+  gate.resolve()
+  await Promise.all([a, b])
+  await settle()
+  const next = successorIdOf("repo", "idm", 2)
+  eq([posts(r, q).length, promptsTo(r, next).length + promptsTo(q, next).length], [1, 1], "creates and prompts by both")
+  successorStep(r, next)
+  await Promise.all([r.drive("idm"), q.drive("idm"), r.drive("idm")])
+  eq(archives(r, q).length, 1, "archives by both")
+  eq([r.state("idm").done, q.state("idm").done], [true, true], "done in both")
+})
+
+test("resume: a reloaded instance at each step of the succession goes on from the server's state and repeats no step", async () => {
+  const r = await atLine({ id: "rsm" })
+  wroteAndEnded(r, "rsm")
+  const next = successorIdOf("repo", "rsm", 2)
+  // Nothing created yet.
+  const q1 = await fresh(r)
+  await q1.check("rsm")
+  await q1.drive("rsm")
+  eq([posts(q1).length, promptsTo(q1, next).length, q1.steers.length], [1, 1, 1], "the first reload: creates, prompts, all steers")
+  // Created and prompted (listed): nothing again.
+  const q2 = await fresh(r)
+  await q2.check("rsm")
+  await q2.drive("rsm")
+  eq([q2.sends.length, q2.steers.length], [0, 0], "the second reload: sends and steers")
+  // The successor's first step: archived.
+  successorStep(r, next)
+  const q3 = await fresh(r)
+  await q3.check("rsm")
+  await q3.drive("rsm")
+  eq([posts(q3).length, promptsTo(q3, next).length, archives(q3).length, q3.state("rsm").done], [0, 0, 1, true], "the third reload")
+  // Archived: done at once.
+  const q4 = await fresh(r)
+  await q4.check("rsm")
+  await q4.drive("rsm")
+  eq([q4.sends.length, q4.state("rsm").done], [0, true], "the fourth reload")
+  // Created but never prompted (the instance died between): the reload prompts, never creates.
+  const p = await atLine({ id: "rsm2" })
+  wroteAndEnded(p, "rsm2")
+  const next2 = successorIdOf("repo", "rsm2", 2)
+  p.sessions.set(next2, { id: next2, location: { directory: fx.worktree }, metadata: { track: "repo", role: "orchestrator", run: "rsm2", owner: "repo", generation: 2, handoff: HANDOFF, predecessor: "rsm2" }, time: { created: p.clock } })
+  const s = await fresh(p)
+  await s.check("rsm2")
+  await s.drive("rsm2")
+  eq([posts(s).length, promptsTo(s, next2).map((m: any) => m.id)], [0, [steerIdOf(next2, "succession")]], "a created successor: creates and prompts")
+})
+
+test("resume: the scan lists the root sessions, probes an orchestrator without a state (no steer) and drives its succession; workers, children, archived and reloadFailed ones are not probed", async () => {
+  const r = await atLine({ id: "scn", deliver: false })
+  wroteAndEnded(r, "scn")
+  r.sessions.set("w9", { id: "w9", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker", runDir: "/x/run", handoff: HANDOFF }, model: MODEL })
+  r.orchestrator("c9", { run: "c9" }, { parentID: "scn" })
+  r.orchestrator("a9", { run: "a9" }, { time: { archived: 5 } })
+  r.orchestrator("f9", { run: "f9", reloadFailed: { at: "t", cause: "no-handoff" } })
+  const q = await make({ share: r })
+  q.serveSessions()
+  await q.api.scan()
+  await settle()
+  await q.drive("scn")
+  expect(q.paths.includes("/api/session?parentID=null&archived=false&limit=50"), "the scan's list: " + JSON.stringify(q.paths))
+  eq([q.state("scn").cause, posts(q).length, q.steers.filter((s: any) => s.sessionID === "scn").length], ["line", 1, 0], "the scanned session's cause, creates and steers")
+  eq(q.reads.filter((id: string) => ["w9", "c9", "a9", "f9"].includes(id)), [], "message reads of the skipped sessions")
+})
+
+// ---- #279, #282, #283 ----
+
+test("#279: the turn ended without the handoff and the line steer not listed: posted again with the same id, at most once a minute; listed or still running: nothing", async () => {
+  const r = await atLine({ id: "i279", deliver: false })
+  eq(r.steers.length, 1, "the line steer")
+  r.message({ id: "msg_idle279", type: "idle", outcome: "succeeded" }, "i279")
+  await r.drive("i279")
+  eq([r.steers.length, r.steers[1]?.id, r.steers[1]?.text, r.steers[1]?.delivery], [2, r.steers[0].id, r.steers[0].text, "steer"], "the re-post")
+  await r.drive("i279")
+  eq(r.steers.length, 2, "steers within the minute")
+  r.clock += 60000
+  await r.drive("i279")
+  eq(r.steers.length, 3, "steers a minute later")
+  r.message({ id: r.steers[0].id, type: "user", text: r.steers[0].text }, "i279")
+  r.message({ id: "msg_idle279b", type: "idle", outcome: "succeeded" }, "i279")
+  r.clock += 60000
+  await r.drive("i279")
+  eq(r.steers.length, 3, "steers once listed")
+  // Listed from the start.
+  const q = await atLine({ id: "i279b" })
+  q.message({ id: "msg_idle279c", type: "idle", outcome: "succeeded" }, "i279b")
+  await q.drive("i279b")
+  eq(q.steers.length, 1, "steers with the steer listed")
+  // The turn still running (no idle message last).
+  const p = await atLine({ id: "i279c", deliver: false })
+  await p.drive("i279c")
+  eq(p.steers.length, 1, "steers while the turn runs")
+})
+
+test("#282: a probe of a session without a model takes the newest finished step's model and never steers; without one it blocks (unknown-limit), still without a steer", async () => {
+  const r = await make()
+  r.orchestrator("p282", { run: "p282" }, { model: undefined })
+  r.message(assistant("msg_p282", tok(82000), { sessionID: "p282", model: { providerID: "acme", id: "m" } }), "p282")
+  await r.refused("shell", { command: "echo x" }, "context line", "p282")
+  eq([r.state("p282").cause, r.steers.length, r.runs.map((x: any) => x.args[2])], ["line", 0, ["acme/m"]], "cause, steers and the model asked")
+  // A context hook without a request model may steer, with the step's model.
+  await r.check("p282", null)
+  eq(r.steers.map((s: any) => s.id), [steerIdOf("p282", "line")], "the context hook's steer")
+  const q = await make()
+  q.orchestrator("p282b", { run: "p282b" }, { model: undefined })
+  q.message(assistant("msg_p282b", tok(10000), { sessionID: "p282b" }), "p282b")
+  await q.refused("shell", { command: "echo x" }, "tools are blocked (unknown-limit)", "p282b")
+  eq([q.state("p282b").cause, q.steers.length], ["unknown-limit", 0], "cause and steers without any model")
+})
+
+test("#283: a ctx.session.get that never answers is cut after 5 s and the session read through GET /api/session/<id>; a throwing one falls back at once; a failed fallback is a failed read", async () => {
+  const r = await make()
+  r.serveSessions()
+  r.orchestrator("h283", { run: "h283" })
+  await r.step(tok(82000), "h283")
+  r.hangGet.add("h283")
+  const started = Date.now()
+  await r.check("h283")
+  const took = Date.now() - started
+  expect(took >= 4500 && took < 9000, "the hung get took " + String(took) + " ms")
+  expect(r.paths.includes("/api/session/h283"), "paths " + JSON.stringify(r.paths))
+  eq(r.state("h283").cause, "line", "cause through the fallback")
+  const q = await make()
+  q.serveSessions()
+  q.orchestrator("t283", { run: "t283" })
+  await q.step(tok(82000), "t283")
+  q.getThrows = true
+  const begun = Date.now()
+  await q.check("t283")
+  expect(Date.now() - begun < 2000, "the throwing get took " + String(Date.now() - begun) + " ms")
+  eq(q.state("t283").cause, "line", "cause through the fallback after a throw")
+  // The fallback fails too (500, or 404): an unknown session is not acted on.
+  const p = await make()
+  p.serveSessions()
+  p.orchestrator("f283", { run: "f283" })
+  // The step in the message list only: a step event would make a (subscriber's) state.
+  p.message(assistant("msg_f283", tok(82000), { sessionID: "f283" }), "f283")
+  p.getThrows = true
+  p.getFails.add("f283")
+  await p.check("f283")
+  eq([p.state("f283"), p.steers.length], [null, 0], "state and steers when both reads fail")
+  expect(p.logs.some((l: string) => l.includes("GET /api/session/<id> failed too")), "logs: " + p.logs.join(" | "))
+})
+
+// ---- R5 ----
+
+// The text R5 adds: the handoff whole between its tags (a check of the handoff, not of the wording around it).
+const carried = (text: string): string => `<handoff path="${HANDOFF}">\n${text}\n</handoff>`
+const R5_TEXT = "# handoff\nnext: go on\n"
+const R5_MESSAGES = (): any[] => [{ role: "user", content: "earlier" }, { role: "assistant", content: "done" }, { role: "user", content: "Summarize the conversation." }]
+const added = (r: any, id: string, where: string): boolean => r.logs.some((l: string) => l.includes(`session ${id}: compaction: its handoff ${HANDOFF}`) && l.endsWith("is added to the request's " + where))
+
+test("R5: the compaction hook adds an orchestrator's handoff text to `system` in each of its shapes (a string, a list of strings, of {type, text}, of {role: system, content}), never sets `summary`, and logs `system`", async () => {
+  const r = await make()
+  r.orchestrator("c5", { run: "c5" })
+  writeFileSync(HANDOFF, R5_TEXT)
+  const shapes: Array<[string, any, (system: any) => boolean]> = [
+    ["a string", "You summarize.", (s) => typeof s === "string" && s.startsWith("You summarize.\n\n") && s.includes(carried(R5_TEXT))],
+    ["an empty string", "", (s) => typeof s === "string" && s.startsWith(PREFIX) && s.includes(carried(R5_TEXT))],
+    ["a list of strings", ["You summarize.", "Be brief."], (s) => s.length === 3 && s[0] === "You summarize." && typeof s[2] === "string" && s[2].includes(carried(R5_TEXT))],
+    ["a list of {type, text}", [{ type: "text", text: "You summarize." }], (s) => s.length === 2 && s[1].type === "text" && Object.keys(s[1]).length === 2 && s[1].text.includes(carried(R5_TEXT))],
+    ["a list of {role: system, content}", [{ role: "system", content: "You summarize." }], (s) => s.length === 2 && s[1].role === "system" && Object.keys(s[1]).length === 2 && s[1].content.includes(carried(R5_TEXT))],
+  ]
+  for (const [label, system, ok] of shapes) {
+    r.logs.length = 0
+    const request = await r.compact({ sessionID: "c5", model: MODEL, system: JSON.parse(JSON.stringify(system)), messages: R5_MESSAGES() })
+    expect(ok(request.system), label + ": the system " + JSON.stringify(request.system))
+    eq(request.messages, R5_MESSAGES(), label + ": the messages")
+    expect(!("summary" in request), label + ": a summary is set")
+    expect(added(r, "c5", "system"), label + ": logs " + r.logs.join(" | "))
+  }
+  // At most 64 KiB of the handoff.
+  writeFileSync(HANDOFF, "a".repeat(70000))
+  const big = await r.compact({ sessionID: "c5", system: "s" })
+  expect(big.system.includes(carried("a".repeat(65536))) && !big.system.includes("a".repeat(65537)), "the handoff's bound: " + String(big.system.length) + " characters")
+  expect(!("summary" in big), "a summary is set for 70000 bytes")
+  eq(r.steers.length, 0, "steers")
+})
+
+test("R5: without a `system` of a known shape the handoff is one user message before the last, in the last message's content shape; neither shape leaves the request as it is with the log line", async () => {
+  const r = await make()
+  r.orchestrator("m5", { run: "m5" })
+  writeFileSync(HANDOFF, R5_TEXT)
+  for (const [label, system] of [["no system", undefined], ["a mixed list", ["a", { type: "text", text: "b" }]], ["a number", 7], ["an object", { text: "x" }]] as Array<[string, any]>) {
+    r.logs.length = 0
+    const request: any = { sessionID: "m5", messages: R5_MESSAGES() }
+    if (system !== undefined) request.system = JSON.parse(JSON.stringify(system))
+    await r.compact(request)
+    eq(request.system, system, label + ": the system")
+    const m = request.messages
+    eq([m.length, m[0], m[1], m[3]], [4, R5_MESSAGES()[0], R5_MESSAGES()[1], R5_MESSAGES()[2]], label + ": the other messages, the last still last")
+    expect(m[2].role === "user" && Object.keys(m[2]).length === 2 && typeof m[2].content === "string" && m[2].content.includes(carried(R5_TEXT)), label + ": the added message " + JSON.stringify(m[2]))
+    expect(!("summary" in request), label + ": a summary is set")
+    expect(added(r, "m5", "messages"), label + ": logs " + r.logs.join(" | "))
+  }
+  // The last message's content a list of parts: the added one is too.
+  const parts: any = { sessionID: "m5", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: [{ type: "text", text: "Summarize." }] }] }
+  await r.compact(parts)
+  const p = parts.messages
+  eq([p.length, p[2].content[0].text, p[0].content[0].text], [3, "Summarize.", "done"], "the parts shape: the others")
+  expect(p[1].role === "user" && Array.isArray(p[1].content) && p[1].content.length === 1 && p[1].content[0].type === "text" && p[1].content[0].text.includes(carried(R5_TEXT)), "the parts shape: " + JSON.stringify(p[1]))
+  // Neither shape: unchanged, with the log line.
+  const neither: Array<[string, any]> = [
+    ["no system, no messages", { sessionID: "m5" }],
+    ["no system, empty messages", { sessionID: "m5", messages: [] }],
+    ["the last message without a role", { sessionID: "m5", system: 7, messages: [{ content: "x" }] }],
+    ["the last message's content an object", { sessionID: "m5", messages: [{ role: "user", content: { text: "x" } }] }],
+    ["messages not a list", { sessionID: "m5", messages: "x" }],
+  ]
+  for (const [label, request] of neither) {
+    r.logs.length = 0
+    const before = JSON.stringify(request)
+    await r.compact(request)
+    eq(JSON.stringify(request), before, label + ": the request")
+    expect(r.logs.some((l: string) => l.includes("session m5: compaction: its handoff " + HANDOFF + " is not added")), label + ": logs " + r.logs.join(" | "))
+  }
+  eq(r.steers.length, 0, "steers")
+})
+
+test("R5: no handoff (empty, white space, missing), a worker, a child, an unusable path or an unreadable session leave the request as it is", async () => {
+  const r = await make()
+  r.orchestrator("c5n", { run: "c5n" })
+  const request = (id: string): any => ({ sessionID: id, system: ["You summarize."], messages: R5_MESSAGES() })
+  const same = async (q: any, id: string, label: string): Promise<void> => {
+    const before = JSON.stringify(request(id))
+    eq(JSON.stringify(await q.compact(request(id))), before, label)
+  }
+  for (const [label, text] of [["empty", ""], ["white space", " \n\t"]]) {
+    writeFileSync(HANDOFF, text)
+    await same(r, "c5n", label)
+  }
+  rmSync(HANDOFF, { force: true })
+  await same(r, "c5n", "a missing handoff")
+  const native = await r.compact({ sessionID: "c5n", summary: "native" })
+  eq(native.summary, "native", "a missing handoff leaves a summary as it is")
+  writeFileSync(HANDOFF, R5_TEXT)
+  r.sessions.set("w5", { id: "w5", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker", runDir: "/x/run", handoff: HANDOFF }, model: MODEL })
+  r.orchestrator("k5", { run: "k5" }, { parentID: "c5n" })
+  r.orchestrator("u5", { run: "u5", handoff: "notes/handoff.md" })
+  for (const id of ["w5", "k5", "u5"]) await same(r, id, id)
+  const q = await make()
+  q.orchestrator("x5", { run: "x5" })
+  q.getThrows = true
+  await same(q, "x5", "an unreadable session")
+  expect(q.logs.some((l: string) => l.includes("the compaction hook of session x5 failed")), "logs: " + q.logs.join(" | "))
+  eq(r.steers.length + q.steers.length, 0, "steers")
 })
 
 // ---- the message read: the plugin's paged GET /api/session/<id>/message through the `server` seam ----
@@ -1652,6 +3354,20 @@ test("stamp: a change of size or mtime of the user's context-line.json, or of th
   writeFileSync(join(dir, "context-line.json"), "{\"schema\":1,\"default\":0.4}")
   await r.check()
   eq(r.runs.length, 4, "runs after the shipped file appeared")
+})
+
+// Registered last: its instance's drive timer keeps running (unref'd) after the case, kicking any pending sweep.
+test("succession review n1: the drive timer of an instance without a state drives a pending sweep: the successor another instance failed to archive is archived (confirmed)", async () => {
+  const id = "n1t"
+  const { r, next } = await prompted(id)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq([r.sent("PATCH", "/api/session/" + next).length, isArchived(r, next)], [1, false], "the first instance's failed sweep")
+  const q = await fresh(r, { driveIntervalMs: 10 })
+  for (let i = 0; i < 50 && !isArchived(q, next); i++) await sleep(10)
+  await settle()
+  eq([isArchived(q, next), logged(q, sweptLine(id, next)), q.state(id), isArchived(q, id)], [true, 1, null, false], "the timer's drive: archived, its log line, no state, the predecessor live")
 })
 
 for (const [name, fn] of cases) {

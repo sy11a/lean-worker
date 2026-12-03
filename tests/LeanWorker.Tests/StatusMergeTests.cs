@@ -280,11 +280,115 @@ public sealed class StatusMergeTests
 
         StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null, Run("run-r", "ses_r")), inputs, _all);
 
-        Assert.Equal([StatusMerge.ReloadMark], Only(merged.Rows, "run-r").Marks, StringComparer.Ordinal);
+        // P3-13: the mark names the cause when the metadata gives one (a string reloadFailed is the cause itself).
+        Assert.Equal([StatusMerge.ReloadMark + " (the handoff could not be read)"], Only(merged.Rows, "run-r").Marks, StringComparer.Ordinal);
         StatusRow orch = Only(merged.Rows, "20261202-000000-orch");
-        Assert.Equal([StatusMerge.ReloadMark], orch.Marks, StringComparer.Ordinal);
+        // `true` names no cause; the fake server answers no plugin list, so the live orchestrators get the location mark.
+        Assert.Equal([StatusMerge.ReloadMark, OrchestratorReads.ReloadInactiveMark], orch.Marks, StringComparer.Ordinal);
         Assert.True(orch.Attention);
-        Assert.Empty(Only(merged.Rows, "20261202-000000-clear").Marks);
+        Assert.Equal([OrchestratorReads.ReloadInactiveMark], Only(merged.Rows, "20261202-000000-clear").Marks, StringComparer.Ordinal);
+    }
+
+    // ---- P3-13: an orchestrator row's fill, the reloadFailed cause, the location plugin mark
+
+    private const string Work = "/work/repo";
+
+    /// <summary>
+    /// A live orchestrator session <paramref name="id"/> of <see cref="Track"/>, its run <paramref name="run"/>, with
+    /// <paramref name="reloadFailed"/> in its metadata when given.
+    /// </summary>
+    private static JsonObject Orchestrator(string id, string run, JsonNode? reloadFailed = null)
+    {
+        JsonObject meta = FakeStatusServer.Meta(Track, SessionMeta.Orchestrator, run: run);
+        _ = meta.Remove("runDir");
+        meta["handoff"] = Work + "/.lean-worker/handoff.md";
+        if (reloadFailed is not null)
+        {
+            meta["reloadFailed"] = reloadFailed;
+        }
+
+        return FakeStatusServer.Session(id, meta, directory: Work);
+    }
+
+    /// <summary>
+    /// The location's plugin list showing lean-worker-reload active (P3-12's fixture shape).
+    /// </summary>
+    internal static JsonObject ReloadActive(string directory, string status = "active")
+    {
+        return new()
+        {
+            ["location"] = new JsonObject { ["directory"] = directory },
+            ["data"] = new JsonArray(new JsonObject
+            {
+                ["source"] = new JsonObject { ["type"] = "local", ["path"] = "/v2/plugins/" + V2WorkerChecks.ReloadName },
+                ["state"] = new JsonObject { ["status"] = status },
+            }),
+        };
+    }
+
+    [Theory]
+    [InlineData("{\"at\":\"2026-12-03T00:10:00.000Z\",\"cause\":\"no-handoff\"}", "reload failed (no-handoff)")]
+    [InlineData("{\"at\":\"t\",\"cause\":\"successor-create\"}", "reload failed (successor-create)")]
+    [InlineData("{\"cause\":\"successor-first-step\"}", "reload failed (successor-first-step)")]
+    [InlineData("{\"at\":\"t\"}", "reload failed")]
+    [InlineData("true", "reload failed")]
+    public async Task R4_an_orchestrator_rows_reloadFailed_mark_names_its_cause_in_the_marks_and_the_noteAsync(string value, string mark)
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.Add(Orchestrator("ses_o", "20261203-000000-orch", JsonNode.Parse(value)));
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        StatusRow row = Only(merged.Rows, "20261203-000000-orch");
+        Assert.Equal([mark], row.Marks, StringComparer.Ordinal);
+        Assert.True(row.Attention);
+        Assert.Contains(mark, CellsOf(merged, inputs, "20261203-000000-orch").Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_orchestrator_rows_fill_is_its_newest_finished_step_over_its_models_divisor_and_dash_when_unknownAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([
+            Orchestrator("ses_f", "20261203-000000-fill"),
+            Orchestrator("ses_n", "20261203-000000-none"),
+            FakeStatusServer.Session("ses_w", FakeStatusServer.Meta(Track, run: "20261203-000000-work"), directory: Work),
+        ]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work));
+        // Newest first: the newest finished step (82000 of min(200000, 400000)) counts, not the older one.
+        server.Answer(OrchestratorReads.MessagesPath("ses_f"), ServerSourceFillTests.Messages(
+            ServerSourceFillTests.Step("msg_2", 82000), ServerSourceFillTests.Step("msg_1", 10000)));
+        server.Answer(OrchestratorReads.MessagesPath("ses_n"), ServerSourceFillTests.Messages());
+        server.Answer(OrchestratorReads.MessagesPath("ses_w"), ServerSourceFillTests.Messages(ServerSourceFillTests.Step("msg_w", 82000)));
+        server.Answer(OrchestratorReads.ModelsPath(Work), ServerSourceFillTests.Models(context: 400000, input: 200000));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        Assert.Equal("41%", CellsOf(merged, inputs, "20261203-000000-fill").Fill);
+        Assert.Equal("-", CellsOf(merged, inputs, "20261203-000000-none").Fill);
+        // A worker's row never shows an orchestrator fill (and its messages are not read for one).
+        Assert.Equal("-", CellsOf(merged, inputs, "20261203-000000-work").Fill);
+        Assert.DoesNotContain(OrchestratorReads.MessagesPath("ses_w"), server.Asked, StringComparer.Ordinal);
+        Assert.Empty(Only(merged.Rows, "20261203-000000-fill").Marks);
+    }
+
+    [Fact]
+    public async Task A_live_orchestrator_whose_location_does_not_show_the_reload_plugin_active_is_marked_for_attentionAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.Add(Orchestrator("ses_o", "20261203-000000-orch"));
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work, status: "failed"));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        StatusRow row = Only(merged.Rows, "20261203-000000-orch");
+        Assert.Equal([OrchestratorReads.ReloadInactiveMark], row.Marks, StringComparer.Ordinal);
+        Assert.True(row.Attention);
+        Assert.Contains(OrchestratorReads.ReloadInactiveMark, CellsOf(merged, inputs, "20261203-000000-orch").Note, StringComparison.Ordinal);
     }
 
     [Fact]

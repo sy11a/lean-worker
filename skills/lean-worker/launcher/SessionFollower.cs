@@ -845,9 +845,9 @@ internal sealed class SessionFollower
 
     /// <summary>
     /// A token usage of 2.4.2 (TokenUsage.Info): input, output, reasoning and cache.read/write, each a non-negative
-    /// number.
+    /// number (also status's orchestrator fill, OrchestratorReads).
     /// </summary>
-    private static bool ValidTokens(JsonNode? node)
+    internal static bool ValidTokens(JsonNode? node)
     {
         return node is JsonObject tokens && tokens["cache"] is JsonObject cache
             && Count(tokens["input"]) && Count(tokens["output"]) && Count(tokens["reasoning"])

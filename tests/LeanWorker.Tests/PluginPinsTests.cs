@@ -276,6 +276,49 @@ public sealed class PluginPinsTests : IDisposable
         Assert.Contains("provider.x.npm", ex.Message, StringComparison.Ordinal);
     }
 
+    // ---- R5 (P3-13): compaction is exactly {"buffer": "N%"}
+
+    [Fact]
+    public async Task The_installed_config_carries_a_percent_buffer_and_passesAsync()
+    {
+        (V2Home home, OpencodeVersion entry) = await InstalledAsync();
+
+        JsonNode? compaction = JsonNode.Parse(await File.ReadAllTextAsync(_rig.ConfigFile, TestContext.Current.CancellationToken))!["compaction"];
+        _ = Assert.NotNull(CompactionBuffer.Percent(compaction!["buffer"]!.GetValue<string>()));
+        PluginPins.Check(home, entry);
+    }
+
+    [Theory]
+    [InlineData("{\"buffer\":\"55%\"}")]
+    [InlineData("{\"buffer\":\"1%\"}")]
+    [InlineData("{\"buffer\":\"99%\"}")]
+    public async Task Compaction_with_only_a_percent_buffer_passesAsync(string compaction) =>
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"compaction\":" + compaction + "}")));
+
+    [Theory]
+    [InlineData("{\"buffer\":\"55\"}")]
+    [InlineData("{\"buffer\":55}")]
+    [InlineData("{\"buffer\":20000}")]
+    [InlineData("{\"buffer\":\"0%\"}")]
+    [InlineData("{\"buffer\":\"100%\"}")]
+    [InlineData("{\"buffer\":\"055%\"}")]
+    [InlineData("{\"buffer\":null}")]
+    [InlineData("{\"buffer\":\"55%\",\"auto\":false}")]
+    [InlineData("{\"buffer\":\"55%\",\"prune\":true}")]
+    [InlineData("{\"auto\":false}")]
+    [InlineData("{}")]
+    [InlineData("\"55%\"")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("false")]
+    public async Task Compaction_in_any_other_form_is_refusedAsync(string compaction)
+    {
+        LaunchException ex = await RefusedAfterAsync(() => WriteConfig("{\"update\":\"disable\",\"compaction\":" + compaction + "}"));
+
+        Assert.Contains("compaction must be exactly {\"buffer\": \"<1-99>%\"} (V3, spec R5)", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(_rig.ConfigFile, ex.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("{\"update\":\"enable\"}")]
