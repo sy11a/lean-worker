@@ -32,7 +32,9 @@ hash again before every v2 run.
   sets both waits), a failed create or a failed or missing first step, or reads that keep failing past those waits, it
   unblocks the predecessor and writes `reloadFailed {at, cause}` into its metadata, then archives a successor without
   a step after its prompt, retried on each drive (one that took its step is kept and logged); the succession marks are
-  shared by every plugin instance and reload in the server process; `session.hook("compaction")` adds
+  shared by every plugin instance and reload in the server process, the decided cause too (another instance holding
+  the predecessor adopts it at once, unblocked, and writes it while the metadata lacks it; a failing sweep or write
+  never keeps one blocked); `session.hook("compaction")` adds
   the handoff's text to the compaction request (2.4.2 ignores a `summary` set there). A timer and a scan of root sessions resume it after a
   reload or restart.
 

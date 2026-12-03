@@ -543,6 +543,12 @@ As built (P3-10):
     that already took its step stays, with a log line naming both: `status` then shows two live orchestrators of the
     track (the predecessor marked `! reload failed (<cause>)`), I3 refuses a new start, and K3 wakes the higher
     generation. An archived successor whose first step is still running is not stopped (that turn may finish).
+    One cause per succession: the decided `{cause, at}` is a shared succession mark beside the sweep's, set wherever a
+    decision sets the sweep. Another instance that holds the predecessor at its line adopts it at once (its tool
+    guard, a check or a drive, before any read or sweep): unblocked with that cause, and the same `{cause, at}` kept
+    as its own write, so whichever instance drives writes it while the metadata lacks `reloadFailed`; no instance
+    decides a second cause. A failing write never holds the sweep back, and a failing sweep never keeps any instance
+    blocked.
   - *#279:* while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and
     the line steer's id not listed posts the line steer again with the same id (`msg_lw` + SHA-256(id + NUL + `line`));
     listed means delivered. At most once a minute per plugin instance.
@@ -552,7 +558,7 @@ As built (P3-10):
     and a handoff write in `execute.after` drive at once. Drives of one session never overlap within the server
     process: they are chained on a map under a registered Symbol of `globalThis`, shared by every instance of the
     plugin there (an old instance after a reload keeps its timers), as are the succession marks (R4's clocks, the
-    first-step mark, the sweep). Each drive re-reads the predecessor, the successor
+    first-step mark, the sweep, the decided cause). Each drive re-reads the predecessor, the successor
     and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
     and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not
     measured); then two drives may cross; the re-reads of `reloadFailed` before the create and the prompt narrow, but

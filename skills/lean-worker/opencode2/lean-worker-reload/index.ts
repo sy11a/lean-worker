@@ -130,7 +130,12 @@
 //    orchestrators, which may then both be live; status shows both, K3 wakes the higher generation); a successor
 //    created unprompted, or prompted without a step, is archived (PATCH {archived: true}, confirmed by a read). A
 //    failed sweep is tried again on each drive; the timer and the scan drive a pending sweep (the scan also when the
-//    metadata says reloadFailed), and a check that unblocks on reloadFailed kicks a drive.
+//    metadata says reloadFailed), and a check that unblocks on reloadFailed kicks a drive. One cause per succession
+//    (fix 4): the decided {cause, at} is a shared succession mark set with the sweep's by every decision (fail,
+//    abandon, a check's and the archive's re-read); an instance holding the predecessor at its line adopts it at once
+//    (its tool guard, a check, a drive before any read or sweep): unblocked with that cause, the same {cause, at} kept
+//    as its own write (retried by whichever instance drives while the metadata lacks reloadFailed), never a second
+//    cause. A failing write never holds the sweep back; a failing sweep never keeps an instance blocked.
 // 11. #279: while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and the
 //    line steer's id not listed posts the line steer again with the same id (to an idle session it starts one call),
 //    at most once per REPOST_WAIT_MS per instance; listed means delivered, nothing to do.
@@ -343,6 +348,10 @@ type Marks = {
   // n1, n3: an R4 holds (any instance's) and the successor is not settled yet: the predecessor stays driven (its
   // block lifted) until a read shows the successor at 404, archived (by a read), or with a step after its prompt.
   sweep: boolean
+  // The R4 decided for this succession (any instance's cause and time, or the one its metadata holds), set with sweep
+  // wherever a decision sets it. Every instance adopts it (one cause, one at): it unblocks a predecessor it holds at its
+  // line at once and writes this reloadFailed when the metadata does not hold one yet; none decides a second cause.
+  decided: { cause: ReloadCause; at: string } | null
 }
 
 // What P3-13 reads (state(sessionId)).
@@ -844,11 +853,18 @@ const setup = async (ctx: any) => {
   const marksOf = (sessionID: string): Marks => {
     let mk = successions.get(sessionID)
     if (mk === undefined) {
-      mk = { triggerAt: null, successorAt: null, successor: null, firstStepSeen: false, sweep: false }
+      mk = { triggerAt: null, successorAt: null, successor: null, firstStepSeen: false, sweep: false, decided: null }
       successions.set(sessionID, mk)
       bound(successions, MAX_MARKS)
     }
     return mk
+  }
+  // The decided R4 of a metadata's reloadFailed {at, cause} (another instance's write), kept as the succession's.
+  const noteDecided = (sessionID: string, meta: Record<string, unknown> | null): void => {
+    const r: any = meta?.reloadFailed
+    if (!isObject(r) || typeof r.at !== "string" || r.at === "") return
+    if (r.cause !== "no-handoff" && r.cause !== "successor-create" && r.cause !== "successor-first-step") return
+    marksOf(sessionID).decided ??= { cause: r.cause, at: r.at }
   }
   // This instance's drives waiting in a chain (one per session at a time).
   const queued = new Set<string>()
@@ -1249,7 +1265,10 @@ const setup = async (ctx: any) => {
     st.handoffProblem = problem
     st.model = model
     // R4 holds for the session's life: its metadata's reloadFailed (any instance's decision) never lets it be at its line.
-    if (info.reloadFailed) st.reloadFailed = true
+    if (info.reloadFailed) {
+      if (st.atLine) noteDecided(sessionID, info.meta)
+      st.reloadFailed = true
+    }
     if (limit.divisor !== null) st.divisor = limit.divisor
     let failure: Failure | null = null
     if (step.kind === "none") {
@@ -1287,6 +1306,8 @@ const setup = async (ctx: any) => {
       marksOf(sessionID).sweep = true
       kick(sessionID)
     }
+    // Another instance's decided R4 whose write has not landed yet: adopted (never at its line again, its write retried).
+    if (adopt(sessionID, st)) kick(sessionID)
     if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine && !st.reloadFailed) {
       st.atLine = true
       st.lineSince ??= now()
@@ -1345,6 +1366,8 @@ const setup = async (ctx: any) => {
         throw new Error(`${PREFIX}this orchestrator session could not be checked against its context line (${failed}), so this tool call is refused; the next check decides again`)
       }
     }
+    // The succession's R4 decided by any instance: its line block is lifted here at once, before any drive or sweep.
+    if (adopt(sessionID, st)) kick(sessionID)
     if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
     if (isHandoffCall(tool, call?.input ?? {}, st)) return
@@ -1407,15 +1430,35 @@ const setup = async (ctx: any) => {
     if (was) log(`session ${sessionID}: unblocked: the reload failed (${clean(why)})`)
   }
 
+  // Fix 4: the succession's R4 decided by any instance (the shared mark) taken over by this one for a state not yet
+  // reloadFailed: unblocked at once with that cause, and its {cause, at} kept as this instance's failedWrite, so
+  // whichever instance drives writes it (writeFailure leaves a metadata that already holds reloadFailed as is). True
+  // when it adopted. Synchronous: the tool guard, a check and a drive call it before any read or sweep, so neither a
+  // failing read nor a failing sweep keeps the predecessor blocked, and no instance decides a second cause.
+  const adopt = (sessionID: string, st: SessionState): boolean => {
+    const d = successions.get(sessionID)?.decided ?? null
+    if (d === null || st.reloadFailed || st.done) return false
+    st.failedWrite ??= { cause: d.cause, at: d.at }
+    unblock(sessionID, st, `${d.cause}: decided for this succession at ${d.at}`)
+    return true
+  }
+
   // R4: unblocked at once, then reloadFailed {at, cause} written into the metadata (confirmed; else the next drive
   // writes it again), then the successor swept (n3: an unprompted one, or one prompted without a step, is archived; a
-  // sweep that fails is tried again on each drive).
+  // sweep that fails is tried again on each drive). The succession's cause is the first one decided (fix 4): a decided
+  // mark of another instance is adopted instead of `cause`. The sweep runs although the write failed (it rethrows).
   const fail = async (sessionID: string, st: SessionState, cause: ReloadCause, why: string): Promise<void> => {
-    st.failedWrite ??= { cause, at: new Date(now()).toISOString() }
-    unblock(sessionID, st, `${cause}: ${why}`)
-    marksOf(sessionID).sweep = true
-    await writeFailure(sessionID, st)
-    await sweepLogged(sessionID, null)
+    const mk = marksOf(sessionID)
+    st.failedWrite ??= mk.decided ?? { cause, at: new Date(now()).toISOString() }
+    mk.decided ??= st.failedWrite
+    const f = st.failedWrite
+    unblock(sessionID, st, f.cause === cause ? `${cause}: ${why}` : `${f.cause}: decided for this succession at ${f.at} (not ${cause}: ${why})`)
+    mk.sweep = true
+    try {
+      await writeFailure(sessionID, st)
+    } finally {
+      await sweepLogged(sessionID, null)
+    }
   }
 
   // R4 for a drive that failed (10.): the clock of where the succession stands (successor-first-step once a successor
@@ -1431,6 +1474,11 @@ const setup = async (ctx: any) => {
   const overdue = async (sessionID: string, why: string): Promise<boolean> => {
     const st = states.get(sessionID)
     const mk = marksOf(sessionID)
+    // Fix 4: a cause another instance decided for this succession is adopted, never a second one decided here.
+    if (st !== undefined && adopt(sessionID, st)) {
+      await writeFailure(sessionID, st)
+      return true
+    }
     if (st === undefined || st.done || !st.atLine || st.reloadFailed || st.failedWrite !== null || mk.firstStepSeen) return false
     const [cause, since]: [ReloadCause, number | null] = mk.successorAt !== null ? ["successor-first-step", mk.successorAt]
       : mk.triggerAt !== null ? ["successor-create", mk.triggerAt] : ["no-handoff", st.steerCreated ?? st.lineSince]
@@ -1575,6 +1623,8 @@ const setup = async (ctx: any) => {
     const mk = successions.get(sessionID)
     // n1, n3: a sweep pending is driven with or without a state of this instance (after a reload too), unblocked.
     const sweeping = mk !== undefined && mk.sweep
+    // Fix 4: the succession's decided R4 (any instance's) unblocks a predecessor held here before any read or sweep.
+    if (st !== undefined) adopt(sessionID, st)
     if (!sweeping && (st === undefined || st.done || (!st.atLine && st.failedWrite === null))) return
     const info = await readInfo(sessionID)
     // M4: no longer an orchestrator: its state (and any block) is dropped, the guard owns it.
@@ -1587,8 +1637,17 @@ const setup = async (ctx: any) => {
     }
     if (info.meta === null) return
     if (sweeping) {
+      if (info.reloadFailed) noteDecided(sessionID, info.meta)
       if (st !== undefined && info.reloadFailed && st.atLine) unblock(sessionID, st, "its metadata says reloadFailed")
-      if (st !== undefined && st.failedWrite !== null && !info.archived) await writeFailure(sessionID, st)
+      if (st !== undefined) adopt(sessionID, st)
+      // Fix 4: a failing write never holds the sweep back (both are tried again on the next drive).
+      if (st !== undefined && st.failedWrite !== null && !info.archived) {
+        try {
+          await writeFailure(sessionID, st)
+        } catch (e) {
+          log(`session ${sessionID}: reloadFailed could not be written (${clean(message(e))}); the next drive writes it again`)
+        }
+      }
       return await sweepLogged(sessionID, info.meta)
     }
     if (st === undefined) return
@@ -1777,6 +1836,7 @@ const setup = async (ctx: any) => {
   // swept (n1).
   const abandon = async (sessionID: string, st: SessionState, info: Info, why: string): Promise<void> => {
     unblock(sessionID, st, why)
+    noteDecided(sessionID, info.meta)
     marksOf(sessionID).sweep = true
     await sweepLogged(sessionID, info.meta)
   }
@@ -1838,6 +1898,7 @@ const setup = async (ctx: any) => {
     const again = await readInfo(sessionID)
     if (again.reloadFailed) {
       unblock(sessionID, st, "its metadata says reloadFailed")
+      noteDecided(sessionID, again.meta)
       marksOf(sessionID).sweep = true
       return await sweepLogged(sessionID, again.meta)
     }
