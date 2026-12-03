@@ -314,11 +314,11 @@ public sealed class SuccessionCases : IAsyncDisposable
     /// second session is created.</item>
     /// <item><c>no-handoff</c>: a session past its line that writes no handoff gets <c>reloadFailed</c> with this cause
     /// within the drive after the 5 s wait.</item>
-    /// <item><c>successor-first-step</c>: the predecessor's track carries the stub's <c>SLOW=60</c> as a word, which only
+    /// <item><c>successor-first-step</c>: the predecessor's track <c>hx-succession/SLOW-60</c> (valid as the launcher
+    /// checks it, which #293 makes the plugin require) carries the stub's slow marker as a whole track part, which only
     /// the successor's prompt names (the line steer names the handoff path, not the track): the successor is created
     /// and prompted, its first step takes 60 s, so the drive after the 5 s wait decides this cause; nothing is
-    /// archived. The track is not a valid track name (built by hand, not through <see cref="SessionMeta"/>); the reload
-    /// and guard plugins do not check it.</item>
+    /// archived.</item>
     /// </list>
     /// A first step that fails at once (an <c>idle</c> outcome failed) is not driven (a model error the stub gives no
     /// marker for in the plugin's prompt).
@@ -382,23 +382,26 @@ public sealed class SuccessionCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// HX-R4's <c>successor-first-step</c>: the predecessor's track carries <c>SLOW=60</c> (a word of the successor's
-    /// prompt only), so the successor's first step takes 60 s, past the 5 s wait. Its reloadFailed cause (null: none),
-    /// whether the successor exists, whether the predecessor was archived, and what was seen.
+    /// HX-R4's <c>successor-first-step</c>: the predecessor's track <c>hx-succession/SLOW-60</c> carries the stub's
+    /// <c>SLOW-60</c> (a whole track part; a part of the successor's prompt only), so the successor's first step takes
+    /// 60 s, past the 5 s wait. Not the handoff path: the line steer names it too, so the predecessor's handoff step
+    /// would take 60 s and <c>no-handoff</c> would be decided first; and <c>SLOW=60</c> is no valid track part (#293).
+    /// Its reloadFailed cause (null: none), whether the successor exists, whether the predecessor was archived, and
+    /// what was seen.
     /// </summary>
     private async Task<(string? Cause, bool Successor, bool Archived, string Seen)> FirstStepAsync(OpencodeServer server, EventStream events)
     {
-        const string slowTrack = Track + " SLOW=60 r4";
+        const string slowTrack = Track + "/SLOW-60";
         const string slowRun = "20261203-010000-orchestrator-000013b3";
-        JsonObject meta = SessionMeta.ForOrchestrator(Track, slowRun, 1, Handoff).ToJson();
-        meta["track"] = slowTrack;
-        string slow = await CreateAsync(server, SessionMeta.SessionId(slowTrack, slowRun), meta);
+        string slow = await OrchestratorAsync(server, slowRun, slowTrack);
         string next = SuccessorId(slowTrack, slowRun);
         GuardRun turn = await HandoffTurnAsync(server, events, slow, "# handoff\nr4 first step\n");
         (bool decided, JsonNode? read) = await SessionUntilAsync(server, slow, "reloadFailed", _drive);
         JsonNode? failed = read?["metadata"]?["reloadFailed"];
         JsonNode? successor = await SessionOfAsync(server, next);
+        int slowed = _rig.Stub.AgentBodies.Count(b => b.Contains("(track " + slowTrack + ",", StringComparison.Ordinal));
         string seen = "successor-first-step: " + slow + " (track " + slowTrack + "), successor " + next + ", turn calls " + Text(turn.CallIds.Length)
+            + "\nstub requests naming the track (the succession prompt, held 60 s): " + Text(slowed)
             + "\nreloadFailed within " + Text((int)_drive.TotalSeconds) + " s: " + decided + " " + Json(failed)
             + "\nsuccessor: " + M7Probe.Clip(successor?.ToJsonString() ?? "(404)", 1500) + "\nsuccessor messages:\n" + await ShapesAsync(server, next)
             + "\nplugin lines:\n" + string.Join('\n', PluginLines(server, slow, next));
@@ -407,13 +410,16 @@ public sealed class SuccessionCases : IAsyncDisposable
 
     /// <summary>
     /// HX-R5-compaction-backstop: the config's <c>compaction.buffer</c> as <c>opencode2 install</c> computes it for the
-    /// shipped line (0.40: <c>"55%"</c>, native compaction at 45 %); a handoff already on disk; one step at 50 % (past the
-    /// line and the compaction start). Expected: native compaction starts and the plugin's compaction hook adds the
-    /// handoff's text to the compaction request (2.4.2 ignores a hook-set <c>summary</c>, measured on 0067f4f), so a stub
-    /// request of the summary call carries it. Written down: every stub request of the turn (whether it carries the text,
-    /// in a <c>system</c> message or another one), the branch the plugin's log line names (<c>system</c>,
-    /// <c>messages</c> or not added), whether the session's messages then hold the text, the compaction events and
-    /// messages.
+    /// shipped line (0.40: <c>"55%"</c>, native compaction at 45 %); the session writes its handoff with the <c>write</c>
+    /// tool in a turn at 10 % (below the line: #289 adds only a handoff this session evidently wrote, and the message
+    /// read's completed write part is evidence without the line, so the write need not be at the line); then one step at
+    /// 50 % (past the line and the compaction start). Expected: native compaction starts and the plugin's compaction hook
+    /// adds the handoff's text to the compaction request (2.4.2 ignores a hook-set <c>summary</c>, measured on 0067f4f),
+    /// so a stub request of the summary call carries it. Written down: the write's tool part (its <c>time</c>, whether
+    /// it has <c>time.completed</c>) and the file's mtime, the evidence the plugin's line names (R3's written mark or
+    /// the message read), every stub request of the turn (whether it carries the text, in a <c>system</c> message or
+    /// another one), the branch the plugin's log line names (<c>system</c>, <c>messages</c> or not added), whether the
+    /// session's messages then hold the text, the compaction events and messages.
     /// </summary>
     [Fact]
     public async Task HX_R5_compaction_backstopAsync()
@@ -422,8 +428,8 @@ public sealed class SuccessionCases : IAsyncDisposable
         OpencodeServer server = await StartAsync(buffer);
         await using EventStream events = await EventStream.OpenAsync(server, Cancel);
         const string text = "# handoff\nr5-handoff-marker: the summary is this file\n";
-        await File.WriteAllTextAsync(Handoff, text, Cancel);
         string id = await OrchestratorAsync(server, "20261203-010000-orchestrator-000013c1");
+        (bool written, string writeSeen) = await WriteHandoffAsync(server, events, id, text);
         int before = _rig.Stub.AgentBodies.Count;
 
         GuardRun turn = await TurnAsync(server, events, id, "PROMPT_TOKENS=" + Text(PromptTokens(0.50)) + " " + GuardRun.Seq(GuardRun.Shell("echo r5-a"), GuardRun.Shell("echo r5-b")), TimeSpan.FromSeconds(30));
@@ -437,7 +443,12 @@ public sealed class SuccessionCases : IAsyncDisposable
         IEnumerable<string> compactions = turn.Events.Select(e => EventStream.TypeOf(e)).OfType<string>().Where(t => t.Contains("compact", StringComparison.OrdinalIgnoreCase));
         string branch = PluginLines(server, id).Where(l => l.Contains("compaction: its handoff", StringComparison.Ordinal))
             .Select(l => Branch(l)).Distinct(StringComparer.Ordinal).DefaultIfEmpty("(no line)").Aggregate((a, b) => a + ", " + b);
-        string seen = "buffer " + buffer + "; config: " + config + "\ncompaction hook line within 30 s: " + hooked
+        string evidence = PluginLines(server, id).Where(l => l.Contains("compaction: its handoff", StringComparison.Ordinal))
+            .Select(l => Evidence(l)).Distinct(StringComparer.Ordinal).DefaultIfEmpty("(no line)").Aggregate((a, b) => a + ", " + b);
+        string seen = "buffer " + buffer + "; config: " + config
+            + "\n" + writeSeen
+            + "\nthe plugin's evidence: " + evidence
+            + "\ncompaction hook line within 30 s: " + hooked
             + "\nthe plugin's branch: " + branch
             + "\ncompaction events: " + string.Join(", ", compactions) + "\nhandoff text in the messages: " + held
             + "\nstub requests carrying the handoff text: " + Text(carrying.Length) + ", where: " + string.Join("; ", carrying.Select(b => CarriedWhere(b)))
@@ -447,6 +458,7 @@ public sealed class SuccessionCases : IAsyncDisposable
         GuardRun.Note(nameof(HX_R5_compaction_backstopAsync), seen);
 
         Assert.Contains("\"compaction\":{\"buffer\":\"" + buffer + "\"}", config, StringComparison.Ordinal);
+        Assert.True(written, "the session's write tool call did not write the handoff:\n" + seen);
         Assert.True(hooked, "the plugin's compaction hook did not run (no native compaction above the line?):\n" + seen);
         Assert.True(carrying.Length > 0, "no stub request of the compaction carries the handoff text:\n" + seen);
     }
@@ -465,6 +477,57 @@ public sealed class SuccessionCases : IAsyncDisposable
         }
 
         return line.Contains("is not added", StringComparison.Ordinal) ? "not added" : "other: " + M7Probe.Clip(line, 200);
+    }
+
+    /// <summary>
+    /// HX-R5's write (#289): a turn at 10 % (below the line) whose one step writes <paramref name="text"/> to the
+    /// handoff with the <c>write</c> tool. Whether the file then holds the text, and what was seen: the file, its mtime
+    /// (ms since the epoch, as the tool part's times) and the session's <c>write</c> tool parts.
+    /// </summary>
+    private async Task<(bool Written, string Seen)> WriteHandoffAsync(OpencodeServer server, EventStream events, string id, string text)
+    {
+        _ = await TurnAsync(server, events, id, "PROMPT_TOKENS=" + Text(PromptTokens(0.10)) + " "
+            + GuardRun.Seq(GuardRun.Call("write", new JsonObject { ["path"] = Handoff, ["content"] = text })), TimeSpan.FromSeconds(3));
+        string written = File.Exists(Handoff) ? await File.ReadAllTextAsync(Handoff, Cancel) : "(absent)";
+        string mtime = File.Exists(Handoff)
+            ? new DateTimeOffset(File.GetLastWriteTimeUtc(Handoff)).ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) + " ms"
+            : "(absent)";
+        string seen = "the session's write of the handoff (a turn at 10 %): file " + (written == text ? "holds the text" : "does not hold the text: " + M7Probe.Clip(written, 200))
+            + "; its mtime " + mtime + "\nthe write's tool part: " + WritePart(await MessagesAsync(server, id));
+        return (written == text, seen);
+    }
+
+    /// <summary>
+    /// The R5 evidence a plugin compaction line names (#289: R3's written mark, or a completed write of it in the
+    /// session's messages), taken from "(N characters; EVIDENCE, not modified since)"; else why it is not added.
+    /// </summary>
+    private static string Evidence(string line)
+    {
+        const string From = " characters; ";
+        const string To = ", not modified since)";
+        int at = line.IndexOf(From, StringComparison.Ordinal);
+        int end = at < 0 ? -1 : line.IndexOf(To, at, StringComparison.Ordinal);
+        if (end > at)
+        {
+            return line[(at + From.Length)..end];
+        }
+
+        int not = line.IndexOf("is not added: ", StringComparison.Ordinal);
+        return not < 0 ? "other: " + M7Probe.Clip(line, 200) : "none (not added: " + M7Probe.Clip(line[(not + "is not added: ".Length)..], 300) + ")";
+    }
+
+    /// <summary>
+    /// The session's <c>write</c> tool parts in <paramref name="messages"/>: per part its status, its <c>time</c> and
+    /// whether it has <c>time.completed</c> (#289 m1: the message read's only write time), or <c>(none)</c>.
+    /// </summary>
+    private static string WritePart(JsonArray messages)
+    {
+        IEnumerable<string> parts = messages.SelectMany(m => m?["content"] as JsonArray ?? [])
+            .Where(p => HookLog.Text(p?["type"]) is "tool" && HookLog.Text(p?["name"]) is "write")
+            .Select(p => "status " + (HookLog.Text(p?["state"]?["status"]) ?? "(none)") + ", time " + Json(p?["time"])
+                + ", time.completed " + (p?["time"]?["completed"] is JsonValue ? "present" : "absent"));
+        string all = string.Join("; ", parts);
+        return all.Length is 0 ? "(none)" : all;
     }
 
     /// <summary>

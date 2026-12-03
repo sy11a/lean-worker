@@ -535,6 +535,19 @@ the successor's prompt only, so its first step takes 60 s). To record:
 - whether the plugins accepted the hand-made track (no refusal of the predecessor's handoff write): accepted; the handoff write
   completed and the successor's metadata carries the track as given.
 
+Reload pack R1 (#293, the plugin checks the inherited track as `OwnerKeys.ValidTrack`): the hand-made track
+`hx-succession SLOW=60 r4` is no valid track, so the plugin rightly decided `successor-create` ("the predecessor's
+metadata has no track, owner, run and integer generation to inherit") instead (run at `191bf3e`). The track is now
+`hx-succession/SLOW-60` (valid; made through `SessionMeta`), and the stub reads `SLOW-<n>` as a whole track part
+(`StubMarkers.SlowPart`; `SLOW=` outranks it). Not the handoff path: the line steer names it too, so the predecessor's
+own handoff step would be held 60 s and `no-handoff` decided after the 5 s wait. To record:
+- `successor-first-step` with the valid track (run at `191bf3e` + this harness change, 2026-12-04, SuccessionCases and
+  HarnessSelfTests 126/126 green): decided `successor-first-step`, reason "the successor ... has no finished step 5
+  seconds after its create (none after its succession prompt)"; the successor was created (`metadata.track`
+  `hx-succession/SLOW-60`, generation 2, the predecessor named); stub requests naming the track: 1. Then, with
+  `reloadFailed` holding, the plugin's sweep archived the stepless successor ("no step after a succession prompt"),
+  which is the n3 rule, not a defect; the predecessor itself was not archived.
+
 ## HX-R5-compaction-backstop (P3-13)
 
 `SuccessionCases.HX_R5_compaction_backstopAsync`: `compaction.buffer` as install computes it for the shipped line
@@ -552,6 +565,20 @@ case asserts a stub request of the compaction carries it. To record:
 - whether the session's messages then hold the text (the stub's summary answer does not echo it): no. Both compactions ended
   `session.compaction.failed`: the stub's answer does not fill 2.4.2's summary template, so 2.4.2 retries once and then
   fails the compaction (a stub limit, not the plugin's). Afterwards #279's re-post of the line steer ran (same id).
+
+Reload pack R1 (#289, R5 adds only a handoff this session evidently wrote): with the handoff written by the harness,
+the plugin rightly logged "is not added: nothing shows this session wrote it" (run at `191bf3e`). The session now writes
+it itself with the `write` tool (`TOOL_SEQ`) in a turn at 10 % before the 50 % turn; below the line on purpose, since
+the message read's completed write part is evidence without the line (R3's written mark needs the session at its
+line, so it is expected absent). To record (TODO(orchestrator, after the run), from `measure/HX_R5_compaction_backstopAsync.txt`):
+Measured (run at `191bf3e` + this harness change, 2026-12-04, 126/126 green):
+- the write's tool part on 2.4.2: `status: completed`, `time {created, ran, completed}` all present
+  (`completed` - `created` = 37 ms); `time.completed` is on the tool part itself, not in `state`;
+- the file's mtime 2 ms before `time.completed` (inside the 2 s margin);
+- the plugin's evidence: "a completed write of it in the session's messages" (no R3 mark, as expected below the line);
+  its line: "(54 characters; a completed write of it in the session's messages, not modified since) is added to the
+  request's system";
+- the branch `system`; 3 stub requests carry the text (every compaction request), the first (pre-compaction) does not.
 
 ## HX-279-steer-at-turn-end (P3-13)
 

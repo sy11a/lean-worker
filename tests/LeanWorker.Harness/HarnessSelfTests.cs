@@ -553,6 +553,23 @@ public sealed class HarnessSelfTests : IDisposable
     }
 
     /// <summary>
+    /// <c>SLOW-&lt;n&gt;</c> counts only as a whole track part (the reload plugin's succession prompt names the track),
+    /// and <c>SLOW=</c> outranks it.
+    /// </summary>
+    [Theory]
+    [InlineData("(track hx-succession/SLOW-60, generation 2)", 60)]
+    [InlineData("SLOW-7", 7)]
+    [InlineData("track SLOW-5 x", 5)]
+    [InlineData("SLOW=2 track a/SLOW-60", 2)]
+    [InlineData("track a/SLOW-60x", 0)]
+    [InlineData("track a/SLOW-60-b", 0)]
+    [InlineData("track a/xSLOW-60", 0)]
+    [InlineData("track a/SLOW-12345", 0)]
+    [InlineData("track a/SLOW-", 0)]
+    [InlineData("track a/SLOW-x SLOW-9", 9)]
+    public void Markers_slow_track_part(string text, double seconds) => Assert.Equal(seconds, StubMarkers.Parse(text).SlowSeconds);
+
+    /// <summary>
     /// Malformed numbers fall back to the defaults.
     /// </summary>
     [Theory]
