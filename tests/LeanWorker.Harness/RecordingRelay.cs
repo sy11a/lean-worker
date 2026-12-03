@@ -2,7 +2,7 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// The msg-relay runner of a harness launch (P3-09, spec K3, plan A9): it starts no process, records the command and
-/// arguments of each call and answers <see cref="Answer"/> (null: could not be started). <see cref="Apply"/> sets the
+/// arguments of each call and answers <see cref="Answer"/> (by default <see cref="RelayRun.NotStarted"/>: could not be started). <see cref="Apply"/> sets the
 /// wake's seams of a launch through <see cref="Options"/> only (plan section 4): one send, no wait, this runner; a wake
 /// case sets its own retries and wait after it.
 /// </summary>
@@ -15,7 +15,7 @@ internal sealed class RecordingRelay : IWakeRelay
 
     private readonly List<string[]> _calls = [];
 
-    public int? Answer { get; set; }
+    public RelayRun Answer { get; set; } = RelayRun.NotStarted;
 
     public IReadOnlyList<string[]> Calls
     {
@@ -41,7 +41,7 @@ internal sealed class RecordingRelay : IWakeRelay
         o.WakeRelayLookup = _ => RelayPath;
     }
 
-    public Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+    public Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
     {
         lock (_calls)
         {
