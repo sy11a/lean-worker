@@ -71,6 +71,10 @@ internal sealed class LaunchRun
     private IRuntime? _runtime;
     private string? _traitsKey;
 
+    // CheckModelRefusals: the model's price-book id (its alias resolved) and its price note, for ApplyModelTraits.
+    private string _priced = string.Empty;
+    private string? _priceNote;
+
     // ResolveFillLimit: the chosen model's fill gauge, with its context limit and line (spec C1, C3, C5).
     private FillGauge? _fill;
 
@@ -281,11 +285,12 @@ internal sealed class LaunchRun
                 return 1;
             }
 
-            ResolvePriceBookAndChain(); // C3, then C5 below: refused before the first side effect, the worktree
+            ResolvePriceBookAndChain(); // C3, then C5 and the model's refusals (#212): all before the worktree
             await ResolveRuntimeVersionAsync().ConfigureAwait(false); // 0.4, G11, I5, S4, V1: 2/8/9 before PickModel
             await ValidateInputsAsync().ConfigureAwait(false);
             PickModel();
             ResolveFillLimit();
+            CheckModelRefusals();
             await PrepareWorktreeAsync().ConfigureAwait(false);
             ResolveSettings();
             ApplyModelTraits();
@@ -305,9 +310,8 @@ internal sealed class LaunchRun
             _live?.AddNoteTo(_notes);
             BuildSummary();
             await WriteSummaryAsync().ConfigureAwait(false);
-            // The exit code of the launcher: 0 for a success, 3 for a wrap-up (the run continues on the
-            // operator's go), 1 for every other status — a failed run, and a run the provider's
-            // output limit truncated (issue #115) alike.
+            // The exit code: 0 for a success, 3 for a wrap-up (the run continues on the operator's go), 1 for
+            // every other status — a failed run, and a run the provider's output limit truncated (#115) alike.
             int code = _status switch { "success" => 0, "wrapped-up" => 3, _ => 1 }; // W6 (RunEnd.ExitCode)
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
@@ -1030,6 +1034,23 @@ internal sealed class LaunchRun
         _runtimeDefaulted = models.RuntimeDefaulted;
     }
 
+    /// <summary>
+    /// The model's two refusals (exit 2), before the worktree exists (issue #212): an alias of an Anthropic-priced
+    /// provider on another runtime, and a model without a price under <c>unknownModel: "error"</c>. Keeps the
+    /// price-book id and the price note for <see cref="ApplyModelTraits"/>, which notes them.
+    /// </summary>
+    private void CheckModelRefusals()
+    {
+        PriceBook prices = NonNull(_prices);
+        if (PriceBook.IsAlias(_model) && prices.Provider(_provider).PriceAs is "anthropic" && _runtimeName is not "claude")
+        {
+            throw new LaunchException($"model alias {_model} works only with the claude runtime; name the model id");
+        }
+
+        _priced = prices.ResolveAlias(_provider, _model);
+        _ = prices.Resolve(_provider, _priced, out _priceNote); // fails under unknownModel: "error"
+    }
+
     private void ApplyModelTraits()
     {
         PriceBook prices = NonNull(_prices);
@@ -1038,11 +1059,7 @@ internal sealed class LaunchRun
         {
             _notes.Add($"runtime {_runtimeName}: provider {_provider} has no Anthropic-compatible endpoint in the price book");
         }
-        if (PriceBook.IsAlias(_model) && prices.Provider(_provider).PriceAs is "anthropic" && _runtimeName is not "claude")
-        {
-            throw new LaunchException($"model alias {_model} works only with the claude runtime; name the model id");
-        }
-        string priced = prices.ResolveAlias(_provider, _model);
+        string priced = _priced; // resolved, and its price checked, by CheckModelRefusals
         if (priced != _model)
         {
             _notes.Add($"model alias {_model} -> {priced} (price book)");
@@ -1056,8 +1073,7 @@ internal sealed class LaunchRun
         }
 
         _traitsKey = traitsKey;
-        _ = prices.Resolve(_provider, priced, out string? priceNote); // fails early under unknownModel: "error"
-        if (priceNote is null)
+        if (_priceNote is not { } priceNote)
         {
             return;
         }
