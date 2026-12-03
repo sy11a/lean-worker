@@ -77,11 +77,34 @@ public sealed class ServerSourceFillTests
         return archived ? FakeStatusServer.Archived(s) : s;
     }
 
-    private static async Task<ServerSnapshot> ReadAsync(FakeStatusServer server, ServerSource.Limits? limits = null)
+    /// <summary>
+    /// The v2 home the fixtures' plugin lists name (<c>/v2/plugins/lean-worker-reload</c>, #295).
+    /// </summary>
+    internal const string Home = "/v2";
+
+    private static async Task<ServerSnapshot> ReadAsync(FakeStatusServer server, ServerSource.Limits? limits = null, string? home = Home)
     {
-        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(StatusDocs.Now), limits).ReadAsync([], Token);
+        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(StatusDocs.Now), limits, home).ReadAsync([], Token);
         return snapshot;
     }
+
+    /// <summary>
+    /// A plugin list for <see cref="Work"/> with one local plugin at <paramref name="path"/> in <paramref name="status"/>.
+    /// </summary>
+    private static JsonObject PluginAt(string path, string status = "active")
+    {
+        return new()
+        {
+            ["location"] = new JsonObject { ["directory"] = Work },
+            ["data"] = new JsonArray(new JsonObject
+            {
+                ["source"] = new JsonObject { ["type"] = "local", ["path"] = path },
+                ["state"] = new JsonObject { ["status"] = status },
+            }),
+        };
+    }
+
+    private static void NeverInBoth(ServerSnapshot snapshot) => Assert.Empty(snapshot.ReloadInactive.Intersect(snapshot.ReloadUnchecked, StringComparer.Ordinal));
 
     private static int Count(FakeStatusServer server, string path) => server.Asked.Count(a => string.Equals(a, path, StringComparison.Ordinal));
 
@@ -244,6 +267,8 @@ public sealed class ServerSourceFillTests
         Assert.Equal(1, Count(server, OrchestratorReads.PluginsPath(Work)));
         Assert.Equal(1, Count(server, OrchestratorReads.PluginsPath(Other)));
         Assert.Empty(snapshot.ReloadInactive);
+        // #295: checked with the plugin active there: in neither set.
+        Assert.Empty(snapshot.ReloadUnchecked);
     }
 
     public static TheoryData<string, string?> Inactive { get; } = new()
@@ -269,13 +294,15 @@ public sealed class ServerSourceFillTests
         ServerSnapshot snapshot = await ReadAsync(server);
 
         Assert.Equal(["ses_a", "ses_b"], snapshot.ReloadInactive.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        // #295: a check that ran and failed is not "not checked"; the other directory's active one is in neither set.
+        Assert.Empty(snapshot.ReloadUnchecked);
         Assert.Null(snapshot.Note);
-        Assert.NotNull(OrchestratorReads.ReloadProblem(answer is null ? null : JsonNode.Parse(answer), Work));
+        Assert.NotNull(OrchestratorReads.ReloadProblem(answer is null ? null : JsonNode.Parse(answer), Work, Home));
         Assert.False(string.IsNullOrEmpty(why));
     }
 
     [Fact]
-    public async Task An_error_status_of_the_plugin_list_marks_and_a_read_without_a_status_is_only_countedAsync()
+    public async Task An_error_status_of_the_plugin_list_marks_inactive_and_a_read_without_a_status_is_counted_and_not_checkedAsync()
     {
         using FakeStatusServer server = new();
         server.Sessions.AddRange([Orchestrator("ses_a"), Orchestrator("ses_c", Other)]);
@@ -285,6 +312,42 @@ public sealed class ServerSourceFillTests
         ServerSnapshot snapshot = await ReadAsync(server);
 
         Assert.Equal(["ses_a"], snapshot.ReloadInactive, StringComparer.Ordinal);
+        // #295: the cut read (no HTTP status) leaves its orchestrator not checked, never inactive.
+        Assert.Equal(["ses_c"], snapshot.ReloadUnchecked, StringComparer.Ordinal);
+        Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
+    }
+
+    [Fact]
+    public async Task A_plugin_read_that_throws_without_a_status_marks_its_orchestrators_not_checked_and_counts_one_failed_readAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_a"), Orchestrator("ses_b"), Orchestrator("ses_c", Other)]);
+        server.Route(OrchestratorReads.PluginsPath(Work), _ => throw new IOException("harness: the connection was reset"));
+        server.Answer(OrchestratorReads.PluginsPath(Other), StatusMergeTests.ReloadActive(Other));
+
+        ServerSnapshot snapshot = await ReadAsync(server);
+
+        Assert.Equal(["ses_a", "ses_b"], snapshot.ReloadUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Empty(snapshot.ReloadInactive);
+        Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
+    }
+
+    [Fact]
+    public async Task A_plugin_read_cut_by_the_deadline_marks_its_orchestrator_not_checked_and_counts_one_failed_readAsync()
+    {
+        TimerClock clock = new();
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_a"), Orchestrator("ses_c", Other)]);
+        server.Hang(OrchestratorReads.PluginsPath(Work), clock);
+        server.Answer(OrchestratorReads.PluginsPath(Other), StatusMergeTests.ReloadActive(Other));
+        ServerSnapshot? snapshot = null;
+
+        await clock.RunAsync(async () => snapshot = await new ServerSource(server, clock, limits: null, Home).ReadAsync([], Token));
+
+        Assert.Equal(TimeSpan.FromSeconds(10), clock.Now);
+        Assert.True(snapshot!.Answered);
+        Assert.Equal(["ses_a"], snapshot.ReloadUnchecked, StringComparer.Ordinal);
+        Assert.Empty(snapshot.ReloadInactive);
         Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
     }
 
@@ -297,17 +360,102 @@ public sealed class ServerSourceFillTests
         ServerSnapshot snapshot = await ReadAsync(server, new ServerSource.Limits(TimeSpan.FromSeconds(10), MaxPages: 100, MaxProbes: 64, MaxLocations: 1, Parallel: 4));
 
         Assert.Equal(1, server.Asked.Count(a => a.StartsWith("/api/plugin?", StringComparison.Ordinal)));
-        // The unchecked directory's session is not marked (a check skipped by the bound is not a failed one).
+        // The unchecked directory's session is not marked inactive (a check skipped by the bound is not a failed one).
         _ = Assert.Single(snapshot.ReloadInactive);
+        NeverInBoth(snapshot);
     }
 
     [Fact]
-    public void The_reload_plugin_check_accepts_its_folder_anywhere_in_the_path_with_state_active_only()
+    public async Task An_orchestrator_in_a_directory_past_MaxLocations_is_not_checked_and_the_first_one_isAsync()
     {
-        Assert.Null(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work), Work));
-        Assert.Null(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work + "/"), Work));
-        Assert.Equal("lean-worker-reload is not listed active", OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work, "loading"), Work));
-        Assert.Equal("the plugin list did not answer for this location", OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Other), Work));
-        Assert.Equal("the plugin list has no data array", OrchestratorReads.ReloadProblem(new JsonArray(), Work));
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_a"), Orchestrator("ses_c", Other)]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), StatusMergeTests.ReloadActive(Work));
+        server.Answer(OrchestratorReads.PluginsPath(Other), StatusMergeTests.ReloadActive(Other));
+
+        ServerSnapshot snapshot = await ReadAsync(server, new ServerSource.Limits(TimeSpan.FromSeconds(10), MaxPages: 100, MaxProbes: 64, MaxLocations: 1, Parallel: 4));
+
+        // Same rank, so by id: ses_a's directory is the one checked (active: in neither set), ses_c's is past the bound.
+        Assert.Equal(1, Count(server, OrchestratorReads.PluginsPath(Work)));
+        Assert.Equal(0, Count(server, OrchestratorReads.PluginsPath(Other)));
+        Assert.Equal(["ses_c"], snapshot.ReloadUnchecked, StringComparer.Ordinal);
+        Assert.Empty(snapshot.ReloadInactive);
+        Assert.Null(snapshot.Note);
+    }
+
+    [Fact]
+    public async Task Without_the_v2_home_every_live_orchestrator_is_not_checked_and_no_plugin_list_is_readAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_a"), Orchestrator("ses_c", Other)]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), StatusMergeTests.ReloadActive(Work));
+        server.Answer(OrchestratorReads.PluginsPath(Other), StatusMergeTests.ReloadActive(Other));
+
+        ServerSnapshot snapshot = await ReadAsync(server, home: null);
+
+        Assert.DoesNotContain(server.Asked, a => a.StartsWith("/api/plugin", StringComparison.Ordinal));
+        Assert.Equal(["ses_a", "ses_c"], snapshot.ReloadUnchecked.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Empty(snapshot.ReloadInactive);
+        Assert.Null(snapshot.Note);
+    }
+
+    [Fact]
+    public async Task Only_live_orchestrators_whose_check_did_not_run_are_not_checked_one_without_a_directory_includedAsync()
+    {
+        using FakeStatusServer server = new();
+        JsonObject noDir = Orchestrator("ses_nodir");
+        _ = noDir.Remove("location");
+        server.Sessions.AddRange([
+            Orchestrator("ses_a"),
+            noDir,
+            Orchestrator("ses_arch", Other, archived: true),
+            FakeStatusServer.Session("ses_w", FakeStatusServer.Meta("repo", run: "20261203-000000-w"), directory: Other),
+        ]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), StatusMergeTests.ReloadActive(Work));
+
+        ServerSnapshot snapshot = await ReadAsync(server);
+
+        // ses_a was checked and the plugin is active: in neither set; the archived orchestrator and the worker are never
+        // in either; the orchestrator without a directory could not be checked.
+        Assert.Equal(["ses_nodir"], snapshot.ReloadUnchecked, StringComparer.Ordinal);
+        Assert.Empty(snapshot.ReloadInactive);
+        Assert.Equal(1, Count(server, OrchestratorReads.PluginsPath(Work)));
+        Assert.Equal(0, Count(server, OrchestratorReads.PluginsPath(Other)));
+    }
+
+    public static TheoryData<string, string?> PinnedPaths { get; } = new()
+    {
+        { "/v2/plugins/lean-worker-reload", null },
+        { "/v2/plugins/lean-worker-reload/index.ts", null },
+        { "/elsewhere/lean-worker-reload", "lean-worker-reload is not listed active" },
+        { "/v2/plugins/x/lean-worker-reload", "lean-worker-reload is not listed active" },
+        { "/v2/plugins/lean-worker-reloadX", "lean-worker-reload is not listed active" },
+        { "/v2/pluginsX/lean-worker-reload", "lean-worker-reload is not listed active" },
+        { "/v1/plugins/lean-worker-reload", "lean-worker-reload is not listed active" },
+    };
+
+    [Theory]
+    [MemberData(nameof(PinnedPaths))]
+    public void The_reload_plugin_check_accepts_only_its_pinned_folder_in_the_v2_home_or_below_it(string path, string? problem)
+    {
+        Assert.Equal(problem, OrchestratorReads.ReloadProblem(PluginAt(path), Work, Home));
+        // The state must be active wherever the folder is.
+        Assert.Equal("lean-worker-reload is not listed active", OrchestratorReads.ReloadProblem(PluginAt(path, "loading"), Work, Home));
+    }
+
+    [Fact]
+    public void The_reload_plugin_check_needs_the_v2_home_an_answer_for_its_location_and_a_data_array()
+    {
+        Assert.Equal("/v2/plugins/lean-worker-reload", OrchestratorReads.PinnedReloadFolder(Home));
+        Assert.Equal("/v2/plugins/lean-worker-reload", OrchestratorReads.PinnedReloadFolder(Home + "/"));
+        Assert.Null(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work), Work, Home));
+        Assert.Null(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work + "/"), Work, Home));
+        Assert.Equal("lean-worker-reload is not listed active", OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work, "loading"), Work, Home));
+        Assert.Equal("the plugin list did not answer for this location", OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Other), Work, Home));
+        Assert.Equal("the plugin list has no data array", OrchestratorReads.ReloadProblem(new JsonArray(), Work, Home));
+        // A null home (not known) matches nothing, not even the fixture's pinned folder.
+        Assert.NotNull(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work), Work, home: null));
+        Assert.NotNull(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work), Work));
+        Assert.NotNull(OrchestratorReads.ReloadProblem(StatusMergeTests.ReloadActive(Work), Work, "/other-home"));
     }
 }

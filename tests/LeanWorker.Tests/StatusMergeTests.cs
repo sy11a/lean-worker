@@ -51,7 +51,7 @@ public sealed class StatusMergeTests
 
     internal static async Task<ServerSnapshot> SnapshotAsync(FakeStatusServer server, params string[] wanted)
     {
-        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(_now)).ReadAsync(wanted, Token);
+        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(_now), limits: null, ServerSourceFillTests.Home).ReadAsync(wanted, Token);
         return snapshot;
     }
 
@@ -389,6 +389,62 @@ public sealed class StatusMergeTests
         Assert.Equal([OrchestratorReads.ReloadInactiveMark], row.Marks, StringComparer.Ordinal);
         Assert.True(row.Attention);
         Assert.Contains(OrchestratorReads.ReloadInactiveMark, CellsOf(merged, inputs, "20261203-000000-orch").Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_live_orchestrator_whose_location_check_did_not_run_is_marked_not_checked_for_attentionAsync()
+    {
+        // #295: no v2 home, so no check runs (ServerSource leaves the orchestrator in ReloadUnchecked).
+        using FakeStatusServer server = new();
+        server.Sessions.Add(Orchestrator("ses_o", "20261203-000000-orch"));
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work));
+        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(_now), limits: null, v2Home: null).ReadAsync([], Token);
+        StatusMerge.Inputs inputs = Inputs(snapshot);
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        StatusRow row = Only(merged.Rows, "20261203-000000-orch");
+        Assert.Equal("reload plugin not checked", OrchestratorReads.ReloadUncheckedMark);
+        Assert.Equal([OrchestratorReads.ReloadUncheckedMark], row.Marks, StringComparer.Ordinal);
+        Assert.True(row.Attention);
+        Assert.Contains(OrchestratorReads.ReloadUncheckedMark, CellsOf(merged, inputs, "20261203-000000-orch").Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_orchestrator_in_both_reload_sets_shows_only_the_not_active_markAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.Add(Orchestrator("ses_o", "20261203-000000-orch"));
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work, status: "failed"));
+        ServerSnapshot read = await SnapshotAsync(server);
+        StatusMerge.Inputs inputs = Inputs(read with { ReloadUnchecked = new HashSet<string>(StringComparer.Ordinal) { "ses_o" } });
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        StatusRow row = Only(merged.Rows, "20261203-000000-orch");
+        Assert.Equal([OrchestratorReads.ReloadInactiveMark], row.Marks, StringComparer.Ordinal);
+        Assert.True(row.Attention);
+    }
+
+    [Fact]
+    public async Task An_orchestrator_past_MaxProbes_gets_no_fill_read_and_shows_a_dashAsync()
+    {
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_a", "20261203-000000-first"), Orchestrator("ses_b", "20261203-000000-second")]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work));
+        server.Answer(OrchestratorReads.MessagesPath("ses_a"), ServerSourceFillTests.Messages(ServerSourceFillTests.Step("msg_a", 82000)));
+        server.Answer(OrchestratorReads.MessagesPath("ses_b"), ServerSourceFillTests.Messages(ServerSourceFillTests.Step("msg_b", 82000)));
+        server.Answer(OrchestratorReads.ModelsPath(Work), ServerSourceFillTests.Models(context: 400000, input: 200000));
+        ServerSource.Limits limits = new(TimeSpan.FromSeconds(10), MaxPages: 100, MaxProbes: 1, MaxLocations: 16, Parallel: 4);
+        ServerSnapshot snapshot = await new ServerSource(server, new FakeClock(_now), limits, ServerSourceFillTests.Home).ReadAsync([], Token);
+        StatusMerge.Inputs inputs = Inputs(snapshot);
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        // Same rank, so by id: ses_a gets the one fill read.
+        Assert.Equal("41%", CellsOf(merged, inputs, "20261203-000000-first").Fill);
+        Assert.Equal("-", CellsOf(merged, inputs, "20261203-000000-second").Fill);
+        Assert.DoesNotContain(OrchestratorReads.MessagesPath("ses_b"), server.Asked, StringComparer.Ordinal);
     }
 
     [Fact]
