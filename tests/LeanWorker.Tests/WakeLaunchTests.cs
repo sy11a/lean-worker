@@ -29,15 +29,17 @@ public sealed class WakeLaunchTests : IDisposable
 
     /// <summary>
     /// The one synthetic post of the run: to <see cref="WakeLaunchRig.Orchestrator"/>, read once more right before it
-    /// (K3), with the body <c>{id, text, delivery: "steer"}</c>, the wake's id and its first line; the wake's calls were
-    /// the last ones.
+    /// (K3) and once after it (#255), with the body <c>{id, text, delivery: "steer"}</c>, the wake's id and its first
+    /// line; the wake's calls were the last ones.
     /// </summary>
     private static void AssertOnePost(FakeV2Server server, string runDir)
     {
         JsonObject body = OnePostBody(server, runDir, "success", 0);
         Assert.Equal("steer", body["delivery"]!.GetValue<string>());
         string[] calls = [.. server.Requests.Select(r => r.Method + " " + r.PathAndQuery)];
-        Assert.Equal([Opencode2WorkerSessionTests.WakeList, "GET /api/session/" + Orchestrator, "POST /api/session/" + Orchestrator + "/synthetic"], calls[^3..], StringComparer.Ordinal);
+        // #255: the session is read once more after the 200.
+        Assert.Equal([Opencode2WorkerSessionTests.WakeList, "GET /api/session/" + Orchestrator, "POST /api/session/" + Orchestrator + "/synthetic", "GET /api/session/" + Orchestrator],
+            calls[^4..], StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -158,11 +160,11 @@ public sealed class WakeLaunchTests : IDisposable
 
         // The round arms the wake's stop, then records its end (RecordEnd); the first stop signal's handler runs then
         // (called here as the signal would: raising a real signal in the test host could end it).
-        V2Client.ArmWake(o, rig.RunDir);
+        V2Client.ArmWake(o, o.Opencode2Server, rig.RunDir);
         RunWake.WakeStop stop = Assert.IsType<RunWake.WakeStop>(o.WakeStop);
         rig.Status.Finish("success", 0);
         await SignalAsync(stop);
-        string? state = await V2Client.WakeChainEndAsync(o, rig.Status, rig.RunDir, ("success", 0), new Outcome(), Path.Combine(rig.RunDir, "stderr.txt"), rig.RunDir);
+        string? state = await V2Client.WakeChainEndAsync(o, o.Opencode2Server, rig.Status, rig.RunDir, ("success", 0), new Outcome(), Path.Combine(rig.RunDir, "stderr.txt"), rig.RunDir);
 
         Assert.Equal(UndeliveredLog.Undelivered, state);
         Assert.Equal(UndeliveredLog.Undelivered, rig.Disk()["wake"]?.GetValue<string>());
@@ -214,12 +216,12 @@ public sealed class WakeLaunchTests : IDisposable
         string stderr = Path.Combine(runDir, "stderr.txt");
         _ = Directory.CreateDirectory(runDir);
 
-        string? continuing = await V2Client.WakeOwnerAsync(o, live: null, runDir, ("success", 0), new Outcome(), (stderr, ChainGoesOn: true));
+        string? continuing = await V2Client.WakeOwnerAsync(o, o.Opencode2Server, live: null, runDir, ("success", 0), new Outcome(), (stderr, ChainGoesOn: true));
 
         Assert.Null(continuing);
         Assert.Empty(server.Requests);
 
-        string? last = await V2Client.WakeOwnerAsync(o, live: null, runDir, ("success", 0), new Outcome(), (stderr, ChainGoesOn: false));
+        string? last = await V2Client.WakeOwnerAsync(o, o.Opencode2Server, live: null, runDir, ("success", 0), new Outcome(), (stderr, ChainGoesOn: false));
 
         Assert.Equal(UndeliveredLog.Delivered, last);
         _ = Assert.Single(server.Requests, r => IsSynthetic(r));
@@ -237,11 +239,16 @@ public sealed class WakeLaunchTests : IDisposable
         Options noTrack = V2Options(_dirs, server);
         noTrack.OwnerTrack = null;
 
-        string? withoutServer = await V2Client.WakeOwnerAsync(noServer, live: null, runDir, ("success", 0), new Outcome(), (Path.Combine(runDir, "stderr.txt"), false));
-        string? withoutTrack = await V2Client.WakeOwnerAsync(noTrack, live: null, runDir, ("success", 0), new Outcome(), (Path.Combine(runDir, "stderr.txt"), false));
+        string? withoutServer = await V2Client.WakeOwnerAsync(noServer, noServer.Opencode2Server, live: null, runDir, ("success", 0), new Outcome(), (Path.Combine(runDir, "stderr.txt"), false));
+        string? withoutTrack = await V2Client.WakeOwnerAsync(noTrack, noTrack.Opencode2Server, live: null, runDir, ("success", 0), new Outcome(), (Path.Combine(runDir, "stderr.txt"), false));
+        // #261: the server passed is the round's own; the options' current one (set here) wakes nothing without it.
+        Options optionsOnly = V2Options(_dirs, server);
+        string? roundWithoutServer = await V2Client.WakeOwnerAsync(optionsOnly, server: null, live: null, runDir, ("success", 0), new Outcome(), (Path.Combine(runDir, "stderr.txt"), false));
 
         Assert.Null(withoutServer);
         Assert.Null(withoutTrack);
+        Assert.NotNull(optionsOnly.Opencode2Server);
+        Assert.Null(roundWithoutServer);
         Assert.Empty(server.Requests);
     }
 }

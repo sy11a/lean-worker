@@ -168,10 +168,10 @@ public sealed class WakeChainEndTests : IDisposable
     {
         public List<(string Command, string[] Arguments)> Calls { get; } = [];
 
-        public Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+        public Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
         {
             Calls.Add((command, [.. arguments]));
-            return Task.FromResult<int?>(0);
+            return Task.FromResult(RelayRun.Exited(0));
         }
     }
 

@@ -189,8 +189,9 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         string at = "GET /api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(directory);
         Assert.Equal(["GET /api/info", "GET /api/plugin", "POST /api/session", "GET /api/session/" + run.Id, put, at, "GET /api/info", "GET /api/event"], calls.Take(8), StringComparer.Ordinal);
         // The plugin check for the session's location is the last call of the run; the wake's one send (P3-09, no
-        // orchestrator session on the track: the I7 listing only, no retry) follows it and is the very last.
-        Assert.Equal([at, WakeList], calls[^2..], StringComparer.Ordinal);
+        // orchestrator session on the track: the I7 listing, then the archived listing of #260, no retry) follows it and is
+        // the very last.
+        Assert.Equal([at, WakeList, WakeList.Replace("archived=false", "archived=true", StringComparison.Ordinal)], calls[^3..], StringComparer.Ordinal);
         Assert.NotNull(JsonNode.Parse(server.Creates[0].Body!)!["permissions"]);
         Assert.False(server.Creates[0].DirectoryHeader, "the x-opencode-directory header was sent");
         AssertCreateBody(JsonNode.Parse(server.Creates[0].Body!)!.AsObject(), run.Id, Path.GetFileName(run.RunDir), run.RunDir, WorktreesOf(run.Repo));

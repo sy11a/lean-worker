@@ -26,7 +26,8 @@ internal static class WakeSeams
     }
 
     /// <summary>
-    /// A msg-relay runner that starts nothing and answers "could not be started" (null); counts its calls.
+    /// A msg-relay runner that starts nothing and answers "could not be started" (<see cref="RelayRun.NotStarted"/>);
+    /// counts its calls.
     /// </summary>
     internal sealed class NoRelay : IWakeRelay
     {
@@ -34,10 +35,10 @@ internal static class WakeSeams
 
         public int Calls => Volatile.Read(ref _calls);
 
-        public Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+        public Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
         {
             _ = Interlocked.Increment(ref _calls);
-            return Task.FromResult<int?>(null);
+            return Task.FromResult(RelayRun.NotStarted);
         }
     }
 }

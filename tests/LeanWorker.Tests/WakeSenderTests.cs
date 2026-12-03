@@ -18,7 +18,7 @@ namespace LeanWorker.Tests;
 /// runner starts only an absolute path. A cancelled delivery writes its undelivered line and stops.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
-public sealed class WakeSenderTests : IDisposable
+public sealed partial class WakeSenderTests : IDisposable
 {
     private const string Track = "repo/oc2";
     private const string Handoff = "/work/repo/.lean-worker/handoff.md";
@@ -94,6 +94,17 @@ public sealed class WakeSenderTests : IDisposable
         }
 
         /// <summary>
+        /// The archived listing (#260): answered by <see cref="Archived"/> for the cursor (null: one empty last page).
+        /// </summary>
+        public Func<string?, SessionPage>? Archived { get; set; }
+
+        public Task<SessionPage> ListArchivedSessionsAsync(string? cursor, CancellationToken cancellationToken)
+        {
+            Calls.Add("archived");
+            return Task.FromResult(Archived is { } answer ? answer(cursor) : new SessionPage([], Next: null));
+        }
+
+        /// <summary>
         /// Session <paramref name="id"/> made archived (as the handoff does).
         /// </summary>
         public void Archive(string id)
@@ -104,24 +115,40 @@ public sealed class WakeSenderTests : IDisposable
     }
 
     /// <summary>
-    /// msg-relay: each call recorded with the time on <paramref name="clock"/> and the log's lines at that moment
-    /// (<paramref name="logLines"/>); answered by <paramref name="answers"/> in turn (the last one repeats; none: 0).
+    /// msg-relay: each call recorded with the time on the clock and the log's lines at that moment; answered by its
+    /// answers in turn (the last one repeats; none: exit 0). Exit codes stand for <see cref="RelayRun.Exited"/>.
     /// </summary>
-    private sealed class FakeRelay(TimerClock clock, Func<int> logLines, params int?[] answers) : IWakeRelay
+    private sealed class FakeRelay : IWakeRelay
     {
+        private readonly TimerClock _clock;
+        private readonly Func<int> _logLines;
+        private readonly RelayRun[] _answers;
+
+        public FakeRelay(TimerClock clock, Func<int> logLines, params int[] exits)
+            : this(clock, logLines, [.. exits.Select(code => RelayRun.Exited(code))])
+        {
+        }
+
+        public FakeRelay(TimerClock clock, Func<int> logLines, RelayRun[] answers)
+        {
+            _clock = clock;
+            _logLines = logLines;
+            _answers = answers;
+        }
+
         public List<(string Command, string[] Arguments, TimeSpan Timeout, TimeSpan At, int LogLines)> Calls { get; } = [];
 
         public Func<CancellationToken, Task>? During { get; set; }
 
-        public async Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+        public async Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
         {
-            Calls.Add((command, [.. arguments], timeout, clock.Now, logLines()));
+            Calls.Add((command, [.. arguments], timeout, _clock.Now, _logLines()));
             if (During is { } during)
             {
                 await during(cancellationToken);
             }
 
-            return answers.Length is 0 ? 0 : answers[Math.Min(Calls.Count - 1, answers.Length - 1)];
+            return _answers.Length is 0 ? RelayRun.Exited(0) : _answers[Math.Min(Calls.Count - 1, _answers.Length - 1)];
         }
     }
 
@@ -193,7 +220,8 @@ public sealed class WakeSenderTests : IDisposable
         await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
 
         Assert.Equal(UndeliveredLog.Delivered, state);
-        Assert.Equal(["list", "get ses_o", "post ses_o"], sessions.Calls);
+        // #255: read again after the 200.
+        Assert.Equal(["list", "get ses_o", "post ses_o", "get ses_o"], sessions.Calls);
         (string session, string inputId, string text) = Assert.Single(sessions.Posts);
         Assert.Equal(("ses_o", wake.Id, wake.Text()), (session, inputId, text));
         Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, "ses_o", Error: null), Assert.Single(sender.Attempts));
@@ -225,7 +253,8 @@ public sealed class WakeSenderTests : IDisposable
         string state = await sender.DeliverAsync(wake, Token);
 
         Assert.Equal(UndeliveredLog.Delivered, state);
-        Assert.Equal(["get ses_o", "post ses_o"], seen.Select(s => s.Call), StringComparer.Ordinal);
+        // #255: the re-read after the 200 comes before the delivered line too.
+        Assert.Equal(["get ses_o", "post ses_o", "get ses_o"], seen.Select(s => s.Call), StringComparer.Ordinal);
         Assert.All(seen, s => AssertPendingLine(JsonNode.Parse(Assert.Single(s.Lines))!.AsObject(), wake));
     }
 
@@ -352,7 +381,7 @@ public sealed class WakeSenderTests : IDisposable
         {
             sessions.Archive("ses_a");
             sessions.Sessions.Add(Orchestrator("ses_b", 2));
-            return new LaunchException("POST /api/session/" + id + "/synthetic answered 409") { HttpStatus = 409 };
+            return new LaunchException("POST /api/session/" + id + "/synthetic answered 409") { HttpStatus = 409, Tag = WakeSender.ConflictTag };
         };
         FakeRelay relay = new(clock, () => 0);
         Wake wake = Sample();
@@ -382,7 +411,7 @@ public sealed class WakeSenderTests : IDisposable
         UndeliveredLog log = NewLog();
         FakeSessions sessions = new();
         sessions.Sessions.Add(Orchestrator("ses_a", 1));
-        sessions.OnSteer = _ => new LaunchException("answered 409") { HttpStatus = 409 };
+        sessions.OnSteer = _ => new LaunchException("answered 409") { HttpStatus = 409, Tag = WakeSender.ConflictTag };
         FakeRelay relay = new(clock, () => 0);
         Wake wake = Sample();
         WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 1);
@@ -417,7 +446,7 @@ public sealed class WakeSenderTests : IDisposable
             sessions.Archive("ses_a");
             sessions.Sessions.Add(Orchestrator("ses_b", 2));
         };
-        sessions.OnSteer = _ => new LaunchException("answered 409") { HttpStatus = 409 };
+        sessions.OnSteer = _ => new LaunchException("answered 409") { HttpStatus = 409, Tag = WakeSender.ConflictTag };
         WakeSender sender = Sender(sessions, new FakeRelay(clock, () => 0), NewLog(), clock, RelayName, retries: 0);
 
         WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
@@ -476,7 +505,8 @@ public sealed class WakeSenderTests : IDisposable
         Assert.Equal(2, relay.Calls.Count);
         Assert.All(relay.Calls, c => Assert.Equal(["send", RelayName, "--text", wake.Text()], c.Arguments));
         Assert.Equal([WakeSender.Relay, WakeSender.Relay], sender.Attempts.Select(a => a.Route), StringComparer.Ordinal);
-        Assert.Equal(["list", "list"], sessions.Calls);
+        // #260: each send with no orchestrator seen also lists the archived sessions (none here).
+        Assert.Equal(["list", "archived", "list", "archived"], sessions.Calls);
         AssertDeliveredLine(Parsed(log)[^1], wake, WakeSender.Relay, RelayName, attempt: 2);
     }
 
@@ -620,19 +650,25 @@ public sealed class WakeSenderTests : IDisposable
         Assert.Empty(relay.Calls);
     }
 
+    /// <summary>
+    /// A msg-relay that exits non-zero, or could not be started, is a failed send that is sent again (#256: a timeout is
+    /// no longer one of these; see the unknown tests).
+    /// </summary>
     [Theory]
     [InlineData(1, "msg-relay exited with 1")]
     [InlineData(127, "msg-relay exited with 127")]
-    [InlineData(null, "could not be started or did not end within 30 s")]
-    public async Task A9_a_msg_relay_that_exits_non_zero_or_times_out_is_a_failed_sendAsync(int? exit, string error)
+    [InlineData(null, "could not be started")]
+    public async Task A9_a_msg_relay_that_exits_non_zero_or_cannot_start_is_a_failed_send_that_is_sent_againAsync(int? exit, string error)
     {
         TimerClock clock = new();
-        FakeRelay relay = new(clock, () => 0, exit);
+        FakeRelay relay = new(clock, () => 0, [exit is { } code ? RelayRun.Exited(code) : RelayRun.NotStarted]);
         WakeSender sender = Sender(sessions: null, relay, NewLog(), clock, RelayName, retries: 0);
 
         WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
 
         Assert.False(attempt.Delivered);
+        Assert.False(attempt.Final);
+        Assert.False(attempt.Unknown);
         Assert.Equal(WakeSender.Relay, attempt.Route);
         Assert.Contains(error, attempt.Error, StringComparison.Ordinal);
     }
@@ -647,15 +683,15 @@ public sealed class WakeSenderTests : IDisposable
         File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         string text = "line one\n$(touch " + Path.Combine(dir, "injected") + ") `id` ; rm -rf /nothing '\" *";
 
-        int? code = await new WakeRelay().RunAsync(script, ["send", "-name-", "--text", text], TimeSpan.FromSeconds(20), Token);
+        RelayRun code = await new WakeRelay().RunAsync(script, ["send", "-name-", "--text", text], TimeSpan.FromSeconds(20), Token);
 
-        Assert.Equal(3, code);
+        Assert.Equal(RelayRun.Exited(3), code);
         Assert.Equal(["send", "-name-", "--text", text, string.Empty], (await File.ReadAllTextAsync(seen, Token)).Split('\0'));
         Assert.False(File.Exists(Path.Combine(dir, "injected")), "the text went through a shell");
     }
 
     [Fact]
-    public async Task A9_the_real_runner_kills_a_relay_past_its_limit_and_answers_null_and_a_missing_command_is_nullAsync()
+    public async Task A9_the_real_runner_kills_a_relay_past_its_limit_as_killed_on_the_time_limit_and_a_missing_command_is_not_startedAsync()
     {
         string dir = _dirs.Create("lw-wake-relay");
         string script = Path.Combine(dir, "msg-relay");
@@ -663,12 +699,13 @@ public sealed class WakeSenderTests : IDisposable
         File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         DateTimeOffset start = DateTimeOffset.UtcNow;
 
-        int? slow = await new WakeRelay().RunAsync(script, ["send", "n", "--text", "t"], TimeSpan.FromMilliseconds(300), Token);
-        int? missing = await new WakeRelay().RunAsync(Path.Combine(dir, "absent"), ["send"], TimeSpan.FromSeconds(5), Token);
+        RelayRun slow = await new WakeRelay().RunAsync(script, ["send", "n", "--text", "t"], TimeSpan.FromMilliseconds(300), Token);
+        RelayRun missing = await new WakeRelay().RunAsync(Path.Combine(dir, "absent"), ["send"], TimeSpan.FromSeconds(5), Token);
 
-        Assert.Null(slow);
+        Assert.Equal(RelayRun.KilledOnTimeLimit, slow);
         Assert.True(DateTimeOffset.UtcNow - start < TimeSpan.FromSeconds(20), "the runner waited for the slow relay");
-        Assert.Null(missing);
+        // With setsid (#256) the missing command is setsid's to start: it exits non-zero then, never delivered.
+        Assert.True(missing == RelayRun.NotStarted || missing is { End: RelayRun.Ending.Exited, ExitCode: not 0 }, missing.ToString());
     }
 
     [Fact]
@@ -682,14 +719,14 @@ public sealed class WakeSenderTests : IDisposable
         string relative = Path.GetRelativePath(Directory.GetCurrentDirectory(), script);
 
         // "sh" is on PATH and "true" would exit 0: neither is started from a bare name; nor is the script by a relative path.
-        int? bare = await new WakeRelay().RunAsync("sh", ["-c", "touch '" + ran + "'"], TimeSpan.FromSeconds(10), Token);
-        int? named = await new WakeRelay().RunAsync("true", [], TimeSpan.FromSeconds(10), Token);
-        int? rel = await new WakeRelay().RunAsync(relative, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
-        int? absolute = await new WakeRelay().RunAsync(script, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
+        RelayRun bare = await new WakeRelay().RunAsync("sh", ["-c", "touch '" + ran + "'"], TimeSpan.FromSeconds(10), Token);
+        RelayRun named = await new WakeRelay().RunAsync("true", [], TimeSpan.FromSeconds(10), Token);
+        RelayRun rel = await new WakeRelay().RunAsync(relative, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
+        RelayRun absolute = await new WakeRelay().RunAsync(script, ["send", "n", "--text", "t"], TimeSpan.FromSeconds(10), Token);
 
         Assert.False(Path.IsPathFullyQualified(relative), relative);
-        Assert.Equal((null, null, null), (bare, named, rel));
-        Assert.Equal(0, absolute);
+        Assert.Equal((RelayRun.NotStarted, RelayRun.NotStarted, RelayRun.NotStarted), (bare, named, rel));
+        Assert.Equal(RelayRun.Exited(0), absolute);
         Assert.True(File.Exists(ran), "the absolute path did not run");
     }
 
