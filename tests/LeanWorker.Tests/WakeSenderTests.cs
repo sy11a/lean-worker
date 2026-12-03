@@ -385,7 +385,8 @@ public sealed partial class WakeSenderTests : IDisposable
         };
         FakeRelay relay = new(clock, () => 0);
         Wake wake = Sample();
-        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 3);
+        List<string> notes = [];
+        WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 3, notes: notes);
         string state = string.Empty;
 
         await clock.RunAsync(async () => state = await sender.DeliverAsync(wake, Token));
@@ -393,7 +394,9 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(UndeliveredLog.Delivered, state);
         Assert.Equal(["list", "get ses_a", "post ses_a"], sessions.Calls);
         Assert.Empty(sessions.Posts);
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), Assert.Single(sender.Attempts));
+        // #310: no earlier send of this wake, so no session is read again; the launcher log says the holder is not known.
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a")), Assert.Single(sender.Attempts));
+        Assert.Contains(notes, n => n.EndsWith("send 1: delivered (opencode accepted earlier (409)); " + FirstPostNote("ses_a"), StringComparison.Ordinal));
         Assert.Equal("accepted earlier (409)", WakeSender.AcceptedEarlier);
         Assert.Empty(relay.Calls);
         Assert.Equal(TimeSpan.Zero, clock.Now);
@@ -422,7 +425,7 @@ public sealed partial class WakeSenderTests : IDisposable
         Assert.Equal(UndeliveredLog.Delivered, state);
         Assert.Equal(1, sessions.Calls.Count(c => c.StartsWith("post ", StringComparison.Ordinal)));
         Assert.Equal(1, sessions.Calls.Count(c => c is "list"));
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), Assert.Single(sender.Attempts));
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_a")), Assert.Single(sender.Attempts));
         Assert.Empty(relay.Calls);
         JsonObject[] lines = Parsed(log);
         Assert.Equal([UndeliveredLog.Undelivered, UndeliveredLog.Delivered], lines.Select(l => Str(l, "state")), StringComparer.Ordinal);
@@ -451,7 +454,8 @@ public sealed partial class WakeSenderTests : IDisposable
 
         WakeAttempt attempt = await sender.SendOnceAsync(Sample(), Token);
 
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), attempt);
+        // #310: ses_a was not posted to by an earlier send, so it is not read again: the first-post note.
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_b")), attempt);
         Assert.Equal(["list", "get ses_a", "list", "get ses_b", "post ses_b"], sessions.Calls);
     }
 
