@@ -841,7 +841,8 @@ As built (wakes pack, #255-#262):
   `archived after the post` and is not sent again (a resend would be a 409); a failed re-read keeps `delivered` with
   `archived_after: unknown` in the launcher log (#255).
 - A 409 `ConflictError` (also from the successor on the target-changed path) reads again, with the same bounded read
-  and in order, every distinct opencode session an earlier send of this wake posted to or tried (route `opencode`, a
+  and in order, every distinct opencode session an earlier send of this wake posted to (only tried no longer counts:
+  #316 below) (route `opencode`, a
   session id, not `accepted earlier (409)`; at most the sends made; not the session that answered the 409, which by
   HX-K5 does not hold the id). Any archived: the wake sits on that archived predecessor, so it is `undelivered`, final,
   with the reason `archived after the post` naming the archived session (the line's target) and the session the 409
@@ -856,13 +857,36 @@ As built (wakes pack, #255-#262):
   its bound or fails without finding one tells nothing: the route is told as before (a Claude owner still gets its
   msg-relay wake), with one launcher-log note, and the listing is not tried again for that wake.
 - msg-relay runs in its own process group (`setsid --wait`); at the time limit the group is killed and the wake is
-  `undelivered` with `unknown: true` and is not run again; a non-zero exit is still retried (#256). The runner
+  `undelivered` with `unknown: true` and is not run again; a non-zero exit is still retried (#256; narrowed to exits 2
+  and 3 by #311 below). The runner
   reports how the relay ended (`RelayRun`: exited with a code, killed on the time limit, killed on a stop, not
   started). The group is read once, right after the start, from the still unreaped child (a read kept only when the
   relay had not exited after it), and that group is finished both after a kill and after a normal exit (what the
   relay left in it); 0, 1 and the launcher's own group are never signalled. An exit seen at the time limit before any
   signal is the relay's own exit (0: delivered). A relay that had started and is killed by a stop also ends with
   `unknown: true` on its stop line, whether or not an earlier failure was logged.
+- msg-relay's exit codes (its source, named once in `WakeSender` beside `RelayCommand`): 0 delivered; 2 (usage,
+  thrown before anything is read, posted or written) and 3 (no live session, nothing posted or written) prove nothing
+  was delivered, so the send fails and is retried or rerouted as before. Any other exit after the start (1, any other
+  exception, possibly after the inbox file was written; 4, a non-2xx answer or an HTTP exception such as its 10 s
+  timeout, after which the post may have landed; a signal's 128 + n; anything else) is `unknown`, final and not run
+  again, as the time-limit kill: one undelivered line with `unknown: true` and the error `unknown: msg-relay (<cmd>)
+  exited with <n> after it started; it may have delivered, so it is not run again`; the handoff takes it (K5). A relay
+  that could not be started is still a plain failure (retried) (#311).
+- A relay that exits before its group is read (the /proc read right after the start finds it gone) still has its group
+  finished: grouped (setsid by full path, `--wait`), the relay is not a group leader when it starts, so setsid calls
+  setsid() in place and its group id is its started pid. The moment the exit is seen is read at once (`/proc/uptime` in
+  clock ticks); the group is finished only while live members are left in it, every one started (stat field 22) not
+  later than that moment, and no live process has the id itself; else nothing is finished, as before (a process that
+  reused the pid and called setsid after the relay's end is never signalled). `FinishAsync`'s bound and guards stay
+  (#313).
+- One sender may deliver several wakes, one at a time (never concurrently): `DeliverAsync` starts each wake with no
+  attempts, no orchestrator seen, no archived-listing failure and no stopped relay. Each attempt records `Posted` (the
+  opencode post request was sent to its target, whatever its answer); a 409 re-reads posted targets only, so a session
+  only tried (archived or gone before any post) no longer makes a 409 from a live holder `undelivered`. A 409 whose
+  earlier targets were all its own session notes `409 from session <id>: no earlier session other than <id> to read`
+  (the first-post note stays for no earlier target), and a stop after a failed re-read notes the stop's own reason
+  (#316).
 - `undelivered.jsonl`: on Linux it is opened with `O_NOFOLLOW|O_CREAT`, and the held stream (`FileShare.None`'s
   `flock`) is opened on that same inode through the descriptor's `/proc/self/fd` entry, so the open never follows a
   link swapped in after the check (the track lock, T5, opens the same way); after the open the handle's

@@ -2,7 +2,9 @@
 // absolute path (a bare name is never started: review P3-09 M4), its stdin closed
 // and its output read and dropped (never kept: it is not the launcher's to log), killed with its whole tree when it
 // outlives its time limit or the wake is cancelled. Its environment is the launcher's, as a command line run today has.
-// Its process group (#256) is told once, right after the start (m2), and finished after a kill and after a normal exit.
+// Its process group (#256) is told once, right after the start (m2), and finished after a kill and after a normal exit;
+// a relay that exited before its group was told has its group (its own pid, setsid in place) finished only while members
+// started before its exit are left in it (#313).
 
 using System.ComponentModel;
 using System.Diagnostics;
@@ -70,9 +72,13 @@ internal sealed class WakeRelay : IWakeRelay
         // m2: the group is told once, now, from the live child (never again after it may have exited and been reaped);
         // members left in it keep its id reserved, so it is still this relay's group when it is finished below.
         int group = grouped ? await GroupAsync(process).ConfigureAwait(false) : 0;
+        long? ended;
         try
         {
             await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            // #313: the moment the exit was seen, read at once, for a group the read above missed (the relay was gone).
+            bool missed = grouped && group is 0;
+            ended = missed ? ProcFs.Host.UptimeTicks() : null;
         }
         catch (OperationCanceledException)
         {
@@ -89,9 +95,37 @@ internal sealed class WakeRelay : IWakeRelay
             return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.KilledOnTimeLimit;
         }
 
-        // m2: what the relay left in its group after a normal exit is finished too (bounded, as on a kill).
-        await FinishGroupAsync(group).ConfigureAwait(false);
+        // m2: what the relay left in its group after a normal exit is finished too (bounded, as on a kill). #313: also
+        // after a fast exit the read above missed.
+        await FinishGroupAsync(group > 1 ? group : LeftGroup(process, ended)).ConfigureAwait(false);
         return RelayRun.Exited(process.ExitCode);
+    }
+
+    /// <summary>
+    /// #313: the group of a relay that exited before <see cref="GroupAsync"/> could read it, when members are left in it.
+    /// Grouped (setsid by full path, <c>--wait</c>), the relay is not a group leader when it starts, so setsid calls
+    /// setsid() in place and execs: its group id is its started pid. That group is finished only while it holds live
+    /// members, all started not later than <paramref name="ended"/> (the moment the exit was seen), and no live process
+    /// has the id itself (<see cref="ProcessGroup.LeftBehind"/>): a process that reused the pid and called setsid after
+    /// the relay's end is never signalled. 0 (nothing finished) when not grouped, when the moment or the pid cannot be
+    /// told, or when that cannot be checked.
+    /// </summary>
+    private static int LeftGroup(Process process, long? ended)
+    {
+        if (ended is not { } end)
+        {
+            return 0;
+        }
+
+        try
+        {
+            int pid = process.Id;
+            return ProcessGroup.LeftBehind(pid, end) ? pid : 0;
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            return 0;
+        }
     }
 
     /// <summary>

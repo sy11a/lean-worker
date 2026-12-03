@@ -93,6 +93,37 @@ internal sealed class ProcFs(string root)
     public long? TicksPerSecond { get; init; } = OperatingSystem.IsLinux() ? NativeMethods.ClockTicks() : null;
 
     /// <summary>
+    /// #313: the time since boot in clock ticks, the unit of a stat line's start time (field 22): the first field of
+    /// <c>uptime</c> (seconds since boot, the same boot clock as the start times) times <see cref="TicksPerSecond"/>,
+    /// rounded down (a process started at or before this moment has a start time not later than it). Null when either
+    /// cannot be told.
+    /// </summary>
+    public long? UptimeTicks()
+    {
+        if (TicksPerSecond is not { } hz || hz <= 0)
+        {
+            return null;
+        }
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(Path.Combine(Root, "uptime"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        string[] fields = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return fields.Length > 0
+               && decimal.TryParse(fields[0], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out decimal seconds)
+               && seconds is >= 0 and < 1_000_000_000m
+            ? (long)decimal.Floor(seconds * hz)
+            : null;
+    }
+
+    /// <summary>
     /// The boot time (the <c>btime</c> line of <c>stat</c>, seconds since the epoch); null when it cannot be read.
     /// </summary>
     public DateTimeOffset? BootTime()

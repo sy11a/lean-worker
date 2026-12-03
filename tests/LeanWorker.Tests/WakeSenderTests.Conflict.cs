@@ -210,7 +210,7 @@ public sealed partial class WakeSenderTests
 
         Assert.Equal(UndeliveredLog.Delivered, state);
         Assert.Equal(["list", "get ses_a", "post ses_a", "list", "get ses_b", "post ses_b", "get ses_a"], sessions.Calls);
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null), sender.Attempts[^1]);
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Posted: true), sender.Attempts[^1]);
         Assert.Equal(2, sender.Attempts.Count);
         Assert.Contains(notes, n => n.EndsWith("send 2: delivered (opencode accepted earlier (409))", StringComparison.Ordinal));
         AssertDeliveredLine(Parsed(log)[^1], wake, WakeSender.Opencode, WakeSender.AcceptedEarlier, attempt: 2);
@@ -271,8 +271,9 @@ public sealed partial class WakeSenderTests
         TimerClock clock = new();
         UndeliveredLog log = NewLog();
         FakeSessions sessions = new();
-        // Send 1 finds no orchestrator and goes through msg-relay (exit 1); the orchestrator is listed by send 2.
-        FakeRelay relay = new(clock, () => 0, 1)
+        // Send 1 finds no orchestrator and goes through msg-relay (exit 3, no live session: retried, #311); the
+        // orchestrator is listed by send 2.
+        FakeRelay relay = new(clock, () => 0, WakeSender.RelayExitNoLiveSession)
         {
             During = _ =>
             {
@@ -293,7 +294,7 @@ public sealed partial class WakeSenderTests
         Assert.Equal((WakeSender.Relay, RelayName), (sender.Attempts[0].Route, sender.Attempts[0].Target));
         // The relay name is never read as a session.
         Assert.Equal(["list", "archived", "list", "get ses_o", "post ses_o"], sessions.Calls);
-        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_o")), sender.Attempts[^1]);
+        Assert.Equal(new WakeAttempt(Delivered: true, WakeSender.Opencode, WakeSender.AcceptedEarlier, Error: null, Detail: FirstPostNote("ses_o"), Posted: true), sender.Attempts[^1]);
         Assert.Contains(notes, n => n.EndsWith("send 2: delivered (opencode accepted earlier (409)); " + FirstPostNote("ses_o"), StringComparison.Ordinal));
     }
 }

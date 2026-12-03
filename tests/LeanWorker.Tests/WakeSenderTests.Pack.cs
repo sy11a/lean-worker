@@ -349,7 +349,7 @@ public sealed partial class WakeSenderTests
                 _ => throw new LaunchException("GET /api/session (archived root sessions) answered 500") { HttpStatus = 500 },
             },
         };
-        FakeRelay relay = new(clock, () => 0, 1, 1, 0);
+        FakeRelay relay = new(clock, () => 0, WakeSender.RelayExitNoLiveSession, WakeSender.RelayExitNoLiveSession, 0);
         List<string> notes = [];
         Wake wake = Sample();
         WakeSender sender = Sender(sessions, relay, log, clock, RelayName, retries: 3, notes: notes);
