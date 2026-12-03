@@ -185,6 +185,63 @@ internal static class ProcessGroup
     }
 
     /// <summary>
+    /// #313: whether group <paramref name="pgid"/>, whose leader (process <paramref name="pgid"/>, which called setsid in
+    /// place) exited before its group could be read, still has live members, every one of them started not later than
+    /// <paramref name="endTicks"/> (the moment the leader's exit was seen, in clock ticks since boot: a stat line's field
+    /// 22, <see cref="ProcFs.UptimeTicks"/>). While such members are left the id stays reserved, so the group is still the
+    /// leader's. False (finish nothing) when no member is left; when a live process has the id itself (the leader was
+    /// reaped, so the number was reused); when any member started later (it may be in a group a process that reused the
+    /// id made after the end, and a group signal cannot leave it out); and when a /proc entry or the listing cannot be
+    /// read (it cannot be told).
+    /// </summary>
+    public static bool LeftBehind(int pgid, long endTicks)
+    {
+        if (pgid <= 1)
+        {
+            return false;
+        }
+
+        List<string> dirs;
+        try
+        {
+            dirs = [.. Directory.EnumerateDirectories("/proc")];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        int members = 0;
+        foreach (string dir in dirs)
+        {
+            if (!TryPid(dir, out int pid))
+            {
+                continue;
+            }
+
+            ProcProbe probe = ProcFs.Host.Stat(pid);
+            if (probe.Kind is ProbeKind.Failed)
+            {
+                return false;
+            }
+
+            if (probe.Kind is not ProbeKind.Present || probe.Stat.Pgrp != pgid || probe.Stat.State is 'Z')
+            {
+                continue;
+            }
+
+            if (pid == pgid || probe.Stat.StartTicks > endTicks)
+            {
+                return false;
+            }
+
+            members++;
+        }
+
+        return members > 0;
+    }
+
+    /// <summary>
     /// A signal to a whole group: the negative pid addresses the group, not one process. The kill
     /// program sends the signal — by its full path, with the group as its argument and without a
     /// shell around it.

@@ -239,7 +239,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
   status file says `wake: undelivered`, and `lw status` still lists the run: read its report there.
   Two kinds are not retried at all: one whose session was archived right after the post (`archived
   after the post`), and one marked `unknown: true` (msg-relay killed at its time limit or on a stop,
-  so it may have arrived): check before you act on it twice.
+  or exited with a code other than 2 or 3 after it started, so it may have arrived): check before
+  you act on it twice.
 - **One wake for a batch** of launches that have no wake of their own (detached units, relays).
   One route per launch: a launch you already run with `run_in_background` wakes you itself, so
   leave it out of the waiter. Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after`
