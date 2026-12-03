@@ -499,7 +499,9 @@ As built (P3-10):
     message after the crossing step (the first finished step whose fill reached the line; the line steer's message
     when the fill cannot be recomputed) with that name, `state.status: "completed"` and the handoff path. Ended: a
     `session.execution.*` end event after the write, or an `idle` message after it in the read. And the file reads back
-    non-empty (a regular file, opened without following a final link, at most 64 KiB read). Until then it stays blocked.
+    non-empty (a regular file, opened without following a final link, at most 64 KiB read; the opened file's real path
+    passes #298's list again and its link count is 1, else it is not read and a log line says why). Until then it
+    stays blocked.
   - *Succession (R3, I6):* one step per drive, every step decided from what the server holds. The successor's id is
     deterministic (I6). Absent and triggered: `POST /api/session {id, metadata, location: {directory}, model, agent}`
     (an existing id is answered unchanged, I4; `model` as 2.4.2's create body's `Model.Ref` `{id, providerID,
@@ -568,12 +570,16 @@ As built (P3-10):
     - *#289 (R3, R5):* R3's hook path counts a handoff write only for `execute.after` status `completed`, the one
       success status MEASURED.md records (the message part's `state.status` of a done write, `HX-R3-succession`;
       HX-M7-plugin-api a records only that `execute.after` adds `status`); every other status, an unknown one included,
-      is not a write. R5 adds the handoff to the compaction request only when this session evidently wrote it: an R3
-      written mark of this session (the hook path), else the file's mtime (the path itself, a final link not followed)
-      later than the session's `time.created`, else a completed `write` or `edit` of the handoff path in the session's
-      message read (bounded as R1's). None: nothing is added, and a log line names why. The added text no longer
-      claims the handoff is newer than the conversation; it says it is the handoff this session wrote before the
-      compaction.
+      is not a write. R5 adds the handoff to the compaction request only when its current contents are this session's
+      own write (review round, M2): the time of this session's last completed `write` or `edit` of the *current*
+      handoff path is the later of the R3 written mark (which stores the path and the time; a mark of another path is
+      no evidence) and the newest such tool part in the session's message read (bounded as R1's; its `state.time.end`,
+      else its message's `time.created`). The file's mtime, taken with `fstat` on the descriptor the text is read
+      from, must not be later than that time + 2 s. No such write, an unknown mtime, or a later mtime (another
+      session's write, such as a second track's orchestrator in the same repository or a kept successor): nothing is
+      added, and a log line names why. An mtime after the session's `time.created` is no evidence on its own. The added
+      text no longer claims the handoff is newer than the conversation; it says it is the handoff this session wrote
+      before the compaction.
     - *#290 (R4):* a decided failure is made durable before the unblock: first a `synthetic` steer with the fixed id
       `steerId(predecessor, "reloadFailed")` (`msg_lw` + 24 hex of SHA-256(id + NUL + `reloadFailed`)) and a fixed text
       naming the cause, bounded by 5 s; then the unblock; then the metadata write as before. A failed post is logged and
@@ -584,17 +590,30 @@ As built (P3-10):
       call (HX-K5 a); its text tells the session its tools are unblocked.
     - *#293 (I6):* see I6 as built: track, owner and run are inherited only as the launcher checks them.
     - *#294 (R3):* the successor's `model` is kept only when `<providerID>/<id>` matches the plugin's `MODEL_NAME`
-      (no leading `-`, no space or control character) and each `/`-part is at most 200 characters (a `variant` only
+      (no leading `-`, no space or control character), is at most 400 characters in all and each `/`-part is at most
+      200 characters (a `variant` only
       when a plain name of at most 200); the `agent` only when a plain name (the class of a `MODEL_NAME` part, no `/`)
       of at most 200 characters. A value named but refused is left out of the create body (the server's default), with a
       log line; a value not named falls back to the predecessor session's, itself checked the same way.
     - *#298 (R1-R5):* the handoff path is not usable (so R1's block refuses every tool, and R3 and R5 never read or send
-      it) when its path or its real path (the deepest existing ancestor resolved) is inside the v2 home (the plugin's
-      own), `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.kube`, `~/.config/gh`, `~/.config/opencode`,
-      `~/.local/share/opencode` or `~/.nuget` (each also by its own real path), or is `~/.netrc` or
-      `~/.git-credentials` (home: `os.homedir()`). One constant list, defence in depth; the reason names the rule, not
-      the path. `<git root>/.lean-worker/handoff.md` and repository paths such as `docs/handoff/next-session.md` stay
-      usable.
+      it) when its path or its real path (the deepest existing ancestor resolved) is inside `/proc`, `/sys`, `/dev`, the
+      v2 home (the plugin's own), `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.kube`, `~/.config/gh`,
+      `~/.config/opencode`, `~/.local/share/opencode`, `~/.nuget` or `~/.local/state/lean-worker` (the launcher's
+      default state folder, with the default password file) (each also by its own real path), or is `~/.netrc`,
+      `~/.git-credentials` or the server's password file as `<LEAN_WORKER_CONFIG_DIR>/runtime.json`'s
+      `opencode2.passwordFile` names it (read once at setup; `~/` is the passwd home). `~` is checked under both homes,
+      as the launcher's `V2Home.ThisUsersV1Folders` (review round, M1): the passwd entry's home, which `HOME` does not
+      change (the server and every v2 client run with `HOME` = the v2 home, so `os.homedir()` alone protected only the
+      v2 home), and `$HOME`. The v2 server runs plugins under Bun: there the passwd home is read from `/etc/passwd`
+      (the entry of the effective uid), else taken from `os.userInfo().homedir` only when that differs from `$HOME`;
+      under node (the tests) it is `os.userInfo().homedir` (getpwuid_r). No absolute passwd home: every handoff is
+      refused, the reason naming why. Read-back (R3, R5; review minors 4, 5): the opened file's real path
+      (`/proc/self/fd/<fd>`) is checked on the same list (unreadable: refused) and a link count other than 1 (a hard
+      link, or a file removed since) is refused; then nothing is read and a log line says why. Not covered: a state
+      folder or password file the operator moved with `LEAN_WORKER_STATE_DIR` or `XDG_STATE_HOME` and runtime.json
+      does not name (the server's environment carries neither). One constant list, defence in depth; the reason names
+      the rule, not the path. `<git root>/.lean-worker/handoff.md` and repository paths such as
+      `docs/handoff/next-session.md` stay usable.
     - *#299 (R4):* after the confirming read of the `reloadFailed` write, every key but `reloadFailed` is compared
       with the read before the write; a difference is a concurrent writer's: merged (its keys win, `reloadFailed` stays
       this write's) and written again, 3 writes in all in one drive; past that, a confirmed `reloadFailed` is kept with
@@ -617,7 +636,7 @@ As built (P3-10):
     (`HX-R5-compaction-backstop` on 0067f4f): a `summary` set on it is ignored; the summary model call still runs
     (5 stub requests, none with the handoff text) and the handoff is not in the session's messages; the summary
     instruction is the last user message of that call. So the hook, for an orchestrator whose handoff file reads back
-    non-empty (at most 64 KiB, read as R3's read-back) and that evidently wrote it (#289 above), adds the handoff's text, under a line asking the summary to
+    non-empty (at most 64 KiB, read as R3's read-back) and whose current contents are its own write (#289 above), adds the handoff's text, under a line asking the summary to
     carry it whole, to the request: to `system` (a string: appended; a list of strings, of `{type: "text", text}` or
     of `{role: "system", content}`: one more entry of that shape), else to `messages` (one user message, in the last
     message's content shape, before the last). A request of neither shape is left as is, with a log line naming it.

@@ -14,7 +14,9 @@
 //
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
-// directory), both set by the unit (plan G18), and LEAN_WORKER_RELOAD_WAIT_SECONDS (R4's two waits, 10.); <v2 home>/.config/opencode/service.json ({port, password}) for
+// directory), both set by the unit (plan G18), and LEAN_WORKER_RELOAD_WAIT_SECONDS (R4's two waits, 10.); once at setup
+// (#298) the operator's home (os.userInfo() under node, /etc/passwd under Bun) and <config dir>/runtime.json's
+// opencode2.passwordFile (only that key); <v2 home>/.config/opencode/service.json ({port, password}) for
 // GET /api/model and GET /api/session/<id>/message. The password goes only into those calls' Authorization header:
 // never into argv, the log, a steer or an error text. Every server answer is bounded in size and time and read field by
 // field (a field of the wrong type is a failed read).
@@ -54,9 +56,12 @@
 // 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
 //    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
-//    control character, whose real path is not inside the v2 home, ~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube,
-//    ~/.config/gh, ~/.config/opencode, ~/.local/share/opencode or ~/.nuget and is not ~/.netrc or ~/.git-credentials:
-//    #298, defence in depth) is blocked all the same, and its steer names the missing key; R3 and R5 never read it.
+//    control character, whose real path is not inside /proc, /sys, /dev, the v2 home, ~/.ssh, ~/.gnupg, ~/.aws,
+//    ~/.docker, ~/.kube, ~/.config/gh, ~/.config/opencode, ~/.local/share/opencode, ~/.nuget or
+//    ~/.local/state/lean-worker and is not ~/.netrc, ~/.git-credentials or the server's password file; `~` both the
+//    passwd entry's home (M1: HOME is the v2 home in the server; an unknown passwd home refuses every handoff) and
+//    $HOME: #298, defence in depth) is blocked all the same, and its steer names the missing key; R3 and R5 never read
+//    it. Their read checks the opened file again: its real path (/proc/self/fd/<fd>) on the same list, its link count 1.
 // 6. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
 //    session.tool.failed {type: "unknown"}), except a read, write or edit naming exactly one path, with no `..` part,
 //    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's. A session with
@@ -150,9 +155,11 @@
 // 12. R5: session.hook("compaction") gets the compaction model request (sessionID, model, system, messages, options,
 //    agent, tools: HX-M7-plugin-api d). 2.4.2 ignores a `summary` set there: the summary model call still runs, and the
 //    handoff reached neither that call nor the messages (HX-R5-compaction-backstop on 0067f4f). So for an orchestrator
-//    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) and that evidently wrote
-//    it itself (#289: R3's written mark of this session, else the file's mtime after the session's time.created, else
-//    a completed write or edit of the handoff in its message read; none: nothing added, a log line says why), the hook adds the handoff's
+//    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) and whose current contents
+//    are its own write (#289, M2: this session's last completed write or edit of the current handoff path, the later of
+//    R3's written mark when it names that path and the newest such tool part of its message read, state.time.end else
+//    its message's time.created; and the file's mtime, by fstat on the descriptor the text is read from, not later than
+//    that + WRITE_MARGIN_MS; the mtime alone is no evidence; otherwise nothing is added, a log line says why), the hook adds the handoff's
 //    text, with a line asking the summary to carry it whole, to the request the summary model sees: to `system` (a
 //    string: appended; a list of strings, of {type: "text", text} or of {role: "system", content}: one more entry of
 //    that shape), else to `messages` (one user message, of the last message's content shape, before the last, which is
@@ -189,8 +196,8 @@
 import { execFile } from "node:child_process"
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, constants as fsConstants } from "node:fs"
-import { homedir } from "node:os"
+import { closeSync, fstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync, constants as fsConstants } from "node:fs"
+import { homedir, userInfo } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -275,6 +282,17 @@ const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+:-]*\/[A-Za-z0-9._@+:\/-]+$/
 // #294: the longest `/`-part of a successor's model, and the longest agent name; an agent is a plain name (the class
 // of a MODEL_NAME part, no `/`), as is a model's variant.
 const MAX_REF_PART = 200
+// #294 (minor 8): the longest whole "provider/model" name of a successor's model.
+const MAX_MODEL_NAME = 400
+// #289 (M2): R5 adds the handoff only when the file's mtime is not later than this session's last write of it plus this.
+const WRITE_MARGIN_MS = 2000
+// #298 (minor 4): where the real path of an opened descriptor is read.
+const FD_LINKS = "/proc/self/fd/"
+// #298 (M1): the passwd database read for the operator's home when the runtime cannot be trusted to ignore HOME, and the
+// most bytes read of it and of runtime.json.
+const PASSWD_FILE = "/etc/passwd"
+const MAX_SMALL_FILE = 4 << 20
+const RUNTIME_FILE = "runtime.json"
 const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+:-]*$/
 // #293: a track and a run id as the launcher checks them. Mirrors OwnerKeys.ValidTrack / OwnerKeys.TrackPart
 // (skills/lean-worker/launcher/OwnerKeys.cs: 1 or 2 `/` parts, each 1..TrackPartLength (64) of [A-Za-z0-9._-]) and
@@ -360,6 +378,8 @@ type SessionState = {
   // end event (0: none); the turn ended after the write when endSeq > writeSeq.
   writeSeq: number
   endSeq: number
+  // #289 (M2): the R3 written mark's path (the handoff the hook saw written) and when (now()), null before any.
+  written: { path: string; at: number } | null
   // Failed successor creates so far, the time of the last #279 re-post and of the last succession prompt.
   createFailures: number
   repostAt: number | null
@@ -397,6 +417,10 @@ type ReloadState = {
   reloadFailed: boolean; done: boolean
 }
 
+// The handoff file read back: its text and its mtime in ms (null when unknown), or not read (`refused` null: absent,
+// empty or not a regular file; else why the opened file is refused).
+type HandoffRead = { ok: true; text: string; mtime: number | null } | { ok: false; refused: string | null }
+
 type Seams = {
   env?: Record<string, string | undefined>
   now?: () => number
@@ -414,13 +438,19 @@ type Seams = {
   probeTimeoutMs?: number
   // The call with a body under the succession (default: the same service.json access as `server`).
   send?: Send
-  // The handoff file read back (R3, R5): its text, at most `max` bytes, or null when it is not a non-empty regular file.
-  readHandoff?: (path: string, max: number) => string | null
-  // The handoff file's modification time in ms, or null (R5's evidence, #289).
+  // The handoff file read back (R3, R5) in place of defaultReadHandoff (which also runs the deny list on the opened
+  // file): its text, at most `max` bytes, or null when it is not a non-empty regular file; or a HandoffRead.
+  readHandoff?: (path: string, max: number) => string | HandoffRead | null
+  // With a readHandoff seam that answers a string only: the file's modification time in ms, or null (R5, #289).
   handoffMtime?: (path: string) => number | null
-  // The home and the v2 home the handoff path may not be in (#298; default os.homedir() and this file's v2 home).
+  // The homes and the v2 home the handoff path may not be in (#298): `home` is $HOME's side (default os.homedir();
+  // null or "": not checked), `passwdHome` the operator's passwd entry's (default passwdHomeOf(); null or not absolute:
+  // every handoff refused), `v2Home` this file's v2 home; `passwordFile` the server's password file (default:
+  // runtime.json's opencode2.passwordFile, null when it names none).
   home?: string | null
+  passwdHome?: string | null
   v2Home?: string | null
+  passwordFile?: string | null
   // The timers (0 switches one off; a test drives by hand through ready's drive).
   driveIntervalMs?: number
   scanFirstMs?: number
@@ -505,12 +535,22 @@ const successorId = (track: string, run: string, generation: number): string =>
   SESSION_PREFIX + createHash("sha256").update(`${track}/${run}#${generation}`, "utf8").digest("hex").slice(0, 24)
 
 // The handoff file's text: at most `max` bytes of a regular file (opened without following a final link, as O_NOFOLLOW),
-// or null when it is absent, not a regular file, unreadable, or holds nothing but white space.
-const defaultReadHandoff = (path: string, max: number): string | null => {
+// with its mtime taken by fstat on the same descriptor (#289, minor 7); `refused` null when it is absent, not a regular
+// file, unreadable, or holds nothing but white space, else why the opened file is refused (#298: minor 4, its real path
+// /proc/self/fd/<fd> is on the deny list `check` runs, or cannot be read; minor 5, a link count other than 1).
+const defaultReadHandoff = (path: string, max: number, check: (real: string) => string | null): HandoffRead => {
   let fd: number | null = null
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
-    if (!fstatSync(fd).isFile()) return null
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return { ok: false, refused: null }
+    if (stat.nlink !== 1) return { ok: false, refused: `the opened handoff file has ${stat.nlink} links, not 1 (a hard link is refused: #298)` }
+    let real: string
+    try { real = readlinkSync(FD_LINKS + fd) } catch (e) {
+      return { ok: false, refused: `the opened handoff file's real path cannot be read from ${FD_LINKS}<fd> (${clean(message(e), 80)}; refused: #298)` }
+    }
+    const problem = check(real)
+    if (problem !== null) return { ok: false, refused: `the opened handoff file's real path is refused: ${problem}` }
     const buffer = Buffer.alloc(max)
     let used = 0
     while (used < max) {
@@ -519,9 +559,10 @@ const defaultReadHandoff = (path: string, max: number): string | null => {
       used += n
     }
     const text = buffer.subarray(0, used).toString("utf8")
-    return text.trim() === "" ? null : text
+    if (text.trim() === "") return { ok: false, refused: null }
+    return { ok: true, text, mtime: Number.isFinite(stat.mtimeMs) ? stat.mtimeMs : null }
   } catch {
-    return null
+    return { ok: false, refused: null }
   } finally {
     if (fd !== null) try { closeSync(fd) } catch { /* closed */ }
   }
@@ -572,7 +613,7 @@ const modelOf = (m: any): string | null => {
 
 // A model reference as the create body's Model.Ref ({id, providerID, variant?}, fixtures/2.4.2/openapi.json), read as
 // modelOf reads one ("provider/model" split at its first `/`), or null. #294: kept only when "provider/id" matches
-// MODEL_NAME and each `/`-part is at most MAX_REF_PART characters; a variant only when a plain name of at most
+// MODEL_NAME, is at most MAX_MODEL_NAME characters and each `/`-part at most MAX_REF_PART; a variant only when a plain name of at most
 // MAX_REF_PART (else left out). `refused` (when given) gets why a model that was named is not kept.
 const refOf = (m: any, refused?: (why: string) => void): ModelRef | null => {
   let ref: ModelRef | null = null
@@ -595,8 +636,8 @@ const refOf = (m: any, refused?: (why: string) => void): ModelRef | null => {
     return null
   }
   const name = ref.providerID + "/" + ref.id
-  if (!MODEL_NAME.test(name) || name.split("/").some((p) => p.length > MAX_REF_PART)) {
-    refused?.(`it is not a provider/model name with parts of at most ${MAX_REF_PART} characters`)
+  if (name.length > MAX_MODEL_NAME || !MODEL_NAME.test(name) || name.split("/").some((p) => p.length > MAX_REF_PART)) {
+    refused?.(`it is not a provider/model name of at most ${MAX_MODEL_NAME} characters with parts of at most ${MAX_REF_PART}`)
     return null
   }
   return ref
@@ -638,11 +679,6 @@ const carriedText = (path: string, text: string): string =>
 const failedText = (cause: ReloadCause): string =>
   `${PREFIX}The reload of this orchestrator session failed (${cause}). It is no longer held at its context line and its `
   + `tools are unblocked; go on with the work in this session.`
-
-// The handoff file's modification time in ms (the path itself, a final link not followed), or null.
-const defaultHandoffMtime = (path: string): number | null => {
-  try { return lstatSync(path).mtimeMs } catch { return null }
-}
 
 // R5: `note` added to the compaction request where the summary model sees it (12.): `system` when its shape is known,
 // else `messages`; which one, or null when neither has a known shape (the request is then left as is).
@@ -692,19 +728,34 @@ const divisorOf = (answer: any, model: string): number | null => {
 // #298: where a handoff may never be (defence in depth: metadata.handoff is set by the launcher, but R1's block would
 // let the session read and write it, R3 reads it back and R5 sends it to a model). Folders below the home (and the
 // v2 home itself, given apart), refused with everything inside them; files refused themselves.
-const REFUSED_HOME_FOLDERS = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".config/opencode", ".local/share/opencode", ".nuget"]
+// `.local/state/lean-worker` is the launcher's default state folder (StatusIndex.StateRoot without LEAN_WORKER_STATE_DIR
+// or XDG_STATE_HOME), which holds the default password file <state>/opencode2/server.password (minor 5).
+const REFUSED_HOME_FOLDERS = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".config/opencode", ".local/share/opencode", ".nuget", ".local/state/lean-worker"]
 const REFUSED_HOME_FILES = [".netrc", ".git-credentials"]
+// #298 (minor 5): the kernel's and the devices' trees (/proc/self/environ holds the server's environment).
+const REFUSED_ROOTS = ["/proc", "/sys", "/dev"]
 
-// Why metadata.handoff cannot be the handoff path, or null when it can. `home` and `v2Home` (null or "": not checked)
-// name where REFUSED_HOME_* and the v2 home are; the path's real path (realOf) and the folders' real paths are compared
-// too, so a link into one is refused. The reason names the rule, never the path's content.
-const handoffProblem = (h: unknown, home: string | null, v2Home: string | null): string | null => {
+// Where a handoff may not be (#298): `passwdHome` the operator's home from the passwd entry (null: unknown, `passwdWhy`
+// says why, and every handoff is refused), `home` $HOME's (null or "": not checked; the v2 home in production), the
+// v2 home and the server's password file (null or "": not checked).
+type DenyPlaces = { passwdHome: string | null; passwdWhy: string; home: string | null; v2Home: string | null; passwordFile: string | null }
+
+// Why metadata.handoff cannot be the handoff path, or null when it can: REFUSED_ROOTS, the v2 home, the password file,
+// and REFUSED_HOME_* under both homes (M1: the passwd home, which ignores HOME, and $HOME, as the launcher's
+// V2Home.ThisUsersV1Folders). The path's real path (realOf) and the places' real paths are compared too, so a link into
+// one is refused. The reason names the rule, never the path's content.
+const handoffProblem = (h: unknown, places: DenyPlaces): string | null => {
   if (h === undefined || h === null) return "the session's metadata has no \"handoff\" key"
   if (typeof h !== "string" || h === "") return "the session's metadata \"handoff\" is not a non-empty string"
   if (h.length > MAX_HANDOFF) return `the session's metadata "handoff" is longer than ${MAX_HANDOFF} characters`
   if (/[\u0000-\u001f\u007f-\u009f]/.test(h)) return "the session's metadata \"handoff\" holds a control character"
   if (!isAbsolute(h)) return "the session's metadata \"handoff\" is not an absolute path"
   if (h.split("/").includes("..")) return "the session's metadata \"handoff\" holds a \"..\" part"
+  const passwd = places.passwdHome
+  if (passwd === null || passwd === "" || !isAbsolute(passwd)) {
+    return `the operator's home (its passwd entry) is not known (${passwd === null || passwd === "" ? places.passwdWhy : "not an absolute path"}), so the handoff cannot be checked against ~/.ssh and the other refused places (refused: #298)`
+  }
+  const known = (p: string | null): p is string => p !== null && p !== "" && isAbsolute(p)
   try {
     const paths = new Set([resolve(h), realOf(h)])
     const under = (dir: string, exact: boolean): boolean => {
@@ -713,10 +764,15 @@ const handoffProblem = (h: unknown, home: string | null, v2Home: string | null):
       }
       return false
     }
-    if (v2Home !== null && v2Home !== "" && isAbsolute(v2Home) && under(v2Home, false)) {
+    for (const r of REFUSED_ROOTS) if (under(r, false)) return `the session's metadata "handoff" is inside ${r} (refused: #298)`
+    if (known(places.v2Home) && under(places.v2Home, false)) {
       return "the session's metadata \"handoff\" is inside the opencode 2 home (refused: #298)"
     }
-    if (home !== null && home !== "" && isAbsolute(home)) {
+    if (known(places.passwordFile) && under(places.passwordFile, true)) {
+      return "the session's metadata \"handoff\" is the server's password file (refused: #298)"
+    }
+    const homes = [passwd, ...(known(places.home) && resolve(places.home) !== resolve(passwd) ? [places.home] : [])]
+    for (const home of homes) {
       for (const f of REFUSED_HOME_FOLDERS) {
         if (under(join(home, f), false)) return `the session's metadata "handoff" is inside ~/${f} (refused: #298)`
       }
@@ -728,6 +784,88 @@ const handoffProblem = (h: unknown, home: string | null, v2Home: string | null):
     return "the session's metadata \"handoff\" cannot be resolved to a real path"
   }
   return null
+}
+
+// A small file's text (at most MAX_SMALL_FILE bytes), or null when it is absent; throws when it cannot be read.
+const smallFile = (path: string): string | null => {
+  let fd: number
+  try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)) } catch (e: any) {
+    if (e?.code === "ENOENT") return null
+    throw e
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error("not a regular file")
+    if (stat.size > MAX_SMALL_FILE) throw new Error(`larger than ${MAX_SMALL_FILE} bytes`)
+    const buffer = Buffer.alloc(MAX_SMALL_FILE)
+    let used = 0
+    while (used < MAX_SMALL_FILE) {
+      const n = readSync(fd, buffer, used, MAX_SMALL_FILE - used, null)
+      if (n <= 0) break
+      used += n
+    }
+    return buffer.subarray(0, used).toString("utf8")
+  } finally {
+    try { closeSync(fd) } catch { /* closed */ }
+  }
+}
+
+// M1: the operator's home from the passwd entry of this process's effective uid, which HOME does not change (the v2
+// server runs with HOME = the v2 home). Under node, os.userInfo() is getpwuid_r (libuv's uv_os_get_passwd) and
+// ignores HOME. Under Bun (the v2 server's runtime) that is not established, so there the entry is read from
+// PASSWD_FILE, and os.userInfo().homedir is taken only when it differs from $HOME (so it cannot have come from HOME).
+// Null, with why, when none of these gives an absolute path.
+const passwdHomeOf = (): { home: string | null; why: string } => {
+  const bun = typeof (process as any).versions?.bun === "string"
+  let fromInfo: string | null = null
+  let infoWhy = ""
+  try { fromInfo = userInfo().homedir } catch (e) { infoWhy = `os.userInfo() failed: ${clean(message(e), 80)}` }
+  if (!bun && fromInfo !== null) {
+    return isAbsolute(fromInfo) ? { home: fromInfo, why: "" } : { home: null, why: "os.userInfo().homedir is not an absolute path" }
+  }
+  const uid = typeof process.geteuid === "function" ? process.geteuid() : null
+  let fileWhy: string
+  if (uid === null) fileWhy = "no effective uid"
+  else {
+    try {
+      const text = smallFile(PASSWD_FILE)
+      fileWhy = `${PASSWD_FILE} has no entry for uid ${uid}`
+      if (text !== null) {
+        for (const line of text.split("\n")) {
+          const fields = line.split(":")
+          if (fields.length >= 7 && fields[2] === String(uid)) {
+            if (isAbsolute(fields[5])) return { home: fields[5], why: "" }
+            fileWhy = `the home of uid ${uid} in ${PASSWD_FILE} is not an absolute path`
+            break
+          }
+        }
+      }
+    } catch (e) {
+      fileWhy = `${PASSWD_FILE} cannot be read (${clean(message(e), 80)})`
+    }
+  }
+  if (fromInfo !== null && isAbsolute(fromInfo) && fromInfo !== process.env.HOME) return { home: fromInfo, why: "" }
+  return { home: null, why: `${fileWhy}; ${infoWhy !== "" ? infoWhy : "under Bun, os.userInfo().homedir equal to $HOME may be HOME itself"}` }
+}
+
+// minor 5: the server's password file as runtime.json in the operator's config folder names it (opencode2.passwordFile,
+// `~/` the passwd home, as RuntimeConfig.Expand), else null (the default <state>/opencode2/server.password lies under
+// the refused default state folder); `why` says why a named one is not known.
+const passwordFileOf = (configDir: string | undefined, passwdHome: string | null): { file: string | null; why: string | null } => {
+  if (configDir === undefined || configDir === "" || !isAbsolute(configDir)) return { file: null, why: null }
+  let doc: any
+  try {
+    const text = smallFile(join(configDir, RUNTIME_FILE))
+    if (text === null) return { file: null, why: null }
+    doc = JSON.parse(text)
+  } catch (e) {
+    return { file: null, why: `${RUNTIME_FILE} cannot be read (${clean(message(e), 80)})` }
+  }
+  const v = doc?.opencode2?.passwordFile
+  if (v === undefined) return { file: null, why: null }
+  if (typeof v !== "string") return { file: null, why: `${RUNTIME_FILE}'s opencode2.passwordFile is not a string` }
+  const file = v === "~" || v.startsWith("~/") ? (passwdHome === null ? null : passwdHome + v.slice(1)) : v
+  return file !== null && isAbsolute(file) ? { file, why: null } : { file: null, why: `${RUNTIME_FILE}'s opencode2.passwordFile is not an absolute path (or ~/ without a known home)` }
 }
 
 // The real path of `p`, as the guard's realOf: its deepest existing ancestor resolved (links followed), the rest appended.
@@ -759,6 +897,24 @@ const wroteHandoff = (m: any, where: { handoff: string | null; directory: string
   isObject(m) && m.type === "assistant" && Array.isArray(m.content)
   && m.content.some((p: any) => isObject(p) && p.type === "tool" && typeof p.name === "string" && WRITE_TOOLS.has(p.name)
     && isObject(p.state) && p.state.status === WRITTEN_STATUS && isHandoffCall(p.name, p.state.input ?? {}, where))
+
+// #289 (M2, R5's evidence): when this session last completed a write or edit of exactly the handoff in its message read:
+// the newest such tool part's state.time.end, else its message's time.created; null when none has a time.
+const lastHandoffWrite = (messages: unknown, where: { handoff: string | null; directory: string | null }): number | null => {
+  if (!Array.isArray(messages)) return null
+  let last: number | null = null
+  for (const m of messages) {
+    if (!isObject(m) || (m as any).type !== "assistant" || !Array.isArray((m as any).content)) continue
+    for (const p of (m as any).content) {
+      if (!isObject(p) || (p as any).type !== "tool" || typeof (p as any).name !== "string" || !WRITE_TOOLS.has((p as any).name)) continue
+      const state: any = (p as any).state
+      if (!isObject(state) || state.status !== WRITTEN_STATUS || !isHandoffCall((p as any).name, state.input ?? {}, where)) continue
+      const at = timeOf(state.time?.end) ?? timeOf((m as any).time?.created)
+      if (at !== null && (last === null || at > last)) last = at
+    }
+  }
+  return last
+}
 
 const defaultRun = (file: string, args: string[], env: Record<string, string>): Promise<RunResult> =>
   new Promise<RunResult>((done) => {
@@ -962,11 +1118,23 @@ const setup = async (ctx: any) => {
   const steerWaitMs = seams.steerWaitMs ?? STEER_WAIT_MS
   const probeTimeoutMs = seams.probeTimeoutMs ?? PROBE_TIMEOUT_MS
   const send = seams.send ?? defaultSend
-  const readHandoff = seams.readHandoff ?? defaultReadHandoff
-  const handoffMtime = seams.handoffMtime ?? defaultHandoffMtime
   const home = seams.home !== undefined ? seams.home : ((): string | null => { try { return homedir() } catch { return null } })()
   const v2Home = seams.v2Home !== undefined ? seams.v2Home : V2_HOME
-  const problemOf = (h: unknown): string | null => handoffProblem(h, home, v2Home)
+  // #298 (M1, minor 5): the passwd home and the password file, found once.
+  const passwd = seams.passwdHome !== undefined ? { home: seams.passwdHome, why: "the test's passwd home is null" } : passwdHomeOf()
+  if (passwd.home === null) log(`the operator's home (passwd entry) is not known (${passwd.why}); every handoff path is refused (#298)`)
+  const password = seams.passwordFile !== undefined ? { file: seams.passwordFile, why: null } : passwordFileOf(env[CONFIG_DIR_VARIABLE], passwd.home)
+  if (password.why !== null) log(`the server's password file is not known (${password.why}); a handoff is not checked against it (#298)`)
+  const places: DenyPlaces = { passwdHome: passwd.home, passwdWhy: passwd.why, home, v2Home, passwordFile: password.file }
+  const problemOf = (h: unknown): string | null => handoffProblem(h, places)
+  // The handoff read back (R3, R5): the seam's (a plain string gets the handoffMtime seam's mtime), else
+  // defaultReadHandoff with the deny list run again on the opened file's real path (#298, minor 4).
+  const readHandoff = (path: string): HandoffRead => {
+    if (seams.readHandoff === undefined) return defaultReadHandoff(path, MAX_HANDOFF_BYTES, problemOf)
+    const r = seams.readHandoff(path, MAX_HANDOFF_BYTES)
+    if (r === null) return { ok: false, refused: null }
+    return typeof r === "string" ? { ok: true, text: r, mtime: seams.handoffMtime?.(path) ?? null } : r
+  }
   const driveIntervalMs = seams.driveIntervalMs ?? DRIVE_INTERVAL_MS
   const scanFirstMs = seams.scanFirstMs ?? SCAN_FIRST_MS
   const scanIntervalMs = seams.scanIntervalMs ?? SCAN_INTERVAL_MS
@@ -1058,7 +1226,7 @@ const setup = async (ctx: any) => {
         step: null, directory: null, handoff: null, handoffProblem: null, model: null, fill: null, line: null,
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
         inFlight: new Map(), started: 0, applied: 0, divisor: null, reloadFailed: false, failedWrite: null, done: false,
-        lineSince: null, writeSeq: 0, endSeq: 0, createFailures: 0, repostAt: null, promptAt: null,
+        lineSince: null, writeSeq: 0, endSeq: 0, written: null, createFailures: 0, repostAt: null, promptAt: null,
         steerCreated: null,
       }
     } else {
@@ -1860,8 +2028,11 @@ const setup = async (ctx: any) => {
         }
         if (existing !== null) return await afterCreate(sessionID, st, info, nextId, expected, h, existing)
         if (fired) {
-          if (readHandoff(h.handoff, MAX_HANDOFF_BYTES) !== null) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
-          log(`session ${sessionID}: its handoff ${h.handoff} was written but does not read back as a non-empty file`)
+          const back = readHandoff(h.handoff)
+          if (back.ok) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
+          log(back.refused !== null
+            ? `session ${sessionID}: its handoff ${h.handoff} was written but is not read: ${back.refused}`
+            : `session ${sessionID}: its handoff ${h.handoff} was written but does not read back as a non-empty file`)
         }
       }
     }
@@ -2114,6 +2285,7 @@ const setup = async (ctx: any) => {
         return
       }
       st.writeSeq = ++sequence
+      if (st.handoff !== null) st.written = { path: st.handoff, at: now() }
       hookTrigger(sessionID, st)
       log(`session ${sessionID}: its handoff ${st.handoff} was written (${clean(tool, 20)}, ${clean(text, 40)})`)
       kick(sessionID)
@@ -2136,31 +2308,42 @@ const setup = async (ctx: any) => {
         return
       }
       const path = info.handoff as string
-      const text = readHandoff(path, MAX_HANDOFF_BYTES)
-      if (text === null) return
-      // #289: only a handoff this session evidently wrote: R3's written mark, else the file's mtime after the session's
-      // time.created, else a completed write or edit of it in the session's message read (bounded as R1's).
-      let evidence: string | null = null
-      if ((states.get(sessionID)?.writeSeq ?? 0) > 0) evidence = "R3's written mark"
-      if (evidence === null && info.created !== null) {
-        const mtime = handoffMtime(path)
-        if (mtime !== null && Number.isFinite(mtime) && mtime > info.created) evidence = "its mtime is after the session's creation"
+      const read = readHandoff(path)
+      if (!read.ok) {
+        if (read.refused !== null) log(`session ${sessionID}: compaction: its handoff ${path} is not added: ${read.refused}`)
+        return
       }
-      if (evidence === null) {
-        let list: unknown = null
-        try { list = await messages(sessionID) } catch (e) {
-          log(`session ${sessionID}: compaction: its messages could not be read (${clean(message(e))})`)
-        }
-        if (Array.isArray(list) && list.some((m) => wroteHandoff(m, { handoff: path, directory: info.directory }))) evidence = "a completed write of it in the session's messages"
+      const text = read.text
+      // #289 (M2): only a handoff whose current contents are this session's own write. This session's last completed
+      // write or edit of the current path: R3's written mark (only when it names this path), and the newest completed
+      // write or edit of it in the session's message read (bounded as R1's); the later of the two. The file's mtime
+      // (fstat on the descriptor the text came from) must not be later than that plus WRITE_MARGIN_MS.
+      const mark = states.get(sessionID)?.written ?? null
+      let at: number | null = null
+      let evidence = ""
+      if (mark !== null && mark.path === path) { at = mark.at; evidence = "R3's written mark" }
+      let list: unknown = null
+      try { list = await messages(sessionID) } catch (e) {
+        log(`session ${sessionID}: compaction: its messages could not be read (${clean(message(e))})`)
       }
-      if (evidence === null) {
-        log(`session ${sessionID}: compaction: its handoff ${path} is not added: nothing shows this session wrote it (no R3 written mark, ${info.created === null ? "no time.created" : "its mtime not after the session's creation"}, no completed write or edit of it in the session's messages read)`)
+      const fromRead = lastHandoffWrite(list, { handoff: path, directory: info.directory })
+      if (fromRead !== null && (at === null || fromRead > at)) { at = fromRead; evidence = "a completed write of it in the session's messages" }
+      if (at === null) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: nothing shows this session wrote it (${mark === null ? "no R3 written mark" : "R3's written mark is of another path"}, no completed write or edit of it with a time in the session's messages read)`)
+        return
+      }
+      if (read.mtime === null) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: its modification time is not known, so it cannot be shown to be this session's write`)
+        return
+      }
+      if (read.mtime > at + WRITE_MARGIN_MS) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: it was modified after this session's last write of it (mtime ${Math.round(read.mtime)} > ${Math.round(at)} + ${WRITE_MARGIN_MS} ms; another writer)`)
         return
       }
       const where = carry(request, carriedText(path, text))
       log(where === null
         ? `session ${sessionID}: compaction: its handoff ${path} is not added: the request has neither a system nor a messages list of a known shape`
-        : `session ${sessionID}: compaction: its handoff ${path} (${text.length} characters; ${evidence}) is added to the request's ${where}`)
+        : `session ${sessionID}: compaction: its handoff ${path} (${text.length} characters; ${evidence}, not modified since) is added to the request's ${where}`)
     } catch (e) {
       log(`the compaction hook of session ${String(request?.sessionID ?? "")} failed (${message(e)})`)
     }
