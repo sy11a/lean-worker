@@ -17,4 +17,13 @@ internal interface IWakeSessions : ISessionPages
     /// is already on another session, K2).
     /// </summary>
     Task SteerAsync(string id, string inputId, string text, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// The first page of <c>GET /api/session?parentID=null&amp;archived=true</c> (<paramref name="cursor"/> null), or the
+    /// page <paramref name="cursor"/> names (issue #260: whether the track had an orchestrator session that is archived
+    /// now). <see cref="Opencode2Api"/> asks the server; this default (a fake that models no archived session) is one
+    /// empty last page.
+    /// </summary>
+    Task<SessionPage> ListArchivedSessionsAsync(string? cursor, CancellationToken cancellationToken) =>
+        Task.FromResult(new SessionPage([], Next: null));
 }

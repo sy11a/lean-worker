@@ -789,8 +789,8 @@ As built (P3-09):
   returns before it claims a run dir (a continue refusal) leaves the wake to the round before too, with status
   `error` and the launcher's exit code. Whether the chain's end wakes is decided by the chain (a v2 round with an
   owner track started), not by the current round's server: a later round whose server check fails (exit 8/9) clears
-  its own server, and the wake goes through the server the last verified round used (`Options.WakeServer`, its
-  address and listener identity, a new connection with its listener check); a server that no longer answers leaves
+  its own server, and the wake goes through the server of the round it wakes for (`Outcome.RoundServer`, captured
+  by that round; never another round's, #261); a server that no longer answers leaves
   the wake `undelivered` with its `undelivered.jsonl` and launcher-log lines, and a wake step that fails outright
   ends `undelivered` with a launcher-log line and a `wake: not delivered` line on stderr, never silently nothing. A
   launch that fails before the owner track is resolved, or before any run dir exists, has nothing to wake. The
@@ -829,6 +829,30 @@ As built (P3-09):
   go), so there is no gap up to the wake. The first SIGTERM, SIGINT or SIGHUP after that ends the wake as undelivered
   (a line naming the stop written when the failure did not write one yet) and the launcher returns the run's own
   code; a second one takes its default action.
+
+As built (wakes pack, #255-#262):
+- The wake's server is the one the round that ends the chain captured right after its runtime was resolved
+  (`Outcome.RoundServer`); a round that is not v2 sends no launcher wake, whatever an earlier round used, and the
+  fallback wake of round N-1 goes through round N-1's server (#261; `Options.WakeServer` is gone, and so is the text
+  above that names it: the wake never goes through another round's server).
+- After a 200 on the post the session is read again; archived now, the wake is `undelivered` with the reason
+  `archived after the post` and is not sent again (a resend would be a 409); a failed re-read keeps `delivered` with
+  `archived_after: unknown` in the launcher log (#255).
+- Only the post is inside the 409 catch, and only a 409 whose body's `_tag` is `ConflictError` is "accepted earlier";
+  any other 409, or one on the read, fails the send (#259).
+- With no live owner and no earlier sighting, the track's archived `role: orchestrator` root sessions are listed
+  (`archived=true`, paged as I7, at most 100 pages); any makes it an opencode track (#260). A listing that reaches
+  its bound or fails without finding one tells nothing: the route is told as before (a Claude owner still gets its
+  msg-relay wake), with one launcher-log note, and the listing is not tried again for that wake.
+- msg-relay runs in its own process group (`setsid --wait`); at the time limit the group is killed and the wake is
+  `undelivered` with `unknown: true` and is not run again; a non-zero exit is still retried (#256). The runner
+  reports how the relay ended (`RelayRun`: exited with a code, killed on the time limit, not started).
+- `undelivered.jsonl`: after the open the handle's device and inode must equal an lstat of the path (a regular file
+  with one link), else the append is refused; the append that creates the file fsyncs its folder (#257). The
+  `delivered` line is tried for up to 30 s in all; `status` drops an open wake whose run's `status.json` says
+  `wake: delivered` (#258).
+- A failed stdout flush does not stop the send; a wake step that fails outright also writes a best-effort
+  undelivered line (route `none`), and the outer catch writes the launcher-log note and the stderr line (#262).
 
 ## 8. Permissions (P)
 

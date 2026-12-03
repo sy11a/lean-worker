@@ -12,4 +12,10 @@ internal class LaunchException(string message) : Exception(message)
     /// restarts), not as a metering failure; an answer of the wrong shape stays one.
     /// </summary>
     public int? HttpStatus { get; init; }
+
+    /// <summary>
+    /// The <c>_tag</c> of such an answer's body when it is a 409 that names one (<c>ConflictError</c>: a synthetic input
+    /// id already on another session, MEASURED.md HX-K5 c; issue #259), else null.
+    /// </summary>
+    public string? Tag { get; init; }
 }

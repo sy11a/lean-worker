@@ -32,11 +32,15 @@ internal static partial class NativeMethods
     private const uint StatxMode = 0x2;
     private const uint StatxNlink = 0x4;
     private const uint StatxUid = 0x8;
+    private const uint StatxIno = 0x100;
     private const int StatxBufferSize = 256;
     private const int StatxMaskOffset = 0;
     private const int StatxNlinkOffset = 16;
     private const int StatxUidOffset = 20;
     private const int StatxModeOffset = 28;
+    private const int StatxInoOffset = 32;
+    private const int StatxDevMajorOffset = 136;
+    private const int StatxDevMinorOffset = 140;
     private const int FileTypeMask = 0xF000;
     private const int RegularFile = 0x8000;
     private const int DirectoryFile = 0x4000;
@@ -133,32 +137,94 @@ internal static partial class NativeMethods
     public static (EntryType Type, uint Links)? EntryOf(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
+        return Statx(AtFdCwd, path, AtSymlinkNoFollow, StatxType | StatxNlink, "the entry's type and link count") is { } buffer
+            ? (KindOf(buffer), BitConverter.ToUInt32(buffer, StatxNlinkOffset))
+            : null;
+    }
+
+    /// <summary>
+    /// One statx into a fresh buffer: null on <c>ENOENT</c>; an <see cref="IOException"/> naming the errno on any other
+    /// failure, or naming <paramref name="what"/> when the answer lacks a field of <paramref name="want"/>.
+    /// </summary>
+    private static byte[]? Statx(int dirfd, string path, int flags, uint want, string what)
+    {
         byte[] buffer = new byte[StatxBufferSize];
-        if (statx(AtFdCwd, path, AtSymlinkNoFollow, StatxType | StatxNlink, buffer) is not 0)
+        if (statx(dirfd, path, flags, want, buffer) is not 0)
         {
-            if (Marshal.GetLastPInvokeError() is Enoent)
-            {
-                return null;
-            }
-
-            throw Failed("statx");
+            return Marshal.GetLastPInvokeError() is Enoent ? null : throw Failed("statx");
         }
 
-        uint mask = BitConverter.ToUInt32(buffer, StatxMaskOffset);
-        if ((mask & (StatxType | StatxNlink)) != (StatxType | StatxNlink))
-        {
-            throw new IOException("statx did not report the entry's type and link count");
-        }
+        return (BitConverter.ToUInt32(buffer, StatxMaskOffset) & want) == want
+            ? buffer
+            : throw new IOException($"statx did not report {what}");
+    }
 
-        int type = BitConverter.ToUInt16(buffer, StatxModeOffset) & FileTypeMask;
-        EntryType kind = type switch
+    private static EntryType KindOf(byte[] buffer)
+    {
+        return (BitConverter.ToUInt16(buffer, StatxModeOffset) & FileTypeMask) switch
         {
             RegularFile => EntryType.Regular,
             DirectoryFile => EntryType.Directory,
             SymlinkFile => EntryType.Symlink,
             _ => EntryType.Other,
         };
-        return (kind, BitConverter.ToUInt32(buffer, StatxNlinkOffset));
+    }
+
+    /// <summary>
+    /// What tells one file from another: its device (major, minor), inode, type and link count.
+    /// </summary>
+    internal readonly record struct FileIdentity(uint DevMajor, uint DevMinor, ulong Inode, EntryType Type, uint Links);
+
+    /// <summary>
+    /// The identity of the file open on <paramref name="fd"/> (statx with <c>AT_EMPTY_PATH</c>). Throws
+    /// <see cref="IOException"/> when statx fails or does not return the type, inode and link count.
+    /// </summary>
+    public static FileIdentity IdentityOf(int fd) =>
+        IdentityAt(fd, string.Empty, AtEmptyPath) ?? throw new IOException("statx found no file on the descriptor");
+
+    /// <summary>
+    /// The identity of <paramref name="path"/> itself (statx with <c>AT_SYMLINK_NOFOLLOW</c>: a symlink is reported as
+    /// one); null when it does not exist (<c>ENOENT</c>). Throws <see cref="IOException"/> as <see cref="IdentityOf(int)"/>.
+    /// </summary>
+    public static FileIdentity? IdentityOf(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return IdentityAt(AtFdCwd, path, AtSymlinkNoFollow);
+    }
+
+    private static FileIdentity? IdentityAt(int dirfd, string path, int flags)
+    {
+        return Statx(dirfd, path, flags, StatxType | StatxNlink | StatxIno, "the entry's type, inode and link count") is { } buffer
+            ? new FileIdentity(BitConverter.ToUInt32(buffer, StatxDevMajorOffset), BitConverter.ToUInt32(buffer, StatxDevMinorOffset),
+                BitConverter.ToUInt64(buffer, StatxInoOffset), KindOf(buffer), BitConverter.ToUInt32(buffer, StatxNlinkOffset))
+            : null;
+    }
+
+    /// <summary>
+    /// <c>fsync(2)</c> of the folder <paramref name="path"/> (opened read-only, not through a final link), so an entry
+    /// just made in it is on disk; false when it could not be opened or synced (best effort, never throws).
+    /// </summary>
+    public static bool SyncFolder(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        int fd;
+        try
+        {
+            fd = OpenNonBlocking(path, noFollow: true);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+
+        try
+        {
+            return fsync(fd) is 0;
+        }
+        finally
+        {
+            Close(fd);
+        }
     }
 
     /// <summary>
@@ -264,6 +330,10 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int rename(string oldpath, string newpath);
+
+    [LibraryImport(LibC, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int fsync(int fd);
 
     [LibraryImport(LibC, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

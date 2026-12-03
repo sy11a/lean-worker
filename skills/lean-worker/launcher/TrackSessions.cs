@@ -88,6 +88,48 @@ internal sealed class TrackSessions
     }
 
     /// <summary>
+    /// Issue #260: whether <paramref name="track"/> has an archived root session of <paramref name="role"/> (the
+    /// predecessor of a succession), paging <paramref name="list"/> (the <c>archived=true</c> listing) as
+    /// <see cref="FindAsync"/> pages, at most <see cref="MaxPages"/> pages, ending at the first one found. A session
+    /// that names the track must hold the launcher's metadata shape; more pages than the bound, a cursor that repeats or a
+    /// failed page is a <see cref="LaunchException"/> (nothing is guessed).
+    /// </summary>
+    public static async Task<bool> AnyArchivedAsync(Func<string?, CancellationToken, Task<SessionPage>> list, string track, string role, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(list);
+        HashSet<string> cursors = new(StringComparer.Ordinal);
+        string? cursor = null;
+        int read = 0;
+        do
+        {
+            if (read == MaxPages)
+            {
+                throw new LaunchException($"the opencode 2 server lists more than {MaxPages * Opencode2Api.PageSize} archived root sessions ({MaxPages} pages read) and none of them is an {role} session of track {track}; archive listing not finished (I7)");
+            }
+
+            SessionPage page = await list(cursor, cancellationToken).ConfigureAwait(false);
+            read++;
+            foreach (SessionInfo session in page.Sessions)
+            {
+                if (session.Archived && string.Equals(session.MetadataTrack, track, StringComparison.Ordinal)
+                    && string.Equals(SessionMeta.Read(session.Metadata!, session.Id).Role, role, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            cursor = page.Next;
+            if (cursor is not null && !cursors.Add(cursor))
+            {
+                throw new LaunchException($"the opencode 2 server gave the same session cursor twice while listing the archived sessions of track {track} (I7)");
+            }
+        }
+        while (cursor is not null);
+
+        return false;
+    }
+
+    /// <summary>
     /// The live sessions of <paramref name="role"/> (I3 for <see cref="SessionMeta.Orchestrator"/>).
     /// </summary>
     public IReadOnlyList<TrackSession> Live(string role) =>

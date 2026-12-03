@@ -27,9 +27,10 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
     public const int MaxOpen = 1000;
 
     /// <summary>
-    /// One wake not delivered: its id, owner track, run id, the run's status and when its last line was written.
+    /// One wake not delivered: its id, owner track, run id, the run's status, when its last line was written, and the
+    /// report path its last undelivered line names (the run dir's report.md; null when none).
     /// </summary>
-    internal sealed record Wake(string Id, string Track, string Run, string? Status, DateTimeOffset? At);
+    internal sealed record Wake(string Id, string Track, string Run, string? Status, DateTimeOffset? At, string? Report = null);
 
     public static UndeliveredWakes None { get; } = new([], Problem: null);
 
@@ -90,7 +91,35 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
         string text = Json.Utf8.GetString(buffer, 0, read);
         // A tail that starts inside a line drops that partial line.
         int first = start > 0 ? text.IndexOf('\n', StringComparison.Ordinal) + 1 : 0;
-        return new UndeliveredWakes(OpenIn(text[first..].Split('\n')), Problem: null);
+        return new UndeliveredWakes(Reconciled(OpenIn(text[first..].Split('\n'))), Problem: null);
+    }
+
+    /// <summary>
+    /// #258: <paramref name="open"/> without the wakes whose run's status.json says <c>wake: delivered</c> (the
+    /// delivered line could not be appended, so the log keeps only undelivered ones). The run's status.json is found next
+    /// to the report path the line names (an absolute path whose folder is named as the run, else it is not looked
+    /// at), read as a run's file (<see cref="StatusFile.ReadHere"/>: not through a link, a regular file, capped); one that
+    /// cannot be read keeps the wake open. Runs on the caller's budgeted thread.
+    /// </summary>
+    internal static List<Wake> Reconciled(List<Wake> open) => [.. open.Where(w => !DeliveredPerStatus(w))];
+
+    private static bool DeliveredPerStatus(Wake w)
+    {
+        if (w.Report is not { } report || !Path.IsPathFullyQualified(report))
+        {
+            return false;
+        }
+
+        string? runDir = Path.GetDirectoryName(report);
+        if (runDir is null || !string.Equals(Path.GetFileName(runDir), w.Run, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        StatusFile.Content content = StatusFile.ReadHere(Path.Combine(runDir, "status.json"));
+        return content.Bytes is { } bytes
+               && StatusFile.ParseObject(bytes, out _) is { } status
+               && Json.Str(status, "wake") is UndeliveredLog.Delivered;
     }
 
     /// <summary>
@@ -113,7 +142,8 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
             }
             else if (state is UndeliveredLog.Undelivered && ServerSession.Str(o, "track", 200) is { } track && OwnerKeys.RunId(ServerSession.Str(o, "run", 200)) is { } run)
             {
-                open[id] = new Wake(id, track, run, ServerSession.Str(o, "status", 64), StatusReader.Time(ServerSession.Str(o, "at", 64)));
+                open[id] = new Wake(id, track, run, ServerSession.Str(o, "status", 64), StatusReader.Time(ServerSession.Str(o, "at", 64)),
+                    ServerSession.Str(o, "report", 4096));
             }
         }
 

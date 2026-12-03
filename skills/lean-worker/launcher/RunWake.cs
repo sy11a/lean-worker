@@ -97,16 +97,16 @@ internal static class RunWake
     }
 
     /// <summary>
-    /// Sends the wake of the v2 run <paramref name="run"/> launched with <paramref name="o"/> to its owner track;
-    /// nothing for any other run. <paramref name="stop"/> is the handler the round armed (null: one is armed here; the
-    /// caller disposes its own). Returns the wake's end state, null when there was no wake. Never throws.
+    /// Sends the wake of the v2 run <paramref name="run"/> launched with <paramref name="o"/> to its owner track through
+    /// <paramref name="server"/>, the server of the round that ends the chain (#261); nothing without one or without an
+    /// owner track. <paramref name="stop"/> is the handler the round armed (null: one is armed here; the caller disposes
+    /// its own). Returns the wake's end state, null when there was no wake. Never throws.
     /// </summary>
-    public static async Task<string?> SendAsync(Options o, RunStatus? live, Ended run, WakeStop? stop = null)
+    public static async Task<string?> SendAsync(Options o, V2Connection? server, RunStatus? live, Ended run, WakeStop? stop = null)
     {
         ArgumentNullException.ThrowIfNull(o);
         ArgumentNullException.ThrowIfNull(run);
-        // The chain's server (Options.WakeServer): a later round's failed server check does not take it away (M3).
-        if (o.WakeServer is not { } server || o.OwnerTrack is not { } track)
+        if (server is null || o.OwnerTrack is not { } track)
         {
             return null;
         }
@@ -114,12 +114,23 @@ internal static class RunWake
         using WakeStop? own = stop is null ? WakeStop.Arm() : null;
         CancellationToken token = (stop ?? own)!.Token;
         string? state = null;
+        Wake? wake = null;
+        UndeliveredLog? log = null;
         try
         {
-            await Console.Out.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-            Wake wake = Wake.For(track, run.RunDir, run.Status, run.ExitCode, run.Refused);
+            // #262: a stdout that cannot be flushed (a closed pipe) is noted and does not stop the send.
+            try
+            {
+                await Console.Out.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception flush) when (flush is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                Note(run.NotePath, "wake: stdout could not be flushed before the send: " + flush.Message);
+            }
+
+            wake = Wake.For(track, run.RunDir, run.Status, run.ExitCode, run.Refused);
             live?.Wake(WakeSender.Pending);
-            UndeliveredLog? log = o.WakeLogPath is { } path ? new UndeliveredLog(path, o.WakeClock) : UndeliveredLog.ForHost();
+            log = o.WakeLogPath is { } path ? new UndeliveredLog(path, o.WakeClock) : UndeliveredLog.ForHost();
             (string? command, string? missing) = RelayCommand(o, run.Excluded);
             using Opencode2Api api = new(server);
             state = await Sender(o, api, (command, missing, RelayName(o, live)), log, run.NotePath).DeliverAsync(wake, token).ConfigureAwait(false);
@@ -131,16 +142,11 @@ internal static class RunWake
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
-            // Never silently nothing (M3): the launcher log and the error stream both say the wake ended undelivered.
+            // Never silently nothing (M3): the launcher log and the error stream both say the wake ended undelivered, and
+            // (#262) undelivered.jsonl gets a line for it, best effort, so K4's readers see it too.
             Note(run.NotePath, "wake failed: " + ex.Message);
-            try
-            {
-                await Console.Error.WriteLineAsync($"wake: not delivered to track {ContextLine.Escape(track)}: {ContextLine.Escape(ex.Message)}; see {ContextLine.Escape(run.NotePath)} (K4)".AsMemory(), CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception write) when (write is IOException or ObjectDisposedException)
-            {
-                // The launcher log line above still says it.
-            }
+            await FailedLineAsync(o, wake, log, ex, run.NotePath).ConfigureAwait(false);
+            await ErrorLineAsync($"wake: not delivered to track {ContextLine.Escape(track)}: {ContextLine.Escape(ex.Message)}; see {ContextLine.Escape(run.NotePath)} (K4)").ConfigureAwait(false);
         }
         finally
         {
@@ -191,9 +197,54 @@ internal static class RunWake
     }
 
     /// <summary>
+    /// #262: the undelivered.jsonl line of a wake step that failed outright, best effort: nothing when the wake itself
+    /// could not be built (the launcher log and stderr still say it), the log the step had or the one it would have had,
+    /// a write that fails noted in the launcher log. Never throws.
+    /// </summary>
+    private static async Task FailedLineAsync(Options o, Wake? wake, UndeliveredLog? log, Exception failure, string notePath)
+    {
+        if (wake is null)
+        {
+            Note(notePath, "wake: no undelivered.jsonl line: the wake could not be built");
+            return;
+        }
+
+        try
+        {
+            log ??= o.WakeLogPath is { } path ? new UndeliveredLog(path, o.WakeClock) : UndeliveredLog.ForHost();
+            if (log is null)
+            {
+                Note(notePath, "wake: no state directory is known, so undelivered.jsonl cannot be written (K4)");
+                return;
+            }
+
+            _ = await log.FailedAsync(wake, WakeSender.NoRoute, target: null, "the wake step failed: " + failure.Message, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            Note(notePath, $"wake: {log?.LogPath ?? UndeliveredLog.FileName} could not be written: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// One line on the error stream, best effort (a closed or broken stream drops it; the launcher log still says it).
+    /// </summary>
+    internal static async Task ErrorLineAsync(string line)
+    {
+        try
+        {
+            await Console.Error.WriteLineAsync(line.AsMemory(), CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception write) when (write is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // The launcher log line still says it.
+        }
+    }
+
+    /// <summary>
     /// One line of the wake's sends in the run's launcher log, best effort.
     /// </summary>
-    private static void Note(string path, string line)
+    internal static void Note(string path, string line)
     {
         try
         {

@@ -12,7 +12,9 @@
 //
 // Never through a link: the folder (mode 0700) and the file (mode 0600, also tightened on an existing file through the
 // open handle) are refused when they are a symbolic link, and on Linux the file must be a regular file with one link,
-// checked before and after the open.
+// checked before and after the open; after the open the handle itself must be the file at the path (#257: its device and
+// inode equal an lstat's, one link), so a path swapped between the check and the open is refused. The append that
+// creates the file fsyncs its folder (and the folder's parent when it made the folder too), best effort.
 
 using System.Text.Json.Nodes;
 
@@ -80,7 +82,7 @@ internal sealed class UndeliveredLog
     /// <paramref name="error"/>. The line holds id, state (undelivered), track, run, status, exit, report, route,
     /// target, error and at, and is on disk when this returns. Returns the line written.
     /// </summary>
-    public async Task<string> FailedAsync(Wake wake, string route, string? target, string error, CancellationToken cancellationToken)
+    public async Task<string> FailedAsync(Wake wake, string route, string? target, string error, CancellationToken cancellationToken, bool unknown = false)
     {
         ArgumentNullException.ThrowIfNull(wake);
         ArgumentNullException.ThrowIfNull(error);
@@ -92,6 +94,11 @@ internal sealed class UndeliveredLog
         line["route"] = route;
         line["target"] = target;
         line["error"] = kept.Length > MaxError ? kept[..MaxError] + "..." : kept;
+        if (unknown)
+        {
+            // #256: a send that may have delivered (a msg-relay killed at its time limit); never sent again.
+            line["unknown"] = true;
+        }
         string written = await AppendAsync(line, cancellationToken).ConfigureAwait(false);
         return written;
     }
@@ -135,11 +142,24 @@ internal sealed class UndeliveredLog
         // The folder made, then the file opened readable and writable (made 0600 when missing) and held exclusively;
         // tried again every LockPoll while another append holds it, up to the lock wait. An IOException (or
         // UnauthorizedAccessException) when the folder or the file is refused or the lock stays held past the wait.
-        EnsureFolder();
+        bool folderMade = EnsureFolder();
+        // #257: whether this append creates the file (then its folder entry is fsynced once the line is on disk).
+        bool created = OperatingSystem.IsLinux() && NativeMethods.EntryOf(LogPath) is null;
         FileStream log = await HeldFile.OpenAsync(LogPath, _clock, _lockWait, What, Rule, cancellationToken).ConfigureAwait(false);
         await using (log.ConfigureAwait(false))
         {
             Write(log, line);
+        }
+
+        if (created)
+        {
+            // Best effort: the line itself is on disk already, so a folder that cannot be synced does not fail it.
+            string folder = Path.GetDirectoryName(LogPath)!;
+            _ = NativeMethods.SyncFolder(folder);
+            if (folderMade)
+            {
+                _ = NativeMethods.SyncFolder(Path.GetDirectoryName(folder)!);
+            }
         }
 
         return line.ToJsonString();
@@ -147,11 +167,18 @@ internal sealed class UndeliveredLog
 
     /// <summary>
     /// Appends <paramref name="line"/> to the held file <paramref name="log"/>, flushed to disk; the path is checked
-    /// again first (still a regular file with one link) and the file's mode made 0600 through the handle.
+    /// again first (still a regular file with one link), on Linux the open file itself is the one at the path (#257:
+    /// the same device and inode as an lstat of the path, a regular file with one link), and the file's mode made 0600
+    /// through the handle.
     /// </summary>
     private void Write(FileStream log, JsonObject line)
     {
         HeldFile.RefuseOther(LogPath, What, Rule);
+        if (OperatingSystem.IsLinux())
+        {
+            RefuseSwapped(log);
+        }
+
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(log.SafeFileHandle, V2HomeFiles.Mode600);
@@ -161,22 +188,53 @@ internal sealed class UndeliveredLog
     }
 
     /// <summary>
-    /// The folder, made with mode 0700 when missing; a link there is refused before and after.
+    /// #257: refuses (an <see cref="IOException"/>) a handle that is not the file now at the path: an lstat of the path
+    /// that is not a regular file with one link, or whose device and inode differ from the handle's (the path was
+    /// swapped between the check and the open, or the open followed a link); also a handle with more than one link.
     /// </summary>
-    private void EnsureFolder()
+    private void RefuseSwapped(FileStream log)
+    {
+        bool added = false;
+        try
+        {
+            log.SafeFileHandle.DangerousAddRef(ref added);
+            NativeMethods.FileIdentity opened = NativeMethods.IdentityOf((int)log.SafeFileHandle.DangerousGetHandle());
+            NativeMethods.FileIdentity? here = NativeMethods.IdentityOf(LogPath);
+            if (here is not { } at || at.Type is not EntryType.Regular || at.Links > 1 || opened.Links > 1
+                || at.DevMajor != opened.DevMajor || at.DevMinor != opened.DevMinor || at.Inode != opened.Inode)
+            {
+                throw new IOException($"{ContextLine.Escape(LogPath)} is not the file that was opened (swapped, a link, or more than one link); {What} is not written to it{Rule}");
+            }
+        }
+        finally
+        {
+            if (added)
+            {
+                log.SafeFileHandle.DangerousRelease();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The folder, made with mode 0700 when missing; a link there is refused before and after. True when this call made
+    /// it (as far as can be told: it was not there before).
+    /// </summary>
+    private bool EnsureFolder()
     {
         string folder = Path.GetDirectoryName(LogPath)!;
         HeldFile.RefuseLink(folder, What, Rule);
+        bool missing = !Directory.Exists(folder);
         if (OperatingSystem.IsWindows())
         {
             _ = Directory.CreateDirectory(folder);
             HeldFile.RefuseLink(folder, What, Rule);
-            return;
+            return missing;
         }
 
         _ = Directory.CreateDirectory(folder, V2HomeFiles.Mode700);
         HeldFile.RefuseLink(folder, What, Rule);
         File.SetUnixFileMode(folder, V2HomeFiles.Mode700);
+        return missing;
     }
 
 }

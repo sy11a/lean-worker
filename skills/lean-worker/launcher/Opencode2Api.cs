@@ -139,12 +139,26 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <inheritdoc/>
     public async Task<SessionPage> ListSessionsAsync(string? cursor, CancellationToken cancellationToken)
     {
+        SessionPage page = await RootPageAsync(cursor, archived: false, cancellationToken).ConfigureAwait(false);
+        return page;
+    }
+
+    /// <inheritdoc/>
+    public async Task<SessionPage> ListArchivedSessionsAsync(string? cursor, CancellationToken cancellationToken)
+    {
+        // The archived=true listing of MEASURED.md HX-K5 (it lists a succession's predecessor), paged as above.
+        SessionPage page = await RootPageAsync(cursor, archived: true, cancellationToken).ConfigureAwait(false);
+        return page;
+    }
+
+    private async Task<SessionPage> RootPageAsync(string? cursor, bool archived, CancellationToken cancellationToken)
+    {
         // A cursor carries its page's filters and order (openapi.json), so the later pages send only it and the size.
         string limit = PageSize.ToString(CultureInfo.InvariantCulture);
         string query = cursor is null
-            ? $"?parentID=null&archived=false&limit={limit}"
+            ? $"?parentID=null&archived={(archived ? "true" : "false")}&limit={limit}"
             : $"?cursor={Uri.EscapeDataString(cursor)}&limit={limit}";
-        const string what = "GET /api/session (root sessions not archived)";
+        string what = archived ? "GET /api/session (archived root sessions)" : "GET /api/session (root sessions not archived)";
         JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
         return SessionPage.Read(answer, what);
     }
@@ -529,7 +543,8 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
 
         if (answer.Status is not HttpStatusCode.OK)
         {
-            throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(answer.Status)}") { HttpStatus = (int)answer.Status };
+            string tagged = answer.Tag is { } t ? $" ({ContextLine.Escape(t.Length > 64 ? t[..64] + "..." : t)})" : string.Empty;
+            throw new LaunchException($"the opencode 2 server answered {what} with HTTP {V2Call.Code(answer.Status)}{tagged}") { HttpStatus = (int)answer.Status, Tag = answer.Tag };
         }
 
         return (Parse(answer.Body ?? throw new LaunchException($"the opencode 2 server's answer to {what} is larger than {MaxBody.ToString(CultureInfo.InvariantCulture)} bytes"), what), holders);

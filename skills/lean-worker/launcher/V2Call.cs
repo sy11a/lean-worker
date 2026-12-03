@@ -20,7 +20,19 @@ internal static class V2Call
     /// What a call gave: its status, and for a 200 the body (null when it is larger than the cap; always null for any
     /// other status).
     /// </summary>
-    internal sealed record Answer(HttpStatusCode Status, byte[]? Body);
+    internal sealed record Answer(HttpStatusCode Status, byte[]? Body)
+    {
+        /// <summary>
+        /// The <c>_tag</c> of a 409's JSON body (2.4.2: <c>ConflictError</c> for a synthetic input id already on another
+        /// session, MEASURED.md HX-K5 c); null for any other status, or a 409 whose body has none or could not be read.
+        /// </summary>
+        public string? Tag { get; init; }
+    }
+
+    /// <summary>
+    /// The most bytes of a 409's body read for its <c>_tag</c>.
+    /// </summary>
+    public const int MaxErrorBody = 64 * 1024;
 
     /// <summary>
     /// A request to <paramref name="pathAndQuery"/> on <paramref name="url"/> with the password (Basic) and, when
@@ -51,6 +63,12 @@ internal static class V2Call
     {
         ArgumentNullException.ThrowIfNull(client);
         using HttpResponseMessage response = await OpenAsync(client, request, down, prefix, timeout, timed, caller).ConfigureAwait(false);
+        if (response.StatusCode is HttpStatusCode.Conflict)
+        {
+            // Issue #259: the body says which conflict it is; only its _tag is kept (read under the same time limit).
+            return new Answer(response.StatusCode, Body: null) { Tag = await ErrorTagAsync(response, timed, caller).ConfigureAwait(false) };
+        }
+
         if (response.StatusCode is not HttpStatusCode.OK)
         {
             return new Answer(response.StatusCode, Body: null);
@@ -63,6 +81,28 @@ internal static class V2Call
         catch (Exception ex) when (MeansDown(ex, caller))
         {
             throw Refusal(ex, request, down, prefix, timeout);
+        }
+    }
+
+    /// <summary>
+    /// The <c>_tag</c> string of the JSON object <paramref name="response"/>'s body holds (at most
+    /// <see cref="MaxErrorBody"/> bytes, read under <paramref name="timed"/>); null when there is none or the body cannot
+    /// be read or parsed. Only a cancellation of <paramref name="caller"/> itself is thrown.
+    /// </summary>
+    private static async Task<string?> ErrorTagAsync(HttpResponseMessage response, CancellationToken timed, CancellationToken caller)
+    {
+        try
+        {
+            byte[]? body = await ServerProbe.ReadCappedAsync(response, MaxErrorBody, timed).ConfigureAwait(false);
+            return body is not null && StrictJson.Parse(body) is JsonObject o && o["_tag"] is JsonValue v && v.TryGetValue(out string? tag) ? tag : null;
+        }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            return null;
         }
     }
 
