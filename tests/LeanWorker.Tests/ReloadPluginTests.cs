@@ -20,7 +20,10 @@ namespace LeanWorker.Tests;
 /// messages, and the metadata to inherit checked at the trigger. The P3-13 review's fixes ("succession review"): M1 no
 /// cause once the successor's step was seen, M2 only a step after the listed prompt, M3 a no-handoff only after a 404
 /// (twice the wait while the successor cannot be read), M3 b reloadFailed re-read with the successor abandoned, M4 a
-/// non-orchestrator's state dropped, m4 the read after the last create, m5 the hooks' trigger. The cases are grouped by
+/// non-orchestrator's state dropped, m4 the read after the last create, m5 the hooks' trigger. P3-13 fix 3: M1' the
+/// succession marks shared by every instance and reload, successor-first-step only after a re-read of the successor's
+/// messages, n1/n3 the R4 sweep of an unprompted or stepless successor (retried until settled), n5 the archive straight
+/// after a seen step, and the edge of one instance's failing reloadFailed write. The cases are grouped by
 /// their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
@@ -31,6 +34,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "R4 stall:", "R4 wait:", "R3 model:",
         "succession review M1:", "succession review M2:", "succession review M3 a:", "succession review M3 b:", "succession review abandon:",
         "succession review m4:", "succession review m5:", "succession review M4:",
+        "succession review M1' a:", "succession review M1' b:", "succession review n1:", "succession review n3:", "succession review n5:", "succession review edge:",
     ];
 
     /// <summary>
@@ -156,7 +160,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void M3b_reloadFailed_read_at_the_drive_before_the_create_or_before_the_prompt_unblocks_and_archives_a_successor_without_a_step_after_its_prompt() => AssertGroup("succession review M3 b:", 2);
 
     [Fact]
-    public void M3b_a_failed_archive_of_the_abandoned_successor_is_logged_not_retried_and_the_predecessor_stays_unblocked() => AssertGroup("succession review abandon:", 1);
+    public void M3b_a_failed_archive_of_the_abandoned_successor_is_logged_and_retried_on_each_drive_until_confirmed_and_the_predecessor_stays_unblocked() => AssertGroup("succession review abandon:", 1);
 
     [Fact]
     public void M4_a_session_read_as_a_non_orchestrator_loses_its_state_and_block_with_one_log_line() => AssertGroup("succession review M4:", 1);
@@ -167,10 +171,30 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     [Fact]
     public void Minor_m5_the_hooks_write_and_end_start_successor_creates_clock_when_every_predecessor_read_fails() => AssertGroup("succession review m5:", 1);
 
+    // ---- P3-13 fix 3 (M1', n1, n3, n5) ----
+
+    [Fact]
+    public void M1prime_once_one_instance_saw_the_successors_step_another_instance_or_a_reloaded_one_decides_no_successor_first_step() => AssertGroup("succession review M1' a:", 1);
+
+    [Fact]
+    public void M1prime_a_failed_drive_re_reads_the_successors_messages_a_step_decides_nothing_a_failing_read_decides_at_twice_the_wait() => AssertGroup("succession review M1' b:", 1);
+
+    [Fact]
+    public void N1_a_pending_sweep_is_driven_by_a_check_reading_reloadFailed_by_the_scan_despite_reloadFailed_and_by_the_drive_timer() => AssertGroup("succession review n1:", 3);
+
+    [Fact]
+    public void N3_after_this_instances_own_R4_the_sweep_is_retried_on_each_drive_until_a_404_a_confirmed_archive_or_a_step() => AssertGroup("succession review n3:", 3);
+
+    [Fact]
+    public void N5_once_the_successors_step_was_seen_a_drive_goes_straight_to_the_archive_with_no_message_read() => AssertGroup("succession review n5:", 1);
+
+    [Fact]
+    public void Edge_a_reloadFailed_write_failing_in_one_instance_holds_another_at_its_line_on_the_shared_sweep_until_it_settles() => AssertGroup("succession review edge:", 1);
+
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 102, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 112, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }
