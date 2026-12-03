@@ -2585,42 +2585,224 @@ test("succession review n5: once the successor's step after its prompt was seen,
   eq([r.reads.length, archiveTries(), r.state(id).done, isArchived(r, next)], [reads, 3, true, false], "the first instance: done with no read, the successor live")
 })
 
-test("succession review edge: instance A's reloadFailed write keeps failing while B holds the predecessor at its line: B's drives go to the shared sweep (B stays at its line, no clock) until the sweep settles, then B decides its own cause", async () => {
+// ---- P3-13 fix 4: the succession's decided R4 {cause, at} shared beside the sweep mark, adopted by every instance ----
+
+// A's decision: successor-first-step at 2000.
+const A_AT = new Date(2000).toISOString()
+const A_FAILED = { at: A_AT, cause: "successor-first-step" }
+// The unblock of an instance that adopted the succession's decided cause and time.
+const adoptedLine = (id: string, cause = "successor-first-step", at = A_AT): string => `session ${id}: unblocked: the reload failed (${cause}: decided for this succession at ${at})`
+// A's metadata write (ctx.session.update, then PATCH {metadata}) failing; with archiveFails also its PATCH of `next`.
+const failingWrite = (r: any, id: string, next = "", archiveFails = false): void => {
+  r.updateFail = "update failed"
+  r.onSend = async (method: string, path: string, body: any) =>
+    method === "PATCH" && ((path === "/api/session/" + id && isObj(body?.metadata)) || (archiveFails && path === "/api/session/" + next)) ? json({ error: "boom" }, 500) : undefined
+}
+// The predecessor prompted its successor (no step); B (another instance, unless withB is false) checked it at its line;
+// A decides successor-first-step at 2000 and its reloadFailed write fails (and its archive of the successor too with
+// archiveFails), so the decision is only in the shared marks.
+const decidedByA = async (id: string, archiveFails = false, withB = true): Promise<{ r: any; next: string; b: any }> => {
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  let b: any = null
+  if (withB) {
+    b = await fresh(r, { failureWaitMs: 1000 })
+    await b.check(id)
+    eq(b.state(id)?.cause, "line", id + ": B at its line")
+  }
+  failingWrite(r, id, next, archiveFails)
+  r.clock = 2000
+  await r.drive(id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], [null, true, undefined], id + ": A unblocked, its write failed")
+  expect(logged(r, `session ${id}: ctx.session.update failed`) === 1, id + ": A's log: " + r.logs.join(" | "))
+  return { r, next, b }
+}
+// The drives a guard or a check kicked, run out.
+const kicked = async (): Promise<void> => { await sleep(20); await settle() }
+
+test("succession review edge: instance A's reloadFailed write keeps failing while B holds the predecessor at its line: B is unblocked at once with A's cause and time (its tool guard, no drive), writes A's {cause, at} and decides no cause of its own; a failing sweep in B never blocks B", async () => {
   for (const successorRead of ["answers", "fails"]) {
     const id = successorRead === "answers" ? "edga" : "edgf"
-    const { r, next } = await prompted(id, { failureWaitMs: 1000 })
-    const b = await fresh(r, { failureWaitMs: 1000 })
-    await b.check(id)
-    eq(b.state(id)?.cause, "line", successorRead + ": B at its line")
-    // A decides successor-first-step; its metadata write (ctx.session.update, then PATCH {metadata}) keeps failing.
-    r.updateFail = "update failed"
-    r.onSend = async (method: string, path: string, body: any) => method === "PATCH" && path === "/api/session/" + id && isObj(body?.metadata) ? json({ error: "boom" }, 500) : undefined
-    r.clock = 2000
-    await r.drive(id)
-    eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], [null, true, undefined], successorRead + ": A unblocked, its write failed")
-    expect(logged(r, `session ${id}: ctx.session.update failed`) === 1 && logged(r, `session ${id}: the succession's step failed`) >= 1, successorRead + ": A's log: " + r.logs.join(" | "))
-    if (successorRead === "fails") b.getFails.add(next)
-    const bDrives = successorRead === "fails" ? [2000, 3000, 1000 + 600000] : [2000]
-    for (const at of bDrives) {
+    const fails = successorRead === "fails"
+    // "fails": A's archive of the successor fails too (the sweep stays pending) and B's reads of the successor fail.
+    const { r, next, b } = await decidedByA(id, fails)
+    expect(logged(r, `session ${id}: the succession's step failed`) >= 1, successorRead + ": A's failed drive is not logged: " + r.logs.join(" | "))
+    if (fails) {
+      eq([logged(r, sweepFailed(id)), isArchived(r, next)], [1, false], "fails: A's sweep failed in its own drive")
+      b.getFails.add(next)
+    } else {
+      eq([isArchived(r, next), logged(r, sweptLine(id, next))], [true, 1], "answers: A's own drive swept (archived) the successor while its write failed")
+    }
+    // B's next tool call, no drive of B before it.
+    await b.allowed("shell", { command: "echo x" }, id)
+    eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], successorRead + ": B unblocked at once with A's cause and time")
+    await kicked()
+    eq(metaOf(b, id).reloadFailed, A_FAILED, successorRead + ": B's write (the guard's drive) carries A's {cause, at}")
+    for (const at of [2000, 3000, 1000 + 600000]) {
       b.clock = at
       await b.drive(id)
-      eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed], ["line", false, undefined], successorRead + ": B after a drive at " + String(at))
-      await b.refused("shell", { command: "echo x" }, "context line", id)
+      eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed], [null, true, A_FAILED], successorRead + ": B after a drive at " + String(at))
+      await b.allowed("shell", { command: "echo x" }, id)
     }
-    if (successorRead === "fails") {
-      eq([logged(b, sweepFailed(id)), b.sent("PATCH", "/api/session/" + next).length, isArchived(b, next)], [3, 0, false], "fails: B's drives each fail the sweep, never reach a clock")
+    if (fails) {
+      eq([logged(b, sweepFailed(id)), b.sent("PATCH", "/api/session/" + next).length, isArchived(b, next)], [4, 0, false], "fails: the guard's drive and B's three drives each fail the sweep")
       b.getFails.delete(next)
       await b.drive(id)
-      eq([b.state(id).cause, isArchived(b, next)], ["line", true], "fails: B's sweep settles (the successor archived), B still at its line")
+      eq([b.state(id).cause, b.state(id).reloadFailed, isArchived(b, next), logged(b, sweptLine(id, next))], [null, true, true, 1], "fails: B's sweep settles (the successor archived), B unblocked")
     } else {
-      eq([b.sent("PATCH", "/api/session/" + next).length, isArchived(b, next), logged(b, sweptLine(id, next))], [1, true, 1], "answers: B's first drive swept (archived) the successor")
+      eq(b.sent("PATCH", "/api/session/" + next).length, 0, "answers: B sends no archive (A's sweep settled)")
     }
-    // The next drive of B: the successor reads as archived, so B decides successor-create itself and writes it.
-    await b.drive(id)
-    eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed?.cause], [null, true, "successor-create"], successorRead + ": B decides successor-create")
+    eq([b.updates.length, b.updates[0]?.metadata?.reloadFailed], [1, A_FAILED], successorRead + ": B's one write")
+    eq([logged(b, "unblocked: the reload failed"), logged(b, "(successor-create"), logged(b, "(no-handoff")], [1, 0, 0], successorRead + ": one unblock in B, no second cause")
     await r.drive(id)
-    eq([metaOf(r, id).reloadFailed?.cause, isArchived(r, id)], ["successor-create", false], successorRead + ": A leaves B's reloadFailed as is; the predecessor live")
+    eq([metaOf(r, id).reloadFailed, isArchived(r, id), r.state(id).reloadFailed], [A_FAILED, false, true], successorRead + ": A leaves the reloadFailed as is; the predecessor live")
   }
+})
+
+test("R4 shared read: B, holding the predecessor at its line, adopts A's decided cause before its read of the predecessor, which fails past twice B's wait: unblocked with A's cause and time, no cause of its own; A's {cause, at} written once the read answers", async () => {
+  const id = "r4sr"
+  const { b } = await decidedByA(id)
+  predecessorReads(b, id, true)
+  b.clock = 3500
+  await b.drive(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed, b.updates.length], [null, true, undefined, 0], "B's drive with the predecessor's reads failing")
+  eq([logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [1, 1], "B's one unblock, with A's cause and time")
+  await b.allowed("shell", { command: "echo x" }, id)
+  predecessorReads(b, id, false)
+  b.clock = 4000
+  await b.drive(id)
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [A_FAILED, 1], "A's {cause, at} written by B once the read answers")
+})
+
+test("R4 shared sweep: A's own reloadFailed write failing still sweeps in the same drive: a stepless prompted successor (successor-first-step) or an unprompted one (successor-create) archived and confirmed; the write follows once it succeeds", async () => {
+  // A successor prompted without a step: successor-first-step at 2000.
+  const s = "r4ss"
+  const p = await prompted(s, { failureWaitMs: 1000 })
+  failingWrite(p.r, s)
+  p.r.clock = 2000
+  await p.r.drive(s)
+  eq([p.r.state(s).cause, p.r.state(s).reloadFailed, metaOf(p.r, s).reloadFailed], [null, true, undefined], "stepless: A unblocked, its write failed")
+  const tries = (r: any, next: string): number => r.sent("PATCH", "/api/session/" + next).length
+  eq([tries(p.r, p.next), isArchived(p.r, p.next), logged(p.r, sweptLine(s, p.next))], [1, true, 1], "stepless: archived in the same drive")
+  await p.r.drive(s)
+  eq([tries(p.r, p.next), metaOf(p.r, s).reloadFailed], [1, undefined], "stepless: the next drive (the write failing) sends no archive again")
+  p.r.updateFail = null
+  p.r.onSend = null
+  await p.r.drive(s)
+  eq([metaOf(p.r, s).reloadFailed, isArchived(p.r, s)], [A_FAILED, false], "stepless: the write once it succeeds, the predecessor live")
+  // A successor another instance created (never prompted): successor-create at the trigger's wait, the successor's GET
+  // failing until the first read at the wait.
+  const u = "r4su"
+  const r = await atLine({ id: u, failureWaitMs: 1000 })
+  const next = addSuccessor(r, u)
+  let failNext = true
+  r.getFails = {
+    has: (x: string): boolean => {
+      if (x !== next || !failNext) return false
+      if (r.clock >= 2500) failNext = false
+      return true
+    },
+    add: (): void => undefined,
+    delete: (): void => undefined,
+  }
+  r.clock = 1500
+  await r.after(u)
+  await r.end(u)
+  await r.drive(u)
+  eq([r.state(u).cause, r.state(u).reloadFailed], ["line", false], "unprompted: before the wait")
+  failingWrite(r, u)
+  r.clock = 2500
+  await r.drive(u)
+  eq([r.state(u).cause, r.state(u).reloadFailed, metaOf(r, u).reloadFailed], [null, true, undefined], "unprompted: successor-create, its write failed")
+  eq([tries(r, next), isArchived(r, next), logged(r, sweptLine(u, next)), promptsTo(r, next).length], [1, true, 1, 0], "unprompted: archived in the same drive, never prompted")
+  r.updateFail = null
+  r.onSend = null
+  await r.drive(u)
+  eq([metaOf(r, u).reloadFailed, isArchived(r, u)], [{ at: new Date(2500).toISOString(), cause: "successor-create" }, false], "unprompted: the write once it succeeds")
+})
+
+test("R4 shared check: B's check of the predecessor over its line, while A's decided cause is only in the shared marks (its write failing), adopts it: B not at its line again, no line steer, its tools allowed, A's {cause, at} written by the drive the check kicked", async () => {
+  const id = "r4sc"
+  const { b } = await decidedByA(id)
+  const steers = promptsTo(b, id).length
+  await b.check(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B's check adopted A's cause")
+  await kicked()
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "the check's drive wrote A's {cause, at}")
+  await b.check(id)
+  eq([b.state(id).cause, promptsTo(b, id).length, logged(b, "unblocked: the reload failed")], [null, steers, 1], "a later check: not at its line, no steer, one unblock")
+  await b.allowed("shell", { command: "echo x" }, id)
+})
+
+test("R4 shared reload: a fresh instance after a reload, while A's decided cause is only in the shared marks (its write failing), adopts it: its check and a tool call (with or without a check first) allowed, reloadFailed, A's {cause, at} written once", async () => {
+  const id = "r4sl"
+  const { r } = await decidedByA(id, false, false)
+  const p = await fresh(r, { failureWaitMs: 1000 })
+  await p.check(id)
+  eq([p.state(id).cause, p.state(id).reloadFailed], [null, true], "the reloaded instance's check")
+  await p.allowed("shell", { command: "echo x" }, id)
+  // Another one, its first contact a tool call (the guard's own check).
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  await q.allowed("shell", { command: "echo x" }, id)
+  eq([q.state(id).cause, q.state(id).reloadFailed], [null, true], "the instance whose first contact is a tool call")
+  await kicked()
+  eq([metaOf(p, id).reloadFailed, p.updates.length + q.updates.length], [A_FAILED, 1], "A's {cause, at} written once")
+  eq([logged(p, "(successor-create"), logged(q, "(successor-create"), logged(p, "(no-handoff"), logged(q, "(no-handoff")], [0, 0, 0, 0], "no second cause")
+})
+
+test("R4 shared failing sweep: B's own sweep of the successor (its archive PATCH failing) never blocks B: unblocked with A's cause at each drive (2 s, 3 s, 601 s), sweepFailed logged and retried, settled (archived) once the PATCH answers", async () => {
+  const id = "r4sf"
+  const { next, b } = await decidedByA(id, true)
+  b.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  const tries = (): number => b.sent("PATCH", "/api/session/" + next).length
+  let n = 0
+  for (const at of [2000, 3000, 1000 + 600000]) {
+    n++
+    b.clock = at
+    await b.drive(id)
+    eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, sweepFailed(id)), tries(), isArchived(b, next)], [null, true, n, n, false], "B's drive at " + String(at))
+    await b.allowed("shell", { command: "echo x" }, id)
+  }
+  eq([metaOf(b, id).reloadFailed, logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [A_FAILED, 1, 1], "A's {cause, at} written by B, one unblock")
+  b.onSend = null
+  await b.drive(id)
+  eq([tries(), isArchived(b, next), logged(b, sweptLine(id, next)), b.state(id).cause], [n + 1, true, 1, null], "settled once the PATCH answers")
+  await b.drive(id)
+  eq([tries(), isArchived(b, id)], [n + 1, false], "no archive once settled, the predecessor live")
+})
+
+test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (another instance's) from the metadata, a later R4 of that succession (B's drive, its predecessor reads failing past twice its wait) keeps that cause and at: no write of another", async () => {
+  const id = "r4sa"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  const b = await fresh(r, { failureWaitMs: 1000 })
+  await b.check(id)
+  eq(b.state(id)?.cause, "line", "B at its line")
+  const written = { at: new Date(1200).toISOString(), cause: "no-handoff" }
+  const s = r.sessions.get(id)
+  s.metadata = { ...s.metadata, reloadFailed: written }
+  r.clock = 1200
+  await r.drive(id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, isArchived(r, next)], [null, true, true], "A's abandon: unblocked, the successor swept")
+  predecessorReads(b, id, true)
+  b.clock = 3500
+  await b.drive(id)
+  eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], "B unblocked")
+  predecessorReads(b, id, false)
+  b.clock = 4000
+  await b.drive(id)
+  await b.drive(id)
+  const metadataWrites = (x: any): number => x.updates.length + x.sends.filter((m: any) => m.method === "PATCH" && m.path === "/api/session/" + id && isObj(m.body?.metadata)).length
+  eq([metaOf(b, id).reloadFailed, metadataWrites(r), metadataWrites(b)], [written, 0, 0], "the metadata keeps the cause and at abandon read; no write")
+})
+
+test("R4 shared guard: once A decided (its write failing), B's tool guard (execute.before) lets the next tool through with no drive or check in between, and every later one", async () => {
+  const id = "r4sg"
+  const { b } = await decidedByA(id)
+  await b.allowed("shell", { command: "echo x" }, id)
+  await b.allowed("write", { filePath: "/elsewhere/x.md", content: "x" }, id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B after the guard")
+  await kicked()
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "the guard's drive wrote A's {cause, at}")
+  await b.allowed("shell", { command: "echo y" }, id)
 })
 
 // ---- idempotence and resumption ----

@@ -23,7 +23,9 @@ namespace LeanWorker.Tests;
 /// non-orchestrator's state dropped, m4 the read after the last create, m5 the hooks' trigger. P3-13 fix 3: M1' the
 /// succession marks shared by every instance and reload, successor-first-step only after a re-read of the successor's
 /// messages, n1/n3 the R4 sweep of an unprompted or stepless successor (retried until settled), n5 the archive straight
-/// after a seen step, and the edge of one instance's failing reloadFailed write. The cases are grouped by
+/// after a seen step, and the edge of one instance's failing reloadFailed write. P3-13 fix 4 ("R4 shared"): the decided
+/// R4 {cause, at} shared beside the sweep mark and adopted by every instance (tool guard, check, drive, a reload), a
+/// failing write that still sweeps, a failing sweep that never blocks, one cause per succession. The cases are grouped by
 /// their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
@@ -35,6 +37,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "succession review M1:", "succession review M2:", "succession review M3 a:", "succession review M3 b:", "succession review abandon:",
         "succession review m4:", "succession review m5:", "succession review M4:",
         "succession review M1' a:", "succession review M1' b:", "succession review n1:", "succession review n3:", "succession review n5:", "succession review edge:",
+        "R4 shared read:", "R4 shared sweep:", "R4 shared check:", "R4 shared reload:", "R4 shared failing sweep:", "R4 shared abandon:", "R4 shared guard:",
     ];
 
     /// <summary>
@@ -188,8 +191,31 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     [Fact]
     public void N5_once_the_successors_step_was_seen_a_drive_goes_straight_to_the_archive_with_no_message_read() => AssertGroup("succession review n5:", 1);
 
+    // ---- P3-13 fix 4 (the decided R4 shared beside the sweep mark, adopted by every instance) ----
+
     [Fact]
-    public void Edge_a_reloadFailed_write_failing_in_one_instance_holds_another_at_its_line_on_the_shared_sweep_until_it_settles() => AssertGroup("succession review edge:", 1);
+    public void Edge_a_reloadFailed_write_failing_in_one_instance_unblocks_another_at_once_with_its_cause_and_time_and_a_failing_sweep_never_blocks_it() => AssertGroup("succession review edge:", 1);
+
+    [Fact]
+    public void R4_shared_an_instance_adopts_the_decided_cause_before_its_failing_read_of_the_predecessor_and_decides_none_of_its_own() => AssertGroup("R4 shared read:", 1);
+
+    [Fact]
+    public void R4_shared_an_instances_own_failing_reloadFailed_write_still_sweeps_the_successor_in_the_same_drive() => AssertGroup("R4 shared sweep:", 1);
+
+    [Fact]
+    public void R4_shared_a_check_adopts_the_decided_cause_and_never_puts_the_predecessor_at_its_line_again() => AssertGroup("R4 shared check:", 1);
+
+    [Fact]
+    public void R4_shared_a_fresh_instance_after_a_reload_adopts_the_decided_cause_in_its_check_and_its_tool_guard() => AssertGroup("R4 shared reload:", 1);
+
+    [Fact]
+    public void R4_shared_a_failing_sweep_never_blocks_the_instance_and_is_retried_until_it_settles() => AssertGroup("R4 shared failing sweep:", 1);
+
+    [Fact]
+    public void R4_shared_a_later_R4_keeps_the_cause_and_time_abandon_read_from_the_metadata() => AssertGroup("R4 shared abandon:", 1);
+
+    [Fact]
+    public void R4_shared_the_tool_guard_lets_the_next_tool_through_after_an_adopt_with_no_drive_in_between() => AssertGroup("R4 shared guard:", 1);
 
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
