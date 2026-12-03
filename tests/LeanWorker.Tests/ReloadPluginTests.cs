@@ -15,13 +15,17 @@ namespace LeanWorker.Tests;
 /// command as a real script, the line files' real stamps), and the P3-12 review's fixes ("review M2:", "review M3:",
 /// "review minor:"). P3-13 (#196 part 2): R3's trigger and succession, R4's three causes, two instances sharing the
 /// drive chain, the resumption by a reloaded instance and by the scan, #279, #282, #283 and R5's compaction hook. The
-/// cases are grouped by their name's prefix, one fact per group.
+/// P3-13 fix: a drive read that keeps failing decides R4 by its clock ("R4 stall:"), LEAN_WORKER_RELOAD_WAIT_SECONDS
+/// ("R4 wait:"), the successor's model and agent ("R3 model:"), R5 adding the handoff to the request's system or
+/// messages, and the metadata to inherit checked at the trigger. The cases are grouped by their name's prefix, one fact
+/// per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 {
     private static readonly string[] _prefixes = ["load:", "scope:", "C1:", "R1", "message read:", "line:", "R2", "fail closed:", "concurrency:", "bound:", "password:", "GET /api/model:", "command:", "stamp:", "review M2:", "review M3:", "review minor:",
         "R3 trigger:", "R3 succession:", "R4 no-handoff:", "R4:", "R4 successor-create:", "R4 successor-first-step:", "idempotence:", "resume:", "#279:", "#282:", "#283:", "R5:",
+        "R4 stall:", "R4 wait:", "R3 model:",
     ];
 
     /// <summary>
@@ -119,12 +123,23 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     public void Issue_283_the_session_read_is_bounded_and_falls_back_to_the_servers_get() => AssertGroup("#283:", 1);
 
     [Fact]
-    public void R5_the_compaction_hook_sets_the_handoff_as_the_summary_only_for_an_orchestrator_with_one() => AssertGroup("R5:", 1);
+    public void R5_the_compaction_hook_adds_the_handoff_to_the_requests_system_or_messages_never_the_summary_only_for_an_orchestrator_with_one() => AssertGroup("R5:", 3);
+
+    // ---- P3-13 fix ----
+
+    [Fact]
+    public void R4_a_drive_read_that_keeps_failing_decides_the_cause_of_where_the_succession_stands_by_its_clock() => AssertGroup("R4 stall:", 3);
+
+    [Fact]
+    public void R4_the_wait_is_LEAN_WORKER_RELOAD_WAIT_SECONDS_5_to_600_else_600_and_the_seam_wins() => AssertGroup("R4 wait:", 2);
+
+    [Fact]
+    public void R3_the_successor_takes_the_predecessors_model_and_agent_from_its_newest_finished_step_else_the_session() => AssertGroup("R3 model:", 1);
 
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 83, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 91, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }

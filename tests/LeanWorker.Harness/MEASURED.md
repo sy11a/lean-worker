@@ -504,17 +504,38 @@ predecessor. To record: the successor's metadata and model (the plugin's create 
 shapes (the tool part and the `idle` message the read-side trigger assumes), the plugin's lines.
 Not yet run.
 
+P3-13 fix (`2b290d4`): the create passes the predecessor's `model` (`Model.Ref`) and `agent`. To record:
+- the successor's `model` and `agent` as the server holds them: _(to fill)_;
+- the model the successor's stub requests ask for, and whether it is the predecessor's ("the successor uses the
+  predecessor's model: True/False"): _(to fill)_;
+- whether 2.4.2 accepted the create with `model` and `agent` (no `successor-create` from a rejected body): _(to fill)_.
+
 ## HX-R4-reload-failures (P3-13)
 
 `SuccessionCases.HX_R4_reload_failuresAsync`: only `successor-create` is driven (a wrong session already at the
 successor's id). `no-handoff` and `successor-first-step` wait `FAILURE_WAIT_MS` (10 min, a constant with no environment
 knob); a failed first step would need a model error the stub has no marker for. Not yet run.
 
+P3-13 fix (`2b290d4`): the rig's server has `LEAN_WORKER_RELOAD_WAIT_SECONDS=5`, and all three causes are driven in one
+server: `successor-create` as before; `no-handoff` (an orchestrator past its line that writes no handoff);
+`successor-first-step` (a predecessor whose hand-made track `hx-succession SLOW=60 r4` puts the stub's `SLOW=60` into
+the successor's prompt only, so its first step takes 60 s). To record:
+- `no-handoff`: decided within the 120 s limit, its `reloadFailed`, the plugin's reason text (`5 seconds`): _(to fill)_;
+- `successor-first-step`: the successor created and prompted, decided within the limit, nothing archived: _(to fill)_;
+- whether the plugins accepted the hand-made track (no refusal of the predecessor's handoff write): _(to fill)_.
+
 ## HX-R5-compaction-backstop (P3-13)
 
 `SuccessionCases.HX_R5_compaction_backstopAsync`: `compaction.buffer` as install computes it for the shipped line
 (`"55%"`), a handoff on disk, one step at 50 %. To record: whether native compaction starts, whether the plugin's hook
 sets the handoff as the summary, and whether 2.4.2 still makes a model call for the summary. Not yet run.
+
+P3-13 fix (`2b290d4`): 2.4.2 ignores a hook-set `summary` (the run on `0067f4f`: the summary calls ran, the handoff
+reached neither them nor the messages). The hook now adds the handoff text to the request's `system` or `messages`; the
+case asserts a stub request of the compaction carries it. To record:
+- the branch the plugin's log line names (`system`, `messages` or not added): _(to fill)_;
+- which stub requests carry the text, and where (the message's index and role): _(to fill)_;
+- whether the session's messages then hold the text (the stub's summary answer does not echo it): _(to fill)_.
 
 ## HX-279-steer-at-turn-end (P3-13)
 

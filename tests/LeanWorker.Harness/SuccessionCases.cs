@@ -13,8 +13,9 @@ namespace LeanWorker.Harness;
 /// unit's lean-worker variables, served as the unit serves it). Sessions are made through the API with the metadata
 /// <c>opencode2 orchestrator</c> writes, every tool allowed; the stub model reports <c>PROMPT_TOKENS</c> per call and calls tools
 /// by <c>TOOL_SEQ</c>/<c>NEXT_SEQ</c>. The plugin's clocks are its own (drive every 15 s, scan after 10 s then every
-/// 60 s, R4's 10 minutes: <c>FAILURE_WAIT_MS</c> is a constant with no environment knob, so only causes that need no
-/// wait are driven here). Each case writes what it saw, with the plugin's log lines, to <c>measure/&lt;case&gt;.txt</c>.
+/// 60 s); R4's two waits are 10 minutes unless the server's environment sets <c>LEAN_WORKER_RELOAD_WAIT_SECONDS</c>
+/// (5..600), which HX-R4-reload-failures sets to 5 to drive all three causes. Each case writes what it saw, with the
+/// plugin's log lines, to <c>measure/&lt;case&gt;.txt</c>.
 /// </summary>
 [Collection(LauncherInProcessDefinition.Name)]
 [UnsupportedOSPlatform("windows")]
@@ -241,8 +242,9 @@ public sealed class SuccessionCases : IAsyncDisposable
     /// within 120 s the plugin creates the successor (the fixed id, generation 2, the predecessor named), prompts it with
     /// the succession steer (listed in its messages, the stub's request carrying the text), its first step finishes, and
     /// the predecessor is archived. Written down: the plugin's lines, both sessions, the predecessor's message shapes
-    /// (the tool part and the idle message the read-side trigger assumes), and the successor's model (the plugin's create
-    /// gives none).
+    /// (the tool part and the idle message the read-side trigger assumes), and the successor's model and agent (the
+    /// plugin's create now passes the predecessor's) and whether the stub requests of the successor name the
+    /// predecessor's model.
     /// </summary>
     [Fact]
     public async Task HX_R3_successionAsync()
@@ -261,8 +263,10 @@ public sealed class SuccessionCases : IAsyncDisposable
         string handoff = File.Exists(Handoff) ? await File.ReadAllTextAsync(Handoff, Cancel) : "(absent)";
         JsonArray nextMessages = await MessagesAsync(server, successor);
         string prompt = SteerId(successor, "succession");
-        bool carried = _rig.Stub.AgentBodies.Skip(before).Any(b => b.Contains("continues the work of orchestrator session " + predecessor, StringComparison.Ordinal));
+        string[] successorBodies = [.. _rig.Stub.AgentBodies.Skip(before).Where(b => b.Contains("continues the work of orchestrator session " + predecessor, StringComparison.Ordinal))];
+        bool carried = successorBodies.Length > 0;
         string seen = "predecessor " + predecessor + ", successor " + successor + "\nhandoff: " + handoff
+            + "\n" + ModelNote(await SessionOfAsync(server, predecessor), next, successorBodies)
             + "\nturn calls: " + Text(turn.CallIds.Length) + "\npredecessor archived within " + Text((int)_drive.TotalSeconds) + " s: " + archived
             + "\nsuccessor: " + M7Probe.Clip(next?.ToJsonString() ?? "(404)", 2000) + "\nsuccession steer " + prompt + " listed: "
             + nextMessages.Any(m => HookLog.Text(m?["id"]) == prompt) + "; carried by a stub request: " + carried
@@ -281,17 +285,48 @@ public sealed class SuccessionCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// HX-R4-reload-failures, cause <c>successor-create</c> (the one the rig drives without the 10 minutes): a session
-    /// that is not the predecessor's successor already holds the successor's id; the first drive at the line decides R4:
-    /// the predecessor's metadata gets <c>reloadFailed {at, cause: "successor-create"}</c> (the rest kept), it is unblocked
-    /// (a later shell call runs, no line steer again), and no second session is created. <c>no-handoff</c> and
-    /// <c>successor-first-step</c> wait <c>FAILURE_WAIT_MS</c> (10 min, a constant, no environment knob): not driven here
-    /// (their decisions are covered through the seams in ReloadPluginTests); a first step that fails at once (an
-    /// <c>idle</c> outcome failed) would need a model error the stub gives no marker for.
+    /// HX-R3's record of the successor's model (P3-13 fix): the predecessor's and the successor's <c>model</c> and
+    /// <c>agent</c> as the server holds them, the model the successor's stub requests ask for (the OpenAI body's
+    /// <c>model</c>), and whether the successor uses the predecessor's model.
+    /// </summary>
+    private static string ModelNote(JsonNode? predecessor, JsonNode? successor, string[] successorBodies)
+    {
+        JsonNode? model = predecessor?["model"];
+        string[] asked = [.. successorBodies.Select(b => HookLog.Text(JsonNode.Parse(b)?["model"]) ?? "(none)").Distinct(StringComparer.Ordinal)];
+        bool same = asked.Length > 0 && asked.All(m => m == V2LaunchRig.ModelId) && SameRef(model, successor?["model"]);
+        return "predecessor model " + Json(model) + ", agent " + Json(predecessor?["agent"])
+            + "\nsuccessor model " + Json(successor?["model"]) + ", agent " + Json(successor?["agent"])
+            + "\nthe successor's stub requests ask for " + string.Join(", ", asked) + "; the successor uses the predecessor's model: " + same;
+    }
+
+    /// <summary>
+    /// Whether two <c>Model.Ref</c>s name the same model id and provider.
+    /// </summary>
+    private static bool SameRef(JsonNode? a, JsonNode? b) =>
+        HookLog.Text(a?["id"]) == HookLog.Text(b?["id"]) && HookLog.Text(a?["providerID"]) == HookLog.Text(b?["providerID"]);
+
+    /// <summary>
+    /// HX-R4-reload-failures, the server's <c>LEAN_WORKER_RELOAD_WAIT_SECONDS=5</c>, all three causes in one server:
+    /// <list type="bullet">
+    /// <item><c>successor-create</c>: a session that is not the predecessor's successor already holds the successor's
+    /// id; the first drive at the line decides R4: the predecessor's metadata gets <c>reloadFailed {at, cause:
+    /// "successor-create"}</c> (the rest kept), it is unblocked (a later shell call runs, no line steer again), and no
+    /// second session is created.</item>
+    /// <item><c>no-handoff</c>: a session past its line that writes no handoff gets <c>reloadFailed</c> with this cause
+    /// within the drive after the 5 s wait.</item>
+    /// <item><c>successor-first-step</c>: the predecessor's track carries the stub's <c>SLOW=60</c> as a word, which only
+    /// the successor's prompt names (the line steer names the handoff path, not the track): the successor is created
+    /// and prompted, its first step takes 60 s, so the drive after the 5 s wait decides this cause; nothing is
+    /// archived. The track is not a valid track name (built by hand, not through <see cref="SessionMeta"/>); the reload
+    /// and guard plugins do not check it.</item>
+    /// </list>
+    /// A first step that fails at once (an <c>idle</c> outcome failed) is not driven (a model error the stub gives no
+    /// marker for in the plugin's prompt).
     /// </summary>
     [Fact]
     public async Task HX_R4_reload_failuresAsync()
     {
+        _rig.ServerVariables["LEAN_WORKER_RELOAD_WAIT_SECONDS"] = "5";
         OpencodeServer server = await StartAsync();
         await using EventStream events = await EventStream.OpenAsync(server, Cancel);
         const string run = "20261203-010000-orchestrator-000013b1";
@@ -313,8 +348,10 @@ public sealed class SuccessionCases : IAsyncDisposable
             + "\nreloadFailed within " + Text((int)_drive.TotalSeconds) + " s: " + decided + " " + Json(failed)
             + "\nmetadata after: " + Json(meta) + "\nshell after the failure: " + (File.Exists(marker) ? "ran" : "did not run") + " (" + Text(after.CallIds.Length) + " calls)"
             + "\nrequests after the failure naming the plugin's steer: " + Text(steers)
-            + "\nno-handoff, successor-first-step: not driven (FAILURE_WAIT_MS 10 min, a constant, no environment knob)"
             + "\nplugin lines:\n" + string.Join('\n', PluginLines(server, predecessor, successor));
+        (string? quietCause, string quietSeen) = await NoHandoffAsync(server, events);
+        (string? slowCause, bool slowSuccessor, bool slowArchived, string slowSeen) = await FirstStepAsync(server, events);
+        seen += "\n\n" + quietSeen + "\n\n" + slowSeen;
         GuardRun.Note(nameof(HX_R4_reload_failuresAsync), seen);
 
         Assert.True(decided, "no reloadFailed in the predecessor's metadata:\n" + seen);
@@ -323,14 +360,60 @@ public sealed class SuccessionCases : IAsyncDisposable
         Assert.Equal((Track, run, 1), (HookLog.Text(meta?["track"]), HookLog.Text(meta?["run"]), meta?["generation"]?.GetValue<int>()));
         Assert.True(File.Exists(marker), "the shell call after the failure did not run (still held at the line):\n" + seen);
         Assert.False(Archived(await SessionOfAsync(server, predecessor)), "the predecessor was archived after R4:\n" + seen);
+        Assert.True(quietCause is "no-handoff", "no reloadFailed no-handoff within the 5 s wait and a drive:\n" + seen);
+        Assert.True(slowSuccessor, "no successor for the slow track:\n" + seen);
+        Assert.True(slowCause is "successor-first-step", "no reloadFailed successor-first-step within the 5 s wait and a drive:\n" + seen);
+        Assert.False(slowArchived, "the predecessor was archived after successor-first-step:\n" + seen);
+    }
+
+    /// <summary>
+    /// HX-R4's <c>no-handoff</c>: an orchestrator past its line that writes no handoff; its reloadFailed cause within
+    /// the limit (null: none), and what was seen.
+    /// </summary>
+    private async Task<(string? Cause, string Seen)> NoHandoffAsync(OpencodeServer server, EventStream events)
+    {
+        string quiet = await OrchestratorAsync(server, "20261203-010000-orchestrator-000013b2");
+        _ = await TurnAsync(server, events, quiet, "PROMPT_TOKENS=" + Text(PromptTokens(0.41)) + " " + GuardRun.Seq(GuardRun.Shell("echo r4-quiet")), TimeSpan.FromSeconds(10));
+        (bool decided, JsonNode? read) = await SessionUntilAsync(server, quiet, "reloadFailed", _drive);
+        JsonNode? failed = read?["metadata"]?["reloadFailed"];
+        string seen = "no-handoff: " + quiet + " reloadFailed within " + Text((int)_drive.TotalSeconds) + " s: " + decided + " " + Json(failed)
+            + "\nhandoff on disk: " + File.Exists(Handoff) + "\nplugin lines:\n" + string.Join('\n', PluginLines(server, quiet));
+        return (HookLog.Text(failed?["cause"]), seen);
+    }
+
+    /// <summary>
+    /// HX-R4's <c>successor-first-step</c>: the predecessor's track carries <c>SLOW=60</c> (a word of the successor's
+    /// prompt only), so the successor's first step takes 60 s, past the 5 s wait. Its reloadFailed cause (null: none),
+    /// whether the successor exists, whether the predecessor was archived, and what was seen.
+    /// </summary>
+    private async Task<(string? Cause, bool Successor, bool Archived, string Seen)> FirstStepAsync(OpencodeServer server, EventStream events)
+    {
+        const string slowTrack = Track + " SLOW=60 r4";
+        const string slowRun = "20261203-010000-orchestrator-000013b3";
+        JsonObject meta = SessionMeta.ForOrchestrator(Track, slowRun, 1, Handoff).ToJson();
+        meta["track"] = slowTrack;
+        string slow = await CreateAsync(server, SessionMeta.SessionId(slowTrack, slowRun), meta);
+        string next = SuccessorId(slowTrack, slowRun);
+        GuardRun turn = await HandoffTurnAsync(server, events, slow, "# handoff\nr4 first step\n");
+        (bool decided, JsonNode? read) = await SessionUntilAsync(server, slow, "reloadFailed", _drive);
+        JsonNode? failed = read?["metadata"]?["reloadFailed"];
+        JsonNode? successor = await SessionOfAsync(server, next);
+        string seen = "successor-first-step: " + slow + " (track " + slowTrack + "), successor " + next + ", turn calls " + Text(turn.CallIds.Length)
+            + "\nreloadFailed within " + Text((int)_drive.TotalSeconds) + " s: " + decided + " " + Json(failed)
+            + "\nsuccessor: " + M7Probe.Clip(successor?.ToJsonString() ?? "(404)", 1500) + "\nsuccessor messages:\n" + await ShapesAsync(server, next)
+            + "\nplugin lines:\n" + string.Join('\n', PluginLines(server, slow, next));
+        return (HookLog.Text(failed?["cause"]), successor is not null, Archived(await SessionOfAsync(server, slow)), seen);
     }
 
     /// <summary>
     /// HX-R5-compaction-backstop: the config's <c>compaction.buffer</c> as <c>opencode2 install</c> computes it for the
     /// shipped line (0.40: <c>"55%"</c>, native compaction at 45 %); a handoff already on disk; one step at 50 % (past the
-    /// line and the compaction start). Expected: native compaction starts, the plugin's compaction hook sets the handoff as
-    /// the summary, and the session's messages hold the handoff's text. Written down: every stub request of the turn (so
-    /// whether 2.4.2 made a model call for the summary or skipped it), the compaction events and messages.
+    /// line and the compaction start). Expected: native compaction starts and the plugin's compaction hook adds the
+    /// handoff's text to the compaction request (2.4.2 ignores a hook-set <c>summary</c>, measured on 0067f4f), so a stub
+    /// request of the summary call carries it. Written down: every stub request of the turn (whether it carries the text,
+    /// in a <c>system</c> message or another one), the branch the plugin's log line names (<c>system</c>,
+    /// <c>messages</c> or not added), whether the session's messages then hold the text, the compaction events and
+    /// messages.
     /// </summary>
     [Fact]
     public async Task HX_R5_compaction_backstopAsync()
@@ -350,9 +433,14 @@ public sealed class SuccessionCases : IAsyncDisposable
         JsonArray messages = await MessagesAsync(server, id);
         bool held = messages.Any(m => m?.ToJsonString().Contains("r5-handoff-marker", StringComparison.Ordinal) is true);
         string[] requests = [.. _rig.Stub.AgentBodies.Skip(before)];
+        string[] carrying = [.. requests.Where(b => b.Contains("r5-handoff-marker", StringComparison.Ordinal))];
         IEnumerable<string> compactions = turn.Events.Select(e => EventStream.TypeOf(e)).OfType<string>().Where(t => t.Contains("compact", StringComparison.OrdinalIgnoreCase));
+        string branch = PluginLines(server, id).Where(l => l.Contains("compaction: its handoff", StringComparison.Ordinal))
+            .Select(l => Branch(l)).Distinct(StringComparer.Ordinal).DefaultIfEmpty("(no line)").Aggregate((a, b) => a + ", " + b);
         string seen = "buffer " + buffer + "; config: " + config + "\ncompaction hook line within 30 s: " + hooked
+            + "\nthe plugin's branch: " + branch
             + "\ncompaction events: " + string.Join(", ", compactions) + "\nhandoff text in the messages: " + held
+            + "\nstub requests carrying the handoff text: " + Text(carrying.Length) + ", where: " + string.Join("; ", carrying.Select(b => CarriedWhere(b)))
             + "\nstub requests in the turn: " + Text(requests.Length) + "\n" + string.Join('\n', requests.Select((b, i) => "request " + Text(i + 1)
                 + ": carries the handoff text " + b.Contains("r5-handoff-marker", StringComparison.Ordinal) + ", last " + M7Probe.Clip((JsonNode.Parse(b)?["messages"] as JsonArray)?.LastOrDefault()?.ToJsonString() ?? string.Empty, 600)))
             + "\nmessages:\n" + await ShapesAsync(server, id) + "\nplugin lines:\n" + string.Join('\n', PluginLines(server, id));
@@ -360,7 +448,36 @@ public sealed class SuccessionCases : IAsyncDisposable
 
         Assert.Contains("\"compaction\":{\"buffer\":\"" + buffer + "\"}", config, StringComparison.Ordinal);
         Assert.True(hooked, "the plugin's compaction hook did not run (no native compaction above the line?):\n" + seen);
-        Assert.True(held, "the session's messages do not hold the handoff as the summary:\n" + seen);
+        Assert.True(carrying.Length > 0, "no stub request of the compaction carries the handoff text:\n" + seen);
+    }
+
+    /// <summary>
+    /// The R5 branch a plugin compaction line names: <c>system</c>, <c>messages</c>, <c>not added</c>, or the line.
+    /// </summary>
+    private static string Branch(string line)
+    {
+        foreach (string where in (string[])["system", "messages"])
+        {
+            if (line.Contains("is added to the request's " + where, StringComparison.Ordinal))
+            {
+                return where;
+            }
+        }
+
+        return line.Contains("is not added", StringComparison.Ordinal) ? "not added" : "other: " + M7Probe.Clip(line, 200);
+    }
+
+    /// <summary>
+    /// Where a stub request (an OpenAI chat body) carries the R5 handoff text: per message holding it, its index of
+    /// all, and its role.
+    /// </summary>
+    private static string CarriedWhere(string body)
+    {
+        JsonArray messages = JsonNode.Parse(body)?["messages"] as JsonArray ?? [];
+        IEnumerable<string> at = messages.Select((m, i) => (m, i)).Where(p => p.m?.ToJsonString().Contains("r5-handoff-marker", StringComparison.Ordinal) is true)
+            .Select(p => "message " + Text(p.i + 1) + " of " + Text(messages.Count) + " role " + (HookLog.Text(p.m?["role"]) ?? "(none)"));
+        string where = string.Join(", ", at);
+        return where.Length is 0 ? "outside the messages" : where;
     }
 
     /// <summary>

@@ -1633,6 +1633,8 @@ test("R3 succession: the successor's id, metadata (generation + 1, predecessor, 
     id: next,
     metadata: { track: "repo", role: "orchestrator", run: "run-s1", owner: "repo/main", generation: 4, handoff: HANDOFF, predecessor: "r3s1" },
     location: { directory: fx.worktree },
+    // The predecessor session's model (its steps name none), as Model.Ref; no agent named anywhere: left out.
+    model: { id: "m", providerID: "acme" },
   } }], "the create")
   const path = "/api/session/" + next
   eq(r.paths.filter((p: string) => p === path).length >= 2, true, "a GET of the successor before and after the create: " + JSON.stringify(r.paths))
@@ -1809,12 +1811,29 @@ test("R4 successor-create: a create (or its confirming GET) failing on 3 drives 
   }
 })
 
-test("R4 successor-create: a predecessor whose metadata has no track, owner, run or integer generation to inherit is R4 at its first drive", async () => {
-  for (const [label, meta] of [["generation text", { generation: "1" }], ["no owner", { owner: "" }], ["generation 0", { generation: 0 }]] as Array<[string, any]>) {
+test("R4 successor-create: a predecessor whose metadata has no track, owner, run or integer generation to inherit stays blocked at its line without a cause before the trigger (#279 and no-handoff still apply) and is successor-create once the trigger fires", async () => {
+  for (const [label, meta] of [["generation text", { generation: "1" }], ["no owner", { owner: "" }], ["no track", { track: "" }], ["no run", { run: "" }], ["generation 0", { generation: 0 }]] as Array<[string, any]>) {
     const id = "r4m" + label.replace(/ /g, "")
-    const r = await atLine({ id, meta })
+    // Before the trigger: blocked as at its line; the undelivered line steer is posted again after the turn's end
+    // (#279); no-handoff after the wait.
+    const r = await atLine({ id, meta, deliver: false, failureWaitMs: 1000 })
     await r.drive(id)
-    eq([posts(r).length, metaOf(r, id).reloadFailed?.cause, r.state(id).cause], [0, "successor-create", null], label)
+    eq([posts(r).length, metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).reloadFailed], [0, undefined, "line", false], label + ": before the trigger")
+    await r.refused("shell", { command: "echo x" }, "context line", id)
+    r.message({ id: "msg_idle" + id, type: "idle", outcome: "succeeded" }, id)
+    await r.drive(id)
+    eq([r.steers.length, r.steers[1]?.id], [2, steerIdOf(id, "line")], label + ": #279's re-post")
+    r.clock = 2000
+    await r.drive(id)
+    eq([posts(r).length, metaOf(r, id).reloadFailed?.cause, r.state(id).cause], [0, "no-handoff", null], label + ": no-handoff after the wait")
+    // The trigger fires: successor-create, nothing created.
+    const q = await atLine({ id: id + "t", meta })
+    await q.drive(id + "t")
+    eq([metaOf(q, id + "t").reloadFailed, q.state(id + "t").cause], [undefined, "line"], label + ": a drive before the trigger")
+    await q.after(id + "t")
+    await q.end(id + "t")
+    await q.drive(id + "t")
+    eq([posts(q).length, metaOf(q, id + "t").reloadFailed?.cause, q.state(id + "t").cause], [0, "successor-create", null], label + ": at the trigger")
   }
 })
 
@@ -1845,6 +1864,191 @@ test("R4 successor-first-step: none 10 min after the successor's create, a first
     expect(r.sessions.has(next) && typeof r.sessions.get(next).time?.archived !== "number", label + ": the successor did not stay")
     await r.allowed("shell", { command: "echo x" }, id)
   }
+})
+
+// ---- R4: the stalled drive (a drive read that keeps failing counts against the clock of where the succession stands) ----
+
+type StallRead = "the predecessor" | "its messages" | "the successor" | "the successor's messages"
+
+// Makes one of the drive's reads fail (on) or answer again (off): the predecessor's ctx.session.get and its GET
+// fallback, the predecessor's or the successor's message read, the successor's GET.
+const stall = (r: any, id: string, next: string, what: StallRead, on: boolean): void => {
+  const failing = (target: string) => async (x: string): Promise<any> => {
+    if (x === target) throw new Error("the message read failed")
+    return (r.msgs.get(x) ?? []).map((m: any) => ({ ...m }))
+  }
+  if (what === "the predecessor") {
+    r.getThrows = on
+    if (on) r.getFails.add(id); else r.getFails.delete(id)
+  } else if (what === "the successor") {
+    if (on) r.getFails.add(next); else r.getFails.delete(next)
+  } else {
+    r.readMessages = on ? failing(what === "its messages" ? id : next) : null
+  }
+}
+
+// One drive at `at` with the read failing; the drive's own failure is not the case's.
+const stalledDrive = async (r: any, id: string, at: number): Promise<void> => {
+  r.clock = at
+  try { await r.drive(id) } catch { /* the drive's own failure */ }
+}
+
+// Before the wait: still blocked at the line, nothing written; at it: unblocked with `cause`; once the reads answer
+// again, reloadFailed {at: the decision's time, cause} is in the metadata (a failed predecessor read cannot write it
+// before).
+const stalledDecides = async (r: any, id: string, next: string, what: StallRead, from: number, cause: string, label: string): Promise<void> => {
+  stall(r, id, next, what, true)
+  await stalledDrive(r, id, from + 1000 - 1)
+  eq([r.state(id).cause, r.state(id).reloadFailed, metaOf(r, id).reloadFailed], ["line", false, undefined], label + ": a moment before the wait")
+  await r.refused("shell", { command: "echo x" }, "context line", id)
+  await stalledDrive(r, id, from + 1000)
+  eq([r.state(id).cause, r.state(id).reloadFailed, r.state(id).blockedSince], [null, true, null], label + ": at the wait")
+  await r.allowed("shell", { command: "echo x" }, id)
+  stall(r, id, next, what, false)
+  r.clock = from + 5000
+  await r.drive(id)
+  eq(metaOf(r, id).reloadFailed, { at: new Date(from + 1000).toISOString(), cause }, label + ": reloadFailed")
+  expect(r.logs.some((l: string) => l.includes("unblocked: the reload failed (" + cause)), label + ": logs " + r.logs.join(" | "))
+}
+
+test("R4 stall: before the trigger a drive read that keeps failing (the predecessor, its messages, the successor's GET) is no-handoff by the line steer's clock; blocked before it, unblocked and reloadFailed written at it", async () => {
+  for (const what of ["the predecessor", "its messages", "the successor"] as StallRead[]) {
+    const id = "stn" + what.replace(/[^a-z]/g, "")
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    await stalledDecides(r, id, successorIdOf("repo", id, 2), what, 1000, "no-handoff", "before the trigger, " + what)
+    eq(posts(r).length, 0, what + ": creates")
+  }
+})
+
+test("R4 stall: after the trigger with no successor confirmed, a drive read that keeps failing (the predecessor, its messages, the successor's GET) is successor-create by the trigger's clock", async () => {
+  for (const what of ["the predecessor", "its messages", "the successor"] as StallRead[]) {
+    const id = "stc" + what.replace(/[^a-z]/g, "")
+    // An empty handoff: the trigger is seen at 1500, no successor is created.
+    const r = await atLine({ id, failureWaitMs: 1000, handoff: "" })
+    // The end event drives at once: the trigger is seen then.
+    r.clock = 1500
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    eq([posts(r).length, r.state(id).cause], [0, "line"], what + ": the trigger without a create")
+    await stalledDecides(r, id, successorIdOf("repo", id, 2), what, 1500, "successor-create", "after the trigger, " + what)
+  }
+  // The successor's GET failing at the drive that sees the trigger starts the clock there.
+  const q = await atLine({ id: "stcfirst", failureWaitMs: 1000 })
+  stall(q, "stcfirst", successorIdOf("repo", "stcfirst", 2), "the successor", true)
+  q.clock = 1500
+  await q.after("stcfirst")
+  await q.end("stcfirst")
+  await stalledDrive(q, "stcfirst", 1500)
+  await stalledDecides(q, "stcfirst", successorIdOf("repo", "stcfirst", 2), "the successor", 1500, "successor-create", "the successor's GET failing from the trigger")
+  eq(posts(q).length, 0, "creates while the successor's GET fails")
+})
+
+test("R4 stall: once a successor is confirmed, a drive read that keeps failing (the predecessor, its messages, the successor's GET, its messages) is successor-first-step by the successor's time.created; the successor stays, nothing archived", async () => {
+  for (const what of ["the predecessor", "its messages", "the successor", "the successor's messages"] as StallRead[]) {
+    const id = "stf" + what.replace(/[^a-z]/g, "")
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    r.clock = 1200
+    await r.after(id)
+    await r.end(id)
+    await r.drive(id)
+    const next = successorIdOf("repo", id, 2)
+    eq([posts(r).length, r.sessions.get(next)?.time?.created], [1, 1200], what + ": the successor created at 1200")
+    await stalledDecides(r, id, next, what, 1200, "successor-first-step", "after the successor, " + what)
+    expect(r.sessions.has(next) && typeof r.sessions.get(next).time?.archived !== "number" && archives(r).length === 0, what + ": the successor did not stay")
+  }
+})
+
+// ---- R4: LEAN_WORKER_RELOAD_WAIT_SECONDS (the `env` seam) ----
+
+const waitEnv = (value: string | undefined): Record<string, string | undefined> => ({
+  LEAN_WORKER_BIN: BIN, LEAN_WORKER_CONFIG_DIR: CONFIG, OPENCODE_PASSWORD: SECRET, OPENCODE_SERVER_PASSWORD: SECRET, PATH: "/usr/bin:/bin",
+  ...(value === undefined ? {} : { LEAN_WORKER_RELOAD_WAIT_SECONDS: value }),
+})
+const waitLogged = (r: any): boolean => r.logs.some((l: string) => l.includes("LEAN_WORKER_RELOAD_WAIT_SECONDS"))
+
+// no-handoff after `waitMs` from the listed line steer (1000): nothing a moment before, decided at it, its reason text.
+const decidesAfter = async (r: any, id: string, waitMs: number, text: string, label: string): Promise<void> => {
+  r.clock = 1000 + waitMs - 1
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed], ["line", undefined], label + ": a moment before the wait")
+  r.clock = 1000 + waitMs
+  await r.drive(id)
+  eq(metaOf(r, id).reloadFailed?.cause, "no-handoff", label + ": at the wait")
+  expect(r.logs.some((l: string) => l.includes("no handoff written and turn ended within " + text + " of the line steer")), label + ": the reason says " + text + ": " + r.logs.join(" | "))
+}
+
+test("R4 wait: LEAN_WORKER_RELOAD_WAIT_SECONDS 5 and 600 are the wait in seconds (said as seconds or minutes); 4, 601, abc and empty are 600 with a log line; unset is 600 silently", async () => {
+  for (const [value, ms, text] of [["5", 5000, "5 seconds"], ["600", 600000, "10 minutes"], ["45", 45000, "45 seconds"], ["120", 120000, "2 minutes"]] as Array<[string, number, string]>) {
+    const id = "wt" + value
+    const r = await atLine({ id, env: waitEnv(value) })
+    expect(!waitLogged(r), value + ": a log line names the variable: " + r.logs.join(" | "))
+    await decidesAfter(r, id, ms, text, value)
+  }
+  let n = 0
+  for (const value of ["4", "601", "abc", "", "5.5", "-5", " 5"]) {
+    const id = "wtbad" + String(++n)
+    const r = await atLine({ id, env: waitEnv(value) })
+    expect(waitLogged(r), JSON.stringify(value) + ": no log line names the variable: " + r.logs.join(" | "))
+    await decidesAfter(r, id, 600000, "10 minutes", JSON.stringify(value))
+  }
+  const u = await atLine({ id: "wtunset", env: waitEnv(undefined) })
+  expect(!waitLogged(u), "unset: a log line names the variable: " + u.logs.join(" | "))
+  await decidesAfter(u, "wtunset", 600000, "10 minutes", "unset")
+})
+
+test("R4 wait: the failureWaitMs seam wins over LEAN_WORKER_RELOAD_WAIT_SECONDS (a bad value is then not even logged); successor-first-step's reason names the wait too", async () => {
+  const r = await atLine({ id: "wtseam", env: waitEnv("600"), failureWaitMs: 1000 })
+  await decidesAfter(r, "wtseam", 1000, "1 seconds", "the seam over 600")
+  const q = await atLine({ id: "wtseam2", env: waitEnv("abc"), failureWaitMs: 1000 })
+  expect(!waitLogged(q), "the seam with abc: a log line names the variable: " + q.logs.join(" | "))
+  const p = await atLine({ id: "wtfs", env: waitEnv("5") })
+  await p.after("wtfs")
+  await p.end("wtfs")
+  await p.drive("wtfs")
+  const next = successorIdOf("repo", "wtfs", 2)
+  expect(p.sessions.has(next), "no successor")
+  p.clock = 1000 + 4999
+  await p.drive("wtfs")
+  eq(metaOf(p, "wtfs").reloadFailed, undefined, "successor-first-step a moment before 5 seconds")
+  p.clock = 1000 + 5000
+  await p.drive("wtfs")
+  eq(metaOf(p, "wtfs").reloadFailed?.cause, "successor-first-step", "successor-first-step at 5 seconds")
+  expect(p.logs.some((l: string) => l.includes("has no finished step 5 seconds after its create")), "the reason: " + p.logs.join(" | "))
+})
+
+// ---- R3: the successor's model and agent ----
+
+// The create body of the case's succession: the predecessor `id` at its line, `msgs` added to its read after the
+// crossing step, then the trigger in the read.
+const createBody = async (id: string, msgs: any[], top: any = {}): Promise<any> => {
+  const r = await atLine({ id, top })
+  for (const m of msgs) r.message({ sessionID: id, ...m }, id)
+  wroteAndEnded(r, id)
+  await r.drive(id)
+  const created = posts(r)
+  eq(created.length, 1, id + ": creates")
+  return created[0].body
+}
+
+test("R3 model: the successor's model and agent come from the predecessor's newest finished assistant message, else from the predecessor session, each on its own, left out when neither names one", async () => {
+  const fin = (n: string, extra: any): any => assistant("msg_md" + n, tok(83000), extra)
+  // Both from the newest finished message (an unfinished newer one and an older finished one do not count).
+  let b = await createBody("md1", [fin("1a", { model: { providerID: "old", modelID: "o" }, agent: "old" }), fin("1b", { model: { providerID: "p2", modelID: "x", variant: "high" }, agent: "plan" }),
+    { id: "msg_md1c", type: "assistant", model: { providerID: "un", modelID: "u" }, agent: "unfinished" }], { agent: "sess" })
+  eq([b.model, b.agent], [{ id: "x", providerID: "p2", variant: "high" }, "plan"], "both from the newest finished message")
+  // The message names the model only: the agent from the session ({id}), and the other way round.
+  b = await createBody("md2", [fin("2", { model: "p3/y" })], { agent: { id: "build" } })
+  eq([b.model, b.agent], [{ id: "y", providerID: "p3" }, "build"], "the model from the message, the agent from the session")
+  b = await createBody("md3", [fin("3", { agent: "review" })])
+  eq([b.model, b.agent], [{ id: "m", providerID: "acme" }, "review"], "the model from the session, the agent from the message")
+  // The newest finished message names neither, an older one does: the session's (not the older message's).
+  b = await createBody("md4", [fin("4a", { model: { providerID: "old", modelID: "o" }, agent: "old" }), fin("4b", {})], { agent: "sess" })
+  eq([b.model, b.agent], [{ id: "m", providerID: "acme" }, "sess"], "the session's when the newest names neither")
+  // Neither names one: both keys left out.
+  b = await createBody("md5", [fin("5", { model: "no-slash", agent: "" })], { model: undefined })
+  eq(["model" in b, "agent" in b], [false, false], "the keys without a model or agent: " + JSON.stringify(b))
+  eq(Object.keys(b), ["id", "metadata", "location"], "the body's keys")
 })
 
 // ---- idempotence and resumption ----
@@ -2005,28 +2209,104 @@ test("#283: a ctx.session.get that never answers is cut after 5 s and the sessio
 
 // ---- R5 ----
 
-test("R5: the compaction hook sets an orchestrator's handoff text as the summary (at most 64 KiB); none for a worker, a child, an empty or missing handoff, an unusable path or an unreadable session", async () => {
+// The text R5 adds: the handoff whole between its tags (a check of the handoff, not of the wording around it).
+const carried = (text: string): string => `<handoff path="${HANDOFF}">\n${text}\n</handoff>`
+const R5_TEXT = "# handoff\nnext: go on\n"
+const R5_MESSAGES = (): any[] => [{ role: "user", content: "earlier" }, { role: "assistant", content: "done" }, { role: "user", content: "Summarize the conversation." }]
+const added = (r: any, id: string, where: string): boolean => r.logs.some((l: string) => l.includes(`session ${id}: compaction: its handoff ${HANDOFF}`) && l.endsWith("is added to the request's " + where))
+
+test("R5: the compaction hook adds an orchestrator's handoff text to `system` in each of its shapes (a string, a list of strings, of {type, text}, of {role: system, content}), never sets `summary`, and logs `system`", async () => {
   const r = await make()
   r.orchestrator("c5", { run: "c5" })
-  writeFileSync(HANDOFF, "# handoff\nnext: go on\n")
-  eq((await r.compact({ sessionID: "c5" })).summary, "# handoff\nnext: go on\n", "the summary")
+  writeFileSync(HANDOFF, R5_TEXT)
+  const shapes: Array<[string, any, (system: any) => boolean]> = [
+    ["a string", "You summarize.", (s) => typeof s === "string" && s.startsWith("You summarize.\n\n") && s.includes(carried(R5_TEXT))],
+    ["an empty string", "", (s) => typeof s === "string" && s.startsWith(PREFIX) && s.includes(carried(R5_TEXT))],
+    ["a list of strings", ["You summarize.", "Be brief."], (s) => s.length === 3 && s[0] === "You summarize." && typeof s[2] === "string" && s[2].includes(carried(R5_TEXT))],
+    ["a list of {type, text}", [{ type: "text", text: "You summarize." }], (s) => s.length === 2 && s[1].type === "text" && Object.keys(s[1]).length === 2 && s[1].text.includes(carried(R5_TEXT))],
+    ["a list of {role: system, content}", [{ role: "system", content: "You summarize." }], (s) => s.length === 2 && s[1].role === "system" && Object.keys(s[1]).length === 2 && s[1].content.includes(carried(R5_TEXT))],
+  ]
+  for (const [label, system, ok] of shapes) {
+    r.logs.length = 0
+    const request = await r.compact({ sessionID: "c5", model: MODEL, system: JSON.parse(JSON.stringify(system)), messages: R5_MESSAGES() })
+    expect(ok(request.system), label + ": the system " + JSON.stringify(request.system))
+    eq(request.messages, R5_MESSAGES(), label + ": the messages")
+    expect(!("summary" in request), label + ": a summary is set")
+    expect(added(r, "c5", "system"), label + ": logs " + r.logs.join(" | "))
+  }
+  // At most 64 KiB of the handoff.
   writeFileSync(HANDOFF, "a".repeat(70000))
-  eq((await r.compact({ sessionID: "c5" })).summary?.length, 65536, "the summary's length from a 70000 byte handoff")
+  const big = await r.compact({ sessionID: "c5", system: "s" })
+  expect(big.system.includes(carried("a".repeat(65536))) && !big.system.includes("a".repeat(65537)), "the handoff's bound: " + String(big.system.length) + " characters")
+  expect(!("summary" in big), "a summary is set for 70000 bytes")
+  eq(r.steers.length, 0, "steers")
+})
+
+test("R5: without a `system` of a known shape the handoff is one user message before the last, in the last message's content shape; neither shape leaves the request as it is with the log line", async () => {
+  const r = await make()
+  r.orchestrator("m5", { run: "m5" })
+  writeFileSync(HANDOFF, R5_TEXT)
+  for (const [label, system] of [["no system", undefined], ["a mixed list", ["a", { type: "text", text: "b" }]], ["a number", 7], ["an object", { text: "x" }]] as Array<[string, any]>) {
+    r.logs.length = 0
+    const request: any = { sessionID: "m5", messages: R5_MESSAGES() }
+    if (system !== undefined) request.system = JSON.parse(JSON.stringify(system))
+    await r.compact(request)
+    eq(request.system, system, label + ": the system")
+    const m = request.messages
+    eq([m.length, m[0], m[1], m[3]], [4, R5_MESSAGES()[0], R5_MESSAGES()[1], R5_MESSAGES()[2]], label + ": the other messages, the last still last")
+    expect(m[2].role === "user" && Object.keys(m[2]).length === 2 && typeof m[2].content === "string" && m[2].content.includes(carried(R5_TEXT)), label + ": the added message " + JSON.stringify(m[2]))
+    expect(!("summary" in request), label + ": a summary is set")
+    expect(added(r, "m5", "messages"), label + ": logs " + r.logs.join(" | "))
+  }
+  // The last message's content a list of parts: the added one is too.
+  const parts: any = { sessionID: "m5", messages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }, { role: "user", content: [{ type: "text", text: "Summarize." }] }] }
+  await r.compact(parts)
+  const p = parts.messages
+  eq([p.length, p[2].content[0].text, p[0].content[0].text], [3, "Summarize.", "done"], "the parts shape: the others")
+  expect(p[1].role === "user" && Array.isArray(p[1].content) && p[1].content.length === 1 && p[1].content[0].type === "text" && p[1].content[0].text.includes(carried(R5_TEXT)), "the parts shape: " + JSON.stringify(p[1]))
+  // Neither shape: unchanged, with the log line.
+  const neither: Array<[string, any]> = [
+    ["no system, no messages", { sessionID: "m5" }],
+    ["no system, empty messages", { sessionID: "m5", messages: [] }],
+    ["the last message without a role", { sessionID: "m5", system: 7, messages: [{ content: "x" }] }],
+    ["the last message's content an object", { sessionID: "m5", messages: [{ role: "user", content: { text: "x" } }] }],
+    ["messages not a list", { sessionID: "m5", messages: "x" }],
+  ]
+  for (const [label, request] of neither) {
+    r.logs.length = 0
+    const before = JSON.stringify(request)
+    await r.compact(request)
+    eq(JSON.stringify(request), before, label + ": the request")
+    expect(r.logs.some((l: string) => l.includes("session m5: compaction: its handoff " + HANDOFF + " is not added")), label + ": logs " + r.logs.join(" | "))
+  }
+  eq(r.steers.length, 0, "steers")
+})
+
+test("R5: no handoff (empty, white space, missing), a worker, a child, an unusable path or an unreadable session leave the request as it is", async () => {
+  const r = await make()
+  r.orchestrator("c5n", { run: "c5n" })
+  const request = (id: string): any => ({ sessionID: id, system: ["You summarize."], messages: R5_MESSAGES() })
+  const same = async (q: any, id: string, label: string): Promise<void> => {
+    const before = JSON.stringify(request(id))
+    eq(JSON.stringify(await q.compact(request(id))), before, label)
+  }
   for (const [label, text] of [["empty", ""], ["white space", " \n\t"]]) {
     writeFileSync(HANDOFF, text)
-    eq((await r.compact({ sessionID: "c5" })).summary, undefined, label)
+    await same(r, "c5n", label)
   }
   rmSync(HANDOFF, { force: true })
-  eq((await r.compact({ sessionID: "c5", summary: "native" })).summary, "native", "a missing handoff leaves the request as it is")
-  writeFileSync(HANDOFF, "# handoff\n")
+  await same(r, "c5n", "a missing handoff")
+  const native = await r.compact({ sessionID: "c5n", summary: "native" })
+  eq(native.summary, "native", "a missing handoff leaves a summary as it is")
+  writeFileSync(HANDOFF, R5_TEXT)
   r.sessions.set("w5", { id: "w5", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker", runDir: "/x/run", handoff: HANDOFF }, model: MODEL })
-  r.orchestrator("k5", { run: "k5" }, { parentID: "c5" })
+  r.orchestrator("k5", { run: "k5" }, { parentID: "c5n" })
   r.orchestrator("u5", { run: "u5", handoff: "notes/handoff.md" })
-  for (const id of ["w5", "k5", "u5"]) eq((await r.compact({ sessionID: id })).summary, undefined, id)
+  for (const id of ["w5", "k5", "u5"]) await same(r, id, id)
   const q = await make()
   q.orchestrator("x5", { run: "x5" })
   q.getThrows = true
-  eq((await q.compact({ sessionID: "x5" })).summary, undefined, "an unreadable session")
+  await same(q, "x5", "an unreadable session")
   expect(q.logs.some((l: string) => l.includes("the compaction hook of session x5 failed")), "logs: " + q.logs.join(" | "))
   eq(r.steers.length + q.steers.length, 0, "steers")
 })
