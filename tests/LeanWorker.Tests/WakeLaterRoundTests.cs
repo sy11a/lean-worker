@@ -10,7 +10,7 @@ namespace LeanWorker.Tests;
 /// Review P3-09 M3 (fix 2) at the launch (<see cref="WakeLaunchRig"/>, through <see cref="Launcher.RunAsync"/>): a gate
 /// chain whose round 1 continued and whose round 2 fails before it claims a run dir (its server check, another check of
 /// its resolution, or a refused continuation) still wakes the owner once, from round 1, with status <c>error</c> and the
-/// launcher's exit code, through the server round 1 verified (<see cref="Options.WakeServer"/>); a server gone by then
+/// launcher's exit code, through round 1's own server (<see cref="Outcome.RoundServer"/>, #261); a server gone by then
 /// leaves the wake <c>undelivered</c> with its log lines and the stderr line; a wake step that throws prints its stderr
 /// line. The server password is in none of the stderr, the launcher log or the wake text.
 /// </summary>
@@ -255,12 +255,13 @@ public sealed class WakeLaterRoundTests : IDisposable
     }
 
     /// <summary>
-    /// Review P3-09 M3 (fix 2): <see cref="Options.WakeServer"/> is the current round's server, else the one the last
-    /// verified round used, which neither the clearing at the start of <see cref="Options.ResolveOpencodeAsync"/> nor a
-    /// failed (re-)resolution takes away; null for options no v2 round verified.
+    /// Issue #261 (replaces the M3 test of the removed <c>Options.WakeServer</c>): a round's server is captured on its
+    /// own <see cref="Outcome"/> (<see cref="Outcome.CaptureRoundServer"/>) and kept there whatever a later round's
+    /// resolution does to the shared options' server: a later round of another runtime (cleared) captures null, a later v2
+    /// round refused before the server is asked leaves the earlier capture alone.
     /// </summary>
     [Fact]
-    public async Task M3_the_wake_server_is_the_current_server_else_the_last_verified_one_and_survives_a_cleared_resolutionAsync()
+    public async Task Issue_261_each_round_captures_its_own_server_and_a_later_resolution_never_changes_an_earlier_rounds_captureAsync()
     {
         using FakeV2Server server = Server(orchestrator: true);
         Options? options = null;
@@ -268,25 +269,61 @@ public sealed class WakeLaterRoundTests : IDisposable
         AssertSuccessWith(run, UndeliveredLog.Delivered);
         Options o = options!;
         V2Connection verified = Assert.IsType<V2Connection>(o.Opencode2Server);
-        Assert.Same(verified, o.WakeServer);
+        Outcome round1 = new();
+        round1.CaptureRoundServer(o);
+        Assert.Same(verified, round1.RoundServer);
 
-        // A later round of another runtime: the current server is cleared, the wake's is kept.
+        // A later round of another runtime: the current server is cleared; that round captures none, round 1 keeps its own.
         await o.ResolveOpencodeAsync("claude", [], run.Repo);
+        Outcome round2 = new();
+        round2.CaptureRoundServer(o);
         Assert.Null(o.Opencode2Server);
-        Assert.Same(verified, o.WakeServer);
+        Assert.Null(round2.RoundServer);
+        Assert.Same(verified, round1.RoundServer);
 
-        // A later v2 round refused before the server is asked (G11): the same.
+        // A later v2 round refused before the server is asked (G11): round 1's capture is untouched.
         LaunchException refused = await Assert.ThrowsAsync<LaunchException>(async () => await o.ResolveOpencodeAsync("opencode", [], run.Repo, v2Refusal: "test: refused"));
         Assert.Equal("test: refused", refused.Message);
-        Assert.Null(o.Opencode2Server);
-        Assert.Same(verified, o.WakeServer);
+        Assert.Same(verified, round1.RoundServer);
+        Assert.Null(new Outcome().RoundServer);
+    }
 
-        // The current round's server comes first.
-        V2Connection current = V2Connection.ForTest(new Uri(FakeV2Server.Url), "pw-other", "lean-worker-opencode2.service", "2.4.2", server);
-        o.Opencode2Server = current;
-        Assert.Same(current, o.WakeServer);
+    /// <summary>
+    /// Issue #261, a mid-chain config change: the shared options' server is round N's (server B), but the wake of the
+    /// chain round N-1 ends (its fallback, round N failed before its run dir) goes through round N-1's own server (A);
+    /// a later round that is not a v2 run (no captured server) gets no launcher wake although the options still name a
+    /// server. Before #261 both went through <c>Options.WakeServer</c>, the current server (B), or the last verified one.
+    /// </summary>
+    [Fact]
+    public async Task Issue_261_a_rounds_wake_goes_through_its_own_server_and_a_later_non_v2_round_gets_no_launcher_wakeAsync()
+    {
+        using FakeV2Server serverA = Server(orchestrator: true);
+        using FakeV2Server serverB = Server(orchestrator: true);
+        Options o = V2Options(_dirs, serverA);
+        Outcome roundA = new();
+        roundA.CaptureRoundServer(o);
+        // Round N resolved another server (a config change mid-chain).
+        o.Opencode2Server = V2Connection.ForTest(new Uri(FakeV2Server.Url), "pw-other", "lean-worker-opencode2.service", "2.4.2", serverB);
+        string runDirA = Path.Combine(_dirs.Create("lw-wake-runs"), "20261203-090000-roundA");
+        _ = Directory.CreateDirectory(runDirA);
 
-        Assert.Null(new Options().WakeServer);
-        Assert.Same(current, new Options { Opencode2Server = current }.WakeServer);
+        string? stateA = await V2Client.WakeRoundEndAsync(o, live: null, runDirA, (RunWake.ErrorStatus, 8), roundA, Path.Combine(runDirA, "stderr.txt"), runDirA);
+
+        Assert.Equal(UndeliveredLog.Delivered, stateA);
+        _ = OnePostBody(serverA, runDirA, RunWake.ErrorStatus, 8);
+        Assert.Empty(serverB.Requests);
+
+        // A later round that is not a v2 run: its outcome captured no server, so no wake, though o still names B.
+        Outcome notV2 = new();
+        string runDirC = Path.Combine(_dirs.Create("lw-wake-runs"), "20261203-090100-claude");
+        _ = Directory.CreateDirectory(runDirC);
+        int beforeA = serverA.Requests.Count;
+
+        string? stateC = await V2Client.WakeRoundEndAsync(o, live: null, runDirC, ("success", 0), notV2, Path.Combine(runDirC, "stderr.txt"), runDirC);
+
+        Assert.Null(stateC);
+        Assert.Empty(serverB.Requests);
+        Assert.Equal(beforeA, serverA.Requests.Count);
+        Assert.False(File.Exists(Path.Combine(runDirC, "stderr.txt.launcher")), "a non-v2 round's wake was noted");
     }
 }

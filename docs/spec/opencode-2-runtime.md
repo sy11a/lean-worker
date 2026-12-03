@@ -789,8 +789,8 @@ As built (P3-09):
   returns before it claims a run dir (a continue refusal) leaves the wake to the round before too, with status
   `error` and the launcher's exit code. Whether the chain's end wakes is decided by the chain (a v2 round with an
   owner track started), not by the current round's server: a later round whose server check fails (exit 8/9) clears
-  its own server, and the wake goes through the server the last verified round used (`Options.WakeServer`, its
-  address and listener identity, a new connection with its listener check); a server that no longer answers leaves
+  its own server, and the wake goes through the server of the round it wakes for (`Outcome.RoundServer`, captured
+  by that round; never another round's, #261); a server that no longer answers leaves
   the wake `undelivered` with its `undelivered.jsonl` and launcher-log lines, and a wake step that fails outright
   ends `undelivered` with a launcher-log line and a `wake: not delivered` line on stderr, never silently nothing. A
   launch that fails before the owner track is resolved, or before any run dir exists, has nothing to wake. The
@@ -822,13 +822,50 @@ As built (P3-09):
   appends `{id, state: "undelivered", track, run, status, exit, report, route: "pending", target: null, error:
   "pending", at}` before its first send; a failed send appends another undelivered line with its route, target and
   error before the first retry; a delivery appends `{id, state: "delivered", track, run, route, target, attempt, at}`.
-  So a wake with no `delivered` line is one `status` shows, also when the launcher was killed mid-send. Every line is
+  So a wake with no `delivered` line is one `status` shows, also when the launcher was killed mid-send (unless its
+  run's `status.json` says `wake: delivered`, #258: the reconcile trusts the run dir's status.json, as status already
+  does; a worker that can write its run dir can hide its own run's undelivered wake from the handoff). Every line is
   flushed to disk. Appends hold the file exclusively (`flock`, through `FileShare.None`, waited for up to 10 s), and a
   torn last line is closed first, as `sweep-runs` does for `verdicts.jsonl`.
 - Stop signals: the wake's handler is registered before the round's end is recorded (before the run's own handlers
   go), so there is no gap up to the wake. The first SIGTERM, SIGINT or SIGHUP after that ends the wake as undelivered
   (a line naming the stop written when the failure did not write one yet) and the launcher returns the run's own
   code; a second one takes its default action.
+
+As built (wakes pack, #255-#262):
+- The wake's server is the one the round that ends the chain captured right after its runtime was resolved
+  (`Outcome.RoundServer`); a round that is not v2 sends no launcher wake, whatever an earlier round used, and the
+  fallback wake of round N-1 goes through round N-1's server (#261; `Options.WakeServer` is gone, and so is the text
+  above that names it: the wake never goes through another round's server).
+- After a 200 on the post the session is read again; archived now, the wake is `undelivered` with the reason
+  `archived after the post` and is not sent again (a resend would be a 409); a failed re-read keeps `delivered` with
+  `archived_after: unknown` in the launcher log (#255).
+- Only the post is inside the 409 catch, and only a 409 whose body's `_tag` is `ConflictError` is "accepted earlier";
+  any other 409, or one on the read, fails the send (#259).
+- With no live owner and no earlier sighting, the track's archived `role: orchestrator` root sessions are listed
+  (`archived=true`, paged as I7, at most 100 pages); any makes it an opencode track (#260). A listing that reaches
+  its bound or fails without finding one tells nothing: the route is told as before (a Claude owner still gets its
+  msg-relay wake), with one launcher-log note, and the listing is not tried again for that wake.
+- msg-relay runs in its own process group (`setsid --wait`); at the time limit the group is killed and the wake is
+  `undelivered` with `unknown: true` and is not run again; a non-zero exit is still retried (#256). The runner
+  reports how the relay ended (`RelayRun`: exited with a code, killed on the time limit, killed on a stop, not
+  started). The group is read once, right after the start, from the still unreaped child (a read kept only when the
+  relay had not exited after it), and that group is finished both after a kill and after a normal exit (what the
+  relay left in it); 0, 1 and the launcher's own group are never signalled. An exit seen at the time limit before any
+  signal is the relay's own exit (0: delivered). A relay that had started and is killed by a stop also ends with
+  `unknown: true` on its stop line, whether or not an earlier failure was logged.
+- `undelivered.jsonl`: on Linux it is opened with `O_NOFOLLOW|O_CREAT`, and the held stream (`FileShare.None`'s
+  `flock`) is opened on that same inode through the descriptor's `/proc/self/fd` entry, so the open never follows a
+  link swapped in after the check (the track lock, T5, opens the same way); after the open the handle's
+  device and inode must equal an lstat of the path (a regular file with one link), else the append is refused; the
+  append that creates the file fsyncs its folder (#257). The `delivered` line is tried for up to 30 s in all;
+  `status` drops an open wake whose run's `status.json` says `wake: delivered` (#258). The reconcile trusts the run
+  dir's `status.json`, as `status` already does; a worker that can write its run dir can hide its own run's
+  undelivered wake from the handoff (accepted, K4).
+- A failed stdout flush does not stop the send; a wake step that fails outright also writes a best-effort
+  undelivered line (route `none`), and the outer catch writes the launcher-log note and the stderr line (#262). The
+  stderr line after an undelivered end is best effort too, so a closed stderr never adds a `route: none` line over
+  the sender's own final line.
 
 ## 8. Permissions (P)
 

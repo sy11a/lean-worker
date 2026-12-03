@@ -7,9 +7,11 @@ namespace LeanWorker;
 internal interface IWakeRelay
 {
     /// <summary>
-    /// Runs <paramref name="command"/> (an absolute path; the real runner starts nothing else and returns null) with <paramref name="arguments"/> and no
-    /// shell, for at most <paramref name="timeout"/>; returns its exit code (0: delivered), or null when it could not be
-    /// started or did not end in time (it is killed then). <paramref name="cancellationToken"/> kills it too and throws.
+    /// Runs <paramref name="command"/> (an absolute path; the real runner starts nothing else) with <paramref name="arguments"/> and no
+    /// shell, for at most <paramref name="timeout"/>; returns how it ended (<see cref="RelayRun"/>): its exit code (0:
+    /// delivered), killed (its process group) at the time limit (#256: whether it delivered is unknown), or not started.
+    /// <paramref name="cancellationToken"/> kills it too: a relay that had started returns <see cref="RelayRun.KilledOnStop"/>
+    /// (m3: unknown as well); a cancellation before the start may throw.
     /// </summary>
-    Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken);
+    Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken);
 }

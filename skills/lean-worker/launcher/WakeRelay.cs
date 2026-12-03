@@ -2,6 +2,7 @@
 // absolute path (a bare name is never started: review P3-09 M4), its stdin closed
 // and its output read and dropped (never kept: it is not the launcher's to log), killed with its whole tree when it
 // outlives its time limit or the wake is cancelled. Its environment is the launcher's, as a command line run today has.
+// Its process group (#256) is told once, right after the start (m2), and finished after a kill and after a normal exit.
 
 using System.ComponentModel;
 using System.Diagnostics;
@@ -11,7 +12,7 @@ namespace LeanWorker;
 internal sealed class WakeRelay : IWakeRelay
 {
     /// <inheritdoc/>
-    public async Task<int?> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+    public async Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
         ArgumentNullException.ThrowIfNull(arguments);
@@ -19,51 +20,137 @@ internal sealed class WakeRelay : IWakeRelay
         {
             // Never a bare or relative name: Process would look it up in the current directory before PATH (review
             // P3-09 M4). The launcher resolves msg-relay itself (WakeRelayPath); anything else is not started.
-            return null;
+            return RelayRun.NotStarted;
         }
 
-        ProcessStartInfo info = new(command)
+        // #256: its own process group (setsid by full path, as the worker's), so the kill reaches what it started; --wait.
+        bool grouped = ProcessGroup.Available;
+        ProcessStartInfo info = new(grouped ? ProcessGroup.SetsidPath : command)
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        foreach (string argument in arguments)
+        if (grouped)
         {
-            info.ArgumentList.Add(argument);
+            info.ArgumentList.Add("--wait");
+            info.ArgumentList.Add(command);
         }
+
+        arguments.ToList().ForEach(a => info.ArgumentList.Add(a));
 
         using Process process = new() { StartInfo = info };
         try
         {
             if (!process.Start())
             {
-                return null;
+                return RelayRun.NotStarted;
             }
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
         {
-            return null;
+            return RelayRun.NotStarted;
         }
 
+        return await EndAsync(process, grouped, timeout, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The started relay's end: its output drained, its group told (m2), waited for up to <paramref name="timeout"/>,
+    /// killed (its group, then its tree) on the time limit or a stop, its group finished after a normal exit too.
+    /// </summary>
+    private static async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, CancellationToken cancellationToken)
+    {
         process.StandardInput.Close();
         _ = DrainAsync(process.StandardOutput.BaseStream);
         _ = DrainAsync(process.StandardError.BaseStream);
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         limit.CancelAfter(timeout);
+        // m2: the group is told once, now, from the live child (never again after it may have exited and been reaped);
+        // members left in it keep its id reserved, so it is still this relay's group when it is finished below.
+        int group = grouped ? await GroupAsync(process).ConfigureAwait(false) : 0;
         try
         {
             await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            Kill(process);
-            cancellationToken.ThrowIfCancellationRequested();
-            return null;
+            // m1: an exit seen before any signal is the relay's own end (a killed relay reports 128 + the signal; a
+            // relay that traps the SIGTERM and exits 0 is never taken for a delivery, as it is not looked at here).
+            bool exitedFirst = Exited(process);
+            await KillAsync(process, group).ConfigureAwait(false);
+            if (exitedFirst)
+            {
+                return RelayRun.Exited(process.ExitCode);
+            }
+
+            // #256, m3: started, then killed: whether it delivered is unknown, on the time limit and on a stop alike.
+            return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.KilledOnTimeLimit;
         }
 
-        return process.ExitCode;
+        // m2: what the relay left in its group after a normal exit is finished too (bounded, as on a kill).
+        await FinishGroupAsync(group).ConfigureAwait(false);
+        return RelayRun.Exited(process.ExitCode);
+    }
+
+    /// <summary>
+    /// The group the just started relay leads (setsid: its own pid), read from /proc while it is still this launcher's
+    /// unreaped child: a /proc read is kept only when the relay had not exited after it (a pid is not reused before its
+    /// process is reaped), so the group is never another process's. 0 when it cannot be told that way (the tree kill is
+    /// all there is). At most half a second (<see cref="ProcessGroup.ResolveAsync"/>).
+    /// </summary>
+    private static async Task<int> GroupAsync(Process process)
+    {
+        try
+        {
+            int pid = process.Id;
+            int group = await ProcessGroup.ResolveAsync(pid).ConfigureAwait(false);
+            return group == pid && !Exited(process) ? group : 0;
+        }
+        catch (InvalidOperationException)
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Whether the relay has exited (and been reaped); a process that cannot be asked counts as exited.
+    /// </summary>
+    private static bool Exited(Process process)
+    {
+        try
+        {
+            return process.HasExited;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Kills the relay: its process group when one was told at the start (SIGTERM, then SIGKILL after at most five
+    /// seconds: <see cref="ProcessGroup.FinishAsync"/>, bounded), then its tree (what is left of it).
+    /// </summary>
+    private static async Task KillAsync(Process process, int group)
+    {
+        await FinishGroupAsync(group).ConfigureAwait(false);
+        Kill(process);
+    }
+
+    /// <summary>
+    /// Finishes the relay's group <paramref name="group"/> told at the start (none: nothing).
+    /// <see cref="ProcessGroup.FinishAsync"/> never signals 0, 1 or the launcher's own group.
+    /// </summary>
+    private static async Task FinishGroupAsync(int group)
+    {
+        if (group <= 1)
+        {
+            return;
+        }
+
+        _ = await ProcessGroup.FinishAsync(group).ConfigureAwait(false);
     }
 
     /// <summary>

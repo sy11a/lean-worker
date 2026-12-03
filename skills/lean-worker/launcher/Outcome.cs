@@ -5,6 +5,23 @@ namespace LeanWorker;
 /// </summary>
 internal sealed class Outcome
 {
+    /// <summary>
+    /// The round's own opencode 2 server, captured right after its runtime was resolved (null: the round is not a v2 run,
+    /// or it failed before its checks passed). The wake of the chain this round ends goes through it and only it, never a
+    /// later round's (issue #261).
+    /// </summary>
+    public V2Connection? RoundServer;
+
+    /// <summary>
+    /// Captures <see cref="RoundServer"/> from <paramref name="o"/>'s current server (right after the round's runtime
+    /// was resolved).
+    /// </summary>
+    public void CaptureRoundServer(Options o)
+    {
+        ArgumentNullException.ThrowIfNull(o);
+        RoundServer = o.Opencode2Server;
+    }
+
     public bool HasResult;
     public bool IsError;
     public string Report = string.Empty;

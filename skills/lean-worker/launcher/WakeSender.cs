@@ -80,6 +80,12 @@ internal sealed class WakeSender
     // M2: set by the first send that sees an orchestrator session of the track; msg-relay is never used after it.
     private bool _orchestratorSeen;
 
+    // #260: set when the archived listing reached its bound or failed; the route is then told as before #260.
+    private bool _archivedUnlisted;
+
+    // m3: the msg-relay send a stop killed after it had started (it may have delivered); its stop line is unknown.
+    private WakeAttempt? _stopped;
+
     /// <summary>
     /// A sender to the owner sessions of <paramref name="sessions"/> (null: no opencode 2 server to ask), else through
     /// <paramref name="relay"/> running <paramref name="relayCommand"/> (null: <see cref="RelayCommand"/>) to
@@ -122,6 +128,7 @@ internal sealed class WakeSender
     public async Task<string> DeliverAsync(Wake wake, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(wake);
+        _stopped = null;
         // m1: on disk before the first send; a delivery appends its delivered line after it.
         bool ahead = await TryLogAsync(async log =>
             await log.FailedAsync(wake, Pending, target: null, Pending, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
@@ -141,10 +148,18 @@ internal sealed class WakeSender
                 {
                     if (ahead || logged)
                     {
-                        _ = await TryLogAsync(async log => await log.DeliveredAsync(wake, sent.Route, sent.Target, number, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+                        await LogDeliveredAsync(wake, sent, number).ConfigureAwait(false);
                     }
 
                     return UndeliveredLog.Delivered;
+                }
+
+                if (sent.Final)
+                {
+                    // #255, #256: not sent again; its own line (with why) is written even after an earlier failure's.
+                    _ = await TryLogAsync(async log =>
+                        await log.FailedAsync(wake, sent.Route, sent.Target, sent.Error ?? "not delivered", CancellationToken.None, sent.Unknown).ConfigureAwait(false)).ConfigureAwait(false);
+                    return UndeliveredLog.Undelivered;
                 }
 
                 // K4: the failure, with why, on disk before the first retry (and before the wait for it).
@@ -160,14 +175,34 @@ internal sealed class WakeSender
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            _note($"wake {wake.Id}: cancelled (the launcher was stopped) before it was delivered");
-            if (!logged)
-            {
-                _ = await TryLogAsync(async log => await log.FailedAsync(wake, last?.Route ?? NoRoute, last?.Target,
-                    "the launcher was stopped before the wake was delivered", CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
-            }
-
+            await LogStopAsync(wake, logged, last).ConfigureAwait(false);
             return UndeliveredLog.Undelivered;
+        }
+    }
+
+    /// <summary>
+    /// The stop's line of <paramref name="wake"/> (the launcher was stopped mid-send). A msg-relay send the stop killed
+    /// after it had started (m3) may have delivered: its line says <c>unknown: true</c>, whether or not an earlier
+    /// failure was logged (readers keep the last line). Otherwise a plain undelivered line naming the stop, only when no
+    /// failure was logged yet.
+    /// </summary>
+    private async Task LogStopAsync(Wake wake, bool logged, WakeAttempt? last)
+    {
+        if (_stopped is { } stopped)
+        {
+            _stopped = null;
+            _attempts.Add(stopped);
+            _note(Describe(wake, _attempts.Count, stopped));
+            _ = await TryLogAsync(async log => await log.FailedAsync(wake, stopped.Route, stopped.Target,
+                stopped.Error ?? "not delivered", CancellationToken.None, unknown: true).ConfigureAwait(false)).ConfigureAwait(false);
+            return;
+        }
+
+        _note($"wake {wake.Id}: cancelled (the launcher was stopped) before it was delivered");
+        if (!logged)
+        {
+            _ = await TryLogAsync(async log => await log.FailedAsync(wake, last?.Route ?? NoRoute, last?.Target,
+                "the launcher was stopped before the wake was delivered", CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
         }
     }
 
@@ -197,10 +232,28 @@ internal sealed class WakeSender
                 return await SteerAsync(sessions, wake, owner.Info.Id, cancellationToken).ConfigureAwait(false);
             }
 
+            if (!_orchestratorSeen && !_archivedUnlisted)
+            {
+                // #260: a track whose orchestrator session was archived before any send saw it (a succession under way
+                // since before the first send) is an opencode track too.
+                try
+                {
+                    _orchestratorSeen = await TrackSessions.AnyArchivedAsync(async (cursor, token) => await sessions.ListArchivedSessionsAsync(cursor, token).ConfigureAwait(false), wake.Track, SessionMeta.Orchestrator, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (Failed(ex, cancellationToken))
+                {
+                    // A listing that reached its bound or failed tells nothing: the route is told as before #260 (no
+                    // orchestrator seen, so a Claude owner still gets its msg-relay wake), never a failed send. Noted
+                    // once; the listing is not tried again for this wake's sends.
+                    _archivedUnlisted = true;
+                    _note($"wake {wake.Id}: the archived sessions of track {wake.Track} could not be listed to the end, so an archived orchestrator session is not looked for (#260): {ex.Message}");
+                }
+            }
+
             if (_orchestratorSeen)
             {
                 return Fail(Opencode, target: null,
-                    $"no orchestrator session holds track {wake.Track} now (a succession with no successor yet); an earlier send saw one, so msg-relay is not used: left for the handoff (K5)");
+                    $"no orchestrator session holds track {wake.Track} now (a succession with no successor yet); an earlier send or an archived session showed one, so msg-relay is not used: left for the handoff (K5)");
             }
         }
 
@@ -217,12 +270,7 @@ internal sealed class WakeSender
         (Post result, string? error) = await PostAsync(sessions, wake, id, cancellationToken).ConfigureAwait(false);
         if (result is not Post.Changed)
         {
-            return result switch
-            {
-                Post.Delivered => Sent(Opencode, id),
-                Post.AcceptedEarlier => Sent(Opencode, AcceptedEarlier),
-                _ => Fail(Opencode, id, error ?? "not delivered"),
-            };
+            return Answered(result, id, error, error ?? "not delivered");
         }
 
         TrackSession? successor;
@@ -242,32 +290,57 @@ internal sealed class WakeSender
 
         string next = successor.Info.Id;
         (Post again, string? failure) = await PostAsync(sessions, wake, next, cancellationToken).ConfigureAwait(false);
-        return again switch
+        return Answered(again, next, failure, $"{failure} (after {error})");
+    }
+
+    /// <summary>
+    /// The attempt a post to <paramref name="id"/> that did not change target makes: <paramref name="text"/> is the
+    /// post's own text (the detail of a delivery, the reason of an archived-after), <paramref name="failed"/> why a
+    /// failed one failed.
+    /// </summary>
+    private static WakeAttempt Answered(Post result, string id, string? text, string failed)
+    {
+        return result switch
         {
-            Post.Delivered => Sent(Opencode, next),
+            Post.Delivered => new WakeAttempt(Delivered: true, Opencode, id, Error: null, Detail: text),
             Post.AcceptedEarlier => Sent(Opencode, AcceptedEarlier),
-            _ => Fail(Opencode, next, $"{failure} (after {error})"),
+            // #255: the post landed on a session archived right after it; never sent again (a resend to the successor
+            // would be a 409, read as accepted earlier), left for the handoff (K5).
+            Post.ArchivedAfter => new WakeAttempt(Delivered: false, Opencode, id, text ?? ArchivedAfterReason, Final: true),
+            _ => Fail(Opencode, id, failed),
         };
     }
+
+    /// <summary>
+    /// The reason an undelivered line gives a post that landed on a session archived right after it (#255).
+    /// </summary>
+    public const string ArchivedAfterReason = "archived after the post";
 
     private static WakeAttempt Sent(string route, string target) => new(Delivered: true, route, target, Error: null);
 
     private static WakeAttempt Fail(string route, string? target, string error) => new(Delivered: false, route, target, error);
 
     /// <summary>
-    /// What one post did: delivered; accepted earlier (a 409, M1); the target changed (archived or gone: never posted to
-    /// then); failed.
+    /// What one post did: delivered; accepted earlier (a 409 ConflictError, M1, #259); the target changed (archived or
+    /// gone: never posted to then); delivered to a session found archived right after the post (#255); failed.
     /// </summary>
     private enum Post
     {
         Delivered,
         AcceptedEarlier,
         Changed,
+        ArchivedAfter,
         Failed,
     }
 
     /// <summary>
-    /// The session <paramref name="id"/> read once more, then the synthetic post, with why when it was not delivered.
+    /// The <c>_tag</c> of the 409 that means the input id is already on another session (MEASURED.md HX-K5 c).
+    /// </summary>
+    public const string ConflictTag = "ConflictError";
+
+    /// <summary>
+    /// The session <paramref name="id"/> read once more, then the synthetic post, then (#255) the session read again;
+    /// with why when it was not delivered, or the note of a delivery whose re-read failed.
     /// </summary>
     private static async Task<(Post Result, string? Error)> PostAsync(IWakeSessions sessions, Wake wake, string id, CancellationToken cancellationToken)
     {
@@ -283,17 +356,51 @@ internal sealed class WakeSender
             {
                 return (Post.Changed, $"session {id} is archived and is never sent a wake (K3)");
             }
-
-            await sessions.SteerAsync(id, wake.Id, wake.Text(), cancellationToken).ConfigureAwait(false);
-            return (Post.Delivered, null);
         }
-        catch (LaunchException ex) when (ex.HttpStatus is 409)
+        catch (Exception ex) when (Failed(ex, cancellationToken))
         {
+            // #259: a 409 on the read is no delivery.
+            return (Post.Failed, ex.Message);
+        }
+
+        try
+        {
+            await sessions.SteerAsync(id, wake.Id, wake.Text(), cancellationToken).ConfigureAwait(false);
+        }
+        catch (LaunchException ex) when (ex.HttpStatus is 409 && string.Equals(ex.Tag, ConflictTag, StringComparison.Ordinal))
+        {
+            // M1, #259: only the measured conflict (the id is on another session) is a delivery accepted earlier.
             return (Post.AcceptedEarlier, null);
         }
         catch (Exception ex) when (Failed(ex, cancellationToken))
         {
+            // Any other 409 (another _tag, or none) fails the send like any other answer.
             return (Post.Failed, ex.Message);
+        }
+
+        return await ReadAfterAsync(sessions, id, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// #255: the session <paramref name="id"/> read again after a 200 on its post (the same bounded read as before the
+    /// post): archived now, the post landed on a predecessor the succession archived between the read and the post
+    /// (2.4.2 runs it and keeps it archived), so the wake is <see cref="Post.ArchivedAfter"/>; a read that fails keeps
+    /// the delivery, with <c>archived_after: unknown</c> for the launcher log. A session gone by then is kept as
+    /// delivered (2.4.2 deletes, it does not archive, so the succession did not take it).
+    /// </summary>
+    private static async Task<(Post Result, string? Error)> ReadAfterAsync(IWakeSessions sessions, string id, CancellationToken cancellationToken)
+    {
+        try
+        {
+            SessionInfo? after = await sessions.GetSessionAsync(id, cancellationToken).ConfigureAwait(false);
+            return after is { Archived: true }
+                ? (Post.ArchivedAfter, $"{ArchivedAfterReason}: session {id} answered 200 and was archived when it was read again; left for the handoff (K5)")
+                : (Post.Delivered, null);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // Also a stop during the re-read: the post itself was answered 200, so the wake stays delivered.
+            return (Post.Delivered, "archived_after: unknown (the session could not be read again: " + ex.Message + ")");
         }
     }
 
@@ -318,23 +425,48 @@ internal sealed class WakeSender
             return Fail(Relay, name, "the relay name starts with '-', which msg-relay would read as an option");
         }
 
-        int? code;
+        RelayRun run;
         try
         {
-            code = await _relay.RunAsync(_relayCommand, ["send", name, "--text", wake.Text()], _relayTimeout, cancellationToken).ConfigureAwait(false);
+            run = await _relay.RunAsync(_relayCommand, ["send", name, "--text", wake.Text()], _relayTimeout, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (Failed(ex, cancellationToken))
         {
             return Fail(Relay, name, "msg-relay failed: " + ex.Message);
         }
 
-        return code switch
+        return run switch
         {
-            0 => Sent(Relay, name),
-            null => Fail(Relay, name, string.Create(CultureInfo.InvariantCulture,
-                $"msg-relay ({_relayCommand}) could not be started or did not end within {_relayTimeout.TotalSeconds} s")),
-            { } exit => Fail(Relay, name, string.Create(CultureInfo.InvariantCulture, $"msg-relay exited with {exit}")),
+            { End: RelayRun.Ending.Exited, ExitCode: 0 } => Sent(Relay, name),
+            // #256: started, then killed on its time limit: it may have delivered (msg-relay has no id), so it is not
+            // run again; recorded undelivered, its delivery unknown.
+            { End: RelayRun.Ending.KilledOnTimeLimit } => new WakeAttempt(Delivered: false, Relay, name, string.Create(CultureInfo.InvariantCulture,
+                $"unknown: msg-relay ({_relayCommand}) started and was killed at its time limit of {_relayTimeout.TotalSeconds} s; it may have delivered, so it is not run again"),
+                Final: true, Unknown: true),
+            // m3: started, then killed on a stop: unknown too; the stop itself ends the wake (DeliverAsync logs it).
+            { End: RelayRun.Ending.KilledOnStop } => Stopped(name, cancellationToken),
+            { End: RelayRun.Ending.NotStarted } => Fail(Relay, name, $"msg-relay ({_relayCommand}) could not be started"),
+            _ => Fail(Relay, name, string.Create(CultureInfo.InvariantCulture, $"msg-relay exited with {run.ExitCode}")),
         };
+    }
+
+    /// <summary>
+    /// m3: a relay that started and was killed on a stop: kept for <see cref="DeliverAsync"/>'s stop line (unknown), and
+    /// the stop rethrown. Without a cancelled <paramref name="cancellationToken"/> (a runner's own end) it is a final
+    /// unknown attempt, as one killed at its time limit.
+    /// </summary>
+    private WakeAttempt Stopped(string name, CancellationToken cancellationToken)
+    {
+        WakeAttempt stopped = new(Delivered: false, Relay, name,
+            $"unknown: msg-relay ({_relayCommand}) started and was killed when the launcher was stopped; it may have delivered, so it is not run again",
+            Final: true, Unknown: true);
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            return stopped;
+        }
+
+        _stopped = stopped;
+        throw new OperationCanceledException(cancellationToken);
     }
 
     /// <summary>
@@ -355,6 +487,43 @@ internal sealed class WakeSender
         return ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException)
                && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested);
     }
+
+    /// <summary>
+    /// Issue #258: the <c>delivered</c> line, tried again <see cref="DeliveredRetryPause"/> apart for up to
+    /// <see cref="DeliveredLogWindow"/> in total on the sender's clock (each try keeps the log's own lock wait, so the last
+    /// one may end up to one lock wait after the window); a line still not written leaves the reader to reconcile with
+    /// status.json's <c>wake</c> (<see cref="UndeliveredWakes"/>). Never throws.
+    /// </summary>
+    private async Task LogDeliveredAsync(Wake wake, WakeAttempt sent, int attempt)
+    {
+        long started = _clock.GetTimestamp();
+        for (int @try = 1; ; @try++)
+        {
+            if (await TryLogAsync(async log => await log.DeliveredAsync(wake, sent.Route, sent.Target, attempt, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            if (_clock.GetElapsedTime(started) + DeliveredRetryPause >= DeliveredLogWindow)
+            {
+                _note(string.Create(CultureInfo.InvariantCulture,
+                    $"wake {wake.Id}: the delivered line was not written after {@try} tries in {DeliveredLogWindow.TotalSeconds} s; status.json's wake (delivered) is what the readers go by (#258)"));
+                return;
+            }
+
+            await Task.Delay(DeliveredRetryPause, _clock, CancellationToken.None).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// How long the <c>delivered</c> line is tried for in total (#258).
+    /// </summary>
+    public static readonly TimeSpan DeliveredLogWindow = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// The pause between two tries of the <c>delivered</c> line.
+    /// </summary>
+    public static readonly TimeSpan DeliveredRetryPause = TimeSpan.FromMilliseconds(500);
 
     /// <summary>
     /// Runs one log write; true when it was written. A failure (or no log) is noted, never thrown.
@@ -382,7 +551,17 @@ internal sealed class WakeSender
     private static string Describe(Wake wake, int attempt, WakeAttempt sent)
     {
         string where = sent.Target is null ? sent.Route : $"{sent.Route} {sent.Target}";
+        string outcome = "failed";
+        if (sent.Delivered)
+        {
+            outcome = "delivered";
+        }
+        else if (sent.Unknown)
+        {
+            outcome = "unknown";
+        }
+
         return string.Create(CultureInfo.InvariantCulture,
-            $"wake {wake.Id} send {attempt}: {(sent.Delivered ? "delivered" : "failed")} ({where}){(sent.Error is { } e ? ": " + e : string.Empty)}");
+            $"wake {wake.Id} send {attempt}: {outcome} ({where}){(sent.Error is { } e ? ": " + e : string.Empty)}{(sent.Detail is { } d ? "; " + d : string.Empty)}");
     }
 }

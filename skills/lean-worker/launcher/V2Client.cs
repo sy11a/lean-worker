@@ -100,15 +100,33 @@ internal sealed class V2Client
     /// <summary>
     /// A round's arming of the launch's wake stop handler (<see cref="RoundWake.Arm"/>, review P3-09 m1).
     /// </summary>
-    public static void ArmWake(Options o, string runDir) => RoundWake.Arm(o, runDir);
+    public static void ArmWake(Options o, V2Connection? server, string runDir) => RoundWake.Arm(o, server, runDir);
 
     /// <summary>
-    /// The wake of the chain a round ends (<see cref="RoundWake.SendAsync"/>, review P3-09 M3); never throws.
+    /// The launcher's arming: through the server the round captured in <paramref name="outcome"/>
+    /// (<see cref="Outcome.RoundServer"/>, #261).
     /// </summary>
-    public static async Task<string?> WakeChainEndAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
+    public static void ArmRoundWake(Options o, Outcome outcome, string runDir) => ArmWake(o, outcome?.RoundServer, runDir);
+
+    /// <summary>
+    /// The launcher's wake of the chain a round ends: through the server that round captured in
+    /// <paramref name="outcome"/> (<see cref="Outcome.RoundServer"/>, #261; null: no wake); never throws.
+    /// </summary>
+    public static async Task<string?> WakeRoundEndAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
         string stderrPath, params string?[] excluded)
     {
-        string? state = await RoundWake.SendAsync(o, live, runDir, end, outcome, stderrPath, excluded).ConfigureAwait(false);
+        string? state = await WakeChainEndAsync(o, outcome?.RoundServer, live, runDir, end, outcome!, stderrPath, excluded).ConfigureAwait(false);
+        return state;
+    }
+
+    /// <summary>
+    /// The wake of the chain a round ends (<see cref="RoundWake.SendAsync"/>, review P3-09 M3) through that round's own
+    /// <paramref name="server"/> (null: the round was not a v2 run, no wake; #261); never throws.
+    /// </summary>
+    public static async Task<string?> WakeChainEndAsync(Options o, V2Connection? server, RunStatus? live, string runDir, (string Status, int ExitCode) end,
+        Outcome outcome, string stderrPath, params string?[] excluded)
+    {
+        string? state = await RoundWake.SendAsync(o, server, live, runDir, end, outcome, stderrPath, excluded).ConfigureAwait(false);
         return state;
     }
 
@@ -120,20 +138,23 @@ internal sealed class V2Client
     /// the run's stderr path (<paramref name="round"/>), unless the round's gate goes on to another round (the chain's
     /// last round wakes). A msg-relay found on PATH may not lie in <paramref name="excluded"/> (null: the run dir only);
     /// <paramref name="stop"/> is the stop handler the round armed (null: one is armed for the wake).
-    /// <see cref="RunWake"/> sends it; returns the wake's end state (<c>delivered</c> or <c>undelivered</c>), null when
+    /// <see cref="RunWake"/> sends it through <paramref name="server"/>, the server of the round that ends the chain
+    /// (<see cref="Outcome.RoundServer"/>, captured by that round right after its runtime was resolved, #261): null when
+    /// that round was not a v2 run, and then there is no launcher wake (G13: the unit's own notice wakes it), whatever
+    /// another round of the chain used. Returns the wake's end state (<c>delivered</c> or <c>undelivered</c>), null when
     /// there was none. Never throws (m6), and changes neither the status nor the exit code.
     /// </summary>
-    public static async Task<string?> WakeOwnerAsync(Options o, RunStatus? live, string runDir, (string Status, int ExitCode) end, Outcome outcome,
-                                                     (string StderrPath, bool ChainGoesOn) round, IReadOnlyList<string>? excluded = null,
+    public static async Task<string?> WakeOwnerAsync(Options o, V2Connection? server, RunStatus? live, string runDir, (string Status, int ExitCode) end,
+                                                     Outcome outcome, (string StderrPath, bool ChainGoesOn) round, IReadOnlyList<string>? excluded = null,
                                                      RunWake.WakeStop? stop = null)
     {
-        // Decided by the chain, not by the shared options' current server: a later round whose server check failed
-        // cleared Opencode2Server, and the wake then goes through the server the last verified round used (M3).
-        if (o?.WakeServer is null || o.OwnerTrack is null || round.ChainGoesOn || string.IsNullOrEmpty(runDir))
+        // Decided by the round that ends the chain (#261), never by the shared options' current server.
+        if (server is null || o?.OwnerTrack is null || round.ChainGoesOn || string.IsNullOrEmpty(runDir))
         {
             return null;
         }
 
+        string notePath = Path.Combine(runDir, "stderr.txt.launcher");
         try
         {
             IReadOnlyList<string> refused;
@@ -147,14 +168,25 @@ internal sealed class V2Client
                 refused = [];
             }
 
-            string notePath = (string.IsNullOrEmpty(round.StderrPath) ? Path.Combine(runDir, "stderr.txt") : round.StderrPath) + ".launcher";
+            notePath = (string.IsNullOrEmpty(round.StderrPath) ? Path.Combine(runDir, "stderr.txt") : round.StderrPath) + ".launcher";
             RunWake.Ended ended = new(runDir, end.Status, end.ExitCode, refused, notePath, excluded ?? [runDir]);
-            return await RunWake.SendAsync(o, live, ended, stop).ConfigureAwait(false);
+            return await RunWake.SendAsync(o, server, live, ended, stop).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
-            // RunWake.SendAsync throws nothing itself; this keeps anything around it from reaching the launch's catch.
-            live?.Wake(UndeliveredLog.Undelivered);
+            // RunWake.SendAsync throws nothing itself; this keeps anything around it from reaching the launch's catch, and
+            // still says so in the launcher log and on stderr (issue #262: never silently nothing).
+            RunWake.Note(notePath, "wake failed: " + ex.Message);
+            await RunWake.ErrorLineAsync($"wake: not delivered to track {ContextLine.Escape(o.OwnerTrack)}: {ContextLine.Escape(ex.Message)}; see {ContextLine.Escape(notePath)} (K4)").ConfigureAwait(false);
+            try
+            {
+                live?.Wake(UndeliveredLog.Undelivered);
+            }
+            catch (Exception write) when (write is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                // The launcher log line above still says it.
+            }
+
             return UndeliveredLog.Undelivered;
         }
     }

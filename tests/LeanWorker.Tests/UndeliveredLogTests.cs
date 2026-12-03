@@ -128,6 +128,41 @@ public sealed class UndeliveredLogTests : IDisposable
         Assert.Equal(targetExists ? "keep\n" : null, kept);
     }
 
+    /// <summary>
+    /// A hard link <paramref name="created"/> to <paramref name="existing"/> (ln, no shell); its exit code.
+    /// </summary>
+    private static async Task<int> HardLinkAsync(string existing, string created)
+    {
+        System.Diagnostics.ProcessStartInfo info = new("ln") { UseShellExecute = false };
+        info.ArgumentList.Add("--");
+        info.ArgumentList.Add(existing);
+        info.ArgumentList.Add(created);
+        using System.Diagnostics.Process ln = System.Diagnostics.Process.Start(info)!;
+        await ln.WaitForExitAsync(Token);
+        return ln.ExitCode;
+    }
+
+    /// <summary>
+    /// #257: a log file with a second (hard) link is refused (links &gt; 1) and the other name's content is untouched. A
+    /// path swapped between the open and the write has no seam (the check runs inside the append); see the report.
+    /// </summary>
+    [Fact]
+    public async Task Issue_257_a_log_file_with_a_hard_link_is_refused_and_nothing_is_appendedAsync()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "the link count is checked on Linux");
+        string state = NewState();
+        UndeliveredLog log = new(UndeliveredLog.PathIn(state));
+        _ = await log.FailedAsync(Sample(), WakeSender.NoRoute, target: null, "first", Token);
+        string before = await File.ReadAllTextAsync(log.LogPath, Token);
+        string other = Path.Combine(state, "other.jsonl");
+        Assert.Equal(0, await HardLinkAsync(log.LogPath, other));
+
+        IOException refused = await Assert.ThrowsAsync<IOException>(async () => await log.FailedAsync(Sample(), WakeSender.NoRoute, target: null, "second", Token));
+
+        Assert.Contains("link", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(before, await File.ReadAllTextAsync(other, Token));
+    }
+
     [Fact]
     public async Task K4_a_torn_last_line_is_closed_before_the_next_lineAsync()
     {

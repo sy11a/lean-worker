@@ -355,20 +355,22 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// Arms the wake's stop handler once, for a v2 run with an owner track and a run dir. Never throws.
+    /// Arms the wake's stop handler once, for a round that is a v2 run (its own server, #261) with an owner track and a
+    /// run dir. Never throws.
     /// </summary>
-    private void ArmWake() => V2Client.ArmWake(_o, RunDir);
+    private void ArmWake() => V2Client.ArmRoundWake(_o, _outcome, RunDir);
 
     /// <summary>
     /// The wake of the chain this round ends (spec K1-K5, review P3-09 M3), from <see cref="Launcher.RunAsync"/>:
     /// <paramref name="status"/> (null: this round's status) and the launcher's <paramref name="exitCode"/>. Nothing for
-    /// a run that is not v2, has no owner track or no run dir. Never throws, and changes neither the status nor the exit
-    /// code; the stop handler armed for it is let go afterwards.
+    /// a round that is not a v2 run, has no owner track or no run dir: whether it wakes, and through which server, is this
+    /// round's own server (<see cref="Outcome.RoundServer"/>, #261), never a later round's. Never throws, and changes neither the
+    /// status nor the exit code; the stop handler armed for it is let go afterwards.
     /// </summary>
     internal async Task<string?> WakeAsync(string? status, int exitCode)
     {
         // The folders a msg-relay found on PATH may not lie in (M4): the repository, the worktree, the run dir.
-        string? state = await V2Client.WakeChainEndAsync(_o, _live, RunDir, (status ?? _status, exitCode), _outcome, _stderrPath,
+        string? state = await V2Client.WakeRoundEndAsync(_o, _live, RunDir, (status ?? _status, exitCode), _outcome, _stderrPath,
             _invokingRoot, _workspaceRoot, _worktree?.WorktreePath, RunDir).ConfigureAwait(false);
         return state;
     }
@@ -717,6 +719,8 @@ internal sealed class LaunchRun
     private async Task ResolveRuntimeVersionAsync()
     {
         await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase(), WrapUpAtRefusal()).ConfigureAwait(false);
+        // #261: the round's own server, captured before anything else can change the shared options' one.
+        _outcome.CaptureRoundServer(_o);
         if (GateContext is not null || WrapUpAtSource() is not { } source)
         {
             return;

@@ -26,6 +26,26 @@ public sealed class SessionStartHookTrackTests : IDisposable
 
     public void Dispose() => _rig.Dispose();
 
+    /// <summary>
+    /// <paramref name="inner"/>, telling <paramref name="made"/> the due time of each timer made on it, before it is made.
+    /// </summary>
+    private sealed class MadeAtClock(TimerClock inner, Action<TimeSpan> made) : TimeProvider
+    {
+        public override long TimestampFrequency => inner.TimestampFrequency;
+
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.Utc;
+
+        public override long GetTimestamp() => inner.GetTimestamp();
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            made(dueTime);
+            return inner.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     private static string RefusalOf(string holder) =>
         "track repo already has a live orchestrator (" + holder + "); this session is not that track's orchestrator: end it or start it with another track";
 
@@ -214,9 +234,12 @@ public sealed class SessionStartHookTrackTests : IDisposable
     public async Task A_server_that_does_not_answer_within_3_s_is_a_context_line_not_a_refusalAsync()
     {
         TimerClock clock = new();
-        _rig.Clock = clock;
+        TimeSpan? waitMade = null;
+        _rig.Clock = new MadeAtClock(clock, due => waitMade ??= due == SessionStartHook.OpencodeWait ? clock.Now : null);
+        TimeSpan? cancelledAt = null;
         _rig.Opencode = async (_, token) =>
         {
+            await using CancellationTokenRegistration cancelled = token.Register(() => cancelledAt = clock.Now);
             await Task.Delay(Timeout.InfiniteTimeSpan, clock, token);
             return [];
         };
@@ -224,7 +247,10 @@ public sealed class SessionStartHookTrackTests : IDisposable
 
         await clock.RunAsync(async () => result = await _rig.RunAsync());
 
-        Assert.Equal(SessionStartHook.OpencodeWait, clock.Now);
+        // Measured from the hook's own timer to the check's cancellation: under load the clock can fire that timer before
+        // the check starts, or move on to a later timer after the hook has timed out, so neither the check's start nor the
+        // clock's final time marks the 3 s.
+        Assert.Equal(SessionStartHook.OpencodeWait, Assert.NotNull(cancelledAt) - Assert.NotNull(waitMade));
         Assert.Equal(TimeSpan.FromSeconds(3), SessionStartHook.OpencodeWait);
         AssertOwnRecord();
         Assert.Equal("lean-worker: could not check the opencode server for a live orchestrator of track repo", result!.Context);

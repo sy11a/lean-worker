@@ -2,7 +2,8 @@
 // T5): opened with FileShare.None, which .NET on Unix takes as an exclusive flock(2) (non-blocking), so one writer holds
 // it at a time; a held file is tried again every Poll up to the caller's wait, then the open's IOException is thrown.
 // Never through a link: a link at the path is refused, and on Linux anything but a regular file with one link, checked
-// before every try (and by the caller again after the open).
+// before every try (and by the caller again after the open); on Linux the open itself never follows a final link either
+// (m4, #257: O_NOFOLLOW with O_CREAT, then the stream opened on that same inode through /proc/self/fd).
 
 namespace LeanWorker;
 
@@ -12,6 +13,9 @@ internal static class HeldFile
     /// How often a held file is tried again.
     /// </summary>
     public static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(25);
+
+    // EPERM on Linux.
+    private const int Eperm = 1;
 
     /// <summary>
     /// The file at <paramref name="path"/> opened readable and writable (made 0600 when missing) and held exclusively,
@@ -34,11 +38,12 @@ internal static class HeldFile
             RefuseOther(path, what, rule);
             try
             {
-                return new FileStream(path, options);
+                return Open(path, options);
             }
             catch (IOException) when (clock.GetElapsedTime(started) < wait)
             {
-                // Held by another writer (or a passing failure): tried again.
+                // Held by another writer (or a passing failure; a link swapped in since the check fails the open with
+                // ELOOP and is refused by the check of the next try): tried again.
             }
 
             await Task.Delay(Poll, clock, cancellationToken).ConfigureAwait(false);
@@ -71,5 +76,40 @@ internal static class HeldFile
         }
 
         throw new IOException($"{ContextLine.Escape(path)} is not a regular file with one link; {what} is not written to it{rule}");
+    }
+
+    /// <summary>
+    /// One open of <paramref name="path"/>, held exclusively with <paramref name="options"/>. On Linux (m4) the file is
+    /// first opened (made 0600 when missing) with <c>O_NOFOLLOW</c> (<see cref="NativeMethods.OpenOrCreateNoFollow"/>,
+    /// no lock), and the stream is then opened through that descriptor's <c>/proc/self/fd</c> entry: the same inode,
+    /// whatever is at the path by then, with .NET's own exclusive flock; the descriptor is closed after.
+    /// </summary>
+    private static FileStream Open(string path, FileStreamOptions options)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return new FileStream(path, options);
+        }
+
+        int fd;
+        try
+        {
+            fd = NativeMethods.OpenOrCreateNoFollow(path, (int)V2HomeFiles.Mode600);
+        }
+        catch (NativeCallException ex) when (ex.Errno is NativeCallException.Eacces or Eperm)
+        {
+            // As .NET's own open: no access is not a held file, so it is not waited for.
+            throw new UnauthorizedAccessException(ex.Message, ex);
+        }
+
+        try
+        {
+            FileStreamOptions held = new() { Mode = FileMode.Open, Access = options.Access, Share = options.Share };
+            return new FileStream("/proc/self/fd/" + fd.ToString(System.Globalization.CultureInfo.InvariantCulture), held);
+        }
+        finally
+        {
+            NativeMethods.Close(fd);
+        }
     }
 }
