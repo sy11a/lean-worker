@@ -7,7 +7,10 @@
 //
 // Which sessions: root sessions (no parentID) whose metadata.role is "orchestrator". Every other session is untouched:
 // no check, no steer, no refusal (the guard owns workers). A session is classified only from a real answer (an object
-// whose id is the session's and whose metadata is an object); anything else is a failed read. A failed read of a
+// whose id is the session's and whose metadata is an object, or absent or null: #284 n5, a plain session, remembered
+// as "other", but only when the session is not known as an orchestrator: for one that is, a plain answer is a failed
+// read and never makes it "other"; a plain answer from ctx.session.get counts only when GET /api/session/<id> answers
+// plain for the same id too); anything else is a failed read. A failed read of a
 // session not known as an orchestrator is not acted on, and a line goes to the log (stderr, which the unit's journal
 // keeps); it is never refused for that. A failed read of a session known as one (its role remembered as one, or a state of
 // it written by a check; a state the event subscriber made never counts) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
@@ -22,9 +25,13 @@
 // field (a field of the wrong type is a failed read).
 //
 // What it does:
-// 1. R1, the step: the check reads the session's messages through the server (GET /api/session/<id>/message,
-//    order=asc, MESSAGE_PAGE per page following cursor.next, as the launcher's L3 re-read; at most MAX_MESSAGE_PAGES
-//    pages, MAX_READ_BYTES in all, within READ_TIMEOUT_MS in all). The step is the newest finished assistant message
+// 1. R1, the step: the check reads the session's messages through the server newest first (#281: GET
+//    /api/session/<id>/message?order=desc, MESSAGE_PAGE per page following cursor.next, every message checked for
+//    order by time.created across pages as the launcher's OrchestratorReads; at most MAX_MESSAGE_PAGES pages,
+//    MAX_READ_BYTES in all, within READ_TIMEOUT_MS in all), stopping at the page that holds the step. A page out of
+//    order, or a check where the reloadFailed marker decides (no reloadFailed in the metadata, the session at its line
+//    or this step at or over it), reads the whole history instead (order=asc, the same caps, as the launcher's L3
+//    re-read; past the caps: step-read). The drives, the successor reads and R5 read the whole history. The step is the newest finished assistant message
 //    (type "assistant", an id, a finish, as SessionFollower.Finished): its five fields (C1: input, output, reasoning,
 //    cache.read, cache.write; never the session's cumulative tokens), valid only as the launcher's ValidTokens takes
 //    them (each a finite non-negative number) and read as StepTokens reads them. One whose fields are all zero keeps the
@@ -34,15 +41,18 @@
 // 2. The cache: ctx.event.subscribe is iterated (HX-M7-plugin-api: an async iterable of every server event); each
 //    session.step.ended with valid tokens and an assistantMessageID keeps that message id and its five fields for its
 //    session. A check uses them only when they name the same message its read found newest, never instead of the read.
-//    The subscriber never awaits anything and never throws out; a session whose role is not known yet is recorded and
-//    its role looked up beside the loop (a non-orchestrator's record is then dropped). At most MAX_SESSIONS sessions are
-//    kept, the least recently recorded unblocked one dropped first. A stream that ends or fails is subscribed again
+//    The subscriber never awaits anything and never throws out; a session whose role is not known yet is recorded
+//    apart (#278: its own map of MAX_SESSIONS, the oldest dropped first; never a state) and its role looked up beside
+//    the loop (an orchestrator's record then moves into its state, a non-orchestrator's is dropped). At most
+//    MAX_SESSIONS orchestrator states are kept, the least recently recorded unblocked one dropped first; a state
+//    dropped during its own check has the check's result written into the session's current state. A stream that ends or fails is subscribed again
 //    after 1 s, doubling to 30 s.
 // 3. R1, the check: ctx.session.hook("context") runs before every agent model call. For an orchestrator: fill = the
 //    step's sum / min(limit.input, limit.context) of the call's model (else the session's), the limit from
 //    GET /api/model?location[directory]=<the session's directory> (a known limit cached per model and directory for the
 //    plugin's life; an unknown one asked again on the next check); the line from
-//    `$LEAN_WORKER_BIN context-line --model <provider/model> --json` (an argv array, no shell; its resolved.line),
+//    `$LEAN_WORKER_BIN context-line --model <provider/model> --json` (an argv array, no shell; its resolved.line, and
+//    resolved.window, the divisor when GET /api/model lists no limit: #280, ModelLimits.Resolve's precedence),
 //    cached per model and run again when either context-line.json (the user's in LEAN_WORKER_CONFIG_DIR, the shipped one
 //    beside the launcher) changes inode, size, mtime or ctime. The message read, the line and the limit run side by side.
 // 4. Fail closed (C3, C5): an invalid context-line.json (the command's non-zero exit, or an answer without a line), a
@@ -52,7 +62,8 @@
 //    blocks the session's tools and steers once per cause and session saying why; a check that finds the cause gone
 //    unblocks (a later break of the same cause blocks again, without a steer: m6). A read with no finished step is not
 //    checked against the line and the limit: for a session whose state had a step it is a step-read failure (m1);
-//    otherwise (the first call) it lifts only a step-read block, and any other cause stays.
+//    otherwise (the first call) it lifts only a step-read or a session-read block (#284 n3), and any other cause
+//    stays. A session reverted before its first finished step, or with only zero-token steps, stays step-read (n4).
 // 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
 //    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
@@ -70,7 +81,8 @@
 //    no usable handoff allows nothing. A session with no state whose role is not known as "other" (after a plugin
 //    reload or a server restart, the state is gone) is checked first: execute.before awaits its session read and one
 //    check (one per session at a time, at most PROBE_TIMEOUT_MS) and then decides; a session that proves to be an
-//    orchestrator but whose read or check failed is refused (M2). A session with a state never awaits.
+//    orchestrator but whose read or check failed is refused (M2). A session with a state awaits only a reloadFailed
+//    marker post in flight in this process (#328 m1, at most API_TIMEOUT_MS) before it adopts that decision.
 // 7. The steer: ctx.session.synthetic({sessionID, id, text, delivery: "steer"}). The key is the cause ("line" at the
 //    line, else the fail-closed cause): each is steered at most once per session (the episode of a failure goes to the
 //    log only, m6). The id is deterministic, `msg_lw` + the first 24 hex of SHA-256(sessionID + "\0" + key), so every
@@ -140,11 +152,16 @@
 //    a successor read goes on with it (m4); a session read as a non-orchestrator loses its state and block (M4). On
 //    any (#290): first the reloadFailed marker, a synthetic steer with the fixed id steerId(predecessor,
 //    "reloadFailed") and a fixed text naming the cause (bounded; a failed post is logged and the session unblocked all
-//    the same); then the predecessor is unblocked; then its metadata is re-read and written whole with reloadFailed
+//    the same; #328 m1: while it is in flight a shared "posting" mark keeps every other caller in this process from
+//    adopting the decision first); then the predecessor is unblocked; then its metadata is re-read and written whole with reloadFailed
 //    {at (ISO time), cause} (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id>
 //    {metadata} when it fails), confirmed by a re-read (#299: a key other than reloadFailed changed between the read
 //    and the confirming read is a concurrent writer's: merged, its value kept, and written again, 3 writes at most,
-//    then logged and the last confirmed state kept), and tried again on the next drive until it holds. No line block
+//    then logged and the last confirmed state kept; #329: any confirming read, or the read at entry, showing another
+//    reloadFailed keeps the earlier by `at` (theirs never written over when earlier, a merge carries it; ours written
+//    again when theirs is later), both logged once, every line naming the value read), and tried again on the next
+//    drive until it holds. #328 m2: a marker found with no reloadFailed in the metadata and no decided mark is taken
+//    over as this instance's write (cause matched from its text, else step-read; `at` its time.created). No line block
 //    and no line steer for the rest of its life, also after a reload: a session whose metadata has reloadFailed, or
 //    whose message read lists the marker's id, is never at its line and never succeeded. No retry of the succession. The sweep (n1, n3): after any R4 (this
 //    instance's own cause, or another's reloadFailed read by a drive, a check or the archive's re-read), a shared
@@ -269,6 +286,8 @@ const INSTANCES = Symbol.for("lean-worker-reload.instances")
 const LIVE = Symbol.for("lean-worker-reload.live")
 const MAX_MARKS = 10000
 type ReloadCause = "no-handoff" | "successor-create" | "successor-first-step"
+// #328 m2: a cause written into reloadFailed: a decided one, or step-read's for a marker whose text names none.
+type WrittenCause = ReloadCause | "step-read"
 const LAUNCHER_VARIABLE = "LEAN_WORKER_BIN"
 const CONFIG_DIR_VARIABLE = "LEAN_WORKER_CONFIG_DIR"
 const PASSWORD_VARIABLES = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
@@ -351,7 +370,8 @@ type Get = (path: string, signal: AbortSignal) => Promise<Response>
 // One call with a JSON body on the v2 server (POST /api/session, PATCH /api/session/<id>): the seam under the succession.
 type Send = (method: string, path: string, body: unknown, signal: AbortSignal) => Promise<Response>
 type Failure = { cause: Cause; why: string }
-type LineResult = { ok: true; line: number } | { ok: false; cause: Cause; why: string }
+// #280: `window` is the context-line.json entry's resolved window (a positive safe integer), null when none.
+type LineResult = { ok: true; line: number; window: number | null } | { ok: false; cause: Cause; why: string }
 type LimitResult = { divisor: number; why: null } | { divisor: null; why: string }
 type RunResult = { code: number | null; stdout: string; stderr: string; error: string | null }
 // A session as readInfo reads it: for an orchestrator also its whole metadata (R4 writes it back whole), whether it
@@ -395,7 +415,7 @@ type SessionState = {
   // R4 holds for this session (its metadata says so, or this instance decided it): never at its line again.
   reloadFailed: boolean
   // R4 decided here but its metadata write not confirmed yet: the cause and time, written again on the next drive.
-  failedWrite: { cause: ReloadCause; at: string } | null
+  failedWrite: { cause: WrittenCause; at: string } | null
   // R3: the succession ended here (the predecessor archived), nothing more to drive.
   done: boolean
   // When this instance first saw the session at its line (no-handoff's clock when the read does not list the steer).
@@ -444,6 +464,9 @@ type Marks = {
   // (logged) 2x the wait after sweepSince. Both cleared when the sweep settles.
   sweepSince: number | null
   sweepOpen: string | null
+  // #328 m1: the reloadFailed marker's post in flight (set before it is awaited, cleared in a finally); adopt in this
+  // process waits on it (at most API_TIMEOUT_MS) before it unblocks. Absent on marks an older plugin made: none.
+  posting?: Promise<void> | null
 }
 
 // What P3-13 reads (state(sessionId)).
@@ -465,7 +488,8 @@ type Seams = {
   run?: (file: string, args: string[], env: Record<string, string>) => Promise<RunResult>
   stamp?: (paths: string[]) => string
   models?: (directory: string) => Promise<unknown>
-  // The message read: every message of the session, oldest first (replaces the paged GET below it).
+  // The message read: every message of the session, oldest first (replaces the paged GET below it; with it set the
+  // check reads the whole history too, #281's newest-first read runs only through `server`).
   messages?: (sessionID: string) => Promise<unknown>
   // The GET under the default models and messages reads (a Response per path; the signal aborts at the read's time).
   server?: Get
@@ -638,6 +662,11 @@ const changedKeys = (before: Record<string, unknown>, after: Record<string, unkn
   return [...keys].filter((k) => !(Object.prototype.hasOwnProperty.call(before, k) && Object.prototype.hasOwnProperty.call(after, k) && sameJson(before[k], after[k])))
 }
 
+// #330: a model as a steer may name it: only a MODEL_NAME of at most MAX_MODEL_NAME characters (unchecked metadata
+// never reaches a steer); anything else is "its model".
+const steerModel = (model: string | null): string =>
+  model !== null && model.length <= MAX_MODEL_NAME && MODEL_NAME.test(model) ? model : "its model"
+
 // A millisecond time of the server (a finite non-negative number), else null.
 const timeOf = (v: unknown): number | null => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null
 
@@ -716,9 +745,30 @@ const carriedText = (path: string, text: string): string =>
 
 // #290: the text of the reloadFailed marker (posted with the fixed id steerId(session, "reloadFailed") before R4
 // unblocks the session): fixed per cause.
-const failedText = (cause: ReloadCause): string =>
+const failedText = (cause: WrittenCause): string =>
   `${PREFIX}The reload of this orchestrator session failed (${cause}). It is no longer held at its context line and its `
   + `tools are unblocked; go on with the work in this session.`
+
+// A JSON text of a value for the log (never throws).
+const safeJson = (v: unknown): string => {
+  try { return JSON.stringify(v) ?? String(v) } catch { return "(not JSON)" }
+}
+
+// #328 m2: the causes a marker's text is matched against (failedText of each).
+const RELOAD_CAUSES: ReloadCause[] = ["no-handoff", "successor-create", "successor-first-step"]
+
+// #328 m2: the strings of a message (its fields and parts, depth 6, at most 200 strings), for matching a marker's text.
+const stringsOf = (v: unknown): string[] => {
+  const out: string[] = []
+  const walk = (x: unknown, depth: number): void => {
+    if (out.length >= 200 || depth > 6) return
+    if (typeof x === "string") { out.push(x); return }
+    if (x === null || typeof x !== "object") return
+    for (const y of Array.isArray(x) ? x : Object.values(x as object)) walk(y, depth + 1)
+  }
+  walk(v, 0)
+  return out
+}
 
 // R5: `note` added to the compaction request where the summary model sees it (12.): `system` when its shape is known,
 // else `messages`; which one, or null when neither has a known shape (the request is then left as is).
@@ -1143,6 +1193,47 @@ const readMessages = async (get: Get, sessionID: string, timeoutMs: number, maxB
   throw new Error(`${what} has more than ${MAX_MESSAGE_PAGES} pages`)
 }
 
+// #281: a newest-first read whose order cannot be trusted (a message without a numeric time.created, or one created
+// later than the message before it, across pages): the caller falls back to readMessages.
+class OutOfOrder extends Error {}
+
+// #281: the session's messages newest first: GET /api/session/<id>/message?order=desc, MESSAGE_PAGE per page following
+// cursor.next (the cursor query as readMessages sends it; not measured on 2.4.2, so every page is checked), stopping as
+// soon as `enough` (given the messages read so far, newest first) says the caller has what it needs. The same caps as
+// readMessages: MAX_MESSAGE_PAGES pages, `maxBytes` and `timeoutMs` in all. Every message is checked for order as
+// OrchestratorReads.NewestFirst does (#296), across pages: a break throws OutOfOrder. The messages oldest first, and
+// whether they are the whole history (false: the read stopped at `enough`).
+const readNewest = async (get: Get, sessionID: string, timeoutMs: number, maxBytes: number, enough: (newestFirst: unknown[]) => boolean): Promise<{ list: unknown[]; complete: boolean }> => {
+  const what = "GET /api/session/<id>/message (newest first)"
+  const signal = AbortSignal.timeout(timeoutMs)
+  const path = `/api/session/${encodeURIComponent(sessionID)}/message`
+  const newest: unknown[] = []
+  let query = `?order=desc&limit=${MESSAGE_PAGE}`
+  let used = 0
+  let before: number | null = null
+  for (let page = 0; page < MAX_MESSAGE_PAGES; page++) {
+    const { json, size } = await getJson(get, path + query, what, signal, maxBytes - used)
+    used += size
+    const answer: any = json
+    const items = isObject(answer) ? answer.data : undefined
+    if (!Array.isArray(items)) throw new Error(`${what} answered no data list`)
+    for (const item of items) {
+      if (!isObject(item)) throw new Error(`${what} answered a message that is not an object`)
+      const created = timeOf((item as any).time?.created)
+      if (created === null) throw new OutOfOrder(`${what} answered a message without a time.created`)
+      if (before !== null && created > before) throw new OutOfOrder(`${what} answered a message created later than the one before it (not newest first)`)
+      before = created
+      newest.push(item)
+    }
+    const next = isObject(answer.cursor) ? answer.cursor.next : undefined
+    const last = typeof next !== "string" || next === "" || items.length === 0
+    if (last) return { list: newest.reverse(), complete: true }
+    if (enough(newest)) return { list: newest.reverse(), complete: false }
+    query = `?cursor=${encodeURIComponent(next)}&limit=${MESSAGE_PAGE}`
+  }
+  throw new Error(`${what} has more than ${MAX_MESSAGE_PAGES} pages`)
+}
+
 const defaultLog = (line: string): void => {
   try { process.stderr.write(PREFIX + clean(line, 2000) + "\n") } catch { /* no log */ }
 }
@@ -1246,7 +1337,7 @@ const setup = async (ctx: any) => {
     if (mk === undefined) {
       mk = {
         triggerAt: null, successorAt: null, successor: null, firstStepSeen: false, sweep: false, decided: null,
-        rereadFailedAt: null, sweepSince: null, sweepOpen: null,
+        rereadFailedAt: null, sweepSince: null, sweepOpen: null, posting: null,
       }
       successions.set(sessionID, mk)
       bound(successions, MAX_MARKS)
@@ -1266,6 +1357,8 @@ const setup = async (ctx: any) => {
   let sequence = 0
 
   const states = new Map<string, SessionState>()
+  // #278: the subscriber's steps of sessions not classified yet (never in states), MAX_SESSIONS at most.
+  const unclassified = new Map<string, { message: string; tokens: Tokens }>()
   const roles = new Map<string, "orchestrator" | "other">()
   const classifying = new Set<string>()
   // execute.before's check of a session without a state, one per session at a time (M2).
@@ -1302,6 +1395,14 @@ const setup = async (ctx: any) => {
     roles.delete(sessionID)
     roles.set(sessionID, role)
     bound(roles, MAX_ROLES)
+    // #278: a step the subscriber kept while the session was not classified moves into states for an orchestrator
+    // (a step already there, a check's, is kept), and is dropped for any other.
+    const kept = unclassified.get(sessionID)
+    unclassified.delete(sessionID)
+    if (role === "orchestrator" && kept !== undefined) {
+      const st = stateFor(sessionID)
+      st.step ??= kept
+    }
     if (role === "other") {
       // M4: a session read as a non-orchestrator loses its state, blocked or not (the guard owns it; a kept block would
       // refuse its tools forever, since no drive acts on a non-orchestrator).
@@ -1346,11 +1447,17 @@ const setup = async (ctx: any) => {
     if (!isObject(info)) throw new Error("the session's answer is not an object")
     if (info.id !== sessionID) throw new Error("the session's answer is not this session (its id differs)")
     const meta = info.metadata
-    if (!isObject(meta)) throw new Error("the session's answer has no metadata object")
+    const archived = timeOf(info.time?.archived) !== null
+    // #284 n5: this session's answer with no metadata (absent or null) is a good read: no role, so not an orchestrator;
+    // but for a session known as an orchestrator it is a failed read (M3 as before n5): every caller (the check, the
+    // subscriber's classify, driveOnce, the scan through its probe's check, compaction, the R4 write, archive and
+    // sweep reads) sees a throw, so the check blocks it with session-read and nothing remembers it as "other".
+    const plain = meta === undefined || meta === null
+    if (plain && knownOrchestrator(sessionID)) throw new Error("the session's answer has no metadata, but this session is known as an orchestrator")
+    if (!plain && !isObject(meta)) throw new Error("the session's answer has a metadata that is not an object")
     const parent = info.parentID
     const root = parent === undefined || parent === null || parent === ""
-    const orchestrator = root && meta.role === ORCHESTRATOR
-    const archived = timeOf(info.time?.archived) !== null
+    const orchestrator = !plain && root && meta.role === ORCHESTRATOR
     if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null, refused: [] }
     const directory = info.location?.directory
     if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the orchestrator session has no absolute location.directory")
@@ -1373,7 +1480,12 @@ const setup = async (ctx: any) => {
         const answer = await within((async () => {
           try { return await api.get({ sessionID }) } catch { return await api.get(sessionID) }
         })(), API_TIMEOUT_MS, "ctx.session.get")
-        return infoOf(sessionID, answer)
+        const info = infoOf(sessionID, answer)
+        // Review minor 4: a plain answer (this session, no metadata) is not taken alone: GET /api/session/<id> decides
+        // (plain again for this id: not an orchestrator; with metadata: that answer; failed: a failed read).
+        const data: any = isObject((answer as any)?.data) ? (answer as any).data : answer
+        if (!(data.metadata === undefined || data.metadata === null)) return info
+        first = "ctx.session.get answered without metadata"
       } catch (e) {
         first = message(e)
       }
@@ -1431,7 +1543,15 @@ const setup = async (ctx: any) => {
       const messageID = typeof data?.assistantMessageID === "string" && data.assistantMessageID !== "" ? data.assistantMessageID : null
       const tokens = validTokens(data?.tokens) ? tokensOf(data.tokens) : null
       if (messageID === null || tokens === null) return
-      stateFor(sessionID).step = { message: messageID, tokens }
+      // #278: only known orchestrators live in states; a session not classified yet keeps its step in `unclassified`
+      // (MAX_SESSIONS, the oldest dropped first) until remember moves it (orchestrator) or drops it (other).
+      if (roles.get(sessionID) === "orchestrator" || states.has(sessionID)) {
+        stateFor(sessionID).step = { message: messageID, tokens }
+      } else {
+        unclassified.delete(sessionID)
+        unclassified.set(sessionID, { message: messageID, tokens })
+        bound(unclassified, MAX_SESSIONS)
+      }
       if (!roles.has(sessionID)) classify(sessionID)
     } catch (e) {
       log(`a ${STEP_ENDED} event could not be recorded (${message(e)})`)
@@ -1501,11 +1621,17 @@ const setup = async (ctx: any) => {
         : `context-line.json is invalid (C3): ${clean(why)}` }
     }
     let line: unknown
-    try { line = JSON.parse(r.stdout)?.resolved?.line } catch { line = undefined }
+    let window: unknown
+    try {
+      const resolved = JSON.parse(r.stdout)?.resolved
+      line = resolved?.line
+      window = resolved?.window
+    } catch { line = undefined }
     if (typeof line !== "number" || !(line > 0 && line <= 1)) {
       return { ok: false, cause: "line-file", why: `${LAUNCHER_VARIABLE} context-line --json gave no line in (0, 1] for ${model}` }
     }
-    return { ok: true, line }
+    // #280: the entry's window as the launcher validates one (a positive integer); anything else is no window.
+    return { ok: true, line, window: typeof window === "number" && Number.isSafeInteger(window) && window > 0 ? window : null }
   }
 
   // C1, C5: the model's divisor in the session's directory, a known one cached for the plugin's life.
@@ -1531,7 +1657,7 @@ const setup = async (ctx: any) => {
 
   const lineText = (st: SessionState): string => {
     const where = st.fill !== null && st.line !== null
-      ? `This session's context is at ${percent(st.fill)} of ${st.model ?? "its model"}'s limit, at or above its line of ${percent(st.line)}.`
+      ? `This session's context is at ${percent(st.fill)} of ${steerModel(st.model)}'s limit, at or above its line of ${percent(st.line)}.`
       : "This session's context is at its line."
     if (st.handoff === null) {
       return `${PREFIX}${where} It must hand over now, but ${st.handoffProblem ?? "the session's metadata has no usable \"handoff\""}, so no handoff file can be written and every tool is refused. `
@@ -1542,6 +1668,8 @@ const setup = async (ctx: any) => {
       + `From now on every tool but reading and writing ${st.handoff} is refused.`
   }
 
+  // #330: the model is never named here but through the failure's own text, which names one only when it is a
+  // MODEL_NAME (lineOf and limitOf run only for one).
   const failureText = (st: SessionState, failure: Failure): string => {
     const allowed = st.handoff !== null ? `every tool but reading and writing ${st.handoff} is refused` : "every tool is refused"
     return `${PREFIX}this orchestrator session's context cannot be checked against its line: ${failure.why}. Until that is fixed, ${allowed}. `
@@ -1596,12 +1724,65 @@ const setup = async (ctx: any) => {
 
   // R1: the session's newest finished step, read through the server (a failed read is bad: fail closed for this check),
   // and the ids of the messages read (null when the read failed).
-  const stepOf = async (sessionID: string): Promise<{ step: StepRead; ids: Set<string> | null }> => {
+  // #281: `whole` false: newest first (readNewest), stopping at the newest finished step with a positive field or the
+  // newest finished one without valid tokens (newestStep's answer, past zero-token steps); a page out of order falls
+  // back to the whole read (readMessages, oldest first, its caps). `whole` true, or a messages seam (a test's whole
+  // read): the whole read. `partial`: the list is the newest part of the history only. `list`: the messages read
+  // (oldest first), null when the read failed.
+  type CheckRead = { step: StepRead; ids: Set<string> | null; list: unknown[] | null; partial: boolean }
+  const stepOf = async (sessionID: string, whole = false): Promise<CheckRead> => {
     let list: unknown
-    try { list = await messages(sessionID) } catch (e) {
-      return { step: { kind: "bad", why: `its messages cannot be read through the server (${clean(message(e))}), so its fill is not known` }, ids: null }
+    let partial = false
+    try {
+      if (whole || seams.messages !== undefined) {
+        list = await messages(sessionID)
+      } else {
+        try {
+          const r = await readNewest(server, sessionID, readTimeoutMs, maxReadBytes, (n) => newestStep([...n].reverse()).kind !== "none")
+          list = r.list
+          partial = !r.complete
+          // Review minor 6: a partial read that does not hold the subscriber's cached step (a server that sorts each
+          // page but windows from the oldest messages) is not trusted: the whole read instead. Without a cached step,
+          // page 1's window is trusted on its order check alone.
+          const cached = states.get(sessionID)?.step ?? unclassified.get(sessionID) ?? null
+          if (partial && cached !== null && !idsOf(r.list).has(cached.message)) {
+            log(`session ${sessionID}: its newest-first message read does not hold its last seen step ${clean(cached.message, 100)}; the whole history is read instead`)
+            list = await messages(sessionID)
+            partial = false
+          }
+        } catch (e) {
+          if (!(e instanceof OutOfOrder)) throw e
+          log(`session ${sessionID}: its newest-first message read is not in order (${clean(message(e))}); the whole history is read instead`)
+          list = await messages(sessionID)
+        }
+      }
+    } catch (e) {
+      return { step: { kind: "bad", why: `its messages cannot be read through the server (${clean(message(e))}), so its fill is not known` }, ids: null, list: null, partial: false }
     }
-    return { step: newestStep(list), ids: Array.isArray(list) ? idsOf(list) : null }
+    return { step: newestStep(list), ids: Array.isArray(list) ? idsOf(list) : null, list: Array.isArray(list) ? list : null, partial }
+  }
+
+  // #328 m2: the reloadFailed marker found in a message read while the metadata has no reloadFailed and the shared
+  // marks hold no decided cause (the deciding process died, or the server restarted, before the metadata write): the
+  // decision is taken over as this instance's write (failedWrite: the cause matched from the marker's text, `step-read`
+  // when none matches; `at` from the marker's time.created, else now) and kept as the succession's decided mark, so the
+  // next drive writes it. True when it set one.
+  const markerOnly = (sessionID: string, st: SessionState, list: unknown[] | null, info: Info): boolean => {
+    if (info.reloadFailed || st.failedWrite !== null || st.done || list === null) return false
+    const mk = marksOf(sessionID)
+    if (mk.decided !== null) return false
+    const id = steerId(sessionID, FAILED_KEY)
+    const marker: any = list.find((m: any) => isObject(m) && m.id === id)
+    if (marker === undefined) return false
+    const texts = stringsOf(marker)
+    const cause = RELOAD_CAUSES.find((c) => texts.some((t) => t.includes(failedText(c)))) ?? "step-read"
+    const created = timeOf(marker.time?.created)
+    let at: string
+    try { at = new Date(created ?? now()).toISOString() } catch { at = new Date(now()).toISOString() }
+    st.failedWrite = { cause, at }
+    if (cause !== "step-read") mk.decided ??= { cause, at }
+    log(`session ${sessionID}: its reloadFailed marker is in its messages but its metadata has no reloadFailed; {at: ${at}, cause: ${cause}} is written by the next drive (#328)`)
+    return true
   }
 
   // R1, the check before a model call (see the header).
@@ -1628,8 +1809,8 @@ const setup = async (ctx: any) => {
       return
     }
     remember(sessionID, "orchestrator")
-    const st = stateFor(sessionID)
-    const number = ++st.started
+    let st = stateFor(sessionID)
+    let number = ++st.started
     let model = modelOf(request?.model) ?? info.model
     const reading = stepOf(sessionID)
     if (model === null) {
@@ -1638,22 +1819,52 @@ const setup = async (ctx: any) => {
       const early = await reading
       if (early.step.kind === "step") model = early.step.model
     }
-    let read: { step: StepRead; ids: Set<string> | null }
+    let read: CheckRead
     let line: LineResult
     let limit: LimitResult
-    if (model === null || !MODEL_NAME.test(model)) {
-      line = { ok: false, cause: "unknown-limit", why: `the model of this call is not known${model === null ? "" : ` ("${clean(model, 100)}" is not a provider/model name)`}, so its context limit is not known (C5)` }
+    if (model === null || model.length > MAX_MODEL_NAME || !MODEL_NAME.test(model)) {
+      // #330: the unchecked name is not repeated (this text reaches the failure steer).
+      line = { ok: false, cause: "unknown-limit", why: `the model of this call is not known${model === null ? "" : " (its name is not a provider/model name)"}, so its context limit is not known (C5)` }
       limit = { divisor: null, why: line.why }
       read = await reading
     } else {
       [read, line, limit] = await Promise.all([reading, lineOf(model), limitOf(model, info.directory)])
+      // #280: no limit from the server: the context-line.json entry's window (`context-line --json`'s
+      // resolved.window), the precedence of the launcher's ModelLimits.Resolve; neither: unknown-limit.
+      if (limit.divisor === null && line.ok) {
+        limit = line.window !== null ? { divisor: line.window, why: null } : { divisor: null, why: `${limit.why}; its context-line.json entry has no window either` }
+      }
+    }
+    // #281: a newest-first read stops at the newest finished step, so the reloadFailed marker may lie past it. Where
+    // the marker decides anything (the metadata without reloadFailed, the session at its line or this step at or over
+    // it), the whole history is read (readMessages, its caps; past them the step-read block, fail closed).
+    // Review minor 3: the trigger uses the tokens conclude's fill uses (the cached ones when they name the same message).
+    if (read.partial && !info.reloadFailed && read.ids !== null && !read.ids.has(steerId(sessionID, FAILED_KEY))
+      && read.step.kind === "step" && line.ok && limit.divisor !== null) {
+      const held = states.get(sessionID) ?? st
+      const tokens = held.step !== null && held.step.message === read.step.message ? held.step.tokens : read.step.tokens
+      if (st.atLine || held.atLine || sumOf(tokens) / limit.divisor >= line.line) read = await stepOf(sessionID, true)
     }
     const step = read.step
 
     // From here to the steer's in-flight mark: no await.
     if (states.get(sessionID) !== st) {
-      log(`session ${sessionID}: its state was dropped during the check`)
-      return
+      // #278: the state was dropped (or replaced) during the check: the result goes into the session's current state,
+      // never into the dropped object; one a later check already wrote into keeps that check's result.
+      // Review minor 5: a session now cached as other (M4 dropped the state) gets no state back from here.
+      if (roles.get(sessionID) === "other") {
+        log(`session ${sessionID}: its state was dropped during the check and it now reads as not an orchestrator, so this check's result is dropped`)
+        return
+      }
+      const current = stateFor(sessionID)
+      // Review minor 5: another check running on the new state (started) or one that wrote it (applied) keeps it.
+      if (current.applied > 0 || current.started > 0) {
+        log(`session ${sessionID}: its state was replaced during the check and a later check runs on or wrote the new one, so this check's result is dropped`)
+        return
+      }
+      log(`session ${sessionID}: its state was dropped during the check; the result goes into a new one`)
+      st = current
+      number = ++st.started
     }
     if (number < st.applied) return
     st.applied = number
@@ -1665,6 +1876,8 @@ const setup = async (ctx: any) => {
     // R4 holds for the session's life: its metadata's reloadFailed (any instance's decision) never lets it be at its line.
     // #290: the reloadFailed marker in the message read counts exactly as the metadata's reloadFailed.
     const marked = read.ids !== null && read.ids.has(steerId(sessionID, FAILED_KEY))
+    // #328 m2: a marker with no metadata key and no decided mark: its write taken over (a drive is kicked below).
+    const takenOver = marked && markerOnly(sessionID, st, read.list, info)
     if (info.reloadFailed || marked) {
       if (st.atLine) noteDecided(sessionID, info.meta)
       // The marker without the metadata's reloadFailed while the shared marks hold a decided {cause, at} (its write still
@@ -1681,7 +1894,8 @@ const setup = async (ctx: any) => {
       // line and the limit; it lifts only a step-read block, any other cause stays.
       if (st.step !== null) {
         failure = { cause: "step-read", why: `its message read found no finished step, but this session had one (${clean(st.step.message, 100)}), so its fill is not known` }
-      } else if (st.failure !== null && st.failure.cause !== "step-read") {
+      } else if (st.failure !== null && st.failure.cause !== "step-read" && st.failure.cause !== "session-read") {
+        // #284 n3: a session-read block is lifted here too (this read succeeded), as the branch below lifts it.
         failure = st.failure
       }
     } else {
@@ -1697,7 +1911,9 @@ const setup = async (ctx: any) => {
         if (limit.divisor !== null) st.fill = sumOf(tokens) / limit.divisor
       }
     }
-    return conclude(sessionID, st, model, failure, read.ids, probe)
+    conclude(sessionID, st, model, failure, read.ids, probe)
+    // #328 m2: the taken-over reloadFailed written by a drive (driveOnce goes on for a failedWrite).
+    if (takenOver) kick(sessionID)
   }
 
   // The synchronous end of a check (no await): the line, the failure, the block and the steer. `ids`: the ids of the
@@ -1712,7 +1928,9 @@ const setup = async (ctx: any) => {
       kick(sessionID)
     }
     // Another instance's decided R4 whose write has not landed yet: adopted (never at its line again, its write retried).
-    if (adopt(sessionID, st)) kick(sessionID)
+    // #328 m1: its marker post still in flight: not adopted here (synchronous); a drive, chained behind the deciding
+    // one, adopts it once the marker is stored.
+    if (adopt(sessionID, st) || postingOf(successions.get(sessionID)) !== null) kick(sessionID)
     if (failure === null && st.fill !== null && st.line !== null && st.fill >= st.line && !st.atLine && !st.reloadFailed) {
       st.atLine = true
       st.lineSince ??= now()
@@ -1783,8 +2001,10 @@ const setup = async (ctx: any) => {
         throw new Error(`${PREFIX}this orchestrator session could not be checked against its context line (${failed}), so this tool call is refused; the next check decides again`)
       }
     }
-    // The succession's R4 decided by any instance: its line block is lifted here at once, before any drive or sweep.
-    if (adopt(sessionID, st)) kick(sessionID)
+    // The succession's R4 decided by any instance: its line block is lifted here at once, before any drive or sweep;
+    // #328 m1: once its marker post in flight (if any) settled, at most API_TIMEOUT_MS (the only await of a session
+    // with a state).
+    if (await adoptWhenPosted(sessionID, st)) kick(sessionID)
     if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
     if (isHandoffCall(tool, call?.input ?? {}, st)) {
@@ -1864,15 +2084,41 @@ const setup = async (ctx: any) => {
 
   // Fix 4: the succession's R4 decided by any instance (the shared mark) taken over by this one for a state not yet
   // reloadFailed: unblocked at once with that cause, and its {cause, at} kept as this instance's failedWrite, so
-  // whichever instance drives writes it (writeFailure leaves a metadata that already holds reloadFailed as is). True
+  // whichever instance drives writes it (a metadata that already holds reloadFailed keeps the earlier by `at`, #329). True
   // when it adopted. Synchronous: the tool guard, a check and a drive call it before any read or sweep, so neither a
   // failing read nor a failing sweep keeps the predecessor blocked, and no instance decides a second cause.
+  // #328 m1: while the deciding call's marker post is in flight (the shared `posting` mark), nothing is adopted here
+  // ("marker before unblock" for every caller): adoptWhenPosted waits for it; a check's conclude kicks a drive instead.
   const adopt = (sessionID: string, st: SessionState): boolean => {
-    const d = successions.get(sessionID)?.decided ?? null
+    const mk = successions.get(sessionID)
+    const d = mk?.decided ?? null
     if (d === null || st.reloadFailed || st.done) return false
+    if (postingOf(mk) !== null) return false
     st.failedWrite ??= { cause: d.cause, at: d.at }
     unblock(sessionID, st, `${d.cause}: decided for this succession at ${d.at}`)
     return true
+  }
+
+  // #328 m1: the marker post in flight under the shared marks (a value of another shape counts as none).
+  const postingOf = (mk: Marks | undefined): Promise<void> | null => {
+    const p = mk?.posting
+    return p instanceof Promise ? p : null
+  }
+
+  // #328 m1: adopt after the marker post in flight, if any, has settled, waiting at most API_TIMEOUT_MS (the post's
+  // own bound); then the decision is read again (adopt reads the shared marks afresh). Past the bound with the post
+  // still in flight nothing is adopted now (the block holds; the next call, check or drive adopts). Never throws.
+  const adoptWhenPosted = async (sessionID: string, st: SessionState): Promise<boolean> => {
+    const p = postingOf(successions.get(sessionID))
+    if (p !== null) {
+      const timer = delay(API_TIMEOUT_MS)
+      try {
+        await Promise.race([p.catch(() => undefined), timer.promise])
+      } finally {
+        timer.cancel()
+      }
+    }
+    return adopt(sessionID, st)
   }
 
   // R4: unblocked at once, then reloadFailed {at, cause} written into the metadata (confirmed; else the next drive
@@ -1882,16 +2128,27 @@ const setup = async (ctx: any) => {
   const fail = async (sessionID: string, st: SessionState, cause: ReloadCause, why: string): Promise<void> => {
     const mk = marksOf(sessionID)
     st.failedWrite ??= mk.decided ?? { cause, at: new Date(now()).toISOString() }
-    mk.decided ??= st.failedWrite
+    if (st.failedWrite.cause !== "step-read") mk.decided ??= { cause: st.failedWrite.cause, at: st.failedWrite.at }
     const f = st.failedWrite
     // #290: the decision made durable before the unblock: the marker (fixed id, so every instance and retry posts the
     // same one; bounded by API_TIMEOUT_MS). A failed post still unblocks (no session held for ever): the metadata
-    // write below is then the only durable record.
+    // write below is then the only durable record (#328 m3: when that write fails too, the drive's log line
+    // "reloadFailed could not be written" is all that remains; accepted, #290).
+    // #328 m1: the posting mark, set in the same synchronous run as the decided mark and cleared in the finally, so
+    // adopt in this process never unblocks before the marker is stored.
+    const posting = (async (): Promise<void> => {
+      try {
+        await postSteer(sessionID, steerId(sessionID, FAILED_KEY), failedText(f.cause))
+        log(`session ${sessionID}: the reloadFailed marker ${steerId(sessionID, FAILED_KEY)} (${f.cause}) is posted`)
+      } catch (e) {
+        log(`session ${sessionID}: the reloadFailed marker could not be posted (${clean(message(e))}); it is unblocked all the same, its metadata write follows`)
+      }
+    })()
+    mk.posting = posting
     try {
-      await postSteer(sessionID, steerId(sessionID, FAILED_KEY), failedText(f.cause))
-      log(`session ${sessionID}: the reloadFailed marker ${steerId(sessionID, FAILED_KEY)} (${f.cause}) is posted`)
-    } catch (e) {
-      log(`session ${sessionID}: the reloadFailed marker could not be posted (${clean(message(e))}); it is unblocked all the same, its metadata write follows`)
+      await posting
+    } finally {
+      if (mk.posting === posting) mk.posting = null
     }
     unblock(sessionID, st, f.cause === cause ? `${cause}: ${why}` : `${f.cause}: decided for this succession at ${f.at} (not ${cause}: ${why})`)
     mk.sweep = true
@@ -1979,7 +2236,8 @@ const setup = async (ctx: any) => {
   }
 
   // R4's metadata write: re-read first and write the whole object (ctx.session.update replaces it; PATCH when that
-  // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) is left as is.
+  // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) keeps the earlier
+  // value by `at` (#329, see writeFailure).
   // The whole metadata written: ctx.session.update (bounded), PATCH /api/session/<id> when it fails.
   const putMeta = async (sessionID: string, metadata: Record<string, unknown>): Promise<void> => {
     const update = ctx?.session?.update
@@ -1995,38 +2253,96 @@ const setup = async (ctx: any) => {
   }
 
   // #299: the confirming read is compared, on every key but reloadFailed (the one key this write sets), with the read
-  // before the write; a difference is a concurrent writer's: merged (its keys win but reloadFailed, which stays this
-  // write's) and written again, WRITE_ATTEMPTS writes in all, then logged and the last confirmed state kept.
+  // before the write; a difference is a concurrent writer's: merged (its keys win; reloadFailed is the kept one, see
+  // #329) and written again, WRITE_ATTEMPTS writes in all, then logged and the last confirmed state kept.
+  // #329: a reloadFailed other than this instance's (found at entry or on any confirming read) is compared by `at`:
+  // the earlier is kept (theirs is never written over when it is earlier; ours is written, or written again, when it
+  // is earlier), both logged once, and every log line names the value actually read. Without compare-and-set a later
+  // value can still win the plain lost-update race; the earlier wins whenever either side re-reads after the other.
   const writeFailure = async (sessionID: string, st: SessionState): Promise<void> => {
     const f = st.failedWrite
     if (f === null) return
     const info = await readInfo(sessionID)
     if (!info.orchestrator || info.meta === null) throw new Error("the predecessor is no longer an orchestrator session, so reloadFailed is not written")
-    if (!info.reloadFailed) {
-      let base: Record<string, unknown> = info.meta
-      for (let attempt = 1; ; attempt++) {
-        const metadata = { ...base, reloadFailed: { at: f.at, cause: f.cause } }
-        await putMeta(sessionID, metadata)
-        const again = await readInfo(sessionID)
-        if (!again.orchestrator || again.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session after the reloadFailed write")
-        const changed = changedKeys(base, again.meta, "reloadFailed")
-        if (changed.length === 0) {
-          if (!again.reloadFailed) throw new Error("the metadata does not show reloadFailed after the write")
-          break
-        }
-        if (attempt >= WRITE_ATTEMPTS) {
-          if (!again.reloadFailed) throw new Error(`the metadata does not show reloadFailed after ${attempt} writes (a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")})`)
-          log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata after each of ${attempt} reloadFailed writes; the last confirmed metadata (which shows reloadFailed) is kept`)
-          break
-        }
-        log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata during the reloadFailed write; merged and written again`)
-        const theirs: Record<string, unknown> = { ...again.meta }
-        delete theirs.reloadFailed
-        base = theirs
+    const ours = { at: f.at, cause: f.cause }
+    const oursText = `{at: ${f.at}, cause: ${f.cause}}`
+    const atOf = (v: unknown): number => isObject(v) && typeof (v as any).at === "string" ? Date.parse((v as any).at) : NaN
+    // The value to have in the metadata: ours, or a read value whose `at` is not later than it.
+    let target: unknown = ours
+    let both = false
+    // A read reloadFailed against the target: true when it is the one kept (equal, or earlier by `at`).
+    const keepRead = (read: unknown, readText: string, where: string): boolean => {
+      if (sameJson(read, target)) return true
+      const readAt = atOf(read)
+      const targetAt = atOf(target)
+      const keep = Number.isFinite(readAt) && (!Number.isFinite(targetAt) || readAt <= targetAt)
+      if (!both) {
+        both = true
+        log(`session ${sessionID}: ${where} shows another writer's reloadFailed ${readText}, not this one ${oursText}; the earlier by "at" is kept: ${keep ? "theirs" : "this one, written again"}`)
       }
+      if (keep) {
+        target = read
+        // Review note: the adopted value is kept as this instance's failedWrite, so a drive after a throw compares
+        // against the earliest value seen, not ours (when its cause is not one this plugin writes, ours stays).
+        const cause = (read as any).cause
+        if (cause === "step-read" || RELOAD_CAUSES.includes(cause)) st.failedWrite = { cause, at: (read as any).at }
+      }
+      return keep
+    }
+    const without = (meta: Record<string, unknown>): Record<string, unknown> => {
+      const rest: Record<string, unknown> = { ...meta }
+      delete rest.reloadFailed
+      return rest
+    }
+    let shown = oursText
+    let base: Record<string, unknown> = info.meta
+    let write = true
+    if (info.reloadFailed) {
+      // #329 at entry (another instance's value, or this one's after lost writes): rewritten only when ours is earlier.
+      const read: unknown = info.meta.reloadFailed
+      const readText = sameJson(read, ours) ? oursText : clean(safeJson(read), 200)
+      if (keepRead(read, readText, "the metadata")) {
+        shown = readText
+        write = false
+      } else base = without(info.meta)
+    }
+    for (let attempt = 1; write; attempt++) {
+      const metadata = { ...base, reloadFailed: target }
+      await putMeta(sessionID, metadata)
+      const again = await readInfo(sessionID)
+      if (!again.orchestrator || again.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session after the reloadFailed write")
+      const changed = changedKeys(base, again.meta, "reloadFailed")
+      const changedText = changed.map((k) => clean(k, 40)).join(", ")
+      if (!again.reloadFailed) {
+        if (changed.length === 0) throw new Error("the metadata does not show reloadFailed after the write")
+        if (attempt >= WRITE_ATTEMPTS) throw new Error(`the metadata does not show reloadFailed after ${attempt} writes (a concurrent writer changed ${changedText})`)
+        log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata during the reloadFailed write; merged and written again`)
+        base = without(again.meta)
+        continue
+      }
+      // #329 on every confirming read, before the changed test.
+      const read: unknown = again.meta.reloadFailed
+      const readText = sameJson(read, ours) ? oursText : clean(safeJson(read), 200)
+      const kept = keepRead(read, readText, "the confirming read")
+      if (kept) shown = readText
+      if (changed.length === 0) {
+        if (kept) break
+        if (attempt >= WRITE_ATTEMPTS) throw new Error(`another writer's reloadFailed ${readText} replaced the earlier one after ${attempt} writes`)
+        base = without(again.meta)
+        continue
+      }
+      if (attempt >= WRITE_ATTEMPTS) {
+        // A later value than the kept one is never confirmed as written: failedWrite stays, the next drive compares again.
+        if (!kept) throw new Error(`the metadata shows a later reloadFailed ${readText} after ${attempt} writes (a concurrent writer changed ${changedText})`)
+        log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata after each of ${attempt} reloadFailed writes; the last confirmed metadata (which shows reloadFailed ${readText}) is kept`)
+        break
+      }
+      log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata during the reloadFailed write; merged and written again`)
+      // Their keys win; reloadFailed is the kept one (theirs when it is earlier: never ours written over it).
+      base = without(again.meta)
     }
     st.failedWrite = null
-    log(`session ${sessionID}: reloadFailed {at: ${f.at}, cause: ${f.cause}} is in its metadata`)
+    log(`session ${sessionID}: reloadFailed ${shown} is in its metadata`)
   }
 
   // The crossing step in a message read of the predecessor: the first finished step whose fill reached the line (-1:
@@ -2158,7 +2474,11 @@ const setup = async (ctx: any) => {
     const list = await messages(sessionID)
     if (!Array.isArray(list)) throw new Error("the predecessor's messages are not a list")
     // #290: the reloadFailed marker counts exactly as the metadata's reloadFailed (no new succession).
-    if (idsOf(list).has(steerId(sessionID, FAILED_KEY))) return await abandon(sessionID, st, info, "its reloadFailed marker is in its messages")
+    // #328 m2: with no metadata key and no decided mark, its write is taken over (the next drive writes it).
+    if (idsOf(list).has(steerId(sessionID, FAILED_KEY))) {
+      markerOnly(sessionID, st, list, info)
+      return await abandon(sessionID, st, info, "its reloadFailed marker is in its messages")
+    }
     const lineId = steerId(sessionID, "line")
     const steerAt = list.findIndex((m: any) => isObject(m) && m.id === lineId)
     if (steerAt >= 0) st.steerCreated ??= timeOf((list[steerAt] as any).time?.created)
