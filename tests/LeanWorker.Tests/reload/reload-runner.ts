@@ -1875,7 +1875,7 @@ test("R4 successor-create: a predecessor whose metadata has no track, owner, run
   }
 })
 
-test("R4 successor-first-step: none 10 min after the successor's create, a first step that finished with error or carries one, or a failed idle before it: unblocked; no step: the sweep archives the successor (P3-13 fix 3, n3); a step after its prompt: the successor stays, the log names both", async () => {
+test("R4 successor-first-step: none 10 min after the successor's create, a first step that finished with error or carries one, or a failed idle before it: unblocked, and the sweep archives the successor (P3-13 fix 3, n3; a failed first step is no step, #301)", async () => {
   const cases: Array<[string, (r: any, next: string) => void]> = [
     ["no step in time", (r) => { r.clock += 999 }],
     ["finish error", (r, next) => successorStep(r, next, { finish: "error" })],
@@ -1898,14 +1898,11 @@ test("R4 successor-first-step: none 10 min after the successor's create, a first
       r.clock += 1
       await r.drive(id)
     }
-    const swept = label === "no step in time"
-    eq([metaOf(r, id).reloadFailed?.cause, r.state(id).cause, archives(r).map((s: any) => s.path)], ["successor-first-step", null, swept ? ["/api/session/" + next] : []], label + ": cause, block and archives")
-    eq([r.sessions.has(next), typeof r.sessions.get(next)?.time?.archived === "number", typeof r.sessions.get(id).time?.archived === "number"], [true, swept, false], label + ": the successor there, archived, the predecessor archived")
-    if (swept) {
-      eq(logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`), 1, label + ": the sweep's log line")
-    } else {
-      eq(logged(r, `session ${id}: its successor ${next} already took a step after its prompt, so it is kept: two orchestrators may be live, ${id} (reloadFailed, unblocked) and ${next}`), 1, label + ": the log naming both")
-    }
+    // #301: a failed first step (or a failed idle before it) is no step: every one of these successors is swept.
+    eq([metaOf(r, id).reloadFailed?.cause, r.state(id).cause, archives(r).map((s: any) => s.path)], ["successor-first-step", null, ["/api/session/" + next]], label + ": cause, block and archives")
+    eq([r.sessions.has(next), typeof r.sessions.get(next)?.time?.archived === "number", typeof r.sessions.get(id).time?.archived === "number"], [true, true, false], label + ": the successor there, archived, the predecessor archived")
+    eq(logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`), 1, label + ": the sweep's log line")
+    eq(logged(r, `session ${id}: its successor ${next} already took a step after its prompt, so it is kept`), 0, label + ": no log keeping it")
     await r.allowed("shell", { command: "echo x" }, id)
   }
 })
@@ -1941,7 +1938,9 @@ const stalledDrive = async (r: any, id: string, at: number): Promise<void> => {
 // again, reloadFailed {at: the decision's time, cause} is in the metadata (a failed predecessor read cannot write it
 // before). `wait` is when the cause is decided (the seam's 1000, or 2000: no-handoff while whether a successor exists
 // cannot be read, P3-13 review M3 a); with 2000, a drive at 1x the wait decides nothing either.
-const stalledDecides = async (r: any, id: string, next: string, what: StallRead, from: number, cause: string, label: string, wait = 1000): Promise<void> => {
+// `after`: when the reads answer again, after `from` (#303: a case whose sweep follows keeps it inside the sweep's
+// deadline, 2x the wait after the decision).
+const stalledDecides = async (r: any, id: string, next: string, what: StallRead, from: number, cause: string, label: string, wait = 1000, after = 5000): Promise<void> => {
   stall(r, id, next, what, true)
   if (wait > 1000) {
     await stalledDrive(r, id, from + 1000)
@@ -1954,7 +1953,7 @@ const stalledDecides = async (r: any, id: string, next: string, what: StallRead,
   eq([r.state(id).cause, r.state(id).reloadFailed, r.state(id).blockedSince], [null, true, null], label + ": at the wait")
   await r.allowed("shell", { command: "echo x" }, id)
   stall(r, id, next, what, false)
-  r.clock = from + 5000
+  r.clock = from + after
   await r.drive(id)
   eq(metaOf(r, id).reloadFailed, { at: new Date(from + wait).toISOString(), cause }, label + ": reloadFailed")
   expect(r.logs.some((l: string) => l.includes("unblocked: the reload failed (" + cause)), label + ": logs " + r.logs.join(" | "))
@@ -2005,7 +2004,8 @@ test("R4 stall: once a successor is confirmed, a drive read that keeps failing (
     await r.drive(id)
     const next = successorIdOf("repo", id, 2)
     eq([posts(r).length, r.sessions.get(next)?.time?.created], [1, 1200], what + ": the successor created at 1200")
-    await stalledDecides(r, id, next, what, 1200, "successor-first-step", "after the successor, " + what, wait)
+    // #303: the reads answer 1 s after the decision, inside the sweep's deadline (2x the wait), so the sweep archives.
+    await stalledDecides(r, id, next, what, 1200, "successor-first-step", "after the successor, " + what, wait, wait + 1000)
     eq(archives(r).map((s: any) => s.path), ["/api/session/" + next], what + ": the archives (the successor's only)")
     expect(typeof r.sessions.get(next)?.time?.archived === "number" && typeof r.sessions.get(id).time?.archived !== "number", what + ": the successor archived, the predecessor live")
     eq(logged(r, `session ${id}: reloadFailed holds, so its successor ${next} (no step after a succession prompt) is archived`), 1, what + ": the sweep's log line")
@@ -2415,35 +2415,39 @@ const prompted = async (id: string, o: LineOpts = {}): Promise<{ r: any; next: s
   return { r, next }
 }
 
-test("succession review M1' a: once one instance saw the successor's step, another instance (it drove before the step) and a fresh one after a reload, their own reads failing past twice the wait, decide no successor-first-step; either archives once the reads answer", async () => {
+test("succession review M1' a: once one instance saw the successor's step, a fresh one after a reload, its own reads failing past twice the wait, decides no successor-first-step and archives once the reads answer; the instance that drove before the step (older, #291) does nothing", async () => {
   const id = "m1an"
-  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
-  // Another instance that drove while the successor had no step: its own view has the successor's clock (1000).
-  const q = await fresh(r, { failureWaitMs: 1000 })
-  await q.check(id)
-  await q.drive(id)
-  eq([q.state(id)?.cause, q.sends.length], ["line", 0], "the other instance at the line, nothing sent")
-  // The first instance sees the step; its archive of the predecessor fails.
+  // The first instance drove while the successor had no step: its own view has the successor's clock (1000).
+  const { r: o, next } = await prompted(id, { failureWaitMs: 1000 })
+  // #291: the instance that sees the step is set up after it (a reload) and its hook (this check) fires before either
+  // drives, so the first one is superseded.
+  const r = await fresh(o, { failureWaitMs: 1000 })
+  await r.check(id)
   successorStep(r, next)
   r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
   r.clock = 1500
   await r.drive(id)
-  eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [undefined, "line", false], "the first instance after its failed archive")
-  // A fresh instance after a reload (its own marks never saw anything).
+  eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [undefined, "line", false], "the instance that saw the step, after its failed archive")
+  // The instance that drove before the step: superseded (the newer one's check fired), its drive (reads failing) does nothing.
+  predecessorReads(o, id, true)
+  o.clock = 2500
+  await noDrive(o, id, "the instance that drove before the step")
+  eq([o.state(id).cause, o.state(id).reloadFailed, metaOf(o, id).reloadFailed], ["line", false, undefined], "the instance that drove before the step, past twice the wait")
+  await o.refused("shell", { command: "echo x" }, "context line", id)
+  predecessorReads(o, id, false)
+  // A fresh instance after a reload (its own state never saw anything).
   const p = await fresh(r, { failureWaitMs: 1000 })
   await p.check(id)
-  for (const [label, x, at] of [["the other instance", q, 2500], ["the reloaded instance", p, 3500]] as Array<[string, any, number]>) {
-    predecessorReads(x, id, true)
-    x.clock = at
-    await x.drive(id)
-    eq([x.state(id).cause, x.state(id).reloadFailed, metaOf(x, id).reloadFailed], ["line", false, undefined], label + ": past twice the wait with its reads failing")
-    expect(logged(x, `session ${id}: the succession's step failed`) >= 1, label + ": the failed drive is not logged: " + x.logs.join(" | "))
-    await x.refused("shell", { command: "echo x" }, "context line", id)
-    predecessorReads(x, id, false)
-  }
-  eq(logged(r, "unblocked: the reload failed") + logged(q, "unblocked: the reload failed") + logged(p, "unblocked: the reload failed"), 0, "an R4 in any instance")
-  await q.drive(id)
-  eq([q.state(id).done, metaOf(q, id).reloadFailed, isArchived(q, id), isArchived(q, next)], [true, undefined, true, false], "the other instance archives the predecessor once its reads answer; the successor live")
+  predecessorReads(p, id, true)
+  p.clock = 3500
+  await p.drive(id)
+  eq([p.state(id).cause, p.state(id).reloadFailed, metaOf(p, id).reloadFailed], ["line", false, undefined], "the reloaded instance: past twice the wait with its reads failing")
+  expect(logged(p, `session ${id}: the succession's step failed`) >= 1, "the reloaded instance: the failed drive is not logged: " + p.logs.join(" | "))
+  await p.refused("shell", { command: "echo x" }, "context line", id)
+  predecessorReads(p, id, false)
+  eq(logged(r, "unblocked: the reload failed") + logged(o, "unblocked: the reload failed") + logged(p, "unblocked: the reload failed"), 0, "an R4 in any instance")
+  await p.drive(id)
+  eq([p.state(id).done, metaOf(p, id).reloadFailed, isArchived(p, id), isArchived(p, next)], [true, undefined, true, false], "the reloaded instance archives the predecessor once its reads answer; the successor live")
 })
 
 test("succession review M1' b: a failed drive past successor-first-step's wait re-reads the successor's messages: a step after its prompt decides nothing (the archive follows); a failed step decides at the wait; that read failing too decides nothing before twice the wait", async () => {
@@ -2486,7 +2490,8 @@ test("succession review M1' b: a failed drive past successor-first-step's wait r
   expect(logged(g.r, "session m1b3: unblocked: the reload failed (successor-first-step") === 1, "the unblock: " + g.r.logs.join(" | "))
   predecessorReads(g.r, "m1b3", false)
   g.r.readMessages = null
-  g.r.clock = 5000
+  // #303: 1 s after the decision, inside the sweep's deadline (2x the wait), so the sweep archives.
+  g.r.clock = 4000
   await g.r.drive("m1b3")
   eq(metaOf(g.r, "m1b3").reloadFailed, { at: new Date(3000).toISOString(), cause: "successor-first-step" }, "reloadFailed once the reads answer")
   eq([isArchived(g.r, g.next), isArchived(g.r, "m1b3"), logged(g.r, sweptLine("m1b3", g.next))], [true, false, 1], "the sweep archives the successor, never the predecessor")
@@ -2619,8 +2624,9 @@ test("succession review n5: once the successor's step after its prompt was seen,
   const own = q.reads.length
   await q.drive(id)
   eq([q.reads.length, q.sent("PATCH", "/api/session/" + id).length, q.state(id).done, isArchived(q, id)], [own, 1, true, true], "another instance: message reads, its archive, done")
-  await r.drive(id)
-  eq([r.reads.length, archiveTries(), r.state(id).done, isArchived(r, next)], [reads, 3, true, false], "the first instance: done with no read, the successor live")
+  // #291: the first instance is superseded (set up before q, and q's check fired): its drive does nothing.
+  await noDrive(r, id, "the first instance after the reload")
+  eq([r.reads.length, archiveTries(), isArchived(r, next)], [reads, 3, false], "the first instance: no read, no archive try, the successor live")
 })
 
 // ---- P3-13 fix 4: the succession's decided R4 {cause, at} shared beside the sweep mark, adopted by every instance ----
@@ -2638,14 +2644,21 @@ const failingWrite = (r: any, id: string, next = "", archiveFails = false): void
 }
 // The predecessor prompted its successor (no step); B (another instance, unless withB is false) checked it at its line;
 // A decides successor-first-step at 2000 and its reloadFailed write fails (and its archive of the successor too with
-// archiveFails), so the decision is only in the shared marks.
+// archiveFails), so the decision is only in the shared marks. #291: an instance is superseded once a newer one's hook
+// fired, so with B, A is an instance set up after B (a reload after B's check) whose check fires before any drive: B's
+// hooks still run, its drives do nothing.
 const decidedByA = async (id: string, archiveFails = false, withB = true): Promise<{ r: any; next: string; b: any }> => {
-  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  const p = await prompted(id, { failureWaitMs: 1000 })
+  const next = p.next
   let b: any = null
+  let r = p.r
   if (withB) {
-    b = await fresh(r, { failureWaitMs: 1000 })
+    b = await fresh(p.r, { failureWaitMs: 1000 })
     await b.check(id)
     eq(b.state(id)?.cause, "line", id + ": B at its line")
+    r = await fresh(p.r, { failureWaitMs: 1000 })
+    await r.check(id)
+    eq(r.state(id)?.cause, "line", id + ": A at its line")
   }
   failingWrite(r, id, next, archiveFails)
   r.clock = 2000
@@ -2656,17 +2669,25 @@ const decidedByA = async (id: string, archiveFails = false, withB = true): Promi
 }
 // The drives a guard or a check kicked, run out.
 const kicked = async (): Promise<void> => { await sleep(20); await settle() }
+// #291: what an instance asked or sent so far (its message reads, ctx.session.get, the server seam, the send seam,
+// ctx.session.update, its steers).
+const footprint = (x: any): number[] => [x.reads.length, x.gets, x.paths.length, x.sends.length, x.updates.length, x.steers.length]
+// #291: a drive of a superseded instance (a newer one's hook fired): it reads, sends and writes nothing.
+const noDrive = async (x: any, id: string, label: string): Promise<void> => {
+  const before = footprint(x)
+  await x.drive(id)
+  eq(footprint(x), before, label + ": the older instance's drive (reads, gets, server, sends, updates, steers)")
+}
 
-test("succession review edge: instance A's reloadFailed write keeps failing while B holds the predecessor at its line: B is unblocked at once with A's cause and time (its tool guard, no drive), writes A's {cause, at} and decides no cause of its own; a failing sweep in B never blocks B", async () => {
+test("succession review edge: instance A's reloadFailed write keeps failing while B (older, #291) holds the predecessor at its line: B is unblocked at once with A's cause and time (its tool guard, no drive), its drives do nothing and it decides no cause of its own; A's pending sweep never blocks B; A writes its {cause, at} and settles its sweep once its calls answer", async () => {
   for (const successorRead of ["answers", "fails"]) {
     const id = successorRead === "answers" ? "edga" : "edgf"
     const fails = successorRead === "fails"
-    // "fails": A's archive of the successor fails too (the sweep stays pending) and B's reads of the successor fail.
+    // "fails": A's archive of the successor fails too (the sweep stays pending).
     const { r, next, b } = await decidedByA(id, fails)
     expect(logged(r, `session ${id}: the succession's step failed`) >= 1, successorRead + ": A's failed drive is not logged: " + r.logs.join(" | "))
     if (fails) {
       eq([logged(r, sweepFailed(id)), isArchived(r, next)], [1, false], "fails: A's sweep failed in its own drive")
-      b.getFails.add(next)
     } else {
       eq([isArchived(r, next), logged(r, sweptLine(id, next))], [true, 1], "answers: A's own drive swept (archived) the successor while its write failed")
     }
@@ -2674,41 +2695,40 @@ test("succession review edge: instance A's reloadFailed write keeps failing whil
     await b.allowed("shell", { command: "echo x" }, id)
     eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], successorRead + ": B unblocked at once with A's cause and time")
     await kicked()
-    eq(metaOf(b, id).reloadFailed, A_FAILED, successorRead + ": B's write (the guard's drive) carries A's {cause, at}")
-    for (const at of [2000, 3000, 1000 + 600000]) {
+    eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], successorRead + ": B's guard's drive writes nothing (B is superseded)")
+    for (const at of [2000, 3000, 3500]) {
       b.clock = at
-      await b.drive(id)
-      eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed], [null, true, A_FAILED], successorRead + ": B after a drive at " + String(at))
+      await noDrive(b, id, successorRead + ": B's drive at " + String(at))
+      eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], successorRead + ": B after a drive at " + String(at))
       await b.allowed("shell", { command: "echo x" }, id)
     }
-    if (fails) {
-      eq([logged(b, sweepFailed(id)), b.sent("PATCH", "/api/session/" + next).length, isArchived(b, next)], [4, 0, false], "fails: the guard's drive and B's three drives each fail the sweep")
-      b.getFails.delete(next)
-      await b.drive(id)
-      eq([b.state(id).cause, b.state(id).reloadFailed, isArchived(b, next), logged(b, sweptLine(id, next))], [null, true, true, 1], "fails: B's sweep settles (the successor archived), B unblocked")
-    } else {
-      eq(b.sent("PATCH", "/api/session/" + next).length, 0, "answers: B sends no archive (A's sweep settled)")
-    }
-    eq([b.updates.length, b.updates[0]?.metadata?.reloadFailed], [1, A_FAILED], successorRead + ": B's one write")
+    eq([logged(b, sweepFailed(id)), b.sent("PATCH", "/api/session/" + next).length], [0, 0], successorRead + ": B neither sweeps nor archives")
     eq([logged(b, "unblocked: the reload failed"), logged(b, "(successor-create"), logged(b, "(no-handoff")], [1, 0, 0], successorRead + ": one unblock in B, no second cause")
+    // A's calls answer: its next drive (inside the sweep's deadline, #303) writes its {cause, at} and settles the sweep.
+    r.updateFail = null
+    r.onSend = null
+    r.clock = 3000
     await r.drive(id)
-    eq([metaOf(r, id).reloadFailed, isArchived(r, id), r.state(id).reloadFailed], [A_FAILED, false, true], successorRead + ": A leaves the reloadFailed as is; the predecessor live")
+    eq([metaOf(r, id).reloadFailed, isArchived(r, id), r.state(id).reloadFailed, isArchived(r, next), logged(r, sweptLine(id, next))], [A_FAILED, false, true, true, 1], successorRead + ": A's {cause, at} written, the successor archived once, the predecessor live")
+    eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], successorRead + ": B still unblocked")
   }
 })
 
-test("R4 shared read: B, holding the predecessor at its line, adopts A's decided cause before its read of the predecessor, which fails past twice B's wait: unblocked with A's cause and time, no cause of its own; A's {cause, at} written once the read answers", async () => {
+test("R4 shared read: B (older, #291), holding the predecessor at its line, its reads of the predecessor failing past twice B's wait: its drive does nothing (no read, no cause of its own); its next tool call adopts A's cause and time; A's {cause, at} written by A once its write answers", async () => {
   const id = "r4sr"
-  const { b } = await decidedByA(id)
+  const { r, b } = await decidedByA(id)
   predecessorReads(b, id, true)
   b.clock = 3500
-  await b.drive(id)
-  eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed, b.updates.length], [null, true, undefined, 0], "B's drive with the predecessor's reads failing")
-  eq([logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [1, 1], "B's one unblock, with A's cause and time")
+  await noDrive(b, id, "B's drive with the predecessor's reads failing")
+  eq([b.state(id).cause, b.state(id).reloadFailed, metaOf(b, id).reloadFailed, logged(b, "unblocked: the reload failed")], ["line", false, undefined, 0], "B after its drive: no cause decided, nothing adopted by a drive")
   await b.allowed("shell", { command: "echo x" }, id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [null, true, 1, 1], "B's one unblock (its guard), with A's cause and time")
   predecessorReads(b, id, false)
-  b.clock = 4000
-  await b.drive(id)
-  eq([metaOf(b, id).reloadFailed, b.updates.length], [A_FAILED, 1], "A's {cause, at} written by B once the read answers")
+  r.updateFail = null
+  r.onSend = null
+  r.clock = 3000
+  await r.drive(id)
+  eq([metaOf(r, id).reloadFailed, b.updates.length, logged(b, "(successor-create") + logged(b, "(no-handoff")], [A_FAILED, 0, 0], "A's {cause, at} written by A; B wrote nothing, no second cause")
 })
 
 test("R4 shared sweep: A's own reloadFailed write failing still sweeps in the same drive: a stepless prompted successor (successor-first-step) or an unprompted one (successor-create) archived and confirmed; the write follows once it succeeds", async () => {
@@ -2758,14 +2778,18 @@ test("R4 shared sweep: A's own reloadFailed write failing still sweeps in the sa
   eq([metaOf(r, u).reloadFailed, isArchived(r, u)], [{ at: new Date(2500).toISOString(), cause: "successor-create" }, false], "unprompted: the write once it succeeds")
 })
 
-test("R4 shared check: B's check of the predecessor over its line, while A's decided cause is only in the shared marks (its write failing), adopts it: B not at its line again, no line steer, its tools allowed, A's {cause, at} written by the drive the check kicked", async () => {
+test("R4 shared check: B's check (B older, #291) of the predecessor over its line, while A's decided cause is only in the shared marks (its write failing), adopts it: B not at its line again, no line steer, its tools allowed; the drive the check kicked does nothing, A's next drive writes A's {cause, at}", async () => {
   const id = "r4sc"
-  const { b } = await decidedByA(id)
+  const { r, b } = await decidedByA(id)
   const steers = promptsTo(b, id).length
   await b.check(id)
   eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B's check adopted A's cause")
   await kicked()
-  eq(metaOf(b, id).reloadFailed, A_FAILED, "the check's drive wrote A's {cause, at}")
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the check's drive (B superseded) wrote nothing")
+  r.updateFail = null
+  r.onSend = null
+  await r.drive(id)
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "A's next drive wrote A's {cause, at}")
   await b.check(id)
   eq([b.state(id).cause, promptsTo(b, id).length, logged(b, "unblocked: the reload failed")], [null, steers, 1], "a later check: not at its line, no steer, one unblock")
   await b.allowed("shell", { command: "echo x" }, id)
@@ -2787,33 +2811,43 @@ test("R4 shared reload: a fresh instance after a reload, while A's decided cause
   eq([logged(p, "(successor-create"), logged(q, "(successor-create"), logged(p, "(no-handoff"), logged(q, "(no-handoff")], [0, 0, 0, 0], "no second cause")
 })
 
-test("R4 shared failing sweep: B's own sweep of the successor (its archive PATCH failing) never blocks B: unblocked with A's cause at each drive (2 s, 3 s, 601 s), sweepFailed logged and retried, settled (archived) once the PATCH answers", async () => {
+test("R4 shared failing sweep: A's sweep of the successor (its archive PATCH failing) never blocks A or B (older, #291, its drives doing nothing): unblocked with A's cause at each drive (2.5 s, 3 s, 3.5 s: inside the sweep's deadline, #303), sweepFailed logged and retried, settled (archived) once the PATCH answers", async () => {
   const id = "r4sf"
-  const { next, b } = await decidedByA(id, true)
-  b.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
-  const tries = (): number => b.sent("PATCH", "/api/session/" + next).length
-  let n = 0
-  for (const at of [2000, 3000, 1000 + 600000]) {
+  const { r, next, b } = await decidedByA(id, true)
+  // A's metadata write answers from here; its archive of the successor keeps failing.
+  r.updateFail = null
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  await b.allowed("shell", { command: "echo x" }, id)
+  const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+  let n = 1
+  for (const at of [2500, 3000, 3500]) {
     n++
+    r.clock = at
+    await r.drive(id)
+    eq([r.state(id).cause, r.state(id).reloadFailed, logged(r, sweepFailed(id)), tries(), isArchived(r, next)], [null, true, n, n, false], "A's drive at " + String(at))
     b.clock = at
-    await b.drive(id)
-    eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, sweepFailed(id)), tries(), isArchived(b, next)], [null, true, n, n, false], "B's drive at " + String(at))
+    await noDrive(b, id, "B at " + String(at))
+    eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], "B at " + String(at))
     await b.allowed("shell", { command: "echo x" }, id)
   }
-  eq([metaOf(b, id).reloadFailed, logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed")], [A_FAILED, 1, 1], "A's {cause, at} written by B, one unblock")
-  b.onSend = null
-  await b.drive(id)
-  eq([tries(), isArchived(b, next), logged(b, sweptLine(id, next)), b.state(id).cause], [n + 1, true, 1, null], "settled once the PATCH answers")
-  await b.drive(id)
-  eq([tries(), isArchived(b, id)], [n + 1, false], "no archive once settled, the predecessor live")
+  eq([metaOf(r, id).reloadFailed, logged(b, adoptedLine(id)), logged(b, "unblocked: the reload failed"), logged(r, "unblocked: the reload failed")], [A_FAILED, 1, 1, 1], "A's {cause, at} written by A, one unblock in each")
+  r.onSend = null
+  await r.drive(id)
+  eq([tries(), isArchived(r, next), logged(r, sweptLine(id, next)), r.state(id).cause], [n + 1, true, 1, null], "settled once the PATCH answers")
+  await r.drive(id)
+  eq([tries(), isArchived(r, id), b.sent("PATCH").length], [n + 1, false, 0], "no archive once settled, the predecessor live, none by B")
 })
 
-test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (another instance's) from the metadata, a later R4 of that succession (B's drive, its predecessor reads failing past twice its wait) keeps that cause and at: no write of another", async () => {
+test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (another instance's) from the metadata, B (older, #291; its drives do nothing, its predecessor reads failing past twice its wait) adopts that cause and at in its tool guard, and decides no R4 of its own: no write of another", async () => {
   const id = "r4sa"
-  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
-  const b = await fresh(r, { failureWaitMs: 1000 })
+  const p = await prompted(id, { failureWaitMs: 1000 })
+  const next = p.next
+  const b = await fresh(p.r, { failureWaitMs: 1000 })
   await b.check(id)
   eq(b.state(id)?.cause, "line", "B at its line")
+  // #291: A, the instance that drives, is set up after B and its check (a hook) fires before B is asked to drive.
+  const r = await fresh(p.r, { failureWaitMs: 1000 })
+  await r.check(id)
   const written = { at: new Date(1200).toISOString(), cause: "no-handoff" }
   const s = r.sessions.get(id)
   s.metadata = { ...s.metadata, reloadFailed: written }
@@ -2822,49 +2856,59 @@ test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (
   eq([r.state(id).cause, r.state(id).reloadFailed, isArchived(r, next)], [null, true, true], "A's abandon: unblocked, the successor swept")
   predecessorReads(b, id, true)
   b.clock = 3500
-  await b.drive(id)
-  eq([b.state(id).cause, b.state(id).reloadFailed], [null, true], "B unblocked")
+  await noDrive(b, id, "B's drive with its reads failing")
+  await b.allowed("shell", { command: "echo x" }, id)
+  eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id, "no-handoff", written.at))], [null, true, 1], "B unblocked with the cause and at abandon read")
   predecessorReads(b, id, false)
   b.clock = 4000
-  await b.drive(id)
-  await b.drive(id)
+  await noDrive(b, id, "B's drive at 4000")
+  r.clock = 4000
+  await r.drive(id)
+  await r.drive(id)
   const metadataWrites = (x: any): number => x.updates.length + x.sends.filter((m: any) => m.method === "PATCH" && m.path === "/api/session/" + id && isObj(m.body?.metadata)).length
-  eq([metaOf(b, id).reloadFailed, metadataWrites(r), metadataWrites(b)], [written, 0, 0], "the metadata keeps the cause and at abandon read; no write")
+  eq([metaOf(b, id).reloadFailed, metadataWrites(r), metadataWrites(b), metadataWrites(p.r)], [written, 0, 0, 0], "the metadata keeps the cause and at abandon read; no write")
 })
 
-test("R4 shared guard: once A decided (its write failing), B's tool guard (execute.before) lets the next tool through with no drive or check in between, and every later one", async () => {
+test("R4 shared guard: once A decided (its write failing), B's tool guard (execute.before; B older, #291) lets the next tool through with no drive or check in between, and every later one; the guard's drive does nothing, A's next drive writes", async () => {
   const id = "r4sg"
-  const { b } = await decidedByA(id)
+  const { r, b } = await decidedByA(id)
   await b.allowed("shell", { command: "echo x" }, id)
   await b.allowed("write", { filePath: "/elsewhere/x.md", content: "x" }, id)
   eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B after the guard")
   await kicked()
-  eq(metaOf(b, id).reloadFailed, A_FAILED, "the guard's drive wrote A's {cause, at}")
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the guard's drive (B superseded) wrote nothing")
+  r.updateFail = null
+  r.onSend = null
+  await r.drive(id)
+  eq(metaOf(b, id).reloadFailed, A_FAILED, "A's next drive wrote A's {cause, at}")
   await b.allowed("shell", { command: "echo y" }, id)
 })
 
 // ---- idempotence and resumption ----
 
-test("idempotence: two instances sharing globalThis's drive chain create one successor, prompt once and archive once, even with a slow create", async () => {
+test("idempotence: two instances sharing globalThis's drive chain create one successor, prompt once and archive once, even with a slow create; the older one's drives do nothing (#291)", async () => {
   const r = await atLine({ id: "idm" })
   wroteAndEnded(r, "idm")
   const q = await fresh(r)
+  // #291: q is set up after r and its check (a hook) fires before either drives: r is superseded.
   await q.check("idm")
   const gate = deferred<void>()
-  r.onSend = async (method: string) => { if (method === "POST") await gate.promise; return undefined }
+  q.onSend = async (method: string) => { if (method === "POST") await gate.promise; return undefined }
+  const before = footprint(r)
   const a = r.api.drive("idm")
   const b = q.api.drive("idm")
+  const c = q.api.drive("idm")
   await settle()
   await sleep(20)
   gate.resolve()
-  await Promise.all([a, b])
+  await Promise.all([a, b, c])
   await settle()
   const next = successorIdOf("repo", "idm", 2)
   eq([posts(r, q).length, promptsTo(r, next).length + promptsTo(q, next).length], [1, 1], "creates and prompts by both")
   successorStep(r, next)
-  await Promise.all([r.drive("idm"), q.drive("idm"), r.drive("idm")])
+  await Promise.all([r.drive("idm"), q.drive("idm"), r.drive("idm"), q.drive("idm")])
   eq(archives(r, q).length, 1, "archives by both")
-  eq([r.state("idm").done, q.state("idm").done], [true, true], "done in both")
+  eq([footprint(r), r.state("idm").done, q.state("idm").done], [before, false, true], "the older instance asked and sent nothing (its own state not done); the newer one done")
 })
 
 test("resume: a reloaded instance at each step of the succession goes on from the server's state and repeats no step", async () => {
@@ -4075,6 +4119,526 @@ test("stamp: a change of size or mtime of the user's context-line.json, or of th
   writeFileSync(join(dir, "context-line.json"), "{\"schema\":1,\"default\":0.4}")
   await r.check()
   eq(r.runs.length, 4, "runs after the shipped file appeared")
+})
+
+// ---- reload pack R2 (#291, #292, #300, #301, #302, #303, #304, #305) ----
+
+// The registered keys of the process-wide instance counter and live mark (#291), of the succession marks (M1') and of
+// the drive chain every instance shares.
+const INSTANCES_KEY = Symbol.for("lean-worker-reload.instances")
+const LIVE_KEY = Symbol.for("lean-worker-reload.live")
+const SUCCESSIONS_KEY = Symbol.for("lean-worker-reload.successions")
+const DRIVES_KEY = Symbol.for("lean-worker-reload.drives")
+// #291: the number of the instance set up last, and the live mark (the highest number whose hook fired).
+const newestNumber = (): number => (globalThis as any)[INSTANCES_KEY]?.last
+const liveNow = (): unknown => (globalThis as any)[LIVE_KEY]?.live
+// #291: a hook of `x` that does nothing else: execute.after of a session it holds no state for.
+const wake = async (x: any, label: string): Promise<void> => { await x.after(label + "-none") }
+
+test("#291: with two instances in one process, once the newer one's hook fired only the newer drives: the older one's drive does no read, its hooks still run (its check, its tool guard) and the marks stay shared (its guard adopts the newer's R4)", async () => {
+  const id = "x291a"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const q = await fresh(r)
+  // The newer instance is set up after the older one and its hook fires before the older one is asked to drive.
+  await wake(q, id)
+  await noDrive(r, id, "the older instance")
+  eq(posts(r, q).length, 0, "creates by the older instance's drive")
+  const reads = r.reads.length
+  await r.check(id)
+  expect(r.reads.length > reads, "the older instance's check read nothing")
+  eq(r.state(id).cause, "line", "the older instance's check")
+  await r.refused("shell", { command: "echo x" }, "context line", id)
+  await q.check(id)
+  await q.drive(id)
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(q).length, promptsTo(q, next).length], [1, 1], "the newer instance creates and prompts")
+  q.clock = 1000 + 600000
+  await q.drive(id)
+  eq(metaOf(q, id).reloadFailed?.cause, "successor-first-step", "the newer instance's R4")
+  await r.allowed("shell", { command: "echo x" }, id)
+  eq([r.state(id).cause, r.state(id).reloadFailed, logged(r, adoptedLine(id, "successor-first-step", new Date(601000).toISOString()))], [null, true, 1], "the older instance's guard adopts the newer one's decision")
+  eq(footprint(r)[3], 0, "sends by the older instance")
+})
+
+test("#291: the drive timer and the scan of an older instance whose hook fired keep running while a newer one is set up but silent, and clear themselves with one log line each once the newer one's first hook fired, never scheduled again", async () => {
+  const r = await make({ driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
+  r.serveSessions()
+  const q = await make({ share: r })
+  // The older instance's hook fires after the newer one's setup; the newer one stays silent.
+  await wake(r, "x291b-r")
+  const scans = r.paths.length
+  await sleep(80)
+  await settle()
+  eq(logged(r, "stops:"), 0, "the older instance's stop lines while the newer one is silent")
+  expect(r.paths.length > scans, "the older instance's scan stopped while the newer one was silent")
+  await wake(q, "x291b-q")
+  for (let i = 0; i < 50 && logged(r, "stops: a newer instance") < 2; i++) await sleep(10)
+  await settle()
+  const why = "stops: a newer instance of the plugin has taken this process's hooks"
+  eq([logged(r, "the drive timer " + why), logged(r, "the scan of root sessions " + why)], [1, 1], "the older instance's lines")
+  const before = [...footprint(r), r.logs.length]
+  await sleep(60)
+  await settle()
+  eq([...footprint(r), r.logs.length], before, "the older instance after its timers stopped (not scheduled again)")
+  eq(logged(q, "stops: a newer instance"), 0, "lines of the newer instance")
+})
+
+test("#291: a non-object or malformed counter under the registered key is replaced: the instance set up then is the newest and drives", async () => {
+  let n = 0
+  for (const bad of ["x", 7, null, [], {}, { last: "3" }, { last: -1 }, { last: 1.5 }, { last: Number.MAX_SAFE_INTEGER + 2 }] as any[]) {
+    const id = "x291c" + String(++n)
+    ;(globalThis as any)[INSTANCES_KEY] = bad
+    const r = await atLine({ id })
+    const c = (globalThis as any)[INSTANCES_KEY]
+    expect(isObj(c) && c !== bad && Number.isSafeInteger(c.last) && c.last >= 1, JSON.stringify(bad) + ": the counter after the setup: " + JSON.stringify(c))
+    const reads = r.reads.length
+    await r.drive(id)
+    expect(r.reads.length > reads, JSON.stringify(bad) + ": the new instance's drive read nothing")
+  }
+})
+
+test("#291: an older instance whose hooks fire keeps driving while a newer one is set up but silent: its drive creates and prompts the successor; the newer one is not superseded either (its probe from the scan, then its drive reads)", async () => {
+  const id = "x291s"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const q = await fresh(r)
+  await r.check(id)
+  await r.drive(id)
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(r).length, promptsTo(r, next).length, posts(q).length, q.steers.length], [1, 1, 0, 0], "the older instance's drive while the newer one is silent")
+  eq(logged(r, "stops:"), 0, "stop lines of the older instance")
+  await q.api.scan()
+  await kicked()
+  eq(q.state(id)?.cause, "line", "the newer instance's state from its probe")
+  const before = footprint(q)
+  await q.drive(id)
+  expect(footprint(q).join() !== before.join(), "the newer silent instance's drive asked nothing: " + JSON.stringify(footprint(q)))
+})
+
+test("#291: a drive of the older instance queued in the shared chain runs while the newer one is silent, and returns at once (no read, no send) once the newer one's first hook fired while it waited", async () => {
+  const id = "x291q"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const q = await fresh(r)
+  const drives: Map<string, Promise<void>> = (globalThis as any)[DRIVES_KEY]
+  // Another drive holds the chain; the older one's drive queues behind it.
+  const first = deferred<void>()
+  drives.set(id, first.promise)
+  const queued = footprint(r)
+  const a = r.api.drive(id)
+  await settle()
+  eq(footprint(r), queued, "the older instance's drive while the chain is held")
+  first.resolve()
+  await a
+  await settle()
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(r).length, promptsTo(r, next).length], [1, 1], "the older instance's queued drive while the newer one is silent")
+  const second = deferred<void>()
+  drives.set(id, second.promise)
+  const before = footprint(r)
+  const b = r.api.drive(id)
+  await settle()
+  await wake(q, id)
+  second.resolve()
+  await b
+  await settle()
+  eq(footprint(r), before, "the older instance's drive queued before the newer one's first hook (reads, gets, server, sends, updates, steers)")
+  await noDrive(r, id, "the older instance's next drive")
+})
+
+test("#291: the first hook of the newer instance (its check, tool guard, execute.after or compaction) supersedes the older: the live mark is the newer's number, the older's next drive does nothing, its hooks still run (its check reads), and a hook of the older after the newer's never brings it back (the mark never goes down)", async () => {
+  for (const kind of ["check", "before", "after", "compaction"]) {
+    const id = "x291k" + kind.slice(0, 2)
+    const r = await atLine({ id })
+    wroteAndEnded(r, id)
+    const older = newestNumber()
+    const q = await fresh(r)
+    const newer = newestNumber()
+    eq(liveNow(), older, kind + ": the live mark once only the older instance's hook fired")
+    if (kind === "check") await q.check(id)
+    else if (kind === "before") await q.call("shell", { command: "echo x" }, id).catch(() => undefined)
+    else if (kind === "after") await q.after(id)
+    else await q.compact({ sessionID: id })
+    await kicked()
+    eq(liveNow(), newer, kind + ": the live mark after the newer instance's hook")
+    await noDrive(r, id, kind)
+    const reads = r.reads.length
+    await r.check(id)
+    expect(r.reads.length > reads, kind + ": the older instance's check read nothing")
+    await r.after(id)
+    eq(liveNow(), newer, kind + ": the live mark after the older instance's hooks")
+    await noDrive(r, id, kind + ", after the older instance's hooks")
+  }
+})
+
+test("#291: before any hook fired (live 0, as right after a server start) no instance is superseded: two instances set up one after the other both run their drive timers and scans, with no stop line; a third one's first hook stops both", async () => {
+  ;(globalThis as any)[LIVE_KEY] = { live: 0 }
+  const r = await make({ driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
+  r.serveSessions()
+  const q = await make({ share: r, driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
+  q.serveSessions()
+  await sleep(80)
+  await settle()
+  eq([logged(r, "stops:"), logged(q, "stops:"), liveNow()], [0, 0, 0], "stop lines of the older and the newer instance, the live mark")
+  const scans = (x: any): number => x.paths.filter((p: string) => p.startsWith("/api/session?")).length
+  expect(scans(r) >= 2 && scans(q) >= 2, "scans of the older and the newer instance: " + JSON.stringify([scans(r), scans(q)]))
+  const p = await make({ share: r })
+  await wake(p, "x291z")
+  for (let i = 0; i < 50 && logged(r, "stops: a newer instance") + logged(q, "stops: a newer instance") < 4; i++) await sleep(10)
+  await settle()
+  eq([logged(r, "stops: a newer instance"), logged(q, "stops: a newer instance"), logged(p, "stops:")], [2, 2, 0], "stop lines once the third instance's hook fired")
+})
+
+test("#291: a non-object or malformed live mark under its registered key is replaced by {live: 0}: the instance it superseded drives again; a malformed counter restarts at the live mark, so the instance set up then is not superseded and drives", async () => {
+  let n = 0
+  for (const bad of ["x", 7, null, [], {}, { live: "3" }, { live: -1 }, { live: 1.5 }, { live: Number.MAX_SAFE_INTEGER + 2 }] as any[]) {
+    const id = "x291l" + String(++n)
+    const what = JSON.stringify(bad)
+    const r = await atLine({ id })
+    wroteAndEnded(r, id)
+    const q = await fresh(r)
+    await wake(q, id)
+    await noDrive(r, id, what + ": superseded")
+    ;(globalThis as any)[LIVE_KEY] = bad
+    await r.drive(id)
+    const l = (globalThis as any)[LIVE_KEY]
+    expect(isObj(l) && l !== bad && l.live === 0, what + ": the live mark after the drive: " + JSON.stringify(l))
+    eq([posts(r).length, posts(q).length], [1, 0], what + ": creates by the older instance once the mark was replaced, by the newer")
+  }
+  const high = newestNumber() + 1000
+  ;(globalThis as any)[LIVE_KEY] = { live: high }
+  ;(globalThis as any)[INSTANCES_KEY] = { last: "x" }
+  const c = await atLine({ id: "x291lc" })
+  eq([newestNumber(), liveNow()], [high + 1, high + 1], "the counter restarted at the live mark, the mark after the new instance's check")
+  wroteAndEnded(c, "x291lc")
+  await c.drive("x291lc")
+  eq(posts(c).length, 1, "creates by the instance set up after the counter was replaced")
+})
+
+test("#291: a turn-end event of a session at its line marks the instance live only when that session's hooks fired on it: not on an instance holding it from its scan's probe alone", async () => {
+  const id = "x291e"
+  const r = await atLine({ id })
+  const older = newestNumber()
+  const q = await fresh(r)
+  await q.api.scan()
+  await kicked()
+  eq(q.state(id)?.cause, "line", "the newer instance's state from its probe")
+  ;(globalThis as any)[LIVE_KEY] = { live: 0 }
+  await q.end(id)
+  await kicked()
+  eq(liveNow(), 0, "the live mark after the end event on the instance no hook of the session fired on")
+  await r.end(id)
+  await kicked()
+  eq(liveNow(), older, "the live mark after the end event on the instance the session's hooks fired on")
+  await q.end(id)
+  await kicked()
+  eq(liveNow(), older, "the live mark after another end event on the newer instance")
+})
+
+// #292: an orchestrator `id` at its line whose crossing step (the first finished step over the line) lists `created` as
+// its time.created (null: no time), the wait 1000.
+const atLineCrossing = async (id: string, created: number | null, o: LineOpts = {}): Promise<any> => {
+  const r = await make({ failureWaitMs: 1000, ...o })
+  r.serveSessions()
+  r.deliver = o.deliver ?? true
+  r.orchestrator(id, { run: id })
+  rmSync(HANDOFF, { force: true, recursive: true })
+  writeFileSync(HANDOFF, "# handoff\nnext: go on\n")
+  const mid = "msg_cr" + String(++messageNumber).padStart(6, "0")
+  r.message(assistant(mid, tok(82000), { sessionID: id, ...(created === null ? {} : { time: { created } }) }), id)
+  await r.event(mid, tok(82000), id)
+  await r.check(id)
+  expect(r.state(id)?.cause === "line", "not at its line: " + JSON.stringify(r.state(id)))
+  return r
+}
+
+test("#292: no-handoff's clock starts at the crossing message's time.created, so a reload before the line steer is listed does not restart it (never before the wait from the crossing); without it, the reloaded instance's line steer, else when it saw the line", async () => {
+  const id = "x292c"
+  const r = await atLineCrossing(id, 1000, { deliver: false })
+  r.clock = 1500
+  await r.drive(id)
+  eq([r.state(id).cause, metaOf(r, id).reloadFailed], ["line", undefined], "the first instance before the wait")
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  q.clock = 1800
+  await q.check(id)
+  eq(q.state(id)?.cause, "line", "the reloaded instance at its line")
+  q.clock = 1999
+  await q.drive(id)
+  eq([q.state(id).cause, metaOf(q, id).reloadFailed], ["line", undefined], "a moment before the wait from the crossing")
+  q.clock = 2000
+  await q.drive(id)
+  eq([q.state(id).cause, metaOf(q, id).reloadFailed], [null, { at: new Date(2000).toISOString(), cause: "no-handoff" }], "at the wait from the crossing")
+  for (const listed of [true, false]) {
+    const nid = listed ? "x292s" : "x292l"
+    const p = await atLineCrossing(nid, null, { deliver: false })
+    const s = await fresh(p, { failureWaitMs: 1000 })
+    s.deliver = listed
+    s.clock = 1800
+    await s.check(nid)
+    s.clock = 2799
+    await s.drive(nid)
+    eq([s.state(nid).cause, metaOf(s, nid).reloadFailed], ["line", undefined], nid + ": no time.created, a moment before the wait from 1800")
+    s.clock = 2800
+    await s.drive(nid)
+    eq(metaOf(s, nid).reloadFailed, { at: new Date(2800).toISOString(), cause: "no-handoff" }, nid + ": no time.created, at the wait from 1800")
+  }
+})
+
+const interruptPath = (next: string): string => `/api/session/${next}/interrupt`
+
+test("#300: after the sweep's confirmed archive the archived successor is interrupted once (POST /api/session/<id>/interrupt, body {}); no interrupt when the archive is refused or not confirmed", async () => {
+  const id = "x300a"
+  const { r, next } = await prompted(id)
+  r.onSend = async (method: string, path: string) => method === "POST" && path === interruptPath(next) ? json({ data: { interrupted: true } }) : undefined
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq(r.sent("POST", interruptPath(next)).map((s: any) => s.body), [{}], "the interrupt and its body")
+  const archivedAt = r.sends.findIndex((s: any) => s.method === "PATCH" && s.path === "/api/session/" + next && s.body?.archived === true)
+  const interruptAt = r.sends.findIndex((s: any) => s.path === interruptPath(next))
+  expect(archivedAt >= 0 && archivedAt < interruptAt, "the interrupt is not after the archive: " + JSON.stringify(r.sends))
+  eq([isArchived(r, next), logged(r, sweptLine(id, next)), logged(r, `session ${id}: its archived successor ${next} is interrupted (a turn was running)`)], [true, 1, 1], "archived, the sweep's line, the interrupt's line")
+  await r.drive(id)
+  eq(r.sent("POST", interruptPath(next)).length, 1, "interrupts once the sweep settled")
+  for (const how of ["refused", "unconfirmed"]) {
+    const pid = "x300" + how
+    const p = await prompted(pid)
+    p.r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + p.next ? (how === "refused" ? json({ error: "boom" }, 500) : json({ data: {} })) : undefined
+    reloadFailedBy(p.r, pid)
+    await p.r.drive(pid)
+    eq([p.r.sent("PATCH", "/api/session/" + p.next).length, isArchived(p.r, p.next), p.r.sent("POST", interruptPath(p.next)).length, logged(p.r, sweepFailed(pid))], [1, false, 0, 1], how + ": the archive, no interrupt")
+  }
+})
+
+test("#300: an interrupt that fails or hangs (bounded) is only logged: the sweep settled, the successor archived, the predecessor unblocked and live, no second interrupt", async () => {
+  for (const how of ["fails", "hangs"]) {
+    const id = how === "fails" ? "x300f" : "x300h"
+    const { r, next } = await prompted(id)
+    r.onSend = async (method: string, path: string) => {
+      if (method !== "POST" || path !== interruptPath(next)) return undefined
+      return how === "fails" ? json({ error: "boom" }, 500) : await new Promise<Response>(() => undefined)
+    }
+    reloadFailedBy(r, id)
+    const started = Date.now()
+    await r.drive(id)
+    const took = Date.now() - started
+    expect(how === "fails" || took < 9000, how + ": the drive took " + String(took) + " ms")
+    eq([r.sent("POST", interruptPath(next)).length, isArchived(r, next), logged(r, sweptLine(id, next)), logged(r, `session ${id}: its archived successor ${next} could not be interrupted (`)],
+      [1, true, 1, 1], how + ": the interrupt, archived, the sweep's line, the failure's line")
+    eq([r.state(id).cause, r.state(id).reloadFailed, isArchived(r, id)], [null, true, false], how + ": the predecessor unblocked and live")
+    await r.drive(id)
+    eq([r.sent("POST", interruptPath(next)).length, r.sent("PATCH", "/api/session/" + next).length, logged(r, sweepFailed(id))], [1, 1, 0], how + ": the next drive")
+    await r.allowed("shell", { command: "echo x" }, id)
+  }
+})
+
+test("#301: afterCreate, overdue's re-read and the sweep take a step by one rule: a failed idle before it or a failed step is no step (successor-first-step, the successor archived), a good step is one (no cause, the successor kept)", async () => {
+  const shapes: Array<[string, boolean, (r: any, next: string) => void]> = [
+    ["a failed idle before the step", false, (r, next) => { r.message({ id: "msg_idlef" + String(++messageNumber).padStart(6, "0"), type: "idle", outcome: "failed" }, next); successorStep(r, next) }],
+    ["a failed step", false, (r, next) => successorStep(r, next, { finish: "error" })],
+    ["a good step", true, (r, next) => successorStep(r, next)],
+  ]
+  let n = 0
+  for (const [label, good, act] of shapes) {
+    n++
+    // afterCreate: the drive reads the successor's messages.
+    const ida = "x301a" + String(n)
+    const a = await prompted(ida, { failureWaitMs: 1000 })
+    act(a.r, a.next)
+    await a.r.drive(ida)
+    eq([metaOf(a.r, ida).reloadFailed?.cause, isArchived(a.r, a.next), isArchived(a.r, ida)], good ? [undefined, false, true] : ["successor-first-step", true, false], label + ": afterCreate")
+    // overdue: the predecessor's reads failing at the wait, the successor's messages re-read.
+    const ido = "x301o" + String(n)
+    const o = await prompted(ido, { failureWaitMs: 1000 })
+    act(o.r, o.next)
+    predecessorReads(o.r, ido, true)
+    o.r.clock = 2000
+    await o.r.drive(ido)
+    eq([o.r.state(ido).cause, o.r.state(ido).reloadFailed], good ? ["line", false] : [null, true], label + ": overdue")
+    predecessorReads(o.r, ido, false)
+    o.r.clock = 2500
+    await o.r.drive(ido)
+    eq([isArchived(o.r, o.next), isArchived(o.r, ido)], good ? [false, true] : [true, false], label + ": after overdue, once the reads answer")
+    // The sweep: another instance's R4 in the metadata.
+    const ids = "x301s" + String(n)
+    const s = await prompted(ids, { failureWaitMs: 1000 })
+    act(s.r, s.next)
+    reloadFailedBy(s.r, ids)
+    await s.r.drive(ids)
+    eq([isArchived(s.r, s.next), logged(s.r, sweptLine(ids, s.next)), logged(s.r, keptLine(ids, s.next))], good ? [false, 0, 1] : [true, 1, 0], label + ": the sweep")
+  }
+})
+
+test("#302: after a server restart (fresh marks) two failed re-reads of the successor's messages decide nothing: successor-first-step only one wait after the first failed re-read, whose time every instance shares", async () => {
+  const id = "x302"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  ;(globalThis as any)[SUCCESSIONS_KEY].delete(id)
+  const failingNext = (x: any) => async (m: string): Promise<any> => {
+    if (m === next) throw new Error("the successor's read failed")
+    return (x.msgs.get(m) ?? []).map((v: any) => ({ ...v }))
+  }
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  q.readMessages = failingNext(q)
+  q.clock = 5000
+  await q.check(id)
+  for (const at of [5000, 5999]) {
+    q.clock = at
+    await q.drive(id)
+    eq([q.state(id).cause, q.state(id).reloadFailed, metaOf(q, id).reloadFailed], ["line", false, undefined], "the re-read failing at " + String(at))
+  }
+  eq(logged(q, `session ${id}: successor-first-step is not decided: whether its successor ${next} took a step could not be read`), 2, "the undecided log lines")
+  // Another instance (a reload) at one wait after the first failed re-read: its own first failed re-read is now.
+  const p = await fresh(r, { failureWaitMs: 1000 })
+  p.readMessages = failingNext(p)
+  p.clock = 6000
+  await p.check(id)
+  await p.drive(id)
+  eq([p.state(id).cause, p.state(id).reloadFailed], [null, true], "decided one wait after the first failed re-read (the shared time)")
+  eq(logged(p, `session ${id}: unblocked: the reload failed (successor-first-step`), 1, "the unblock")
+})
+
+test("#303: a predecessor read at 404 settles the pending sweep with its log line: no sweep after it, nothing archived or unblocked anew", async () => {
+  const id = "x303g"
+  const { r, next } = await prompted(id)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  reloadFailedBy(r, id)
+  await r.drive(id)
+  eq([r.sent("PATCH", "/api/session/" + next).length, logged(r, sweepFailed(id))], [1, 1], "the sweep failing")
+  const unblocks = logged(r, "unblocked: the reload failed")
+  r.sessions.delete(id)
+  r.onSend = null
+  await r.drive(id)
+  eq(logged(r, `session ${id}: its successor is not swept: the predecessor itself is gone`), 1, "the 404's log line")
+  await r.drive(id)
+  eq([r.sent("PATCH", "/api/session/" + next).length, isArchived(r, next), logged(r, sweepFailed(id)), logged(r, "unblocked: the reload failed")], [1, false, 1, unblocks], "after it: no PATCH, nothing archived, no sweep failure, no unblock")
+})
+
+test("#303: an archive of the successor that is always refused settles the sweep at twice the wait with a line naming what was open; it unblocks and archives nothing new, and a pending reloadFailed write is still retried", async () => {
+  const id = "x303d"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + next ? json({ error: "boom" }, 500) : undefined
+  reloadFailedBy(r, id)
+  r.clock = 1500
+  await r.drive(id)
+  const tries = (): number => r.sent("PATCH", "/api/session/" + next).length
+  r.clock = 3499
+  await r.drive(id)
+  eq([tries(), logged(r, "the sweep after reloadFailed gives up")], [2, 0], "a moment before twice the wait: retried")
+  const unblocks = logged(r, "unblocked: the reload failed")
+  r.clock = 3500
+  await r.drive(id)
+  const line = r.logs.find((l: string) => l.includes(`session ${id}: the sweep after reloadFailed gives up after `)) ?? ""
+  expect(line.includes(`its successor ${next} was not settled (last: `) && line.endsWith("; it is left as it is"), "the deadline's line: " + JSON.stringify(line) + " in " + r.logs.join(" | "))
+  eq([tries(), logged(r, "the sweep after reloadFailed gives up")], [2, 1], "at twice the wait: settled, no PATCH")
+  r.onSend = null
+  r.clock = 5000
+  await r.drive(id)
+  eq([tries(), isArchived(r, next), isArchived(r, id), logged(r, "unblocked: the reload failed"), logged(r, "gives up")], [2, false, false, unblocks, 1], "afterwards: nothing archived, nothing unblocked anew")
+  // Its own R4 with its write failing too: the write is retried past the deadline and lands; the settled sweep archives nothing.
+  const wid = "x303w"
+  const w = await prompted(wid, { failureWaitMs: 1000 })
+  failingWrite(w.r, wid, w.next, true)
+  w.r.clock = 2000
+  await w.r.drive(wid)
+  eq([w.r.state(wid).reloadFailed, metaOf(w.r, wid).reloadFailed, logged(w.r, sweepFailed(wid))], [true, undefined, 1], "decided, its write and its sweep failing")
+  const updates = w.r.updates.length
+  w.r.clock = 4000
+  await w.r.drive(wid)
+  expect(w.r.updates.length > updates, "the write was not tried again at the deadline")
+  w.r.updateFail = null
+  w.r.onSend = null
+  w.r.clock = 4100
+  await w.r.drive(wid)
+  eq([metaOf(w.r, wid).reloadFailed, isArchived(w.r, w.next), w.r.sent("PATCH", "/api/session/" + w.next).length, logged(w.r, `session ${wid}: the sweep after reloadFailed gives up`)], [A_FAILED, false, 1, 1], "the write lands; the sweep settled at its deadline, nothing archived")
+})
+
+test("#304: a session at its line anew after a compaction and a reload, with no successor, decided R4 or sweep in the marks: the succession's clocks start again (logged); with a successor or a decided R4 they are kept", async () => {
+  // The trigger seen at 1500 with no successor (an empty handoff): successor-create's clock.
+  const id = "x304"
+  const r = await atLine({ id, failureWaitMs: 1000, handoff: "" })
+  r.clock = 1500
+  await r.after(id)
+  await r.end(id)
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).cause], [0, "line"], "the trigger without a create")
+  const anew = `session ${id}: at its line anew with no succession under way, so the succession's clocks start again`
+  // The compaction, then a reload: the new instance sees the session below its line, then over it again at 3000.
+  r.msgs.set(id, [])
+  const q = await fresh(r, { failureWaitMs: 1000 })
+  q.clock = 2000
+  await q.step(tok(10000), id)
+  await q.check(id)
+  eq(q.state(id)?.cause, null, "below its line after the compaction")
+  q.clock = 3000
+  await q.step(tok(82000), id)
+  await q.check(id)
+  eq([q.state(id)?.cause, logged(q, anew)], ["line", 1], "at its line anew: the clocks start again")
+  // The former life's trigger (1500) no longer counts: a drive whose reads fail at 3000 decides no successor-create.
+  stall(q, id, successorIdOf("repo", id, 2), "its messages", true)
+  await stalledDrive(q, id, 3000)
+  eq([q.state(id).cause, q.state(id).reloadFailed, logged(q, "(successor-create")], ["line", false, 0], "no successor-create by the former life's clock")
+  // A successor in the marks: kept; the successor's clock (its create at 1000) decides at the wait.
+  const kid = "x304k"
+  const k = await prompted(kid, { failureWaitMs: 1000 })
+  k.r.msgs.set(kid, [])
+  const q2 = await fresh(k.r, { failureWaitMs: 1000 })
+  q2.clock = 1500
+  await q2.step(tok(10000), kid)
+  await q2.check(kid)
+  await q2.step(tok(82000), kid)
+  await q2.check(kid)
+  eq([q2.state(kid)?.cause, logged(q2, "at its line anew with no succession under way")], ["line", 0], "a successor in the marks: no reset")
+  predecessorReads(q2, kid, true)
+  q2.clock = 2000
+  await q2.drive(kid)
+  eq([q2.state(kid).cause, q2.state(kid).reloadFailed], [null, true], "successor-first-step by the kept clock")
+  expect(logged(q2, `session ${kid}: unblocked: the reload failed (successor-first-step`) === 1, "the unblock: " + q2.logs.join(" | "))
+  // A decided R4 in the marks: kept (the reloaded instance adopts it; no reset).
+  const did = "x304d"
+  const d = await decidedByA(did, false, false)
+  const marks = (globalThis as any)[SUCCESSIONS_KEY].get(did)
+  const clocks = [marks.triggerAt, marks.successorAt]
+  d.r.msgs.set(did, [])
+  const q3 = await fresh(d.r, { failureWaitMs: 1000 })
+  q3.clock = 2500
+  await q3.step(tok(10000), did)
+  await q3.check(did)
+  await q3.step(tok(82000), did)
+  await q3.check(did)
+  eq([q3.state(did)?.reloadFailed, logged(q3, "at its line anew with no succession under way"), [marks.triggerAt, marks.successorAt]], [true, 0, clocks], "a decided R4 in the marks: adopted, the clocks kept")
+})
+
+test("#305: a successor an outside actor archived or deleted before the straight-to-archive: no PATCH of the predecessor, successor-create decided; a failed read of the successor archives nothing, the next drive retries and archives", async () => {
+  for (const how of ["archived", "deleted"]) {
+    const id = "x305" + how
+    const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+    successorStep(r, next)
+    r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
+    await r.drive(id)
+    const tries = (): number => r.sent("PATCH", "/api/session/" + id).length
+    eq([tries(), r.state(id).done], [1, false], how + ": the step seen, the predecessor's archive refused")
+    if (how === "archived") r.sessions.get(next).time = { ...r.sessions.get(next).time, archived: 1100 }
+    else r.sessions.delete(next)
+    r.onSend = null
+    await r.drive(id)
+    eq([tries(), isArchived(r, id), metaOf(r, id).reloadFailed?.cause, r.state(id).cause, r.state(id).reloadFailed], [1, false, "successor-create", null, true], how + ": no PATCH of the predecessor, successor-create")
+    expect(logged(r, `session ${id}: unblocked: the reload failed (successor-create: the successor's confirmation before the predecessor's archive failed`) === 1, how + ": the unblock: " + r.logs.join(" | "))
+    await r.allowed("shell", { command: "echo x" }, id)
+  }
+  const id = "x305f"
+  const { r, next } = await prompted(id, { failureWaitMs: 1000 })
+  successorStep(r, next)
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
+  await r.drive(id)
+  const tries = (): number => r.sent("PATCH", "/api/session/" + id).length
+  r.onSend = null
+  r.getFails.add(next)
+  await r.drive(id)
+  eq([tries(), isArchived(r, id), metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [1, false, undefined, "line", false], "the successor's read failing: nothing archived, no cause")
+  expect(logged(r, `the successor ${next} could not be read before the predecessor's archive`) >= 1, "the failed read's line: " + r.logs.join(" | "))
+  r.getFails.delete(next)
+  await r.drive(id)
+  eq([tries(), isArchived(r, id), r.state(id).done, isArchived(r, next)], [2, true, true, false], "the next drive archives the predecessor; the successor live")
 })
 
 // Registered last: its instance's drive timer keeps running (unref'd) after the case, kicking any pending sweep.

@@ -25,8 +25,10 @@ namespace LeanWorker.Tests;
 /// messages, n1/n3 the R4 sweep of an unprompted or stepless successor (retried until settled), n5 the archive straight
 /// after a seen step, and the edge of one instance's failing reloadFailed write. P3-13 fix 4 ("R4 shared"): the decided
 /// R4 {cause, at} shared beside the sweep mark and adopted by every instance (tool guard, check, drive, a reload), a
-/// failing write that still sweeps, a failing sweep that never blocks, one cause per succession. The cases are grouped by
-/// their name's prefix, one fact per group.
+/// failing write that still sweeps, a failing sweep that never blocks, one cause per succession. Reload pack R2: an
+/// instance drives until a newer instance's hook fired (#291), the crossing's clock (#292), the interrupt (#300), one
+/// step rule (#301), the re-read's clock (#302), the sweep's settling (#303), the clocks reset (#304), the successor read
+/// before the archive (#305). The cases are grouped by their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
@@ -39,6 +41,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "succession review M1' a:", "succession review M1' b:", "succession review n1:", "succession review n3:", "succession review n5:", "succession review edge:",
         "R4 shared read:", "R4 shared sweep:", "R4 shared check:", "R4 shared reload:", "R4 shared failing sweep:", "R4 shared abandon:", "R4 shared guard:",
         "#289:", "#290:", "#293:", "#294:", "#298:", "#299:",
+        "#291:", "#292:", "#300:", "#301:", "#302:", "#303:", "#304:", "#305:",
     ];
 
     /// <summary>
@@ -238,10 +241,36 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     [Fact]
     public void Issue_299_a_concurrent_metadata_change_during_the_reloadFailed_write_is_merged_and_written_again_3_writes_at_most() => AssertGroup("#299:", 1);
 
+    // ---- reload pack R2 (#291, #292, #300, #301, #302, #303, #304, #305) ----
+
+    [Fact]
+    public void Issue_291_an_instance_stops_driving_and_its_timers_only_once_a_newer_instances_hook_fired_its_hooks_still_run_and_malformed_marks_are_replaced() => AssertGroup("#291:", 9);
+
+    [Fact]
+    public void Issue_292_no_handoffs_clock_starts_at_the_crossing_messages_time_created_and_a_reload_does_not_restart_it() => AssertGroup("#292:", 1);
+
+    [Fact]
+    public void Issue_300_the_sweeps_confirmed_archive_interrupts_the_successor_once_bounded_a_failure_only_logged() => AssertGroup("#300:", 2);
+
+    [Fact]
+    public void Issue_301_after_create_overdue_and_the_sweep_take_a_step_by_one_rule() => AssertGroup("#301:", 1);
+
+    [Fact]
+    public void Issue_302_after_a_server_restart_successor_first_step_waits_one_wait_after_the_first_failed_re_read_shared_by_every_instance() => AssertGroup("#302:", 1);
+
+    [Fact]
+    public void Issue_303_a_404_predecessor_or_twice_the_wait_settles_the_sweep_with_a_log_line_archiving_and_unblocking_nothing_new() => AssertGroup("#303:", 2);
+
+    [Fact]
+    public void Issue_304_a_session_at_its_line_anew_with_no_succession_under_way_gets_its_clocks_reset_else_they_are_kept() => AssertGroup("#304:", 1);
+
+    [Fact]
+    public void Issue_305_the_successor_is_read_before_the_straight_to_archive_an_archived_or_deleted_one_is_successor_create_a_failed_read_retried() => AssertGroup("#305:", 1);
+
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()
     {
         Assert.All(run.Results.Keys, k => Assert.Contains(_prefixes, p => k.StartsWith(p, StringComparison.Ordinal)));
-        Assert.True(run.Results.Count >= 122, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
+        Assert.True(run.Results.Count >= 134, "only " + run.Results.Count.ToString(CultureInfo.InvariantCulture) + " reload cases ran");
     }
 }
