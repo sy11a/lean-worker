@@ -54,6 +54,13 @@ internal sealed record ServerSnapshot(
     public IReadOnlySet<string> ReloadUnchecked { get; init; } = _none;
 
     /// <summary>
+    /// #265 m2: the sessions left busy without idle and not active whose second look (a lookup after the active read,
+    /// then the active set read again) did not run or did not answer: a restart cut cannot be told from a turn that ended
+    /// between the reads, so they read <c>stale</c>, never <c>failed</c>.
+    /// </summary>
+    public IReadOnlySet<string> CutUnchecked { get; init; } = _none;
+
+    /// <summary>
     /// Whether session <paramref name="id"/> could be waiting unseen: its permission read is missing, or it is not
     /// running (<paramref name="active"/>) and its inbox read is missing. Such a session is never called idle or
     /// running with confidence.

@@ -11,9 +11,12 @@
 // every change carries the sequence number of the event that made it; a poll takes the current number when it starts
 // (Mark) and, when its snapshot lands, drops the changes older than that (Settle), since the snapshot read after them
 // already holds their effect. A change that arrived while the poll ran stays on top of the snapshot until the next one.
-// The step is not in a snapshot at all, so it is kept until the session's execution ends. At most MaxSessions sessions
-// are tracked; events of more ask for a full read instead. An ended execution asks for a full read too (m-a): a session
-// running at the last snapshot had its inbox unread, so it shows stale ("waiting not checked") until the next one.
+// The step is not in a snapshot at all, so it is kept until the session's execution ends, or until a snapshot that
+// holds every change of the session says it is not active (#264 m3: a lost execution-end event leaves no step counting
+// on an idle session). At most MaxSessions sessions and MaxEntries permission and inbox items in all are tracked; an
+// event past either asks for a full read instead, at most once per CapRefreshPause (#265 m4); a session whose changes a
+// snapshot holds and that has no step is evicted at that snapshot. An ended execution asks for a full read too (m-a): a
+// session running at the last snapshot had its inbox unread, so it shows stale ("waiting not checked") until the next one.
 
 using System.Text.Json.Nodes;
 
@@ -25,6 +28,16 @@ internal sealed class EventOverlay(TimeProvider clock)
     /// The most sessions tracked.
     /// </summary>
     public const int MaxSessions = 5000;
+
+    /// <summary>
+    /// The most permission and inbox items tracked over all sessions (#265 m4).
+    /// </summary>
+    public const int MaxEntries = 20_000;
+
+    /// <summary>
+    /// The shortest time between two full reads asked for because a bound was reached (#265 m4).
+    /// </summary>
+    public static readonly TimeSpan CapRefreshPause = TimeSpan.FromSeconds(5);
 
     /// <summary>
     /// The longest step or tool text kept.
@@ -40,6 +53,8 @@ internal sealed class EventOverlay(TimeProvider clock)
     private readonly Dictionary<string, Entry> _sessions = new(StringComparer.Ordinal);
     private long _seq;
     private long _version;
+    private int _entries;
+    private long? _capAskedAt;
 
     /// <summary>
     /// What the events say about one session on top of the last snapshot: running or not (null: no event since),
@@ -67,21 +82,51 @@ internal sealed class EventOverlay(TimeProvider clock)
 
     /// <summary>
     /// A snapshot from a poll that started at <paramref name="mark"/> landed: the changes it already holds are dropped.
+    /// With <paramref name="active"/> (the snapshot's running sessions), a session whose running flag the snapshot holds
+    /// and that it does not show running loses its step (#264 m3); a session left with nothing on top of the snapshot is
+    /// evicted (#265 m4).
     /// </summary>
-    public void Settle(long mark)
+    public void Settle(long mark, IReadOnlySet<string>? active = null)
     {
         lock (_gate)
         {
-            foreach (Entry e in _sessions.Values)
+            List<string> empty = [];
+            foreach ((string id, Entry e) in _sessions)
             {
-                e.Settle(mark);
+                e.Settle(mark, active?.Contains(id));
+                if (e.Empty)
+                {
+                    empty.Add(id);
+                }
+            }
+
+            foreach (string id in empty)
+            {
+                _ = _sessions.Remove(id);
+            }
+
+            _entries = _sessions.Values.Sum(e => e.Items);
+        }
+    }
+
+    /// <summary>
+    /// How many sessions are tracked now.
+    /// </summary>
+    public int Count
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _sessions.Count;
             }
         }
     }
 
     /// <summary>
-    /// Applies one event; true when it asks for a full read of the server (a new session, more than
-    /// <see cref="MaxSessions"/>, or an execution that ended: the session's inbox was not read while it ran, m-a).
+    /// Applies one event; true when it asks for a full read of the server (a new session, an event past
+    /// <see cref="MaxSessions"/> or <see cref="MaxEntries"/> at most once per <see cref="CapRefreshPause"/>, or an
+    /// execution that ended: the session's inbox was not read while it ran, m-a).
     /// </summary>
     public bool Apply(JsonObject ev)
     {
@@ -104,7 +149,7 @@ internal sealed class EventOverlay(TimeProvider clock)
             {
                 if (_sessions.Count >= MaxSessions)
                 {
-                    return true;
+                    return CapRefresh();
                 }
 
                 e = new Entry();
@@ -112,13 +157,35 @@ internal sealed class EventOverlay(TimeProvider clock)
             }
 
             long seq = ++_seq;
-            if (e.Apply(type, data, seq, now))
+            bool room = _entries < MaxEntries;
+            int before = e.Items;
+            if (e.Apply(type, data, seq, now, room))
             {
                 _ = Interlocked.Increment(ref _version);
+            }
+
+            _entries += e.Items - before;
+            if (!room && Entry.Adds(type))
+            {
+                // The item was not tracked: a full read gives it (rate-limited).
+                return CapRefresh();
             }
         }
 
         return type is "session.execution.succeeded" or "session.execution.failed" or "session.execution.interrupted";
+    }
+
+    // #265 m4: a bound was reached; a full read is asked for at most once per CapRefreshPause. Called under the lock.
+    private bool CapRefresh()
+    {
+        long now = clock.GetTimestamp();
+        if (_capAskedAt is { } at && clock.GetElapsedTime(at, now) < CapRefreshPause)
+        {
+            return false;
+        }
+
+        _capAskedAt = now;
+        return true;
     }
 
     /// <summary>
@@ -142,14 +209,25 @@ internal sealed class EventOverlay(TimeProvider clock)
         private (decimal Value, long Seq)? _cost;
         private string? _step;
         private DateTimeOffset? _since;
+        private long _stepSeq;
 
-        public bool Apply(string type, JsonObject data, long seq, DateTimeOffset now)
+        /// <summary>
+        /// The permission and inbox items held.
+        /// </summary>
+        public int Items => _asked.Count + _replied.Count + _inbox.Count;
+
+        /// <summary>
+        /// Nothing on top of the snapshot: no change, no step.
+        /// </summary>
+        public bool Empty => _active is null && _outcome is null && _cost is null && _step is null && Items is 0;
+
+        public bool Apply(string type, JsonObject data, long seq, DateTimeOffset now, bool room)
         {
             if (type is "session.execution.started")
             {
                 _active = (true, seq);
                 _outcome = (string.Empty, seq);
-                Step(StepText, now);
+                Step(StepText, now, seq);
                 return true;
             }
 
@@ -163,20 +241,32 @@ internal sealed class EventOverlay(TimeProvider clock)
 
             if (type is "session.step.started" or "session.tool.success" or "session.tool.failed")
             {
-                Step(StepText, now);
+                Step(StepText, now, seq);
                 return true;
             }
 
             if (type is "session.tool.input.started")
             {
-                Step(ServerSession.Str(data, "name", 1024) is { } name ? TerminalText.Clean(name, MaxStep) : "tool", now);
+                Step(ServerSession.Str(data, "name", 1024) is { } name ? TerminalText.Clean(name, MaxStep) : "tool", now, seq);
                 return true;
             }
 
-            return ApplyOther(type, data, seq);
+            if (type is "session.usage.updated")
+            {
+                return ApplyCost(data, seq);
+            }
+
+            // #265 m4: past the overlay's MaxEntries no item that adds one is kept (the caller asks for a full read); a
+            // reply or a delivery, which removes one, still applies (it stays bounded by the per-session MaxItems).
+            return (room || !Adds(type)) && ApplyItem(type, data, seq);
         }
 
-        private bool ApplyOther(string type, JsonObject data, long seq)
+        /// <summary>
+        /// An event that adds a waiting item (refused past the overlay's MaxEntries).
+        /// </summary>
+        public static bool Adds(string type) => type is "permission.asked" or "session.inbox.enqueued";
+
+        private bool ApplyItem(string type, JsonObject data, long seq)
         {
             if (type is "permission.asked" && ServerSession.Str(data, "id", ServerSession.MaxId) is { } asked && _asked.Count < ServerSource.MaxItems)
             {
@@ -190,13 +280,18 @@ internal sealed class EventOverlay(TimeProvider clock)
                 return true;
             }
 
-            if (type is "session.inbox.enqueued" or "session.inbox.delivered" && _inbox.Count < ServerSource.MaxItems)
+            if (type is not ("session.inbox.enqueued" or "session.inbox.delivered") || _inbox.Count >= ServerSource.MaxItems)
             {
-                _inbox.Add((seq, type.EndsWith("enqueued", StringComparison.Ordinal) ? 1 : -1));
-                return true;
+                return false;
             }
 
-            if (type is not "session.usage.updated" || ServerSession.Number(data["cost"]) is not { } cost || cost is < 0 or > 1_000_000)
+            _inbox.Add((seq, type.EndsWith("enqueued", StringComparison.Ordinal) ? 1 : -1));
+            return true;
+        }
+
+        private bool ApplyCost(JsonObject data, long seq)
+        {
+            if (ServerSession.Number(data["cost"]) is not { } cost || cost is < 0 or > 1_000_000)
             {
                 return false;
             }
@@ -205,8 +300,9 @@ internal sealed class EventOverlay(TimeProvider clock)
             return true;
         }
 
-        private void Step(string text, DateTimeOffset now)
+        private void Step(string text, DateTimeOffset now, long seq)
         {
+            _stepSeq = seq;
             if (string.Equals(_step, text, StringComparison.Ordinal) && _since is not null)
             {
                 return;
@@ -215,9 +311,18 @@ internal sealed class EventOverlay(TimeProvider clock)
             (_step, _since) = (text, now);
         }
 
-        public void Settle(long mark)
+        /// <summary>
+        /// The changes up to <paramref name="mark"/> dropped; with <paramref name="active"/> false (the snapshot does not
+        /// show the session running), no newer running flag and no step event since the mark, the step too (#264 m3).
+        /// </summary>
+        public void Settle(long mark, bool? active)
         {
             _active = _active is { Seq: var a } && a <= mark ? null : _active;
+            if (active is false && _active is null && _stepSeq <= mark)
+            {
+                (_step, _since) = (null, null);
+            }
+
             _outcome = _outcome is { Seq: var o } && o <= mark ? null : _outcome;
             _cost = _cost is { Seq: var c } && c <= mark ? null : _cost;
             Drop(_asked, mark);

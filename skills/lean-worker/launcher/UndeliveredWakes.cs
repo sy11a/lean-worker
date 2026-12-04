@@ -7,7 +7,9 @@
 //
 // The file is the launcher's but in the user's state directory, so it is read like a run's file: not through a link,
 // a regular seekable file only, the last ReadLimit bytes at most (the log is never swept; its tail holds the newest
-// wakes, and a delivered line always follows its undelivered one), each step under the scan's budget.
+// wakes, and a delivered line always follows its undelivered one), each step under the scan's budget. A tail cut at
+// ReadLimit, or open wakes dropped past MaxOpen, is a header problem (#265 m6); an open refused while an append holds
+// the file is tried again up to OpenRetries times, 25 ms apart (#265 m7).
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -57,12 +59,28 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
         {
             return budget.Run(() => ReadHere(path), out UndeliveredWakes? wakes) && wakes is not null
                 ? wakes
-                : new UndeliveredWakes([], "undelivered.jsonl did not answer in time");
+                : new UndeliveredWakes([], "undelivered.jsonl did not answer in time") { Failed = true };
         }
         catch (IOException)
         {
-            return new UndeliveredWakes([], "undelivered.jsonl cannot be read");
+            return new UndeliveredWakes([], "undelivered.jsonl cannot be read") { Failed = true };
         }
+    }
+
+    /// <summary>
+    /// The read itself failed (the file did not answer in time or could not be opened or read): <see cref="Open"/> is
+    /// empty because nothing was read, not because no wake is open (the watch keeps its last good set, #265 m7).
+    /// </summary>
+    public bool Failed { get; init; }
+
+    /// <summary>
+    /// This failed read shown with the wakes of <paramref name="lastGood"/> (the watch's last good read, #265 m7): the
+    /// problem stays in the header, the marks stay on their rows.
+    /// </summary>
+    public UndeliveredWakes KeepingLast(UndeliveredWakes lastGood)
+    {
+        ArgumentNullException.ThrowIfNull(lastGood);
+        return Failed && lastGood.Open.Count > 0 ? this with { Open = lastGood.Open, Problem = Problem + "; its last good read shown" } : this;
     }
 
     private static UndeliveredWakes ReadHere(string path)
@@ -78,7 +96,7 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
             return new UndeliveredWakes([], "undelivered.jsonl (or its folder) is a symbolic link; not read");
         }
 
-        using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+        using FileStream fs = OpenLog(path);
         if (!fs.CanSeek || StatusFile.IsLink(path))
         {
             return new UndeliveredWakes([], "undelivered.jsonl is not a regular file; not read");
@@ -91,7 +109,47 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
         string text = Json.Utf8.GetString(buffer, 0, read);
         // A tail that starts inside a line drops that partial line.
         int first = start > 0 ? text.IndexOf('\n', StringComparison.Ordinal) + 1 : 0;
-        return new UndeliveredWakes(Reconciled(OpenIn(text[first..].Split('\n'))), Problem: null);
+        List<Wake> open = OpenIn(text[first..].Split('\n'), out int dropped);
+        // #265 m6: a cut tail or dropped open wakes are said in the header, never silent.
+        List<string> problems = [];
+        if (start > 0)
+        {
+            problems.Add("undelivered.jsonl is over 1 MiB: only its last 1 MiB read, older open wakes may be missing");
+        }
+
+        if (dropped > 0)
+        {
+            problems.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{dropped} older open wakes of undelivered.jsonl not shown (at most {MaxOpen})"));
+        }
+
+        return new UndeliveredWakes(Reconciled(open), problems.Count > 0 ? string.Join("; ", problems) : null);
+    }
+
+    /// <summary>
+    /// How many times the open is tried again when it fails (#265 m7: an append holds the file exclusively for a moment).
+    /// </summary>
+    internal const int OpenRetries = 3;
+
+    /// <summary>
+    /// The pause between two opens (#265 m7).
+    /// </summary>
+    internal static readonly TimeSpan OpenRetryPause = TimeSpan.FromMilliseconds(25);
+
+    // #265 m7: an open refused while a writer holds the file (its lock for one append) is tried again up to OpenRetries
+    // times, OpenRetryPause apart; a missing file or folder is not. Runs on the caller's budgeted thread.
+    private static FileStream OpenLog(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+            }
+            catch (IOException ex) when (attempt < OpenRetries && ex is not (FileNotFoundException or DirectoryNotFoundException))
+            {
+                Thread.Sleep(OpenRetryPause);
+            }
+        }
     }
 
     /// <summary>
@@ -125,7 +183,12 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
     /// <summary>
     /// The wakes of <paramref name="lines"/> with an undelivered line and no later delivered one, newest last.
     /// </summary>
-    internal static List<Wake> OpenIn(IEnumerable<string> lines)
+    internal static List<Wake> OpenIn(IEnumerable<string> lines) => OpenIn(lines, out _);
+
+    /// <summary>
+    /// <see cref="OpenIn(IEnumerable{string})"/>, with how many older open wakes past <see cref="MaxOpen"/> were dropped.
+    /// </summary>
+    internal static List<Wake> OpenIn(IEnumerable<string> lines, out int dropped)
     {
         Dictionary<string, Wake> open = new(StringComparer.Ordinal);
         foreach (string line in lines)
@@ -147,6 +210,7 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
             }
         }
 
+        dropped = Math.Max(0, open.Count - MaxOpen);
         return [.. open.Values.OrderBy(w => w.At ?? DateTimeOffset.MinValue).TakeLast(MaxOpen)];
     }
 

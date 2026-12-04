@@ -17,7 +17,8 @@
 // The fill (C4) of a running record is ClaudeTranscriptFill over its transcriptPath, read under the scan's budget: a path
 // that is not a regular file (a link, a FIFO, a folder) or cannot be read, a transcript with no call since its last
 // compaction, a model without a context-line.json window or an invalid context-line.json give no fill ("-"), never an
-// error row. No step or tool is shown (T5).
+// error row. No step or tool is shown (T5). In --watch the transcript's read is kept per (path, size, mtime) in the
+// feed's FillCache (#275), so an unchanged transcript is not read again on every refresh.
 
 using System.Globalization;
 using System.Text.Json;
@@ -96,25 +97,80 @@ internal static class ClaudeRecordSource
     }
 
     /// <summary>
-    /// The records under <paramref name="stateRoot"/> (none without a state directory or a records folder), and whether
-    /// the listing finished in time. <paramref name="lines"/> gives the context line of the fill (null, or null from it:
-    /// no fill); it is asked once, and only when a running record has a transcript.
+    /// The records under <paramref name="stateRoot"/> (none without a state directory or a records folder), whether
+    /// the listing finished in time, and how many files past <see cref="MaxRecords"/> were not read (#265 m8).
+    /// <paramref name="lines"/> gives the context line of the fill (null, or null from it: no fill); it is asked once, and
+    /// only when a running record has a transcript. <paramref name="cache"/> (the watch's, #275) keeps each transcript's
+    /// read per (path, size, mtime), so an unchanged transcript is not read again.
     /// </summary>
-    public static (List<Record> Records, bool Complete) Read(string? stateRoot, StatusReader reader, ReadBudget budget, Func<ContextLine?>? lines = null)
+    public static (List<Record> Records, bool Complete, int Cut) Read(string? stateRoot, StatusReader reader, ReadBudget budget, Func<ContextLine?>? lines = null,
+        FillCache? cache = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(budget);
         if (stateRoot is null)
         {
-            return ([], true);
+            return ([], true, 0);
         }
 
         string folder = Path.Combine(stateRoot, FolderName);
         (List<string> files, bool complete) = budget.List(add => Collect(folder, add));
         Lazy<ContextLine?> line = new(() => lines?.Invoke(), LazyThreadSafetyMode.None);
         IEnumerable<Record> read = files.Order(StringComparer.Ordinal).Take(MaxRecords).Select(f => One(f, reader.Proc, reader.BootId, budget));
-        List<Record> records = [.. read.Select(r => r.State is StatusStates.Running && r.TranscriptPath is { } path ? r with { Fill = FillOf(path, budget, line) } : r)];
-        return (records, complete);
+        List<Record> records = [.. read.Select(r => r.State is StatusStates.Running && r.TranscriptPath is { } path ? r with { Fill = FillOf(path, budget, line, cache) } : r)];
+        return (records, complete, Math.Max(0, files.Count - MaxRecords));
+    }
+
+    /// <summary>
+    /// #275: the transcript reads of a watch, per path with the size and modification time they were read at; a read
+    /// whose file still has both is used again. At most <see cref="MaxRecords"/> paths (the oldest entry goes first).
+    /// Thread-safe: a read left running by its budget may finish while the next one runs.
+    /// </summary>
+    internal sealed class FillCache
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<string, (long Size, DateTime Mtime, TranscriptFill? Fill, long Used)> _entries = new(StringComparer.Ordinal);
+        private long _clock;
+
+        public int Count
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _entries.Count;
+                }
+            }
+        }
+
+        public bool TryGet(string path, long size, DateTime mtime, out TranscriptFill? fill)
+        {
+            lock (_gate)
+            {
+                if (_entries.TryGetValue(path, out (long Size, DateTime Mtime, TranscriptFill? Fill, long Used) e) && e.Size == size && e.Mtime == mtime)
+                {
+                    _entries[path] = e with { Used = ++_clock };
+                    fill = e.Fill;
+                    return true;
+                }
+
+                fill = null;
+                return false;
+            }
+        }
+
+        public void Put(string path, long size, DateTime mtime, TranscriptFill? fill)
+        {
+            lock (_gate)
+            {
+                if (!_entries.ContainsKey(path) && _entries.Count >= MaxRecords)
+                {
+                    _ = _entries.Remove(_entries.MinBy(p => p.Value.Used).Key);
+                }
+
+                _entries[path] = (size, mtime, fill, ++_clock);
+            }
+        }
     }
 
     /// <summary>
@@ -281,12 +337,12 @@ internal static class ClaudeRecordSource
     /// The fill cell of the transcript at <paramref name="path"/> (C4, as the run rows show theirs: a whole percent, "!"
     /// at or above the line); null when there is none.
     /// </summary>
-    private static string? FillOf(string path, ReadBudget budget, Lazy<ContextLine?> lines)
+    private static string? FillOf(string path, ReadBudget budget, Lazy<ContextLine?> lines, FillCache? cache)
     {
         TranscriptFill? read;
         try
         {
-            if (!budget.Run(() => Transcript(path), out read))
+            if (!budget.Run(() => Transcript(path, cache), out read))
             {
                 return null;
             }
@@ -321,7 +377,7 @@ internal static class ClaudeRecordSource
     /// The transcript read once (<see cref="ClaudeTranscriptFill.Read"/>), only when it is a regular file reached without
     /// a link; null when it is not or cannot be read.
     /// </summary>
-    private static TranscriptFill? Transcript(string path)
+    private static TranscriptFill? Transcript(string path, FillCache? cache)
     {
         try
         {
@@ -348,8 +404,18 @@ internal static class ClaudeRecordSource
                 return null;
             }
 
+            // #275: the size and mtime of the opened file (its handle, not the path) key the watch's cache.
+            long size = stream.Length;
+            DateTime mtime = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+            if (cache is not null && cache.TryGet(path, size, mtime, out TranscriptFill? kept))
+            {
+                return kept;
+            }
+
             using StreamReader reader = new(stream, Json.Utf8, detectEncodingFromByteOrderMarks: true);
-            return ClaudeTranscriptFill.Read(reader);
+            TranscriptFill? fill = ClaudeTranscriptFill.Read(reader);
+            cache?.Put(path, size, mtime, fill);
+            return fill;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {

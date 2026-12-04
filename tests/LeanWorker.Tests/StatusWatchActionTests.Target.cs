@@ -114,14 +114,16 @@ public sealed partial class StatusWatchActionTests
     public void An_archived_session_row_or_a_run_row_joined_to_an_archived_session_is_refused_at_the_choice(char action)
     {
         using FakeStatusServer server = Listed("ses_a", "ses_r");
-        WatchActions actions = NewActions(server, Token);
+        // One watch per row list: a watch whose selected row went away refuses with NoSelection instead (#264 m10).
+        WatchActions sessionActions = NewActions(server, Token);
+        WatchActions runActions = NewActions(server, Token);
         StatusRow session = SessionRow("ses_a") with { Session = new ServerSession("ses_a") { Archived = true } };
         StatusRow run = StatusMergeTests.Run("run-r", "ses_r") with { JoinedSession = new ServerSession("ses_r") { Archived = true, Run = "run-r" } };
 
-        Press(actions, [session], Key(action));
-        string[] sessionRefused = [.. actions.Footer()];
-        Press(actions, [run], Key(action));
-        string[] runRefused = [.. actions.Footer()];
+        Press(sessionActions, [session], Key(action));
+        string[] sessionRefused = [.. sessionActions.Footer()];
+        Press(runActions, [run], Key(action));
+        string[] runRefused = [.. runActions.Footer()];
 
         Assert.Equal([WatchActions.Keys, "session ses_a is archived and is not acted on (K3)"], sessionRefused, StringComparer.Ordinal);
         Assert.Equal([WatchActions.Keys, "session ses_r is archived and is not acted on (K3)"], runRefused, StringComparer.Ordinal);

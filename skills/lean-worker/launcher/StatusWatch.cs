@@ -50,6 +50,9 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
     // N1: a stop signal came with an action in flight; the one table's draw loop waits for its answer as after q.
     private volatile bool _signalWait;
 
+    // The last listing the v1 watch drew (#269 N3-a).
+    private StatusScope.Listing? _lastShown;
+
     /// <summary>
     /// The options of one watch: the refresh period, --started-after, --bell, and whether STATE is
     /// coloured (NO_COLOR unset); the header's error line for an invalid context-line.json, if any.
@@ -91,14 +94,51 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
             : await TableAsync(first, read).ConfigureAwait(false);
 
         // N3: an open wake or a Claude record appeared while the v1 watch ran: the one table takes over from the latest
-        // listing (not after a stop signal: that ended the watch). It starts afresh: what the v1 watch saw is not news.
+        // listing (not after a stop signal: that ended the watch). #269 N3-a: it starts from what the last v1 listing
+        // drawn showed, so a run that ended between that draw and the hand-over is news (bell and bold, or
+        // `running -> failed` in line mode).
         if (handOver is null || Volatile.Read(ref _signals) > 0)
         {
             return 0;
         }
 
-        _seen.Clear();
+        SeedSeen(_lastShown);
         return await UnifiedAsync(handOver, read).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// #269 N3-a: <c>_seen</c> holds only the rows of the last v1 listing drawn, each under its v1 key and its one-table
+    /// key (a run's row key), with the state the v1 watch saw; the unacknowledged ended rows keep their bold under both.
+    /// </summary>
+    private void SeedSeen(StatusScope.Listing? last)
+    {
+        Dictionary<string, (string State, bool Ended)> kept = new(StringComparer.Ordinal);
+        if (last is not null)
+        {
+            StatusListing.Shown shown = StatusListing.Select(last, reader, reader.Clock.GetUtcNow(), settings.StartedAfter);
+            foreach (StatusRow r in shown.Rows)
+            {
+                string unit = StatusListing.UnitKey(r, shown.View);
+                if (!_seen.TryGetValue(unit, out (string State, bool Ended) seen))
+                {
+                    continue;
+                }
+
+                string row = StatusListing.RowKey(r);
+                kept[unit] = seen;
+                kept[row] = seen;
+                if (_unacknowledged.Contains(unit))
+                {
+                    _ = _unacknowledged.Add(row);
+                }
+            }
+        }
+
+        _seen.Clear();
+        foreach ((string key, (string State, bool Ended) value) in kept)
+        {
+            _seen[key] = value;
+        }
     }
 
     /// <summary>
@@ -125,6 +165,7 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
             {
                 (StatusTable.FrameData data, DateTimeOffset now, int rings) = NextFrame(listing, firstFrame);
                 await WriteFrameAsync(data, now, rings, stop.Token).ConfigureAwait(false);
+                _lastShown = listing;
                 firstFrame = false;
                 if (await PauseAsync(stop.Token).ConfigureAwait(false) is Pause.Quit)
                 {
@@ -337,6 +378,8 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
                 {
                     await output.WriteLineAsync(line).ConfigureAwait(false);
                 }
+
+                _lastShown = listing;
 
                 await output.FlushAsync(host.Cancel).ConfigureAwait(false);
                 if (!await SleepAsync(settings.Interval, host.Cancel).ConfigureAwait(false))
