@@ -39,6 +39,31 @@ public sealed partial class StatusWatchActionTests
         Assert.Empty(server.Asked);
     }
 
+    [Theory]
+    [InlineData('i')]
+    [InlineData('m')]
+    public void The_no_selection_answer_raises_the_version_once_more_than_a_key_without_effect(char action)
+    {
+        using FakeStatusServer server = Listed("ses_a", "ses_b");
+        WatchActions actions = NewActions(server, Token);
+        StatusRow[] both = [SessionRow("ses_a"), SessionRow("ses_b")];
+        StatusRow[] onlyA = [SessionRow("ses_a")];
+        _ = actions.IndexIn(both);
+        Press(actions, both, _down);
+        _ = actions.IndexIn(onlyA);
+
+        long before = actions.Version;
+        _ = actions.Key(Key('x'), onlyA);
+        long afterOther = actions.Version;
+        _ = actions.Key(Key(action), onlyA);
+        long afterAction = actions.Version;
+
+        // Key bumps once for any key; the no-selection answer bumps once more, so the footer redraws with it.
+        Assert.Equal(1, afterOther - before);
+        Assert.Equal(2, afterAction - afterOther);
+        Assert.Equal(WatchActions.NoSelection, actions.Footer()[1]);
+    }
+
     /// <summary>
     /// An interrupt of ses_a (busy since <see cref="FirstTurn"/>) whose first call fails after its request: outcome unknown.
     /// </summary>
@@ -74,7 +99,7 @@ public sealed partial class StatusWatchActionTests
         string again = await SettledAsync(actions);
 
         Assert.StartsWith("outcome unknown", unknown, StringComparison.Ordinal);
-        Assert.Equal("not sent: a new turn began since; choose again", refused);
+        Assert.Equal("not sent: the session's turn changed since; choose again", refused);
         Assert.Equal("interrupted ses_a session ses_a", again);
         Assert.Equal(["ses_a", "ses_a"], server.Interrupted, StringComparer.Ordinal);
     }

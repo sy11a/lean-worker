@@ -179,7 +179,8 @@ public sealed class ServerSourceTests
     {
         using FakeStatusServer server = StatesServer();
 
-        ServerSnapshot snapshot = await ReadAsync(server, limits: null, "ses_gone", "ses_archived", "ses_running", "ses_gone");
+        // ses_cut is wanted (a row shows it), so its restart cut gets the second look.
+        ServerSnapshot snapshot = await ReadAsync(server, limits: null, "ses_gone", "ses_archived", "ses_running", "ses_gone", "ses_cut");
 
         string[] lookups = [.. server.Asked.Where(a => a.StartsWith("/api/session/ses_", StringComparison.Ordinal) && !a.EndsWith("/inbox", StringComparison.Ordinal))];
         // #265 m2: besides the ids the listing lacks, only the restart cut (ses_cut) is looked up, once, as its second look.
@@ -369,7 +370,8 @@ public sealed class ServerSourceTests
         server.Hang("/api/session/ses_idle/inbox", clock);
         ServerSnapshot? snapshot = null;
 
-        await clock.RunAsync(async () => snapshot = await new ServerSource(server, clock).ReadAsync(["ses_gone"], Token));
+        // ses_cut is wanted (a row shows it), so its restart cut gets the second look.
+        await clock.RunAsync(async () => snapshot = await new ServerSource(server, clock).ReadAsync(["ses_gone", "ses_cut"], Token));
 
         Assert.Equal(TimeSpan.FromSeconds(10), clock.Now);
         Assert.True(snapshot!.Answered);

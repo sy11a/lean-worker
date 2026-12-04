@@ -119,4 +119,28 @@ public sealed class EventOverlayBoundsTests
         Assert.False(kept);
         Assert.Equal(["per_3"], overlay.View()["ses_more"].Asked, StringComparer.Ordinal);
     }
+
+    [Fact]
+    public void Past_MaxEntries_a_reply_and_a_delivery_still_apply_without_asking_for_a_full_read()
+    {
+        EventOverlay overlay = new(new FakeClock(StatusDocs.Now));
+        const int perSession = ServerSource.MaxItems;
+        for (int i = 0; i < EventOverlay.MaxEntries; i++)
+        {
+            _ = overlay.Apply(Asked("ses_" + (i / perSession).ToString(CultureInfo.InvariantCulture), i));
+        }
+
+        long version = overlay.Version;
+        bool replied = overlay.Apply(Event("permission.replied", "ses_0", new JsonObject { ["requestID"] = "per_0" }));
+        bool delivered = overlay.Apply(Event("session.inbox.delivered", "ses_0"));
+        // The rate limit is untouched by them: the first refused item still asks for a full read.
+        bool asked = overlay.Apply(Asked("ses_0", EventOverlay.MaxEntries));
+
+        Assert.Equal((false, false, true), (replied, delivered, asked));
+        EventOverlay.SessionEvents ses0 = overlay.View()["ses_0"];
+        Assert.Equal(["per_0"], ses0.Replied, StringComparer.Ordinal);
+        Assert.Equal(-1, ses0.InboxDelta);
+        Assert.DoesNotContain("per_" + EventOverlay.MaxEntries.ToString(CultureInfo.InvariantCulture), ses0.Asked);
+        Assert.Equal(version + 2, overlay.Version);
+    }
 }

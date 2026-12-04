@@ -44,7 +44,7 @@ public sealed class StatusServerWatchPackTests : IAsyncDisposable
         string? inside = StatusSources.LaunchCheck(Config(passwordInside: true), version: null);
         string? outside = StatusSources.LaunchCheck(Config(passwordInside: false), version: null);
 
-        Assert.StartsWith("v2 launches would refuse: the opencode 2 password file ", inside, StringComparison.Ordinal);
+        Assert.StartsWith("v2 launches would refuse (as of the last connection): the opencode 2 password file ", inside, StringComparison.Ordinal);
         Assert.Contains("is inside the v2 home", inside, StringComparison.Ordinal);
         Assert.Null(outside);
     }
@@ -54,7 +54,48 @@ public sealed class StatusServerWatchPackTests : IAsyncDisposable
     {
         string? problem = StatusSources.LaunchCheck(Config(passwordInside: false), version: "0.0.0-not-shipped");
 
-        Assert.StartsWith("v2 launches would refuse: opencode-versions.json has no entry for the accepted version", problem, StringComparison.Ordinal);
+        Assert.StartsWith("v2 launches would refuse (as of the last connection): opencode-versions.json has no entry for the accepted version", problem, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_launch_check_that_throws_other_than_a_launch_error_is_header_text_not_thrown()
+    {
+        // A config without a home: V2Home.Create throws ArgumentNullException, not a LaunchException.
+        Opencode2Config config = Config(passwordInside: false) with { Home = null! };
+
+        string? problem = StatusSources.LaunchCheck(config, version: null);
+
+        Assert.StartsWith("v2 launches would refuse (as of the last connection): ", problem, StringComparison.Ordinal);
+        Assert.Contains("root", problem, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_connect_that_fails_keeps_its_own_error_and_notes_the_launch_checkAsync()
+    {
+        // The real sources: a password file inside the v2 home (the launch check fails) and a port nobody listens on.
+        string config = _dirs.Create("lw-pack-config");
+        string home = Path.Combine(config, "v2home");
+        _ = Directory.CreateDirectory(home);
+        string password = Path.Combine(home, "server.password");
+        await File.WriteAllTextAsync(password, "secret\n", Token);
+        JsonObject runtime = new()
+        {
+            ["schema"] = 1,
+            ["opencodeDefault"] = "v1",
+            ["opencode2"] = new JsonObject { ["url"] = "http://127.0.0.1:1", ["home"] = home, ["passwordFile"] = password },
+        };
+        await File.WriteAllTextAsync(Path.Combine(config, RuntimeConfig.FileName), runtime.ToJsonString(), Token);
+        using EnvScope env = EnvScope.Clean((ConfigDir.OverrideVariable, config), (StatusIndex.StateDirVariable, _rig.Idx.State));
+        StatusSources sources = StatusSources.Host(name => Environment.GetEnvironmentVariable(name));
+
+        (IStatusServer? server, string? problem) = await sources.OpenAsync(Token);
+
+        Assert.True(sources.ServerConfigured);
+        Assert.Null(server);
+        Assert.NotNull(problem);
+        Assert.DoesNotContain("v2 launches would refuse", problem, StringComparison.Ordinal);
+        Assert.StartsWith("v2 launches would refuse (as of the last connection): the opencode 2 password file ", sources.LaunchProblem, StringComparison.Ordinal);
+        Assert.Contains("is inside the v2 home", sources.LaunchProblem, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -81,7 +122,7 @@ public sealed class StatusServerWatchPackTests : IAsyncDisposable
 
         string[] lines = StatusIndexRig.Lines(call.Output);
         Assert.Equal(0, call.Code);
-        Assert.Contains("v2 launches would refuse: the opencode 2 password file ", lines[0], StringComparison.Ordinal);
+        Assert.Contains("v2 launches would refuse (as of the last connection): the opencode 2 password file ", lines[0], StringComparison.Ordinal);
         Assert.Contains(lines[2..], l => l.Contains("joined", StringComparison.Ordinal) && l.Contains("running", StringComparison.Ordinal));
     }
 
