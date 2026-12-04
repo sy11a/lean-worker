@@ -13,7 +13,11 @@
 // - #250: a line of the section (fenced or not) that a rendered reader may not see as written leaves the report not
 //   covered at all: '<' followed by a letter, '!', '?' or '/' anywhere in it (inline HTML, a comment opened on a list
 //   item), a link reference definition ("[label]: x", also after list or block quote markers), or U+2028, U+2029,
-//   U+0085, a vertical tab or a form feed in it; lines are split on "\n", "\r\n" and "\r" only;
+//   U+0085, a vertical tab or a form feed in it; "](", "][", "![" or "[^" in it (link targets and titles, image alt
+//   text, reference labels, footnote references); a C0 control but tab, or U+200E, U+200F, U+202A-U+202E,
+//   U+2066-U+2069, U+061C in it; lines are split on "\n", "\r\n" and "\r" only;
+// - #250: U+2028, U+2029, U+0085, VT or FF in any line, before the section too, leaves the report not covered (a
+//   reader breaking there may see a fragment open an HTML comment or a fence that hides the heading);
 // - each refused {action, resources} must be named on one list item line of the section (a line starting with "-",
 //   "*" or "+" and a space, or a number with "." or ")" and a space, after any indentation): the action and each
 //   resource literally present (ordinal) on token boundaries (the line's start or end, whitespace, a backtick, a single
@@ -115,14 +119,25 @@ internal static class ReportSections
     /// processing instruction or declaration may hide it and the lines after it); a link reference definition
     /// (<c>[label]: x</c>, also after list or block quote markers: it renders as nothing, and its title may run on
     /// over the next lines); a line holding U+2028, U+2029, U+0085, a vertical tab or a form feed (line breaks to some
-    /// readers, not to CommonMark).
+    /// readers, not to CommonMark); a line holding <c>](</c>, <c>][</c>, <c>![</c> or <c>[^</c> (a link's target or
+    /// title, an image's alt text, a full reference link's label or a footnote reference hide text: M1); a line holding
+    /// a C0 control character other than tab (ESC hides text on a terminal) or a bidi/format character (U+200E, U+200F,
+    /// U+202A-U+202E, U+2066-U+2069, U+061C: they reorder it on screen).
     /// </summary>
     internal static bool Hidden(string line)
     {
         ArgumentNullException.ThrowIfNull(line);
-        if (line.AsSpan().IndexOfAny(_oddBreaks) >= 0)
+        if (line.AsSpan().IndexOfAny(_oddBreaks) >= 0 || line.AsSpan().IndexOfAny(_controls) >= 0)
         {
             return true;
+        }
+
+        foreach (string hiding in (ReadOnlySpan<string>)["](", "][", "![", "[^"])
+        {
+            if (line.Contains(hiding, StringComparison.Ordinal))
+            {
+                return true;
+            }
         }
 
         for (int at = line.IndexOf('<', StringComparison.Ordinal); at >= 0 && at + 1 < line.Length; at = line.IndexOf('<', at + 1))
@@ -140,6 +155,18 @@ internal static class ReportSections
     // #250: the characters some readers break a line at and CommonMark does not.
     // Built from code points: U+2028 and U+2029 written in a literal end the C# line.
     private static readonly System.Buffers.SearchValues<char> _oddBreaks = System.Buffers.SearchValues.Create([(char)0x2028, (char)0x2029, (char)0x0085, (char)0x000B, (char)0x000C]);
+
+    // #250 (minor 6): C0 controls but tab (VT and FF are odd breaks too), and the bidi/format characters.
+    private static readonly System.Buffers.SearchValues<char> _controls = System.Buffers.SearchValues.Create(
+        [.. Enumerable.Range(0, 0x20).Where(c => c is not '\t').Select(c => (char)c),
+            (char)0x200E, (char)0x200F, (char)0x202A, (char)0x202B, (char)0x202C, (char)0x202D, (char)0x202E,
+            (char)0x2066, (char)0x2067, (char)0x2068, (char)0x2069, (char)0x061C,]);
+
+    /// <summary>
+    /// #250 (minor 5): a line outside the section holding an odd line break: a reader that breaks there may see a
+    /// fragment open an HTML comment, a fence or a link definition that hides the heading. Fail closed.
+    /// </summary>
+    private static bool OddBreak(string line) => line.AsSpan().IndexOfAny(_oddBreaks) >= 0;
 
     /// <summary>
     /// Whether the line, past its indentation and any list item or block quote markers, starts with <c>[</c> and has
@@ -222,6 +249,13 @@ internal static class ReportSections
         /// </summary>
         public bool Feed(string line)
         {
+            // #250 (minor 5): an odd line break anywhere (before the section too, fenced or not) leaves the report
+            // uncovered: a fragment after it may start with < (an HTML comment) or open a fence that hides the heading.
+            if (OddBreak(line))
+            {
+                return false;
+            }
+
             if (_fence is not '\0' || OpensFence(line, out _fence, out _fenceLength))
             {
                 // #250: a fenced line of the section is checked as well (fail closed: it never names a pair anyway).

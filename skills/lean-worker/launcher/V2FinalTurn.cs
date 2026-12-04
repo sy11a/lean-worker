@@ -9,8 +9,10 @@
 //      offered the tool),
 //   3. sends exactly one steer asking for the report (one input id per run, so a retry never doubles the turn, K5 b),
 //      unless the session has already ended (a steer to an ended session would start a turn nobody follows) or the
-//      run was closed during the lock (#248: the lock is completed, the log says so, no steer); a turn the steer starts
-//      after the follower saw the end is metered by one re-read after the stop (#249, SessionFollower.MeterAfterStopAsync),
+//      run was closed during the lock (#248: the lock is completed, the log says so, no steer; also when a lock step
+//      failed); a turn the steer starts after the follower saw the end is metered by one re-read after the stop, once
+//      the session is idle (#249, SessionFollower.MeterAfterStopAsync: finished messages only, the meter only; a
+//      session still active after the bound is StillRunning),
 //   4. lets that turn end: the run waits for the session's end, but stops it once MaxSteps root steps ended after the
 //      cap (the step in flight, the report write, the closing text),
 //   5. stops through the one stop (V2Stop, run by WorkerProcess.FeedAndFollowAsync once the turn ended, whatever way).
@@ -229,7 +231,15 @@ internal sealed class V2FinalTurn
     {
         try
         {
-            if (await LockedAsync().ConfigureAwait(false) && TakeSteer()
+            bool closedBefore = Closed;
+            bool locked = await LockedAsync().ConfigureAwait(false);
+            if (!locked && !closedBefore && Closed)
+            {
+                // #248 (minor 7b): the close came during the lock and a lock step failed (TakeSteer is not reached).
+                _log("the budget cap's final turn: the session ended during the lock; a lock step failed, no steer was sent");
+            }
+
+            if (locked && TakeSteer()
                 && await StepAsync("the steer asking for the report", async () =>
                     await _api.SteerAsync(_sessionId, SessionMeta.BudgetSteerId(_meta.Track, _meta.Run), SteerText(_runDir), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false))
             {

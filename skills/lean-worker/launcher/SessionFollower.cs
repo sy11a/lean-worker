@@ -635,47 +635,48 @@ internal sealed class SessionFollower
     /// <summary>
     /// #249 (W2): the one re-read after the run's stop of a run whose final turn sent its steer. A steer sent as the
     /// session ended starts a turn the follower (stopped at the end) never sees; its model calls are billed all the same.
-    /// Called only once this follower has stopped (<see cref="RunAsync"/> returned) and V2Stop has completed, it reads the
-    /// root session's messages once, within <paramref name="timeout"/>, and meters every assistant message with valid
-    /// tokens that was not metered yet (by its message id, so nothing is counted twice; finished or cut by the stop). An
-    /// unmetered assistant message without valid tokens, or a read that fails, is noted (spend the run could not price).
-    /// Never throws.
+    /// Called only once this follower has stopped (<see cref="RunAsync"/> returned) and V2Stop has completed. Within
+    /// <paramref name="timeout"/> it first waits until the session is idle (its active state polled; interrupted once
+    /// more if still active after the first poll), then reads the root session's messages once and meters every
+    /// FINISHED assistant message (the <see cref="Finished"/> rule of <see cref="FeedMessage"/>) with valid tokens that
+    /// was not metered yet (by its message id, so nothing is counted twice). Only the meter is updated (<c>_counted</c>
+    /// and the meter's add): not the turns, the last step, the fill gauge or the final-turn hooks. An unfinished message
+    /// or one without valid tokens is noted as spend not metered; a failed read is noted with how many were metered
+    /// before it. A session still active (or unreadable) when the bound ends is returned as the still-running line
+    /// (the run's StillRunning), and nothing is read. Never throws.
     /// </summary>
-    public async Task MeterAfterStopAsync(TimeSpan timeout)
+    public async Task<string?> MeterAfterStopAsync(TimeSpan timeout)
     {
+        using CancellationTokenSource bound = new(timeout, _clock);
+        if (await StillActiveAfterStopAsync(timeout, bound.Token).ConfigureAwait(false) is { } running)
+        {
+            string line = $"the opencode 2 session {_root} was still running after the stop (the budget cap's final turn, before the re-read): {running}; a turn the steer started is not metered";
+            Log(line);
+            return line;
+        }
+
+        int metered = 0;
         try
         {
-            using CancellationTokenSource bound = new(timeout, _clock);
             IReadOnlyList<JsonObject> messages = await _api.MessagesAsync(_root, bound.Token).ConfigureAwait(false);
-            int metered = 0;
             int unpriced = 0;
+            int unfinished = 0;
             foreach (JsonObject message in messages)
             {
-                if (Json.Str(message, "type") is not "assistant" || Json.Str(message, "id") is not { } id || _counted.Contains(id))
-                {
-                    continue;
-                }
-
-                if (message["model"] is JsonObject model && Json.Str(model, "id") is { } modelId)
-                {
-                    _ = _stepModels.TryAdd(id, modelId);
-                }
-
-                if (!ValidTokens(message["tokens"]))
-                {
-                    unpriced++;
-                    continue;
-                }
-
-                if (Step(id, root: true, StepTokens.FromV2Message(message), message["tokens"] as JsonObject, Json.Str(message, "finish")))
-                {
-                    metered++;
-                }
+                LateMessage late = MeterLate(message);
+                metered += late is LateMessage.Metered ? 1 : 0;
+                unfinished += late is LateMessage.Unfinished ? 1 : 0;
+                unpriced += late is LateMessage.Unpriced ? 1 : 0;
             }
 
             if (metered > 0)
             {
                 Log($"the budget cap's final turn: {metered.ToString(CultureInfo.InvariantCulture)} model call(s) the follower did not see metered after the stop");
+            }
+
+            if (unfinished > 0)
+            {
+                AddNote($"the budget cap's final turn: {unfinished.ToString(CultureInfo.InvariantCulture)} model call(s) after the follower's end were not finished when re-read; their spend is not metered");
             }
 
             if (unpriced > 0)
@@ -685,7 +686,95 @@ internal sealed class SessionFollower
         }
         catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException and not StackOverflowException)
         {
-            AddNote("the budget cap's final turn: the session's messages could not be re-read after the stop, so a turn the steer started may not be metered: " + ContextLine.Escape(ex.Message));
+            AddNote($"the budget cap's final turn: the session's messages could not be re-read after the stop ({metered.ToString(CultureInfo.InvariantCulture)} model call(s) metered before the failure), so a turn the steer started may not be metered: " + ContextLine.Escape(ex.Message));
+        }
+
+        return null;
+    }
+
+    private enum LateMessage
+    {
+        Skipped,
+        Metered,
+        Unfinished,
+        Unpriced,
+    }
+
+    /// <summary>
+    /// One message of the after-stop re-read: an unmetered finished assistant message with valid tokens goes to the
+    /// meter only (minor 1: the run has stopped; a cap reached here changes nothing).
+    /// </summary>
+    private LateMessage MeterLate(JsonObject message)
+    {
+        if (Json.Str(message, "type") is not "assistant" || Json.Str(message, "id") is not { } id || _counted.Contains(id))
+        {
+            return LateMessage.Skipped;
+        }
+
+        if (!Finished(message))
+        {
+            return LateMessage.Unfinished;
+        }
+
+        if (message["model"] is JsonObject model && Json.Str(model, "id") is { } modelId)
+        {
+            _ = _stepModels.TryAdd(id, modelId);
+        }
+
+        if (!ValidTokens(message["tokens"]))
+        {
+            return LateMessage.Unpriced;
+        }
+
+        if (!_counted.Add(id))
+        {
+            return LateMessage.Skipped;
+        }
+
+        _ = _meter.Add(UsageOf(id, message["tokens"] as JsonObject));
+        return LateMessage.Metered;
+    }
+
+    /// <summary>
+    /// M2 (#249): null once the session is idle (not active) within the bound; otherwise why it is taken as still
+    /// running (active at the bound's end, or its state unreadable). Interrupts once more if active after the first poll.
+    /// </summary>
+    private async Task<string?> StillActiveAfterStopAsync(TimeSpan timeout, CancellationToken bound)
+    {
+        bool interrupted = false;
+        try
+        {
+            while (true)
+            {
+                if (!await _api.IsActiveAsync(_root, bound).ConfigureAwait(false))
+                {
+                    return null;
+                }
+
+                if (!interrupted)
+                {
+                    interrupted = true;
+                    Log("the budget cap's final turn: the session is still active after the stop; interrupting it again before the re-read");
+                    try
+                    {
+                        _ = await _api.InterruptAsync(_root, bound).ConfigureAwait(false);
+                    }
+                    catch (LaunchException ex)
+                    {
+                        Log("the budget cap's final turn: the interrupt before the re-read failed: " + ex.Message);
+                    }
+                }
+
+                await Task.Delay(_pollStep, _clock, bound).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (bound.IsCancellationRequested)
+        {
+            return $"it was still active after {timeout.TotalSeconds.ToString(CultureInfo.InvariantCulture)} s";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException and not StackOverflowException)
+        {
+            return "its state could not be read: " + ContextLine.Escape(ex.Message);
         }
     }
 

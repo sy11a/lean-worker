@@ -278,7 +278,7 @@ internal sealed class V2Client
         }
         finally
         {
-            await AfterRunAsync(follower, stop, outcome).ConfigureAwait(false);
+            await AfterRunAsync(follower, stop, outcome, live).ConfigureAwait(false);
         }
     }
 
@@ -304,23 +304,30 @@ internal sealed class V2Client
     /// too); the refusals settled (M6: the rejected asks no failure joined are counted now); the plugin list checked
     /// again (m8).
     /// </summary>
-    private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome)
+    private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome, RunStatus? live)
     {
         // #249: a steer sent as the session ended may have started a turn the follower (stopped at the end) never saw;
         // the follower has stopped and the run's stop has completed here, so one bounded re-read meters it (never throws).
+        // M2: it waits (bounded) for the session to be idle first; one still active is StillRunning (never a success).
+        string? lateRunning = null;
         if (follower.FinalTurn is { Steers: > 0 })
         {
-            await follower.MeterAfterStopAsync(LateTurnReadTimeout).ConfigureAwait(false);
+            lateRunning = await follower.MeterAfterStopAsync(LateTurnReadTimeout).ConfigureAwait(false);
+            if (lateRunning is not null && stop.StillRunning is null)
+            {
+                live?.SessionNote(lateRunning);
+                live?.SessionEnded(V2Stop.StillRunningState);
+            }
         }
 
         End = follower.End;
         MeteringFailed = follower.MeteringFailed;
         ResumedAfterRestart = follower.ResumedAfterRestart;
-        StillRunning = stop.StillRunning;
+        StillRunning = stop.StillRunning ?? lateRunning;
         outcome.Denials = outcome.Refused?.Total ?? outcome.Denials;
         PluginsAfterRun = await PluginsAfterRunAsync().ConfigureAwait(false);
         List<string> all = [.. follower.Notes];
-        if (stop.StillRunning is { } running)
+        if (StillRunning is { } running)
         {
             all.Add(running);
         }

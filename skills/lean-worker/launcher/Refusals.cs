@@ -239,7 +239,12 @@ internal sealed class Refusals
     private void OnToolFailed(string callId, JsonObject? error)
     {
         string? message = Json.Str(error, "message");
-        (bool refusal, string? removedTool) = Refusal(Json.Str(error, "type"), message);
+        (bool refusal, bool missing, string? removedTool) = Refusal(Json.Str(error, "type"), message);
+        if (missing)
+        {
+            CountMissingTool(callId, removedTool);
+            return;
+        }
 
         // The ask of this call: by call id when the ask named a call this run saw, else (a refusal failure only) the
         // oldest rejected ask that names no known call.
@@ -284,31 +289,42 @@ internal sealed class Refusals
     }
 
     /// <summary>
+    /// #251 (minor 3): a tool the lock removed never has an ask: no ask is searched, and it never joins the unmatched
+    /// failures a later call-id-less ask would be absorbed by. Counted under its call (X, else the call's tool name).
+    /// </summary>
+    private void CountMissingTool(string callId, string? removedTool)
+    {
+        string action = removedTool ?? (_toolNames.TryGetValue(callId, out string? name) ? name : UnknownTool);
+        string[] resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
+        Count(Text(action), [.. resources.Select(r => Text(r))], key: "call:" + callId);
+    }
+
+    /// <summary>
     /// Whether a tool failure of error <paramref name="type"/> with <paramref name="message"/> is a refusal: a
     /// permission.rejected, the guard's throw (type unknown, its prefix), or (#251) while the cap's permissions lock is
     /// active a tool it removed ("No tool named X", HX-M7 a/b; outside the lock such a failure is the floor's, the tool
-    /// was never offered, and not counted); and for the last, X (null when it cannot be read from the message).
+    /// was never offered, and not counted: Missing); and for the last, X (null when it cannot be read from the message).
     /// </summary>
-    private (bool Refusal, string? RemovedTool) Refusal(string? type, string? message)
+    private (bool Refusal, bool Missing, string? RemovedTool) Refusal(string? type, string? message)
     {
         if (type is "permission.rejected")
         {
-            return (true, null);
+            return (true, false, null);
         }
 
         if (message is null)
         {
-            return (false, null);
+            return (false, false, null);
         }
 
         if (type is "unknown")
         {
-            return (message.StartsWith(GuardPrefix, StringComparison.Ordinal), null);
+            return (message.StartsWith(GuardPrefix, StringComparison.Ordinal), false, null);
         }
 
         return _lockActive && type is MissingToolType && message.StartsWith(MissingToolPrefix, StringComparison.Ordinal)
-            ? (true, MissingToolName(message))
-            : (false, null);
+            ? (true, true, MissingToolName(message))
+            : (false, false, null);
     }
 
     /// <summary>
