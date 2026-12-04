@@ -1394,6 +1394,9 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   pid 1 and its child `sleep 4242` stayed alive for minutes, reparented to the user's systemd after the outer bwrap
   had exited: `--die-with-parent` did not end pid 1, and pid 1 kept waiting on the orphaned `sleep` (its reaper waits
   for its children, not only the first). Whether the call's end left them depended on which of the two ran first.
+  Note (#343, below): the outer bwrap exits before pid 1 only when it is killed, so the sender was most likely the
+  #343 one (its own `--die-with-parent` fired by the exit of the `opencode-pty` thread that spawned it); bwrap's own
+  init was then also never armed (no `--as-pid-1` yet).
 - **The epilogue:** the prefix ends with a fixed outer `bash -c` script whose `$1` is the model's command (still the
   one single-quoted word after the prefix, quoted as before). It runs the command in a child `bash -c "$1"`, so an
   `exit` or `exec` in the command, or a signal that kills it, ends only that child; it then keeps the status, runs
@@ -1434,11 +1437,16 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   `V2WorkerChecks` and the guard's `checkBwrap` probe with the same `setpriv` start, so a machine without `setpriv` (or
   without `--pdeathsig`, util-linux 2.33) refuses (fail closed). The guard's shape check takes the new tail token by
   token and refuses the old one.
+- **The residual setup window:** an outer bwrap killed before `setpriv` has armed the signal (during bwrap's own
+  setup, or `setpriv`'s exec and loading) still leaves pid 1 unarmed, so it runs on, orphaned. The window existed
+  before (`--die-with-parent` also left the sandbox child unarmed until bwrap armed it during its setup; read from bwrap, not measured) and is slightly longer now, by `setpriv`'s exec.
+  Nothing in this design closes it: pid 1 cannot see its parent from inside the pid namespace.
 - **When the server dies:** the server is the systemd user unit (`UnitText`, default `KillMode=control-group`). Its
   stop, including its main process's exit, kills every process of its cgroup, a sandbox's pid namespace included.
   `opencode-pty` dying alone, with the server still up, no longer kills the outer bwrap (the old link was armed against
   whichever `opencode-pty` thread the race left). The outer bwrap then lives until pid 1 exits, at the latest when the
-  unit stops.
+  unit stops. Unverified: whether `opencode-pty` is a separate process that can die alone at all (its source was not
+  read); if it is only threads of the server, this case does not arise.
 
 **Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
 other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an

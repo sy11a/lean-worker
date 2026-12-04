@@ -56,6 +56,8 @@ internal static class FloorV2
     /// bwrap against the <em>thread</em> of <c>opencode-pty</c> that spawned it: when that short-lived thread exited
     /// after bwrap had armed it (a slow start under host load), the outer bwrap was SIGKILLed during the sandbox's setup,
     /// 2.4.2 reported <c>Exit code: 137 (SIGKILL)</c> for a command that went on to run, orphaned, with nothing above it.
+    /// Residual: an outer bwrap killed before setpriv arms the signal (bwrap's setup, setpriv's exec) still leaves pid 1
+    /// unarmed; the window existed before and is slightly longer by setpriv's exec, and nothing here can close it.
     /// </summary>
     public static readonly string[] PidOneDeathSignal = ["/usr/bin/setpriv", "--pdeathsig", "KILL"];
 

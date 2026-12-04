@@ -642,7 +642,7 @@ const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; w
 // and real) masked (required when it exists now); then the parts FloorV2 takes from the operator's machine, which the
 // guard cannot list itself, each held to a form that cannot uncover anything: protected folders (`--ro-bind P P` or a
 // masked P, P under a writable bind and neither at, under nor over a hidden path) and masked sockets
-// (`--ro-bind /dev/null S`); last, exactly the environment part and `-- /bin/bash -c`.
+// (`--ro-bind /dev/null S`); last, exactly the environment part and WRAP_TAIL (`setpriv`, then the epilogue script).
 const checkShape = (prefix: string, directory: string, runDir: string, rules: Rule[]): void => {
   const bad = (why: string): never => { throw new Error("the floor's sandbox prefix is not of the expected shape: " + why) }
   const t = prefix.split(" ")

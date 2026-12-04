@@ -284,6 +284,13 @@ internal static class V2WorkerChecks
 
     private static string? RunsSandbox(string bwrap)
     {
+        // #343: a missing setpriv is named as such, not as a bwrap failure (the probe below would fail closed either way).
+        string setpriv = FloorV2.PidOneDeathSignal[0];
+        if (!File.Exists(setpriv))
+        {
+            return $"{setpriv} is missing (the sandbox's pid 1 starts through `setpriv --pdeathsig KILL`, util-linux 2.33 or later)";
+        }
+
         ProcessStartInfo psi = new(bwrap)
         {
             UseShellExecute = false,
