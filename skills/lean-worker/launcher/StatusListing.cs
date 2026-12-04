@@ -30,6 +30,35 @@ internal static class StatusListing
     }
 
     /// <summary>
+    /// #264 m12: the session ids the runs of <paramref name="listing"/> recorded, in the order the server's lookups take
+    /// them (at most <see cref="ServerSource.Limits.MaxProbes"/>): the live runs first, then the rounds of the chains the
+    /// window shows, then the rest, so old archived sessions do not use up the lookups of the rows on screen.
+    /// </summary>
+    public static List<string> Wanted(StatusScope.Listing listing, StatusReader reader, DateTimeOffset now, DateTimeOffset? startedAfter)
+    {
+        ArgumentNullException.ThrowIfNull(listing);
+        Shown shown = Select(listing, reader, now, startedAfter);
+        HashSet<string> shownKeys = new(StringComparer.Ordinal);
+        foreach (StatusRow head in shown.Rows)
+        {
+            List<StatusRow> rounds = shown.View.Rounds.TryGetValue(head, out List<StatusRow>? found) ? found : [head];
+            shownKeys.UnionWith(rounds.Select(r => RowKey(r)));
+        }
+
+        int Rank(StatusRow r)
+        {
+            if (r.Live)
+            {
+                return 0;
+            }
+
+            return shownKeys.Contains(RowKey(r)) ? 1 : 2;
+        }
+
+        return [.. listing.Rows.OrderBy(r => Rank(r)).Select(r => StatusMerge.SessionId(r)).OfType<string>().Distinct(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
     /// The key of a shown row across reads (for --wait and --watch): its first round's index
     /// pointer, else that round's run dir, so a gate chain keeps its key as rounds are added.
     /// </summary>
@@ -115,7 +144,12 @@ internal static class StatusListing
     /// </summary>
     private static bool InWindow(StatusRow r, DateTimeOffset cutoff)
     {
-        if (r.Live || r.State is StatusStates.Orphaned or StatusStates.Unknown or StatusStates.Unreadable or StatusStates.SharedDir)
+        // #264 m1: a stale row (a source stopped reporting) and a row whose liveness cannot be told are kept too: an idle
+        // orchestrator whose last turn began long ago reads stale while the server is stale, never disappears. A legacy
+        // row (no status file, no other source) has no liveness to tell and keeps the window's age rule.
+        bool unknownLiveness = r.Liveness is Liveness.Unknown && (r.Status is not null || r.SourceKey is not null);
+        if (r.Live || unknownLiveness
+                   || r.State is StatusStates.Orphaned or StatusStates.Unknown or StatusStates.Unreadable or StatusStates.SharedDir or StatusStates.Stale)
         {
             return true;
         }

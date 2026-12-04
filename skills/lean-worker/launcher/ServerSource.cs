@@ -23,7 +23,10 @@
 //     (ReloadInactive); a live orchestrator whose check did not run (its directory past MaxLocations, the read cut by
 //     the deadline or the connection or its answer not readable, no directory, no v2 home) is marked not checked
 //     (ReloadUnchecked; the cut read is also counted as failed). A session is never in both; one in neither was
-//     checked and the plugin is active there (#295).
+//     checked and the plugin is active there (#295);
+//   - #265 m2: the sessions left busy without idle and not active (a restart cut, S6) looked at again: each looked up once
+//     more (at most MaxProbes) and then the active set read again; one that the second look shows ended, or running, is
+//     not a cut; one it could not settle is recorded (CutUnchecked) and reads stale, never failed.
 // Every answer is untrusted input: bounded in size by Opencode2Api (MaxBody), parsed strictly (no duplicate key), then
 // checked per field (ServerSession); an answer of the wrong shape for the listing or the active set makes the whole
 // source stale, a wrong item or a failed sub-read only drops that item (counted in the note). The whole read has one
@@ -77,7 +80,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         try
         {
             await ListAsync(sessions, notes, token.Token).ConfigureAwait(false);
-            await ActiveAsync(active, token.Token).ConfigureAwait(false);
+            await ReadActiveAsync(server, active, token.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (Usable(ex, cancellationToken))
         {
@@ -86,10 +89,16 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
         Probes probes = new(_limits, server, v2Home, token.Token);
         await probes.RunAsync(sessions, active, wanted).ConfigureAwait(false);
+        HashSet<string> cutUnchecked = await probes.ConfirmCutsAsync(sessions, active).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (probes.Failed > 0)
         {
             notes.Add(string.Create(CultureInfo.InvariantCulture, $"{probes.Failed} server reads failed or did not answer in time"));
+        }
+
+        if (cutUnchecked.Count > 0)
+        {
+            notes.Add(string.Create(CultureInfo.InvariantCulture, $"{cutUnchecked.Count} sessions left busy could not be checked again (shown stale)"));
         }
 
         foreach ((string id, ServerSession s) in probes.Found)
@@ -105,6 +114,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             Fills = probes.Fills,
             ReloadInactive = probes.ReloadInactive,
             ReloadUnchecked = probes.ReloadUnchecked,
+            CutUnchecked = cutUnchecked,
         };
     }
 
@@ -167,7 +177,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         notes.Add(string.Create(CultureInfo.InvariantCulture, $"{refused} listed sessions not usable"));
     }
 
-    private async Task ActiveAsync(HashSet<string> active, CancellationToken token)
+    private static async Task ReadActiveAsync(IStatusServer server, HashSet<string> active, CancellationToken token)
     {
         JsonNode? answer = await server.GetAsync("/api/session/active", ActiveWhat, token).ConfigureAwait(false);
         if (answer?["data"] is not JsonObject data)
@@ -525,6 +535,92 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
                     _ = ReloadInactive.Add(s.Id);
                 }
             }
+        }
+
+        /// <summary>
+        /// #265 m2: a session left busy without idle and not in <paramref name="active"/> is a restart cut only when a
+        /// second look agrees (the listing is read before the active set, so a turn that ended between the two looks the
+        /// same): each is looked up again (at most <see cref="Limits.MaxProbes"/>; the fresh session replaces the listed
+        /// one), then the active set is read once more (a turn begun since is running). Returns the ones the second look
+        /// could not settle (past the bound, a lookup that failed or answered 404, a failed active read): they read stale.
+        /// </summary>
+        public async Task<HashSet<string>> ConfirmCutsAsync(Dictionary<string, ServerSession> sessions, HashSet<string> active)
+        {
+            List<string> cuts = [.. sessions.Values.Where(s => s.BusyWithoutIdle && !active.Contains(s.Id)).Select(s => s.Id).Order(StringComparer.Ordinal)];
+            HashSet<string> unsettled = new(cuts.Skip(limits.MaxProbes), StringComparer.Ordinal);
+            if (cuts.Count is 0)
+            {
+                return unsettled;
+            }
+
+            List<string> looked = [.. cuts.Take(limits.MaxProbes)];
+            Dictionary<string, ServerSession> again = new(StringComparer.Ordinal);
+            await Task.WhenAll(Workers([.. looked.Select(id => (Func<Task>)(async () => await LookAgainAsync(id, again).ConfigureAwait(false)))])).ConfigureAwait(false);
+            HashSet<string> activeAgain = new(StringComparer.Ordinal);
+            bool activeRead = false;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                await ReadActiveAsync(server, activeAgain, token).ConfigureAwait(false);
+                activeRead = true;
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                _ = Interlocked.Increment(ref _failed);
+            }
+
+            foreach (string id in looked)
+            {
+                bool found;
+                lock (_gate)
+                {
+                    found = again.TryGetValue(id, out ServerSession? fresh);
+                    if (fresh is not null)
+                    {
+                        sessions[id] = fresh;
+                    }
+                }
+
+                if (activeRead && activeAgain.Contains(id))
+                {
+                    _ = active.Add(id);
+                    continue;
+                }
+
+                if (found && !sessions[id].BusyWithoutIdle)
+                {
+                    continue;
+                }
+
+                if (!found || !activeRead)
+                {
+                    _ = unsettled.Add(id);
+                }
+            }
+
+            return unsettled;
+        }
+
+        private async Task LookAgainAsync(string id, Dictionary<string, ServerSession> again)
+        {
+            JsonNode? answer = await server.GetAsync("/api/session/" + Uri.EscapeDataString(id), "GET /api/session/<id>", token).ConfigureAwait(false);
+            if (answer is null)
+            {
+                // Gone since the listing: not settled either way.
+                return;
+            }
+
+            if (ServerSession.Read(answer["data"]) is { } s && string.Equals(s.Id, id, StringComparison.Ordinal))
+            {
+                lock (_gate)
+                {
+                    again[id] = s;
+                }
+
+                return;
+            }
+
+            _ = Interlocked.Increment(ref _failed);
         }
 
         private async Task LookupAsync(string id)

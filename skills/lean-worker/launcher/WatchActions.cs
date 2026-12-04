@@ -12,6 +12,10 @@
 //     after sends to other sessions in between. A retry that ends before its POST (its re-check failed or refused)
 //     keeps the id; only a call with that id that answered drops it (N2).
 //     Once the POST was sent, a timeout or a failure is "outcome unknown (msg_... may have landed)", never "failed".
+//   - An interrupt carries no id (#267): after one whose outcome is unknown, the session's Busy time its re-check saw is
+//     kept; a retry whose re-check shows another Busy is refused ("a new turn began since; choose again"), and the kept
+//     time dropped, so choosing again interrupts the turn running now. An interrupt that answered drops it too.
+//   - When the selected row goes away, no row is selected and i or m is refused until up/down selects one (#264 m10).
 //   - q, or a stop signal (Ctrl+C is SIGINT on Unix), with an action in flight waits for its answer up to CallWait
 //     ("q again to abandon"; a second signal abandons too); the final answer, or "outcome unknown" when abandoned, is
 //     printed on the restored terminal (StatusWatch.Unified). The call's deadline is CallWait only: the signal does not
@@ -60,6 +64,11 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     private string? _inFlightId;
     // N2: per (session, text), the id of a send whose outcome is unknown; kept until a call with that id settles it.
     private readonly Dictionary<(string Session, string Text), string> _unsettled = [];
+    // #267: per session, the Busy time the re-check of an interrupt whose outcome is unknown saw; kept until an interrupt
+    // of that session answers, or a retry finds another Busy (a new turn began since).
+    private readonly Dictionary<string, double?> _interruptBusy = new(StringComparer.Ordinal);
+    // #264 m10: the selected row went away; no row is selected until up/down picks one.
+    private bool _selectionLost;
     private long _version;
 
     /// <summary>
@@ -125,12 +134,26 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     }
 
     /// <summary>
-    /// The index of the selected row in <paramref name="rows"/> (the first row when the selection is gone).
+    /// The index of the selected row in <paramref name="rows"/>: the first row before any was selected; -1 (none) once
+    /// the selected row is gone, until up/down selects one again (#264 m10: a key pressed right after a redraw never
+    /// lands on another row).
     /// </summary>
     public int IndexIn(IReadOnlyList<StatusRow> rows)
     {
         ArgumentNullException.ThrowIfNull(rows);
+        if (_selectionLost)
+        {
+            return -1;
+        }
+
         int at = Selected is { } key ? IndexOf(rows, key) : -1;
+        if (at < 0 && Selected is not null)
+        {
+            Selected = null;
+            _selectionLost = true;
+            return -1;
+        }
+
         if (at < 0 && rows.Count > 0)
         {
             Selected = StatusListing.RowKey(rows[0]);
@@ -138,6 +161,25 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         }
 
         return at;
+    }
+
+    /// <summary>
+    /// The footer's answer when an action is asked for after the selected row went away (#264 m10).
+    /// </summary>
+    public const string NoSelection = "the selected row is gone; select a row (up/down) first";
+
+    /// <summary>
+    /// Whether the watch is quitting (q, or a stop signal, with an action in flight).
+    /// </summary>
+    public bool IsQuitting
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _quitting;
+            }
+        }
     }
 
     private static int IndexOf(IReadOnlyList<StatusRow> rows, string key)
@@ -223,11 +265,19 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         int step = Step(key);
         if (step is not 0)
         {
-            Select(rows, at + step);
+            // From no selection (the selected row went away), up or down selects the first row.
+            Select(rows, at < 0 ? 0 : at + step);
         }
         else if (key.KeyChar is 'i' or 'm' && at >= 0)
         {
             Choose(rows[at], key.KeyChar is 'i' ? Mode.ConfirmInterrupt : Mode.Typing);
+        }
+        else if (key.KeyChar is 'i' or 'm' && _selectionLost)
+        {
+            lock (_gate)
+            {
+                _answer = NoSelection;
+            }
         }
 
         return Outcome.None;
@@ -252,6 +302,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
         }
 
         Selected = StatusListing.RowKey(rows[Math.Clamp(at, 0, rows.Count - 1)]);
+        _selectionLost = false;
     }
 
     /// <summary>
@@ -406,6 +457,15 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
                 : "not sent: " + why;
         }
 
+        Settle(mode, target, text, messageId, call, answer);
+        Bump();
+    }
+
+    /// <summary>
+    /// The end of one call: what it leaves for a retry (a send's id, an interrupt's Busy time, #267) and its answer.
+    /// </summary>
+    private void Settle(Mode mode, Target target, string text, string? messageId, Call call, string answer)
+    {
         lock (_gate)
         {
             if (mode is Mode.ConfirmSend)
@@ -422,24 +482,33 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
                     _ = _unsettled.Remove((target.Session, text));
                 }
             }
+            else if (call.Posted && !call.Done)
+            {
+                // #267: an interrupt carries no id; the turn its first unknown attempt aimed at is told by the session's
+                // Busy time at that attempt's re-check (the first one is kept).
+                _ = _interruptBusy.TryAdd(target.Session, call.Busy);
+            }
+            else if (call.Done)
+            {
+                _ = _interruptBusy.Remove(target.Session);
+            }
 
             _answer = answer;
             _busy = false;
             _inFlight = null;
             _inFlightId = null;
         }
-
-        Bump();
     }
 
     /// <summary>
     /// The target checked again (M2), then the action's call; the answer for the footer.
     /// </summary>
-    private static async Task<string> CallAsync(IStatusServer server, Mode mode, Target target, string text, string? messageId, Call call, CancellationToken token)
+    private async Task<string> CallAsync(IStatusServer server, Mode mode, Target target, string text, string? messageId, Call call, CancellationToken token)
     {
-        if (await RecheckAsync(server, target, token).ConfigureAwait(false) is { } changed)
+        (string? changed, ServerSession? session) = await RecheckAsync(server, target, token).ConfigureAwait(false);
+        if (changed is not null || session is null)
         {
-            return "not sent: target changed (" + changed + ")";
+            return "not sent: target changed (" + (changed ?? "the server's answer for the session could not be used") + ")";
         }
 
         if (mode is Mode.ConfirmSend)
@@ -447,44 +516,72 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
             return await SendAsync(server, target, text, messageId!, call, token).ConfigureAwait(false);
         }
 
+        if (TurnMoved(target.Session, session.Busy))
+        {
+            return "not sent: a new turn began since; choose again";
+        }
+
+        call.Busy = session.Busy;
         return await InterruptAsync(server, target, call, token).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Whether a call's request was sent (after it, a failure leaves the outcome unknown) and whether it answered.
+    /// #267: whether a retried interrupt of <paramref name="session"/> would hit a later turn: an earlier attempt's outcome
+    /// is unknown and the re-check now shows another <c>Busy</c> time. The kept time is dropped then, so choosing again
+    /// interrupts the turn running now.
+    /// </summary>
+    private bool TurnMoved(string session, double? busy)
+    {
+        lock (_gate)
+        {
+            if (!_interruptBusy.TryGetValue(session, out double? kept) || kept == busy)
+            {
+                return false;
+            }
+
+            _ = _interruptBusy.Remove(session);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Whether a call's request was sent (after it, a failure leaves the outcome unknown) and whether it answered; for an
+    /// interrupt, the session's <c>Busy</c> time its re-check saw (#267).
     /// </summary>
     private sealed class Call
     {
         public bool Posted { get; set; }
 
         public bool Done { get; set; }
+
+        public double? Busy { get; set; }
     }
 
     /// <summary>
     /// <c>GET /api/session/&lt;id&gt;</c> right before the call (M2): why the target changed (gone, archived, another run's,
-    /// an answer that cannot be used), or null when it still holds.
+    /// an answer that cannot be used), or null with the session as the server shows it when it still holds.
     /// </summary>
-    private static async Task<string?> RecheckAsync(IStatusServer server, Target target, CancellationToken token)
+    private static async Task<(string? Changed, ServerSession? Session)> RecheckAsync(IStatusServer server, Target target, CancellationToken token)
     {
         JsonNode? answer = await server.GetAsync("/api/session/" + Uri.EscapeDataString(target.Session), "GET /api/session/<id>", token).ConfigureAwait(false);
         if (answer is null)
         {
-            return "the server no longer knows the session";
+            return ("the server no longer knows the session", null);
         }
 
         if (ServerSession.Read(answer["data"]) is not { } s || !string.Equals(s.Id, target.Session, StringComparison.Ordinal))
         {
-            return "the server's answer for the session could not be used";
+            return ("the server's answer for the session could not be used", null);
         }
 
         if (s.Archived)
         {
-            return "the session is archived";
+            return ("the session is archived", null);
         }
 
         return target.Run is { } run && !string.Equals(s.Run, run, StringComparison.Ordinal)
-            ? StatusMerge.MismatchNote + ": the session is no longer run " + TerminalText.Clean(run, 64) + "'s"
-            : null;
+            ? (StatusMerge.MismatchNote + ": the session is no longer run " + TerminalText.Clean(run, 64) + "'s", null)
+            : (null, s);
     }
 
     private static async Task<string> InterruptAsync(IStatusServer server, Target target, Call call, CancellationToken token)

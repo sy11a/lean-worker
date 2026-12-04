@@ -8,7 +8,8 @@
 //   - Each Claude record is a row (T5); each undelivered wake whose run the index no longer lists is a row (T8).
 // States (T3): a session is waiting (an open permission request; or not running with an undelivered inbox item),
 // running (GET /api/session/active, or the events since), interrupted or failed (its outcome; failed also for a
-// session left busy without idle and not active: cut by a server restart, S6), idle otherwise; lost when the server
+// session left busy without idle and not active: cut by a server restart, S6, once a second look agrees, else stale,
+// #265 m2), idle otherwise; lost when the server
 // answers 404 for it; stale when the server did not answer (never lost then). A run without a session keeps the
 // reader's live state; an ended one is idle or failed by its end (orphaned, lost and gone stay as they are). No state
 // comes from a file's age.
@@ -42,6 +43,18 @@ internal static class StatusMerge
         /// are the last good read's, and the live ones read stale until a read succeeds (M6).
         /// </summary>
         public string? IndexProblem { get; init; }
+
+        /// <summary>
+        /// What the Claude records' read could not give (#265 m8: its listing not complete in time, or cut at
+        /// <see cref="ClaudeRecordSource.MaxRecords"/>); null when it gave all.
+        /// </summary>
+        public string? RecordsProblem { get; init; }
+
+        /// <summary>
+        /// #266: why a v2 launch would refuse now (the password-inside-home or V3 pin check, run read-only by `status`);
+        /// a header problem, never a refusal of `status`. Null when both pass or were not run.
+        /// </summary>
+        public string? LaunchProblem { get; init; }
 
         /// <summary>
         /// Whether the listing is drawn as the one table: a v2 server is configured, a Claude record exists, or a wake
@@ -144,6 +157,16 @@ internal static class StatusMerge
         if (n > 0)
         {
             notes.Add(string.Create(CultureInfo.InvariantCulture, $"{n} opencode 2 sessions not checked for waiting (read limit or failed read: shown stale)"));
+        }
+
+        if (inputs.RecordsProblem is { } records)
+        {
+            notes.Add(records);
+        }
+
+        if (inputs.LaunchProblem is { } launch)
+        {
+            notes.Add(launch);
         }
 
         if (inputs.Wakes.Problem is not { } wakes)
@@ -377,20 +400,21 @@ internal static class StatusMerge
             return notChecked ? StatusStates.Stale : StatusStates.Running;
         }
 
-        string state = SettledState(s, ev);
+        string state = SettledState(s, ev, server);
         return notChecked && state is StatusStates.Idle ? StatusStates.Stale : state;
     }
 
     /// <summary>
-    /// The state of a session that neither runs nor waits: by its outcome (failed also when left busy without idle).
+    /// The state of a session that neither runs nor waits: by its outcome (failed also when left busy without idle, a
+    /// restart cut, once the snapshot's second look agreed; stale when it could not, #265 m2).
     /// </summary>
-    private static string SettledState(ServerSession s, EventOverlay.SessionEvents? ev)
+    private static string SettledState(ServerSession s, EventOverlay.SessionEvents? ev, ServerSnapshot server)
     {
         return Outcome(s, ev) switch
         {
             "interrupted" => StatusStates.Interrupted,
             "failed" => StatusStates.Failed,
-            _ when ev?.Active is null && s.BusyWithoutIdle => StatusStates.Failed,
+            _ when ev?.Active is null && s.BusyWithoutIdle => server.CutUnchecked.Contains(s.Id) ? StatusStates.Stale : StatusStates.Failed,
             _ => StatusStates.Idle,
         };
     }

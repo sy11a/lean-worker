@@ -62,6 +62,7 @@ internal sealed partial class StatusWatch
         WatchActions actions = new(async token => await settings.Sources.OpenAsync(token).ConfigureAwait(false), over.Token);
         using IDisposable signals = host.Terminal.OnSignals(() => StopUnified(stop, actions), () => _resized = true);
         feed.Start(stop.Token);
+        bool restored = false;
         try
         {
             await output.WriteAsync(Enter).ConfigureAwait(false);
@@ -71,14 +72,40 @@ internal sealed partial class StatusWatch
         {
             // Stopped while a frame was written: the terminal is restored below.
         }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // #269 N1-a: any other end of the draw loop (an IOException on a tty gone after SIGHUP, say) still restores the
+            // terminal, prints the final line and ends the call in flight; a closed output then ends the watch as the
+            // line mode's does, any other failure is thrown again.
+            Restore();
+            restored = true;
+            await FinishAsync(actions, over).ConfigureAwait(false);
+            if (ex is IOException or ObjectDisposedException)
+            {
+                return 0;
+            }
+
+            throw;
+        }
         finally
         {
-            Restore();
+            if (!restored)
+            {
+                Restore();
+            }
         }
 
-        // M3, N1: the answer of an action waited for at quit, or "outcome unknown" for one abandoned, on the restored
-        // terminal. An action still in flight however the loop ended (a second signal, the host's token) counts as
-        // abandoned at quit, so its line is printed too; then its call is ended.
+        await FinishAsync(actions, over).ConfigureAwait(false);
+        return 0;
+    }
+
+    /// <summary>
+    /// M3, N1: the answer of an action waited for at quit, or "outcome unknown" for one abandoned, on the restored
+    /// terminal. An action still in flight however the loop ended (a second signal, the host's token, an exception of
+    /// the draw loop) counts as abandoned at quit, so its line is printed too; then its call is ended.
+    /// </summary>
+    private async Task FinishAsync(WatchActions actions, CancellationTokenSource over)
+    {
         if (actions.InFlight)
         {
             actions.Quitting();
@@ -86,20 +113,20 @@ internal sealed partial class StatusWatch
 
         string? final = actions.FinalLine();
         await over.CancelAsync().ConfigureAwait(false);
-        if (final is not null)
+        if (final is null)
         {
-            try
-            {
-                await output.WriteLineAsync("lean-worker status: " + TerminalText.Clean(final, StatusText.ScopeLimit)).ConfigureAwait(false);
-                await output.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
-            {
-                // A closed output: nothing to print on.
-            }
+            return;
         }
 
-        return 0;
+        try
+        {
+            await output.WriteLineAsync("lean-worker status: " + TerminalText.Clean(final, StatusText.ScopeLimit)).ConfigureAwait(false);
+            await output.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            // A closed output: nothing to print on.
+        }
     }
 
     private async Task DrawLoopAsync(WatchFeed feed, WatchActions actions, CancellationToken stop)
@@ -151,14 +178,16 @@ internal sealed partial class StatusWatch
     /// <summary>
     /// A stop signal of the one table (N1). With an action in flight the first one does not end the loop: it asks it
     /// to wait for the answer as q does (and cancels the signal's default action, so the process lives on); the
-    /// second one abandons the wait (the loop ends, the terminal is restored, the final line printed); a third
+    /// second one abandons the wait (the loop ends, the terminal is restored, the final line printed; during a wait q
+    /// started, the first one does, #269 N1-b); a third
     /// restores the terminal and lets the default action end the process. Without an action in flight: as the v1
     /// watch (<see cref="Stop(CancellationTokenSource)"/>).
     /// </summary>
     private bool StopUnified(CancellationTokenSource stop, WatchActions actions)
     {
         int count = Interlocked.Increment(ref _signals);
-        if (count is 1 && actions.InFlight)
+        // #269 N1-b: during a wait q started, the first signal is the second ask to quit: it abandons the wait at once.
+        if (count is 1 && actions.InFlight && !actions.IsQuitting)
         {
             _signalWait = true;
             return true;

@@ -174,7 +174,8 @@ internal static class StatusCommand
             return listing;
         }
 
-        List<string> wanted = [.. listing.Rows.Select(r => StatusMerge.SessionId(r)).OfType<string>().Distinct(StringComparer.Ordinal)];
+        // #264 m12: the live runs' and the window's sessions are looked up first, within the lookups' bound.
+        List<string> wanted = StatusListing.Wanted(listing, reader, reader.Clock.GetUtcNow(), a.StartedAfter);
         StatusMerge.Inputs inputs = await sources.ReadAsync(reader, wanted, CancellationToken.None).ConfigureAwait(false);
         return inputs.Unified ? StatusMerge.Merge(listing, inputs, StatusMerge.ScopeOf(a)) : listing;
     }

@@ -40,7 +40,11 @@ internal sealed class WatchFeed : IAsyncDisposable
     private StatusScope.Listing _index;
     private ServerSnapshot? _server;
     private UndeliveredWakes _wakes = UndeliveredWakes.None;
+    private UndeliveredWakes _lastGoodWakes = UndeliveredWakes.None;
     private List<ClaudeRecordSource.Record> _records = [];
+    private string? _recordsProblem;
+    // #275: the Claude transcripts' reads, kept per (path, size, mtime) for the whole watch.
+    private readonly ClaudeRecordSource.FillCache _fills = new();
     private string? _eventsProblem;
     private string? _indexProblem;
     private DateTimeOffset? _indexFailedAt;
@@ -104,7 +108,13 @@ internal sealed class WatchFeed : IAsyncDisposable
     {
         lock (_gate)
         {
-            return new StatusMerge.Inputs(_server, _wakes, _records) { Events = Events.View(), IndexProblem = _indexProblem };
+            return new StatusMerge.Inputs(_server, _wakes, _records)
+            {
+                Events = Events.View(),
+                IndexProblem = _indexProblem,
+                RecordsProblem = _recordsProblem,
+                LaunchProblem = _sources.LaunchProblem,
+            };
         }
     }
 
@@ -231,12 +241,15 @@ internal sealed class WatchFeed : IAsyncDisposable
 
     private Task FilesAsync(CancellationToken token)
     {
-        (UndeliveredWakes wakes, List<ClaudeRecordSource.Record> records) = _sources.ReadFiles(_reader);
+        StatusSources.Files files = _sources.ReadAll(_reader, _fills);
         token.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            _wakes = wakes;
-            _records = records;
+            // #265 m7: a read of the wake log that failed keeps the last good set's marks, with its problem in the header.
+            _wakes = files.Wakes.KeepingLast(_lastGoodWakes);
+            _lastGoodWakes = files.Wakes.Failed ? _lastGoodWakes : files.Wakes;
+            _records = files.Records;
+            _recordsProblem = files.RecordsProblem;
         }
 
         Bump();
@@ -253,7 +266,17 @@ internal sealed class WatchFeed : IAsyncDisposable
         {
             while (!token.IsCancellationRequested)
             {
-                api = await SnapshotAsync(api, token).ConfigureAwait(false);
+                try
+                {
+                    api = await SnapshotAsync(api, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ServerSource.Usable(ex, token))
+                {
+                    // No exception ends the loop: the round is dropped, the connection opened again on the next one.
+                    api?.Dispose();
+                    api = null;
+                }
+
                 await PauseAsync(token).ConfigureAwait(false);
             }
         }
@@ -280,7 +303,8 @@ internal sealed class WatchFeed : IAsyncDisposable
         }
 
         long mark = Events.Mark();
-        List<string> wanted = [.. Index.Rows.Select(r => StatusMerge.SessionId(r)).OfType<string>().Distinct(StringComparer.Ordinal)];
+        // #264 m12: the live runs' and the window's sessions are looked up first, within the lookups' bound.
+        List<string> wanted = StatusListing.Wanted(Index, _reader, _reader.Clock.GetUtcNow(), startedAfter: null);
         ServerSnapshot snapshot = (await _sources.SnapshotAsync(api, problem, wanted, _reader.Clock, token).ConfigureAwait(false))!;
         lock (_gate)
         {
@@ -290,7 +314,8 @@ internal sealed class WatchFeed : IAsyncDisposable
 
         if (snapshot.Answered)
         {
-            Events.Settle(mark);
+            // #264 m3: a session the snapshot does not show running loses a step its events left behind.
+            Events.Settle(mark, snapshot.Active);
         }
         else
         {
@@ -341,6 +366,11 @@ internal sealed class WatchFeed : IAsyncDisposable
             {
                 // The watch is over: a read cancelled mid-stream (mid-chunk) is its own request, not a failure.
                 return;
+            }
+            catch (Exception ex) when (ServerSource.Usable(ex, token))
+            {
+                // No exception ends the loop (an event the overlay could not apply, say): the stream is opened again.
+                problem = "events: " + ServerSource.Problem(ex);
             }
 
             if (token.IsCancellationRequested)

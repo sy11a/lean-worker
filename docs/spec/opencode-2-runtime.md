@@ -368,6 +368,39 @@ As built (P3-10):
   directory is known it re-runs the file check every interval and, once an open wake or a Claude record appears,
   hands the latest listing over to the one table's watch.
 
+As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rules above where they differ):
+- **#264 (rows)**: the listing's window always keeps `stale` rows and rows whose liveness is unknown, except legacy
+  rows (no status file), which keep the age rule (m1). A snapshot
+  that holds a session's running flag and does not show it active clears the step its events left (m3). The session
+  lookups take the live runs' ids first, then the window's rows', then the rest, within the 64 (m12). When the selected
+  row goes away no row is selected, and `i`/`m` are refused ("the selected row is gone; select a row (up/down) first")
+  until up/down selects one; the first draw still selects the first row (m10).
+- **#265 (sources)**: a session left busy without idle and not active is `failed` only after a second look: it is
+  looked up again (at most 64) and the active set is read once more; one shown ended or running then is not a cut, one
+  the second look could not settle reads `stale` with a header count (m2). The watch's event overlay evicts sessions a
+  snapshot settled (nothing on top, no step), keeps at most 20,000 permission and inbox items over all sessions, and an
+  event past either bound asks for a snapshot at most once per 5 s (m4). A wake-log tail cut at 1 MiB, or open wakes
+  dropped past 1000, is a header problem (m6). The wake log's open is tried again up to 3 times 25 ms apart; in the
+  watch a failed read keeps the last good set's marks, its problem in the header (m7). A records folder not listed in
+  time, or records past the 200 not read, is a header note (m8).
+- **#266**: every connection of `status` also runs the launch path's v2 home check, password-inside-home check and,
+  with the server's version, the V3 pin check, read-only; a failure is a header problem (`v2 launches would refuse:
+  ...`), never a refusal of `status` (the `status` skips sentence above no longer holds).
+- **#267**: after an interrupt whose outcome is unknown, the session's `Busy` time its re-check saw is kept; a retry
+  whose re-check shows another `Busy` is refused ("a new turn began since; choose again") and the kept time dropped;
+  an interrupt that answered drops it.
+- **#269**: an exception out of the draw loop restores the terminal, prints the final line and ends the call in
+  flight; a closed output then ends the watch (exit 0), any other failure is thrown again (N1-a). During a wait `q`
+  started, the first stop signal abandons it (N1-b). At the v1 -> one-table hand-over the one table starts from the
+  states the last v1 listing drawn showed (keyed by both the v1 and the one-table key), so a run that ended in between
+  rings or is bold, or prints `running -> failed` in line mode (N3-a).
+- **#275**: in `--watch` a Claude record's transcript read is cached per (path, size, mtime) of the opened file (at
+  most 200 paths, the least recently used dropped).
+- **#296**: the orchestrator fill's page must be newest-first by each message's numeric `time.created` (none later
+  than the one before it, every message with one); otherwise the fill is `-`.
+- The watch's server and event loops end on no exception but the watch's own cancellation (a failed round is
+  dropped and the next opens a new connection).
+
 ## 4. Context fill (C)
 
 - **C1** fill = (`input` + `cache.read` + `cache.write` + `output` + `reasoning`) of the last

@@ -5,8 +5,8 @@
 //     are all zero is skipped, C6; a newest finished one without valid tokens gives none), its five fields over
 //     min(limit.input, limit.context) of the step's own model from GET /api/model for the session's directory. Anything
 //     missing gives no fill ("-"), never an error row. The desc order and the type filter are the openapi's
-//     (fixtures/2.4.2/openapi.json); a server that ignores them answers oldest first, and the first FillPage messages
-//     then give an older fill or none.
+//     (fixtures/2.4.2/openapi.json), not measured; the page is checked newest-first by each message's time.created
+//     (#296), and a page that is not (or a message without the time) gives no fill ("-"), never an older one.
 //   - its location's plugin list (R1's location check, repeated by status, P3-12's "P3-13's watch"):
 //     GET /api/plugin?location[directory]=<directory> must answer for that directory and list lean-worker-reload, a
 //     local plugin from its pinned folder (<v2 home>/plugins/lean-worker-reload or below it, as the launch checks match
@@ -52,7 +52,7 @@ internal static class OrchestratorReads
     /// </summary>
     public static (StepTokens Tokens, string Model)? NewestStep(JsonNode? answer)
     {
-        if (answer is not JsonObject o || o["data"] is not JsonArray data)
+        if (answer is not JsonObject o || o["data"] is not JsonArray data || !NewestFirst(data))
         {
             return null;
         }
@@ -78,6 +78,33 @@ internal static class OrchestratorReads
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// #296: whether the page read is newest-first: every message of it (up to <see cref="FillPage"/>) has a numeric
+    /// <c>time.created</c>, none later than the one before it. A server that ignored <c>order=desc</c> (or a message
+    /// without the time) gives no fill (<c>-</c>), never an older one.
+    /// </summary>
+    internal static bool NewestFirst(JsonArray data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        double? before = null;
+        foreach (JsonNode? node in data.Take(FillPage))
+        {
+            if (node is not JsonObject m || m["time"] is not JsonObject time || ServerSession.Number(time["created"]) is not { } created)
+            {
+                return false;
+            }
+
+            if (before is { } b && created > b)
+            {
+                return false;
+            }
+
+            before = created;
+        }
+
+        return true;
     }
 
     /// <summary>

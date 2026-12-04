@@ -4,13 +4,15 @@
 // (never argv, never an environment variable of this process, never printed), the listener check before any byte is
 // sent (ServerProbe: the unit's cgroup), V1's accepted versions; then ServerSource with its deadline. A server that does
 // not answer, refuses the password or gives a version not accepted is a stale source (its rows say so), never an exit
-// code of `status`. Without an opencode2 block, a record and an open wake the one table is not drawn: the v1 table holds.
+// code of `status`. Each connection also runs the launch path's v2 home, password-inside-home and V3 pin checks
+// read-only (#266); a failure is a header problem (LaunchProblem), never a refusal. Without an opencode2 block, a record and an open wake the one table is not drawn: the v1 table holds.
 
 namespace LeanWorker;
 
 internal sealed class StatusSources
 {
     private readonly Func<CancellationToken, Task<IStatusServer>>? _connect;
+    private string? _launchProblem;
 
     /// <summary>
     /// The sources: <paramref name="connect"/> opens the server (null: no opencode 2 server is configured),
@@ -87,24 +89,93 @@ internal sealed class StatusSources
             return new StatusSources(connect: null, state, configProblem: null);
         }
 
-        return new StatusSources(async token => await ConnectAsync(server, token).ConfigureAwait(false), state, configProblem: null) { V2Home = server.Home };
+        StatusSources? sources = null;
+        sources = new StatusSources(async token => await ConnectAsync(server, sources!, token).ConfigureAwait(false), state, configProblem: null) { V2Home = server.Home };
+        return sources;
     }
 
-    private static async Task<IStatusServer> ConnectAsync(Opencode2Config server, CancellationToken token) =>
-        await ConnectApiAsync(server, token).ConfigureAwait(false);
+    // #266: every connection of `status` also runs the launch path's password-inside-home check and, once the server's
+    // version is known, the V3 pin check, read-only; what they find is a header problem (LaunchProblem), never a refusal.
+    private static async Task<IStatusServer> ConnectAsync(Opencode2Config server, StatusSources sources, CancellationToken token)
+    {
+        V2Connection connection;
+        try
+        {
+            connection = await ConnectVerifiedAsync(server, token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ServerSource.Usable(ex, token))
+        {
+            // No version: only the home and password checks can run; a pin problem found before stays.
+            if (LaunchCheck(server, version: null) is { } problem)
+            {
+                sources.NoteLaunchProblem(problem);
+            }
+
+            throw;
+        }
+
+        sources.NoteLaunchProblem(LaunchCheck(server, connection.Version));
+        return new Opencode2Api(connection);
+    }
 
     /// <summary>
     /// The read-only client of <paramref name="server"/> as `status` reaches it (also the session-start hook's I3 check):
     /// the password file, the verified listener, V1's accepted versions.
     /// </summary>
-    internal static async Task<Opencode2Api> ConnectApiAsync(Opencode2Config server, CancellationToken token)
+    internal static async Task<Opencode2Api> ConnectApiAsync(Opencode2Config server, CancellationToken token) =>
+        new(await ConnectVerifiedAsync(server, token).ConfigureAwait(false));
+
+    private static async Task<V2Connection> ConnectVerifiedAsync(Opencode2Config server, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(server);
         string password = ServerPassword.Read(server.PasswordFile);
         V2Connection connection = await new ServerProbe().ConnectAsync(server.Url, password, server.Unit, token).ConfigureAwait(false);
         ServerProbe.CheckVersion(connection.Version, OpencodeVersions.Shipped(), server.Url);
-        return new Opencode2Api(connection);
+        return connection;
     }
+
+    /// <summary>
+    /// #266: the checks a v2 launch makes that `status`'s connection does not need, run read-only: the v2 home against
+    /// this user's v1 folders (<see cref="V2Home.Create(string, IReadOnlyList{string})"/>), the password file not inside
+    /// it (<see cref="Opencode2Runtime.RefusePasswordInsideHome"/>) and, with the server's <paramref name="version"/>, the
+    /// home's global config against that version's V3 pins (<see cref="PluginPins.Check"/>). The header text of the
+    /// first that fails, or null when they pass.
+    /// </summary>
+    internal static string? LaunchCheck(Opencode2Config server, string? version)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        try
+        {
+            LeanWorker.V2Home home = LeanWorker.V2Home.Create(server.Home, LeanWorker.V2Home.ThisUsersV1Folders());
+            Opencode2Runtime.RefusePasswordInsideHome(server.PasswordFile, home);
+            if (version is not null)
+            {
+                PluginPins.Check(home, OpencodeVersions.Shipped().Entry(version)
+                    ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException)
+        {
+            return LaunchProblemText(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The header's text of a launch check that failed.
+    /// </summary>
+    internal static string LaunchProblemText(string reason) => "v2 launches would refuse: " + TerminalText.Clean(reason, 300);
+
+    /// <summary>
+    /// #266: why a v2 launch would refuse, as the last connection's checks found it (null: they passed, or none ran yet).
+    /// </summary>
+    public string? LaunchProblem => Volatile.Read(ref _launchProblem);
+
+    /// <summary>
+    /// Records what a connection's launch checks found (a test's connect calls it as the host's does).
+    /// </summary>
+    internal void NoteLaunchProblem(string? problem) => Volatile.Write(ref _launchProblem, problem);
 
     /// <summary>
     /// Opens the server; null with the problem when it cannot be (no server configured: null and no problem).
@@ -148,10 +219,38 @@ internal sealed class StatusSources
     /// </summary>
     public (UndeliveredWakes Wakes, List<ClaudeRecordSource.Record> Records) ReadFiles(StatusReader reader)
     {
+        Files files = ReadAll(reader);
+        return (files.Wakes, files.Records);
+    }
+
+    /// <summary>
+    /// What one read of the file sources gave: the open wakes, the records, and what the records' read could not give
+    /// (#265 m8; null when it gave all).
+    /// </summary>
+    internal sealed record Files(UndeliveredWakes Wakes, List<ClaudeRecordSource.Record> Records, string? RecordsProblem);
+
+    /// <summary>
+    /// The file sources with the records' problem (#265 m8): a listing of the records folder not complete in time, or
+    /// cut at <see cref="ClaudeRecordSource.MaxRecords"/>. <paramref name="cache"/> is the watch's transcript cache (#275).
+    /// </summary>
+    internal Files ReadAll(StatusReader reader, ClaudeRecordSource.FillCache? cache = null)
+    {
         ArgumentNullException.ThrowIfNull(reader);
         UndeliveredWakes wakes = UndeliveredWakes.Read(StateRoot, reader.NewBudget());
-        (List<ClaudeRecordSource.Record> records, _) = ClaudeRecordSource.Read(StateRoot, reader, reader.NewBudget(), ContextLines);
-        return (wakes, records);
+        (List<ClaudeRecordSource.Record> records, bool complete, int cut) = ClaudeRecordSource.Read(StateRoot, reader, reader.NewBudget(), ContextLines, cache);
+        List<string> problems = [];
+        if (!complete)
+        {
+            problems.Add("the Claude records folder was not fully listed in time; some records may be missing");
+        }
+
+        if (cut > 0)
+        {
+            problems.Add(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                $"{cut} Claude records not read (at most {ClaudeRecordSource.MaxRecords})"));
+        }
+
+        return new Files(wakes, records, problems.Count > 0 ? string.Join("; ", problems) : null);
     }
 
     /// <summary>
@@ -164,8 +263,8 @@ internal sealed class StatusSources
         using (server)
         {
             ServerSnapshot? snapshot = await SnapshotAsync(server, problem, wanted, reader.Clock, cancellationToken).ConfigureAwait(false);
-            (UndeliveredWakes wakes, List<ClaudeRecordSource.Record> records) = ReadFiles(reader);
-            return new StatusMerge.Inputs(snapshot, wakes, records);
+            Files files = ReadAll(reader);
+            return new StatusMerge.Inputs(snapshot, files.Wakes, files.Records) { RecordsProblem = files.RecordsProblem, LaunchProblem = LaunchProblem };
         }
     }
 }
