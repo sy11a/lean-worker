@@ -41,7 +41,41 @@ public sealed class ServerSourceFillTests
     /// </summary>
     internal static JsonObject Parsed(JsonObject o) => JsonNode.Parse(o.ToJsonString())!.AsObject();
 
-    internal static JsonObject Messages(params JsonObject[] newestFirst) => Parsed(new() { ["data"] = new JsonArray([.. newestFirst.Select(m => (JsonNode?)m.DeepClone())]) });
+    /// <summary>
+    /// A newest-first page: a message without a <c>time</c> gets a <c>time.created</c> older than the one before it (#296);
+    /// one that has a <c>time</c> keeps it.
+    /// </summary>
+    internal static JsonObject Messages(params JsonObject[] newestFirst)
+    {
+        JsonArray data = [];
+        for (int i = 0; i < newestFirst.Length; i++)
+        {
+            JsonObject m = newestFirst[i].DeepClone().AsObject();
+            if (m["time"] is null)
+            {
+                m["time"] = new JsonObject { ["created"] = 1_800_000_000_000L - (i * 1000L) };
+            }
+
+            data.Add(m);
+        }
+
+        return Parsed(new() { ["data"] = data });
+    }
+
+    /// <summary>
+    /// <paramref name="m"/> with <c>time.created</c> set to <paramref name="created"/>.
+    /// </summary>
+    internal static JsonObject Created(JsonObject m, long created)
+    {
+        JsonObject c = m.DeepClone().AsObject();
+        c["time"] = new JsonObject { ["created"] = created };
+        return c;
+    }
+
+    /// <summary>
+    /// A page of exactly <paramref name="messages"/> (no time added).
+    /// </summary>
+    internal static JsonObject RawMessages(params JsonObject[] messages) => Parsed(new() { ["data"] = new JsonArray([.. messages.Select(m => (JsonNode?)m.DeepClone())]) });
 
     /// <summary>
     /// GET /api/model listing acme/m with its limits (and acme/n with a context of 100000).
@@ -158,12 +192,53 @@ public sealed class ServerSourceFillTests
         { "no messages", "{\"data\":[]}" },
         { "no data list", "{\"items\":[]}" },
         { "a 404", null },
-        { "the newest finished step without valid tokens", "{\"data\":[{\"id\":\"m2\",\"type\":\"assistant\",\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":-1}},"
-            + "{\"id\":\"m1\",\"type\":\"assistant\",\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
-        { "a step whose model is not named", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"finish\":\"stop\",\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
-        { "a model not listed", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"zz\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
-        { "only unfinished messages", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
+        { "the newest finished step without valid tokens", "{\"data\":[{\"id\":\"m2\",\"type\":\"assistant\",\"time\":{\"created\":2000},\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":-1}},"
+            + "{\"id\":\"m1\",\"type\":\"assistant\",\"time\":{\"created\":1000},\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
+        { "a step whose model is not named", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"time\":{\"created\":1000},\"finish\":\"stop\",\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
+        { "a model not listed", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"time\":{\"created\":1000},\"finish\":\"stop\",\"model\":{\"providerID\":\"acme\",\"id\":\"zz\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
+        { "only unfinished messages", "{\"data\":[{\"id\":\"m1\",\"type\":\"assistant\",\"time\":{\"created\":1000},\"model\":{\"providerID\":\"acme\",\"id\":\"m\"},\"tokens\":{\"input\":1000,\"output\":0,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}]}" },
     };
+
+    /// <summary>
+    /// #296: pages whose first finished step would give a fill but that are not newest-first by <c>time.created</c>.
+    /// </summary>
+    public static TheoryData<string> NotNewestFirst { get; } = ["oldest first", "a message without its time", "a time that is not a number"];
+
+    [Theory]
+    [MemberData(nameof(NotNewestFirst))]
+    public async Task A_page_not_newest_first_by_its_created_time_gives_no_fill_never_an_older_oneAsync(string page)
+    {
+        JsonObject older = Created(Step("msg_1", 82000), 1000);
+        JsonObject newer = Created(Step("msg_2", 190000), 2000);
+        JsonObject undated = Step("msg_2", 190000);
+        JsonObject textTime = Step("msg_2", 190000);
+        textTime["time"] = new JsonObject { ["created"] = "2000" };
+        JsonObject answer = page switch
+        {
+            "oldest first" => RawMessages(older, newer),
+            "a message without its time" => RawMessages(older, undated),
+            _ => RawMessages(textTime, older),
+        };
+        using FakeStatusServer server = new();
+        server.Sessions.Add(Orchestrator("ses_a"));
+        server.Answer(OrchestratorReads.MessagesPath("ses_a"), answer);
+        server.Answer(OrchestratorReads.ModelsPath(Work), Models(context: 400000, input: 200000));
+        server.Answer(OrchestratorReads.PluginsPath(Work), StatusMergeTests.ReloadActive(Work));
+
+        ServerSnapshot snapshot = await ReadAsync(server);
+
+        Assert.False(snapshot.Fills.ContainsKey("ses_a"), page);
+        Assert.Null(snapshot.Note);
+    }
+
+    [Fact]
+    public void A_page_newest_first_with_equal_times_still_gives_its_newest_finished_step()
+    {
+        JsonObject page = RawMessages(Created(Step("msg_2", 82000), 2000), Created(Step("msg_1", 190000), 2000));
+
+        Assert.True(OrchestratorReads.NewestFirst(page["data"]!.AsArray()));
+        Assert.Equal(82000, OrchestratorReads.NewestStep(page)!.Value.Tokens.Sum);
+    }
 
     [Theory]
     [MemberData(nameof(NoFills))]

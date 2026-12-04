@@ -376,6 +376,26 @@ public sealed class StatusMergeTests
     }
 
     [Fact]
+    public async Task An_orchestrator_rows_fill_is_a_dash_when_its_page_is_oldest_first_or_undatedAsync()
+    {
+        // #296: a server that ignored order=desc: the first finished step is the oldest; never shown as the fill.
+        using FakeStatusServer server = new();
+        server.Sessions.AddRange([Orchestrator("ses_o", "20261203-000000-old"), Orchestrator("ses_u", "20261203-000000-undated")]);
+        server.Answer(OrchestratorReads.PluginsPath(Work), ReloadActive(Work));
+        server.Answer(OrchestratorReads.MessagesPath("ses_o"), ServerSourceFillTests.RawMessages(
+            ServerSourceFillTests.Created(ServerSourceFillTests.Step("msg_1", 10000), 1000),
+            ServerSourceFillTests.Created(ServerSourceFillTests.Step("msg_2", 82000), 2000)));
+        server.Answer(OrchestratorReads.MessagesPath("ses_u"), ServerSourceFillTests.RawMessages(ServerSourceFillTests.Step("msg_u", 82000)));
+        server.Answer(OrchestratorReads.ModelsPath(Work), ServerSourceFillTests.Models(context: 400000, input: 200000));
+        StatusMerge.Inputs inputs = Inputs(await SnapshotAsync(server));
+
+        StatusScope.Listing merged = StatusMerge.Merge(Listing(since: null), inputs, _all);
+
+        Assert.Equal("-", CellsOf(merged, inputs, "20261203-000000-old").Fill);
+        Assert.Equal("-", CellsOf(merged, inputs, "20261203-000000-undated").Fill);
+    }
+
+    [Fact]
     public async Task A_live_orchestrator_whose_location_does_not_show_the_reload_plugin_active_is_marked_for_attentionAsync()
     {
         using FakeStatusServer server = new();

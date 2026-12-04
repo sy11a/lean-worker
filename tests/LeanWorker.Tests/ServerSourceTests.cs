@@ -182,7 +182,8 @@ public sealed class ServerSourceTests
         ServerSnapshot snapshot = await ReadAsync(server, limits: null, "ses_gone", "ses_archived", "ses_running", "ses_gone");
 
         string[] lookups = [.. server.Asked.Where(a => a.StartsWith("/api/session/ses_", StringComparison.Ordinal) && !a.EndsWith("/inbox", StringComparison.Ordinal))];
-        Assert.Equal(["/api/session/ses_archived", "/api/session/ses_gone"], lookups.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        // #265 m2: besides the ids the listing lacks, only the restart cut (ses_cut) is looked up, once, as its second look.
+        Assert.Equal(["/api/session/ses_archived", "/api/session/ses_cut", "/api/session/ses_gone"], lookups.Order(StringComparer.Ordinal), StringComparer.Ordinal);
         Assert.Equal(["ses_gone"], snapshot.Unknown, StringComparer.Ordinal);
         Assert.True(snapshot.Sessions.ContainsKey("ses_archived"));
     }
@@ -372,7 +373,11 @@ public sealed class ServerSourceTests
 
         Assert.Equal(TimeSpan.FromSeconds(10), clock.Now);
         Assert.True(snapshot!.Answered);
-        Assert.Equal("1 server reads failed or did not answer in time", snapshot.Note);
+        // #265 m2: the deadline is spent, so the restart cut's second look (its lookup and the active set's re-read)
+        // fails too: both counted, and ses_cut reads stale, never failed.
+        Assert.Equal("3 server reads failed or did not answer in time; 1 sessions left busy could not be checked again (shown stale)", snapshot.Note);
+        Assert.Equal(["ses_cut"], snapshot.CutUnchecked, StringComparer.Ordinal);
+        Assert.Equal("stale", State(snapshot, "ses_cut"));
         Assert.Equal("waiting", State(snapshot, "ses_inbox"));
         // M1: the inbox never read may hold an item: never idle with confidence.
         Assert.Equal("stale", State(snapshot, "ses_idle"));
