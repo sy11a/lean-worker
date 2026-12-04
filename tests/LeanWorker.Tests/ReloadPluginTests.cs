@@ -25,10 +25,10 @@ namespace LeanWorker.Tests;
 /// messages, n1/n3 the R4 sweep of an unprompted or stepless successor (retried until settled), n5 the archive straight
 /// after a seen step, and the edge of one instance's failing reloadFailed write. P3-13 fix 4 ("R4 shared"): the decided
 /// R4 {cause, at} shared beside the sweep mark and adopted by every instance (tool guard, check, drive, a reload), a
-/// failing write that still sweeps, a failing sweep that never blocks, one cause per succession. Reload pack R2: only the
-/// newest instance drives (#291), the crossing's clock (#292), the interrupt (#300), one step rule (#301), the re-read's
-/// clock (#302), the sweep's settling (#303), the clocks reset (#304), the successor read before the archive (#305). The
-/// cases are grouped by their name's prefix, one fact per group.
+/// failing write that still sweeps, a failing sweep that never blocks, one cause per succession. Reload pack R2: an
+/// instance drives until a newer instance's hook fired (#291), the crossing's clock (#292), the interrupt (#300), one
+/// step rule (#301), the re-read's clock (#302), the sweep's settling (#303), the clocks reset (#304), the successor read
+/// before the archive (#305). The cases are grouped by their name's prefix, one fact per group.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
@@ -244,7 +244,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
     // ---- reload pack R2 (#291, #292, #300, #301, #302, #303, #304, #305) ----
 
     [Fact]
-    public void Issue_291_only_the_newest_instance_drives_and_runs_timers_its_hooks_still_run_and_a_malformed_counter_is_replaced() => AssertGroup("#291:", 3);
+    public void Issue_291_an_instance_stops_driving_and_its_timers_only_once_a_newer_instances_hook_fired_its_hooks_still_run_and_malformed_marks_are_replaced() => AssertGroup("#291:", 9);
 
     [Fact]
     public void Issue_292_no_handoffs_clock_starts_at_the_crossing_messages_time_created_and_a_reload_does_not_restart_it() => AssertGroup("#292:", 1);

@@ -2419,7 +2419,8 @@ test("succession review M1' a: once one instance saw the successor's step, a fre
   const id = "m1an"
   // The first instance drove while the successor had no step: its own view has the successor's clock (1000).
   const { r: o, next } = await prompted(id, { failureWaitMs: 1000 })
-  // #291: the instance that sees the step is set up after it (a reload), so it is the newest when it drives.
+  // #291: the instance that sees the step is set up after it (a reload) and its hook (this check) fires before either
+  // drives, so the first one is superseded.
   const r = await fresh(o, { failureWaitMs: 1000 })
   await r.check(id)
   successorStep(r, next)
@@ -2427,7 +2428,7 @@ test("succession review M1' a: once one instance saw the successor's step, a fre
   r.clock = 1500
   await r.drive(id)
   eq([metaOf(r, id).reloadFailed, r.state(id).cause, r.state(id).done], [undefined, "line", false], "the instance that saw the step, after its failed archive")
-  // The instance that drove before the step: no longer the newest, its drive (reads failing) does nothing.
+  // The instance that drove before the step: superseded (the newer one's check fired), its drive (reads failing) does nothing.
   predecessorReads(o, id, true)
   o.clock = 2500
   await noDrive(o, id, "the instance that drove before the step")
@@ -2623,7 +2624,7 @@ test("succession review n5: once the successor's step after its prompt was seen,
   const own = q.reads.length
   await q.drive(id)
   eq([q.reads.length, q.sent("PATCH", "/api/session/" + id).length, q.state(id).done, isArchived(q, id)], [own, 1, true, true], "another instance: message reads, its archive, done")
-  // #291: the first instance is no longer the newest: its drive does nothing.
+  // #291: the first instance is superseded (set up before q, and q's check fired): its drive does nothing.
   await noDrive(r, id, "the first instance after the reload")
   eq([r.reads.length, archiveTries(), isArchived(r, next)], [reads, 3, false], "the first instance: no read, no archive try, the successor live")
 })
@@ -2643,8 +2644,9 @@ const failingWrite = (r: any, id: string, next = "", archiveFails = false): void
 }
 // The predecessor prompted its successor (no step); B (another instance, unless withB is false) checked it at its line;
 // A decides successor-first-step at 2000 and its reloadFailed write fails (and its archive of the successor too with
-// archiveFails), so the decision is only in the shared marks. #291: only the newest instance drives, so with B, A is an
-// instance set up after B (a reload after B's check): B's hooks still run, its drives do nothing.
+// archiveFails), so the decision is only in the shared marks. #291: an instance is superseded once a newer one's hook
+// fired, so with B, A is an instance set up after B (a reload after B's check) whose check fires before any drive: B's
+// hooks still run, its drives do nothing.
 const decidedByA = async (id: string, archiveFails = false, withB = true): Promise<{ r: any; next: string; b: any }> => {
   const p = await prompted(id, { failureWaitMs: 1000 })
   const next = p.next
@@ -2670,7 +2672,7 @@ const kicked = async (): Promise<void> => { await sleep(20); await settle() }
 // #291: what an instance asked or sent so far (its message reads, ctx.session.get, the server seam, the send seam,
 // ctx.session.update, its steers).
 const footprint = (x: any): number[] => [x.reads.length, x.gets, x.paths.length, x.sends.length, x.updates.length, x.steers.length]
-// #291: a drive of an instance that is not the newest: it reads, sends and writes nothing.
+// #291: a drive of a superseded instance (a newer one's hook fired): it reads, sends and writes nothing.
 const noDrive = async (x: any, id: string, label: string): Promise<void> => {
   const before = footprint(x)
   await x.drive(id)
@@ -2693,7 +2695,7 @@ test("succession review edge: instance A's reloadFailed write keeps failing whil
     await b.allowed("shell", { command: "echo x" }, id)
     eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], successorRead + ": B unblocked at once with A's cause and time")
     await kicked()
-    eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], successorRead + ": B's guard's drive writes nothing (B is not the newest)")
+    eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], successorRead + ": B's guard's drive writes nothing (B is superseded)")
     for (const at of [2000, 3000, 3500]) {
       b.clock = at
       await noDrive(b, id, successorRead + ": B's drive at " + String(at))
@@ -2783,7 +2785,7 @@ test("R4 shared check: B's check (B older, #291) of the predecessor over its lin
   await b.check(id)
   eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B's check adopted A's cause")
   await kicked()
-  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the check's drive (B not the newest) wrote nothing")
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the check's drive (B superseded) wrote nothing")
   r.updateFail = null
   r.onSend = null
   await r.drive(id)
@@ -2843,7 +2845,7 @@ test("R4 shared abandon: after a drive's abandon read reloadFailed {at, cause} (
   const b = await fresh(p.r, { failureWaitMs: 1000 })
   await b.check(id)
   eq(b.state(id)?.cause, "line", "B at its line")
-  // #291: A, the instance that drives, is set up after B.
+  // #291: A, the instance that drives, is set up after B and its check (a hook) fires before B is asked to drive.
   const r = await fresh(p.r, { failureWaitMs: 1000 })
   await r.check(id)
   const written = { at: new Date(1200).toISOString(), cause: "no-handoff" }
@@ -2874,7 +2876,7 @@ test("R4 shared guard: once A decided (its write failing), B's tool guard (execu
   await b.allowed("write", { filePath: "/elsewhere/x.md", content: "x" }, id)
   eq([b.state(id).cause, b.state(id).reloadFailed, logged(b, adoptedLine(id))], [null, true, 1], "B after the guard")
   await kicked()
-  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the guard's drive (B not the newest) wrote nothing")
+  eq([metaOf(b, id).reloadFailed, b.updates.length], [undefined, 0], "the guard's drive (B superseded) wrote nothing")
   r.updateFail = null
   r.onSend = null
   await r.drive(id)
@@ -2888,6 +2890,7 @@ test("idempotence: two instances sharing globalThis's drive chain create one suc
   const r = await atLine({ id: "idm" })
   wroteAndEnded(r, "idm")
   const q = await fresh(r)
+  // #291: q is set up after r and its check (a hook) fires before either drives: r is superseded.
   await q.check("idm")
   const gate = deferred<void>()
   q.onSend = async (method: string) => { if (method === "POST") await gate.promise; return undefined }
@@ -4120,15 +4123,25 @@ test("stamp: a change of size or mtime of the user's context-line.json, or of th
 
 // ---- reload pack R2 (#291, #292, #300, #301, #302, #303, #304, #305) ----
 
-// The registered keys of the process-wide instance counter (#291) and of the succession marks (M1').
+// The registered keys of the process-wide instance counter and live mark (#291), of the succession marks (M1') and of
+// the drive chain every instance shares.
 const INSTANCES_KEY = Symbol.for("lean-worker-reload.instances")
+const LIVE_KEY = Symbol.for("lean-worker-reload.live")
 const SUCCESSIONS_KEY = Symbol.for("lean-worker-reload.successions")
+const DRIVES_KEY = Symbol.for("lean-worker-reload.drives")
+// #291: the number of the instance set up last, and the live mark (the highest number whose hook fired).
+const newestNumber = (): number => (globalThis as any)[INSTANCES_KEY]?.last
+const liveNow = (): unknown => (globalThis as any)[LIVE_KEY]?.live
+// #291: a hook of `x` that does nothing else: execute.after of a session it holds no state for.
+const wake = async (x: any, label: string): Promise<void> => { await x.after(label + "-none") }
 
-test("#291: with two instances in one process only the newer drives: the older one's drive does no read, its hooks still run (its check, its tool guard) and the marks stay shared (its guard adopts the newer's R4)", async () => {
+test("#291: with two instances in one process, once the newer one's hook fired only the newer drives: the older one's drive does no read, its hooks still run (its check, its tool guard) and the marks stay shared (its guard adopts the newer's R4)", async () => {
   const id = "x291a"
   const r = await atLine({ id })
   wroteAndEnded(r, id)
   const q = await fresh(r)
+  // The newer instance is set up after the older one and its hook fires before the older one is asked to drive.
+  await wake(q, id)
   await noDrive(r, id, "the older instance")
   eq(posts(r, q).length, 0, "creates by the older instance's drive")
   const reads = r.reads.length
@@ -4148,13 +4161,21 @@ test("#291: with two instances in one process only the newer drives: the older o
   eq(footprint(r)[3], 0, "sends by the older instance")
 })
 
-test("#291: the drive timer and the scan of an instance that is not the newest clear themselves with one log line each and are never scheduled again", async () => {
+test("#291: the drive timer and the scan of an older instance whose hook fired keep running while a newer one is set up but silent, and clear themselves with one log line each once the newer one's first hook fired, never scheduled again", async () => {
   const r = await make({ driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
   r.serveSessions()
   const q = await make({ share: r })
+  // The older instance's hook fires after the newer one's setup; the newer one stays silent.
+  await wake(r, "x291b-r")
+  const scans = r.paths.length
+  await sleep(80)
+  await settle()
+  eq(logged(r, "stops:"), 0, "the older instance's stop lines while the newer one is silent")
+  expect(r.paths.length > scans, "the older instance's scan stopped while the newer one was silent")
+  await wake(q, "x291b-q")
   for (let i = 0; i < 50 && logged(r, "stops: a newer instance") < 2; i++) await sleep(10)
   await settle()
-  const why = "stops: a newer instance of the plugin runs in this process"
+  const why = "stops: a newer instance of the plugin has taken this process's hooks"
   eq([logged(r, "the drive timer " + why), logged(r, "the scan of root sessions " + why)], [1, 1], "the older instance's lines")
   const before = [...footprint(r), r.logs.length]
   await sleep(60)
@@ -4175,6 +4196,144 @@ test("#291: a non-object or malformed counter under the registered key is replac
     await r.drive(id)
     expect(r.reads.length > reads, JSON.stringify(bad) + ": the new instance's drive read nothing")
   }
+})
+
+test("#291: an older instance whose hooks fire keeps driving while a newer one is set up but silent: its drive creates and prompts the successor; the newer one is not superseded either (its probe from the scan, then its drive reads)", async () => {
+  const id = "x291s"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const q = await fresh(r)
+  await r.check(id)
+  await r.drive(id)
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(r).length, promptsTo(r, next).length, posts(q).length, q.steers.length], [1, 1, 0, 0], "the older instance's drive while the newer one is silent")
+  eq(logged(r, "stops:"), 0, "stop lines of the older instance")
+  await q.api.scan()
+  await kicked()
+  eq(q.state(id)?.cause, "line", "the newer instance's state from its probe")
+  const before = footprint(q)
+  await q.drive(id)
+  expect(footprint(q).join() !== before.join(), "the newer silent instance's drive asked nothing: " + JSON.stringify(footprint(q)))
+})
+
+test("#291: a drive of the older instance queued in the shared chain runs while the newer one is silent, and returns at once (no read, no send) once the newer one's first hook fired while it waited", async () => {
+  const id = "x291q"
+  const r = await atLine({ id })
+  wroteAndEnded(r, id)
+  const q = await fresh(r)
+  const drives: Map<string, Promise<void>> = (globalThis as any)[DRIVES_KEY]
+  // Another drive holds the chain; the older one's drive queues behind it.
+  const first = deferred<void>()
+  drives.set(id, first.promise)
+  const queued = footprint(r)
+  const a = r.api.drive(id)
+  await settle()
+  eq(footprint(r), queued, "the older instance's drive while the chain is held")
+  first.resolve()
+  await a
+  await settle()
+  const next = successorIdOf("repo", id, 2)
+  eq([posts(r).length, promptsTo(r, next).length], [1, 1], "the older instance's queued drive while the newer one is silent")
+  const second = deferred<void>()
+  drives.set(id, second.promise)
+  const before = footprint(r)
+  const b = r.api.drive(id)
+  await settle()
+  await wake(q, id)
+  second.resolve()
+  await b
+  await settle()
+  eq(footprint(r), before, "the older instance's drive queued before the newer one's first hook (reads, gets, server, sends, updates, steers)")
+  await noDrive(r, id, "the older instance's next drive")
+})
+
+test("#291: the first hook of the newer instance (its check, tool guard, execute.after or compaction) supersedes the older: the live mark is the newer's number, the older's next drive does nothing, its hooks still run (its check reads), and a hook of the older after the newer's never brings it back (the mark never goes down)", async () => {
+  for (const kind of ["check", "before", "after", "compaction"]) {
+    const id = "x291k" + kind.slice(0, 2)
+    const r = await atLine({ id })
+    wroteAndEnded(r, id)
+    const older = newestNumber()
+    const q = await fresh(r)
+    const newer = newestNumber()
+    eq(liveNow(), older, kind + ": the live mark once only the older instance's hook fired")
+    if (kind === "check") await q.check(id)
+    else if (kind === "before") await q.call("shell", { command: "echo x" }, id).catch(() => undefined)
+    else if (kind === "after") await q.after(id)
+    else await q.compact({ sessionID: id })
+    await kicked()
+    eq(liveNow(), newer, kind + ": the live mark after the newer instance's hook")
+    await noDrive(r, id, kind)
+    const reads = r.reads.length
+    await r.check(id)
+    expect(r.reads.length > reads, kind + ": the older instance's check read nothing")
+    await r.after(id)
+    eq(liveNow(), newer, kind + ": the live mark after the older instance's hooks")
+    await noDrive(r, id, kind + ", after the older instance's hooks")
+  }
+})
+
+test("#291: before any hook fired (live 0, as right after a server start) no instance is superseded: two instances set up one after the other both run their drive timers and scans, with no stop line; a third one's first hook stops both", async () => {
+  ;(globalThis as any)[LIVE_KEY] = { live: 0 }
+  const r = await make({ driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
+  r.serveSessions()
+  const q = await make({ share: r, driveIntervalMs: 10, scanFirstMs: 10, scanIntervalMs: 10 })
+  q.serveSessions()
+  await sleep(80)
+  await settle()
+  eq([logged(r, "stops:"), logged(q, "stops:"), liveNow()], [0, 0, 0], "stop lines of the older and the newer instance, the live mark")
+  const scans = (x: any): number => x.paths.filter((p: string) => p.startsWith("/api/session?")).length
+  expect(scans(r) >= 2 && scans(q) >= 2, "scans of the older and the newer instance: " + JSON.stringify([scans(r), scans(q)]))
+  const p = await make({ share: r })
+  await wake(p, "x291z")
+  for (let i = 0; i < 50 && logged(r, "stops: a newer instance") + logged(q, "stops: a newer instance") < 4; i++) await sleep(10)
+  await settle()
+  eq([logged(r, "stops: a newer instance"), logged(q, "stops: a newer instance"), logged(p, "stops:")], [2, 2, 0], "stop lines once the third instance's hook fired")
+})
+
+test("#291: a non-object or malformed live mark under its registered key is replaced by {live: 0}: the instance it superseded drives again; a malformed counter restarts at the live mark, so the instance set up then is not superseded and drives", async () => {
+  let n = 0
+  for (const bad of ["x", 7, null, [], {}, { live: "3" }, { live: -1 }, { live: 1.5 }, { live: Number.MAX_SAFE_INTEGER + 2 }] as any[]) {
+    const id = "x291l" + String(++n)
+    const what = JSON.stringify(bad)
+    const r = await atLine({ id })
+    wroteAndEnded(r, id)
+    const q = await fresh(r)
+    await wake(q, id)
+    await noDrive(r, id, what + ": superseded")
+    ;(globalThis as any)[LIVE_KEY] = bad
+    await r.drive(id)
+    const l = (globalThis as any)[LIVE_KEY]
+    expect(isObj(l) && l !== bad && l.live === 0, what + ": the live mark after the drive: " + JSON.stringify(l))
+    eq([posts(r).length, posts(q).length], [1, 0], what + ": creates by the older instance once the mark was replaced, by the newer")
+  }
+  const high = newestNumber() + 1000
+  ;(globalThis as any)[LIVE_KEY] = { live: high }
+  ;(globalThis as any)[INSTANCES_KEY] = { last: "x" }
+  const c = await atLine({ id: "x291lc" })
+  eq([newestNumber(), liveNow()], [high + 1, high + 1], "the counter restarted at the live mark, the mark after the new instance's check")
+  wroteAndEnded(c, "x291lc")
+  await c.drive("x291lc")
+  eq(posts(c).length, 1, "creates by the instance set up after the counter was replaced")
+})
+
+test("#291: a turn-end event of a session at its line marks the instance live only when that session's hooks fired on it: not on an instance holding it from its scan's probe alone", async () => {
+  const id = "x291e"
+  const r = await atLine({ id })
+  const older = newestNumber()
+  const q = await fresh(r)
+  await q.api.scan()
+  await kicked()
+  eq(q.state(id)?.cause, "line", "the newer instance's state from its probe")
+  ;(globalThis as any)[LIVE_KEY] = { live: 0 }
+  await q.end(id)
+  await kicked()
+  eq(liveNow(), 0, "the live mark after the end event on the instance no hook of the session fired on")
+  await r.end(id)
+  await kicked()
+  eq(liveNow(), older, "the live mark after the end event on the instance the session's hooks fired on")
+  await q.end(id)
+  await kicked()
+  eq(liveNow(), older, "the live mark after another end event on the newer instance")
 })
 
 // #292: an orchestrator `id` at its line whose crossing step (the first finished step over the line) lists `created` as
