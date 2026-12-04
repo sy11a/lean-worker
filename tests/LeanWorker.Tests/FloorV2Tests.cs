@@ -384,7 +384,8 @@ public sealed class FloorV2Tests : IDisposable
 
         Assert.Equal(Array.IndexOf(t, "--unshare-pid") + 1, Array.IndexOf(t, "--as-pid-1"));
         _ = Assert.Single(t, x => x is "--as-pid-1");
-        Assert.Equal("/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s", FloorV2.ShellScript);
+        Assert.Equal("/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s", FloorV2.ShellScript);
+        Assert.DoesNotContain("/dev/null", FloorV2.ShellScript, StringComparison.Ordinal);
         Assert.Equal("lean-worker-shell", FloorV2.ShellScriptName);
         Assert.EndsWith(" -- /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
         Assert.Equal(1, prefix.Split(" -- ").Length - 1);

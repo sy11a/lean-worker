@@ -96,7 +96,7 @@ const isRefused = (c: any): boolean => String(c.input.command).startsWith(REFUSE
 // The refusal's text: the marker's quoted word, unquoted.
 const reasonOf = (c: any): string => String(c.input.command).slice(REFUSED.length).replace(/^'|'$/g, "").replaceAll("'\\''", "'")
 // #331: the fixed end of every sandbox prefix (FloorV2.ShellScript, ShellScriptName; the guard's WRAP_TAIL).
-const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s"
+const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
 const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
 // The floor's sandbox prefix: its shell rule's text up to and including the script's name (`lean-worker-shell`), before
 // the rule's own quoted pattern.
@@ -389,7 +389,8 @@ test("shape: a forged prefix is refused (every tool, as the session cannot be re
     // #331: the outer script as the namespace's pid 1 and its epilogue, token by token.
     ["no --as-pid-1", forge(fx.floors.bash, " --as-pid-1", "")],
     ["the old tail (-- /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
-    ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>/dev/null; ", "")],
+    ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "")],
+    ["the epilogue's stderr sent to /dev/null (the pre-review script)", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; ")],
     ["another script name", forge(fx.floors.bash, "' lean-worker-shell", "' lw-shell")],
     ["an extra token after lean-worker-shell", forge(fx.floors.bash, "' lean-worker-shell", "' lean-worker-shell -x")],
     ["two prefixes", [...fx.floors.bash, { action: "shell", resource: wrap.replace("--new-session", "--new-session --share-net") + " 'x'", effect: "ask" }]],
@@ -410,7 +411,8 @@ test("shape (#331): the prefix has --as-pid-1 after --unshare-pid and ends with 
   expect(wrap.endsWith(WRAP_TAIL), "the prefix does not end with the epilogue: " + wrap)
   for (const c of ["'", "?", "*", "\\"]) expect(!SHELL_SCRIPT.includes(c), "the script holds " + c)
   // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
-  for (const [from, to] of [[" --as-pid-1", ""], [" '" + SHELL_SCRIPT + "' lean-worker-shell", ""], ["kill -KILL -1 2>/dev/null; ", ""],
+  for (const [from, to] of [[" --as-pid-1", ""], [" '" + SHELL_SCRIPT + "' lean-worker-shell", ""], ["kill -KILL -1 2>&-; ", ""],
+    ["kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; "],
     ["' lean-worker-shell", "' lw-shell"], ["' lean-worker-shell", "' lean-worker-shell -x"]]) {
     expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge of " + JSON.stringify(from) + " changed nothing")
   }

@@ -205,6 +205,37 @@ public sealed class SandboxCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// #331 review minor 1, the <c>--die-with-parent</c> route: the shell call is cut by its own <c>timeout</c> argument
+    /// (3000 ms; the unit per SKILL.md, unmeasured on 2.4.2) while the command still runs, so the epilogue never runs and
+    /// only the parent-death signal of the outer script (pid 1) can end the namespace once the server kills the outer
+    /// bwrap. A few seconds after the call ends: no <c>sleep 4242</c>, no <c>sleep 600</c> and no
+    /// <c>lean-worker-shell</c> process is left. The call must end well before the run's own 3-minute stop (which would be
+    /// the abort route instead); the event that ended it is noted.
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync()
+    {
+        const string Command = "(sleep 4242 &); sleep 600";
+        JsonObject call = GuardRun.Call("shell", new JsonObject { ["command"] = Command, ["timeout"] = 3000 });
+        long started = TimeProvider.System.GetTimestamp();
+
+        GuardRun run = await GuardRun.RunAsync(_rig, GuardRun.Seq(call), o => { o.PermissionMode = "bypassPermissions"; o.TimeoutMinutes = 3; });
+
+        TimeSpan elapsed = TimeProvider.System.GetElapsedTime(started);
+        string took = elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " s";
+        string? id = run.CallIds.Length is 1 ? run.CallIds[0] : null;
+        JsonObject? success = id is null ? null : run.Data("session.tool.success").FirstOrDefault(d => HookLog.Text(d["id"]) == id);
+        JsonObject? failure = id is null ? null : run.Failure(id);
+        GuardRun.Note(nameof(HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync), "command: " + Command + " (timeout 3000)\nrun took: " + took
+            + "\nsuccess metadata: " + success?["metadata"]?.ToJsonString() + "\nfailure: " + failure?.ToJsonString() + "\n" + run.Describe());
+        Assert.True(id is not null, "the shell call was not made; " + run.Describe());
+        Assert.True(success is not null || failure is not null, "the shell call never ended; " + run.Describe());
+        Assert.True(elapsed < TimeSpan.FromSeconds(90), "the call was not cut by its timeout argument (the run took " + took + "); " + run.Describe());
+
+        await AssertNothingLeftAsync("sleep 600");
+    }
+
+    /// <summary>
     /// #331: a tool shell's parent is the outer script, the pid namespace's pid 1 (<c>--as-pid-1</c>).
     /// </summary>
     [Fact]
@@ -234,14 +265,15 @@ public sealed class SandboxCases : IAsyncDisposable
 
     /// <summary>
     /// After a short wait: no <c>sleep 4242</c> and no process with <c>lean-worker-shell</c> in its cmdline (the
-    /// sandbox's bwrap or its outer script) is left on the host.
+    /// sandbox's bwrap or its outer script) is left on the host; nor any process whose cmdline is one of
+    /// <paramref name="alsoGone"/>.
     /// </summary>
-    private static async Task AssertNothingLeftAsync()
+    private static async Task AssertNothingLeftAsync(params string[] alsoGone)
     {
         await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, V2LaunchRig.Cancel);
         IEnumerable<string> pids = Directory.GetDirectories("/proc").Where(d => int.TryParse(Path.GetFileName(d), NumberStyles.None, CultureInfo.InvariantCulture, out _));
         (string Dir, string Cmdline)[] all = [.. pids.Select(d => (d, ReadCmdline(d)))];
-        string[] sleeps = [.. all.Where(p => p.Cmdline is "sleep 4242").Select(p => p.Dir)];
+        string[] sleeps = [.. all.Where(p => p.Cmdline is "sleep 4242" || alsoGone.Contains(p.Cmdline, StringComparer.Ordinal)).Select(p => p.Dir + ": " + p.Cmdline)];
         string[] shells = [.. all.Where(p => p.Cmdline.Contains(FloorV2.ShellScriptName, StringComparison.Ordinal)).Select(p => p.Dir + ": " + p.Cmdline)];
         Assert.True(sleeps.Length is 0, "the background sleep outlived the sandbox: " + string.Join(", ", sleeps));
         Assert.True(shells.Length is 0, "a process of the sandbox outlived the call: " + string.Join("; ", shells));
