@@ -291,7 +291,8 @@ internal static class V2WorkerChecks
             RedirectStandardError = true,
             RedirectStandardInput = true,
         };
-        foreach (string arg in (string[])["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"])
+        // #343: pid 1 starts through FloorV2.PidOneDeathSignal, so a missing setpriv (or one without --pdeathsig) fails here.
+        foreach (string arg in (string[])["--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", .. FloorV2.PidOneDeathSignal, "/bin/true"])
         {
             psi.ArgumentList.Add(arg);
         }

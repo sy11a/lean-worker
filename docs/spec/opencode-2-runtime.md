@@ -1376,7 +1376,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 |---|---|---|
 | `--unshare-pid --proc /proc` | every other process: no `/proc/<pid>/environ` (`/proc/*/task/*/environ` too), `cmdline` or `mem` of the run client (its `OPENCODE_PASSWORD`) or the server, nothing outside to `ptrace` or `pidfd_getfd` | P3-04 (#232) environ; f2 ptrace/pidfd; L1 |
 | `--as-pid-1` (after `--unshare-pid`) | a command that kills the outer script (`kill -KILL $PPID`, `kill -KILL -1`) and so skips its epilogue (#331, below) | — |
-| `--die-with-parent --new-session` | a process left running after its tool call is aborted or timed out; `TIOCSTI` into the server's terminal | — |
+| `--new-session`; pid 1 started through `/usr/bin/setpriv --pdeathsig KILL` (in the tail, #343) | `TIOCSTI` into the server's terminal; a process left running after its tool call is aborted or timed out (the outer bwrap killed, so pid 1 and with it the namespace) | — |
 | `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
 | `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
 | `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind`, the git allow-list `--bind` (below); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
@@ -1387,7 +1387,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--ro-bind <p> <p>` (or `--tmpfs <p> --remount-ro <p>` when absent) for each protected folder under a writable bind | writing `~/.config/systemd`, `runtime.json` and the v1 folders through a worktree that holds them | user units; S2 |
 | `--ro-bind /dev/null <socket>` for each known socket on disk that exists (`/run/docker.sock`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock(.ttrpc)`, `/run/snapd(-snap).socket`, `/run/dbus/system_bus_socket`, `/run/libvirt/*-sock*`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `~/.colima/default/docker.sock`, `~/.rd/docker.sock`); a known path whose `statx` fails with `EACCES` (a folder on it the user cannot search, such as a root-only `/run/podman` of mode 700) is treated as absent and not masked, because the user cannot `connect()` to it either; any other `statx` error refuses the run | connecting to a container engine, the system bus or libvirt (a socket in a read-only folder still connects) | — |
 | `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
-| `-- /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, below) | — |
+| `-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.PidOneDeathSignal`, `FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, #343, below) | — |
 
 **As built (measurement 5, `HX_P5_pid1_kills_leftovers`; #331).**
 - **The race:** a shell call `(sleep 4242 &); …` returned success, and once in 9 runs of `SandboxCases` bwrap's
@@ -1413,8 +1413,32 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   3, 0, 137 either way. A tool shell's `$$ $PPID` reads `2 1` (was `3 2`): the command's bash is pid 2, its parent
   the outer script, pid 1. Nothing in the guard, the launcher or this spec relies on those values (the guard refuses
   `$$` in a command, `unsupported shell syntax: pid`; `$PPID` is allowed and now names the outer script).
-- `--die-with-parent` is kept: the timeout or abort route of a shell call (the outer bwrap killed) still rests on it,
-  the one route #331 leaves open.
+- #331 kept `--die-with-parent` for the timeout or abort route of a shell call (the outer bwrap killed). #343 replaced
+  it (below).
+
+**As built (#343, `HX_P5_pid1_is_the_outer_script` red 2 in 5 full runs).**
+- **The sender:** `--die-with-parent` arms `PR_SET_PDEATHSIG=SIGKILL` on the **outer** bwrap too, and the kernel
+  sends it when the parent **thread** exits. The outer bwrap's parent is `opencode-pty` (bash execs bwrap), and
+  `opencode-pty` spawns from a short-lived thread. Usually that thread is gone before bwrap arms the signal, and the
+  signal is armed against another thread. A bwrap slowed by host load arms it first, so the thread's exit SIGKILLs the
+  outer bwrap during the sandbox's setup. 2.4.2 then reports `Exit code: 137 (SIGKILL)` (`signal: SIGKILL`). The
+  orphaned child (PPid the user's systemd) had no signal armed yet, so it still ran the command with nothing above it.
+  Measured: bwrap with `--die-with-parent` started from a thread that exits 300 ms later: 137; the thread living, or
+  without the flag: the command's status. The `echo $PPID` call under CPU load (2 × ncpu busy loops): 9 of 30 calls
+  SIGKILLed, the sandbox's child seen reparented during setup in each failing call where it was caught.
+- **The fix:** no `--die-with-parent`. The tail starts pid 1 through `/usr/bin/setpriv --pdeathsig KILL`, which arms
+  pid 1's parent-death signal against the outer bwrap (one thread for its whole life) and execs the outer script, so
+  pid 1 is still the outer script. The signal survives the `exec`. The outer bwrap has no parent-death signal and
+  always reports pid 1's status. Measured: a SIGKILL to the outer bwrap 700 ms in leaves no `sleep` behind with
+  setpriv (as with `--die-with-parent`); with neither, the `sleep` outlives it. Thread exit: the command's status.
+  `V2WorkerChecks` and the guard's `checkBwrap` probe with the same `setpriv` start, so a machine without `setpriv` (or
+  without `--pdeathsig`, util-linux 2.33) refuses (fail closed). The guard's shape check takes the new tail token by
+  token and refuses the old one.
+- **When the server dies:** the server is the systemd user unit (`UnitText`, default `KillMode=control-group`). Its
+  stop, including its main process's exit, kills every process of its cgroup, a sandbox's pid namespace included.
+  `opencode-pty` dying alone, with the server still up, no longer kills the outer bwrap (the old link was armed against
+  whichever `opencode-pty` thread the race left). The outer bwrap then lives until pid 1 exits, at the latest when the
+  unit stops.
 
 **Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
 other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an
