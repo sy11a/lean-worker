@@ -633,10 +633,18 @@ As built (P3-10):
       the write is overwritten unseen (no version or ETag to compare; not closed).
   - *Reload pack R2 (#291, #292, #300-#305), as built:*
     - *#291 (resumption):* each plugin instance takes a number at setup from a process-wide counter under a registered
-      Symbol of `globalThis`. The timers (the 15 s drive, the scan) and the drives of an instance that is not the
-      newest return at once; a timer that fires then is not scheduled again (one log line). Its hooks (context,
-      `execute.before`/`after`, compaction) still run, and a kick from them drives nothing; the newest instance's
-      timer and scan drive the session. The shared marks and the drive chain stay shared.
+      Symbol of `globalThis`. A second registered Symbol holds the live mark: the highest instance number whose hook
+      has fired in this process. Each hook (context, compaction, `execute.before`/`after`; the plugin registers no
+      permission hook) first sets `live = max(live, its number)`, as does a turn-end event an instance handles for a
+      session at its line whose hooks fire on that instance. An instance below the live mark is superseded: its timers
+      (the 15 s drive, the scan) and its drives return at once; a timer that fires then is not scheduled again (one
+      log line). Its hooks still run, and a kick from them drives nothing. Before any hook fired (live 0, e.g. right
+      after a server start) no instance is superseded, and an instance set up later but silent is not superseded
+      either (both may drive; the shared chain keeps one drive at a time). A value of another shape under either key
+      is replaced. Not "newest by setup", because 2.4.2 sets the plugin up more than once in one server and a session's
+      hooks fire on one instance only, which need not be the last one set up (MEASURED.md HX-M7-plugin-load r1-r3,
+      HX-R3-reload-realm): gating by setup stopped the very instance that held the session, and R3 never ran. The
+      shared marks and the drive chain stay shared.
     - *#292 (R4):* `no-handoff`'s clock starts at the crossing step's `time.created` (the first finished step whose
       fill reached the line, the anchor R3's trigger uses), kept once a read lists it; only when no read found it (the
       divisor or the line not known) the line steer's `time.created`, else when this instance saw the line. A reload
@@ -672,7 +680,7 @@ As built (P3-10):
     steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
     and a handoff write in `execute.after` drive at once. Drives of one session never overlap within the server
     process: they are chained on a map under a registered Symbol of `globalThis`, shared by every instance of the
-    plugin there (an old instance after a reload keeps its hooks, but its timers and drives stop: #291 below), as are the succession marks (R4's clocks, the
+    plugin there (an older instance keeps its hooks, but its timers and drives stop once a newer instance's hook has fired: #291 below), as are the succession marks (R4's clocks, the
     first-step mark, the sweep, the decided cause). Each drive re-reads the predecessor, the successor
     and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
     and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not

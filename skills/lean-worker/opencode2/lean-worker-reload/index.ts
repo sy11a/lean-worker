@@ -190,8 +190,13 @@
 //    one session never overlap: they are chained on a map under a registered Symbol of globalThis, which every instance
 //    of this plugin in the server process shares, as are the succession marks (M1'); each drive re-reads what it
 //    decides on. #291: each instance takes a number at setup from a process-wide counter (a registered Symbol of
-//    globalThis); the timers and drives of an instance that is not the newest return at once (a timer that fires then
-//    is not scheduled again), so a reload leaves one instance driving and scanning. Its hooks still run.
+//    globalThis). A second registered Symbol holds the live mark: the highest instance number whose hook has fired in
+//    this process (each hook, and an event an instance handles for a session whose hooks fire on it, first sets
+//    live = max(live, its number)). An instance below the live mark is superseded: its timers and drives return at
+//    once (a timer that fires then is not scheduled again); its hooks still run. Not "newest by setup": on 2.4.2 the
+//    plugin is set up more than once in one server, and a session's hooks fire on one instance only, which need not be
+//    the last one set up (HX-M7-plugin-load r1-r3, HX-R3-reload-realm). Before any hook fired (live 0) none is
+//    superseded. A value of another shape under either key is replaced.
 //
 // Concurrency: the context hooks of one session, the subscriber and execute.before interleave only at awaits. A check
 // reads the cache, and writes its result, only after its last await, in one synchronous run: it is numbered when it
@@ -258,9 +263,10 @@ const DRIVES = Symbol.for("lean-worker-reload.drives")
 // The key of the succession marks (Marks) every instance of this plugin in one server process shares (M1'), and the
 // most predecessors kept there (the oldest dropped).
 const SUCCESSIONS = Symbol.for("lean-worker-reload.successions")
-// #291: the process-wide instance counter ({last}: the number of the newest instance's setup); only the newest
-// instance's timers and drives run.
+// #291: the process-wide instance counter ({last}: the number of the newest instance's setup), and the live mark
+// ({live}: the highest instance number whose hook has fired); an instance below the live mark runs no timer and no drive.
 const INSTANCES = Symbol.for("lean-worker-reload.instances")
+const LIVE = Symbol.for("lean-worker-reload.live")
 const MAX_MARKS = 10000
 type ReloadCause = "no-handoff" | "successor-create" | "successor-first-step"
 const LAUNCHER_VARIABLE = "LEAN_WORKER_BIN"
@@ -1202,16 +1208,39 @@ const setup = async (ctx: any) => {
   const drives: Map<string, Promise<void>> = ((globalThis as any)[DRIVES] ??= new Map<string, Promise<void>>())
   // The succession marks of every instance in this process (M1'): predecessor session id -> its Marks.
   const successions: Map<string, Marks> = ((globalThis as any)[SUCCESSIONS] ??= new Map<string, Marks>())
-  // #291: this instance's number, taken at setup from the process-wide counter (a value of another shape is replaced).
-  // An instance that is not the newest (a reload set up a later one) runs no timer and no drive: each returns at once.
+  // #291: the process-wide live mark ({live}: the highest instance number whose hook has fired in this process; 0 before
+  // any). A value of another shape is replaced by {live: 0}.
+  const liveMark = (): { live: number } => {
+    const g = globalThis as any
+    const l = g[LIVE]
+    if (isObject(l) && Number.isSafeInteger(l.live) && l.live >= 0) return l as { live: number }
+    return (g[LIVE] = { live: 0 })
+  }
+  // #291: this instance's number, taken at setup from the process-wide counter. A value of another shape is replaced by
+  // one that starts at the live mark, so an instance set up then is never below it.
   const counter: { last: number } = ((): { last: number } => {
     const g = globalThis as any
     const c = g[INSTANCES]
     if (isObject(c) && Number.isSafeInteger(c.last) && c.last >= 0) return c
-    return (g[INSTANCES] = { last: 0 })
+    let start = 0
+    try { start = liveMark().live } catch { /* a frozen or odd globalThis: 0 */ }
+    return (g[INSTANCES] = { last: start })
   })()
   const instance = ++counter.last
-  const newest = (): boolean => (globalThis as any)[INSTANCES] === counter && counter.last === instance
+  // Every hook of this instance marks it first: live = max(live, this instance's number). Never throws.
+  const touch = (): void => {
+    try {
+      const l = liveMark()
+      if (l.live < instance) l.live = instance
+    } catch { /* a frozen or odd globalThis: no mark */ }
+  }
+  // Superseded: a newer instance's hook has fired (the session's hooks fire on one instance only, not always the last one
+  // set up: HX-M7-plugin-load r1-r3, HX-R3-reload-realm). Its timers and drives return at once; its hooks still run.
+  const superseded = (): boolean => {
+    try { return liveMark().live > instance } catch { return false }
+  }
+  // The sessions whose hooks fired on this instance (an event counts as handled for a session only for one of these).
+  const hooked = new Set<string>()
   const marksOf = (sessionID: string): Marks => {
     let mk = successions.get(sessionID)
     if (mk === undefined) {
@@ -1387,6 +1416,8 @@ const setup = async (ctx: any) => {
         const sessionID = typeof data?.sessionID === "string" ? data.sessionID : ""
         const st = states.get(sessionID)
         if (st !== undefined && st.atLine && !st.reloadFailed && !st.done) {
+          // #291: an event this instance handles for a session whose hooks fire here marks it live first.
+          if (hooked.has(sessionID)) touch()
           st.endSeq = ++sequence
           hookTrigger(sessionID, st)
           kick(sessionID)
@@ -1788,16 +1819,16 @@ const setup = async (ctx: any) => {
 
   // One drive of a session at a time in the whole process (the chain every instance shares); this instance queues at
   // most one behind it. A drive's every call is bounded, so a chain never stalls for long.
-  // #291: an instance that is not the newest drives nothing (the newest one's timers and scan drive the session).
+  // #291: a superseded instance drives nothing (the live one's hooks, timers and scan drive the session).
   const drive = (sessionID: string): Promise<void> => {
-    if (!newest()) return Promise.resolve()
+    if (superseded()) return Promise.resolve()
     if (queued.has(sessionID)) return drives.get(sessionID) ?? Promise.resolve()
     queued.add(sessionID)
     const prior = drives.get(sessionID) ?? Promise.resolve()
     const mine: Promise<void> = prior.catch(() => undefined).then(async () => {
       queued.delete(sessionID)
-      // #291: a newer instance set up while this drive waited in the chain: it returns at once.
-      if (!newest()) return
+      // #291: a newer instance's hook fired while this drive waited in the chain: it returns at once.
+      if (superseded()) return
       try { await driveOnce(sessionID) } catch (e) {
         const why = clean(message(e))
         // #303: a pending sweep's failed drive, named by the sweep's deadline line.
@@ -2575,10 +2606,10 @@ const setup = async (ctx: any) => {
     if (interval <= 0) return
     const schedule = (ms: number): void => {
       const timer = setTimeout(() => {
-        // #291: not the newest instance: this timer is cleared and never scheduled again.
-        if (!newest()) {
+        // #291: superseded: this timer is cleared and never scheduled again.
+        if (superseded()) {
           clearTimeout(timer)
-          log(`${what} stops: a newer instance of the plugin runs in this process`)
+          log(`${what} stops: a newer instance of the plugin has taken this process's hooks`)
           return
         }
         void (async (): Promise<void> => {
@@ -2599,7 +2630,18 @@ const setup = async (ctx: any) => {
     const target = ctx?.[member]
     const register = target?.hook
     if (typeof register !== "function") throw new Error(PREFIX + "ctx." + member + ".hook is missing, so the reload plugin cannot run")
-    register.call(target, name, handlers[member + ":" + name])
+    const handler = handlers[member + ":" + name]
+    // #291: every hook marks this instance live first, then runs (always).
+    register.call(target, name, (x: any): Promise<void> => {
+      touch()
+      const sessionID = typeof x?.sessionID === "string" ? x.sessionID : ""
+      if (sessionID !== "") {
+        hooked.delete(sessionID)
+        hooked.add(sessionID)
+        if (hooked.size > MAX_ROLES) hooked.delete(hooked.values().next().value as string)
+      }
+      return handler(x)
+    })
   }
   void follow()
   every(driveIntervalMs, driveIntervalMs, async () => {
