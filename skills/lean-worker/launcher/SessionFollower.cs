@@ -632,6 +632,73 @@ internal sealed class SessionFollower
         }
     }
 
+    /// <summary>
+    /// #249 (W2): the one re-read after the run's stop of a run whose final turn sent its steer. A steer sent as the
+    /// session ended starts a turn the follower (stopped at the end) never sees; its model calls are billed all the same.
+    /// Called only once this follower has stopped (<see cref="RunAsync"/> returned) and V2Stop has completed, it reads the
+    /// root session's messages once, within <paramref name="timeout"/>, and meters every assistant message with valid
+    /// tokens that was not metered yet (by its message id, so nothing is counted twice; finished or cut by the stop). An
+    /// unmetered assistant message without valid tokens, or a read that fails, is noted (spend the run could not price).
+    /// Never throws.
+    /// </summary>
+    public async Task MeterAfterStopAsync(TimeSpan timeout)
+    {
+        try
+        {
+            using CancellationTokenSource bound = new(timeout, _clock);
+            IReadOnlyList<JsonObject> messages = await _api.MessagesAsync(_root, bound.Token).ConfigureAwait(false);
+            int metered = 0;
+            int unpriced = 0;
+            foreach (JsonObject message in messages)
+            {
+                if (Json.Str(message, "type") is not "assistant" || Json.Str(message, "id") is not { } id || _counted.Contains(id))
+                {
+                    continue;
+                }
+
+                if (message["model"] is JsonObject model && Json.Str(model, "id") is { } modelId)
+                {
+                    _ = _stepModels.TryAdd(id, modelId);
+                }
+
+                if (!ValidTokens(message["tokens"]))
+                {
+                    unpriced++;
+                    continue;
+                }
+
+                if (Step(id, root: true, StepTokens.FromV2Message(message), message["tokens"] as JsonObject, Json.Str(message, "finish")))
+                {
+                    metered++;
+                }
+            }
+
+            if (metered > 0)
+            {
+                Log($"the budget cap's final turn: {metered.ToString(CultureInfo.InvariantCulture)} model call(s) the follower did not see metered after the stop");
+            }
+
+            if (unpriced > 0)
+            {
+                AddNote($"the budget cap's final turn: {unpriced.ToString(CultureInfo.InvariantCulture)} model call(s) after the follower's end have no valid tokens; their spend is not metered");
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException and not StackOverflowException)
+        {
+            AddNote("the budget cap's final turn: the session's messages could not be re-read after the stop, so a turn the steer started may not be metered: " + ContextLine.Escape(ex.Message));
+        }
+    }
+
+    private void AddNote(string note)
+    {
+        lock (_gate)
+        {
+            Notes.Add(note);
+        }
+
+        Log(note);
+    }
+
     private static bool Finished(JsonObject message) =>
         Json.Str(message, "type") is "assistant" && Json.Str(message, "id") is not null && Json.Str(message, "finish") is not null;
 

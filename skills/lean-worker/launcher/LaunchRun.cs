@@ -97,6 +97,10 @@ internal sealed class LaunchRun
     private readonly Outcome _outcome = new();
     private string _stderrPath = string.Empty;
     private int _exitCode;
+
+    // The launcher's exit code for this round (Launcher.ChainExitCode over the round's code), shown on the result
+    // block's status line (#248).
+    private int _launcherExit;
     private bool _timedOut;
     private bool _capKilled;
 
@@ -316,7 +320,7 @@ internal sealed class LaunchRun
             // A gate that goes on to another round is recorded with the end (status --wait does not
             // take this round's end as the chain's while no later round is seen).
             RecordEnd(code);
-            await PrintAsync().ConfigureAwait(false);
+            await PrintAsync(code).ConfigureAwait(false);
             // The wake is Launcher.RunAsync's, at the chain's end whatever ends it (review P3-09 M3): WakeAsync.
             return code;
         }
@@ -2854,8 +2858,14 @@ internal sealed class LaunchRun
         await File.AppendAllTextAsync(Path.Combine(_runsRoot, "runs.jsonl"), _summary.ToJsonString() + Environment.NewLine, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async Task PrintAsync()
+    /// <summary>
+    /// The result block of a round that ended with <paramref name="code"/>; its status line shows the launcher's exit
+    /// code (#248: the gate chain's mapping over the round's code, <see cref="Launcher.ChainExitCode"/>), not the
+    /// worker's own, so a run W3 made permission-denied reads exit=1, as the launcher exits.
+    /// </summary>
+    private async Task PrintAsync(int code)
     {
+        _launcherExit = Launcher.ChainExitCode(LastGate, code);
         await PrintHeaderAsync().ConfigureAwait(false);
         await PrintNoticesAsync().ConfigureAwait(false);
         if (TamperWarning() is { } warning)
@@ -2893,7 +2903,7 @@ internal sealed class LaunchRun
         Meter meter = NonNull(_meter);
         await w.WriteLineAsync("LEAN-WORKER RESULT").ConfigureAwait(false);
         await w.WriteLineAsync($"run:      {RunDir}").ConfigureAwait(false);
-        await w.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"status:   {_status}  (subtype={_outcome.Subtype}, reason={_outcome.TerminalReason}, exit={_exitCode})")).ConfigureAwait(false);
+        await w.WriteLineAsync(string.Create(CultureInfo.InvariantCulture, $"status:   {_status}  (subtype={_outcome.Subtype}, reason={_outcome.TerminalReason}, exit={_launcherExit})")).ConfigureAwait(false);
         string knob = _runtimeName is "opencode" ? $"variant {_variant ?? "default"}" : $"effort {_effort}";
         string modelRef = AliasResolved
             ? $"{_provider}/{_reportedModel} (alias {_model})"

@@ -754,6 +754,29 @@ As built (P3-10):
   1 MiB) is noted and not used. Not measured: the resource 2.4.2 gives an `external_directory` request for a file
   outside the worktree (the guard accepts the run dir, its `/*` or `/**` pattern, or the report, by real path, and
   nothing else while blocked); `HX-W2-budget-cap` must show the report write passing.
+  - *As built (#248):* when the run's end (`CloseAsync`) comes while the lock is being applied, the lock is still
+    completed (the close waits for it) and no steer is sent; the log line says "the session ended during the lock; the
+    lock was completed, no steer was sent" (the line "ended before the steer" is kept for a session end seen with no
+    close). The result block's status line shows the launcher's exit code (`Launcher.ChainExitCode` over the round's
+    code), not the worker's: a run W3 made `permission-denied` reads `(subtype=success, reason=succeeded, exit=1)`.
+  - *As built (#249):* step (3)'s "unless the session's end was already seen" leaves a race: the session may end
+    between that check and the steer's POST, and the steer then starts a turn the follower (which stops at the end)
+    never sees. The follower is not kept running past the end (V2Stop's confirm returns at once on the end already
+    seen, so the late turn's events would still be cut). Instead, once the follower has stopped and the stop has
+    completed, a run whose final turn sent its steer re-reads the root session's messages once (bounded, 15 s,
+    `SessionFollower.MeterAfterStopAsync`) and meters every assistant message with valid tokens the follower did not
+    meter (by message id, so nothing is counted twice; finished or cut by the stop; not only those after the steer,
+    since the steer's message is not told apart in the list, and any unmetered message is spend). An unmetered message
+    without valid tokens, or a re-read that fails, is a summary note (spend the run could not price); the run is
+    `budget-exceeded` either way.
+  - *As built (#251):* from just before the permissions PATCH is sent (`V2FinalTurn.LockActive` →
+    `Refusals.LockActive`), a `session.tool.failed` with `error.type` `tool.execution` and a message `No tool named X
+    ...` (HX-M7 a/b: the lock removed the tool) counts as a refusal of X (X read from the quotes, else up to the next
+    space; else the call's tool name), with the call's input as its resources, in the result block and `summary.json`'s
+    `refused`. Before the lock such a failure is the floor's (the tool was never offered) and is not counted.
+  - *Not measured (#252):* HX-W2 cannot tell last-wins from first-match evaluation of the lock, because the guard's
+    blocked mode denies everything anyway; a probe needs the guard's blocked mode off in the harness (no such seam in
+    production today).
   As built (P3-08), v1 and Claude (G12): the cap writes `wrapup.json` with the budget reason (`Meter.WriteBudgetMarker`;
   a write that fails is a metering failure, so the worker is stopped at once and the note names it), which the
   existing Claude hook and v1 plugin read to deny every tool call; one more step may give the report, then the
@@ -795,6 +818,12 @@ As built (P3-10):
   Refusals not itemised exactly (more than `Refusals.MaxItems`, a text cut at `MaxText`, or an item whose real pair is
   unknown: the placeholder action `permission` of an ask no `permission.asked` matched, `?` for a tool never named, or
   no resource; fix 1, m4) are never covered.
+  - *As built (#250):* the report is split into lines on `\n`, `\r\n` and `\r` only (not on U+2028, U+2029, U+0085
+    or a form feed, which `ReplaceLineEndings` also took). A line of the section, fenced or not, that a rendered reader
+    may not see as written makes the whole report not covered (fail closed: none of its pairs is named): one holding
+    `<` followed by a letter, `!`, `?` or `/` anywhere (inline HTML, or a comment opened on a list item that hides the
+    items after it), a link reference definition (`[label]: x`, also after list item or block quote markers; read
+    broadly: `[` then `]:` anywhere after it), or one holding U+2028, U+2029, U+0085, a vertical tab or a form feed.
 - **W4** A `--continue-from` run copies the predecessor's `report.md` into its inbox as `previous-report.md`, and
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
   As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id that is not a directory
@@ -1208,7 +1237,9 @@ As built (wakes pack, #255-#262):
   already counted it. A rejected ask whose call never fails counts once,
   under its request id, when the refusals are first read after the follower stopped, and only if no failure for its
   call arrived by then. What a rejected ask's `tool.failed` carries is not measured (`HX-P4-*` must record it); the
-  guard's throw is `session.tool.failed {type: "unknown"}` whose message starts `lean-worker-guard: `. Counted keys
+  guard's throw is `session.tool.failed {type: "unknown"}` whose message starts `lean-worker-guard: `; while the
+  cap's permissions lock is active (W2, as built #251) a `{type: "tool.execution"}` failure "No tool named X" is a
+  refusal of X too (outside the lock it is the floor's and not counted). Counted keys
   are never dropped, so no call counts twice. All count; the run's exit code says nothing (lab L8: exit 0). They are
   itemised as `{action, resources, count}` (the action: the ask's action, else the tool's name; the resources: the
   ask's resources, else the call's input from `session.tool.called`, the model's own command for a shell call;

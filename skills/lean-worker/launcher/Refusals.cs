@@ -11,7 +11,10 @@
 //   rejected ask whose call never fails counts once, under its request id, when the refusals are first read (after the
 //   follower stopped), and only if no failure for that call arrived by then;
 // - the guard's throw (its execute.before fallback): session.tool.failed with error.type "unknown" and a message that
-//   starts with the guard's prefix "lean-worker-guard: ".
+//   starts with the guard's prefix "lean-worker-guard: ";
+// - the cap's permissions lock (#251; only once LockActive was called, V2FinalTurn): session.tool.failed with
+//   error.type "tool.execution" and a message "No tool named X ..." (HX-M7 a/b: the lock removed the tool), a refusal
+//   of X. Before the lock such a failure is the floor's (the tool was never offered) and is not counted.
 // Each refusal is itemised by action (the ask's action, else the tool's name) and resources (the ask's resources, else
 // the call's input as session.tool.called carried it: the model's own command for a shell call, the path for a file
 // tool), counted, and written to the result block and summary.json's "refused" as {action, resources, count}. Every
@@ -235,19 +238,18 @@ internal sealed class Refusals
 
     private void OnToolFailed(string callId, JsonObject? error)
     {
-        string? type = Json.Str(error, "type");
-        bool rejected = type is "permission.rejected";
-        bool guard = type is "unknown" && Json.Str(error, "message") is { } message && message.StartsWith(GuardPrefix, StringComparison.Ordinal);
+        string? message = Json.Str(error, "message");
+        (bool refusal, string? removedTool) = Refusal(Json.Str(error, "type"), message);
 
         // The ask of this call: by call id when the ask named a call this run saw, else (a refusal failure only) the
         // oldest rejected ask that names no known call.
         int at = _rejected.FindIndex(r => string.Equals(r.CallId, callId, StringComparison.Ordinal));
-        if (at < 0 && (rejected || guard))
+        if (at < 0 && refusal)
         {
             at = _rejected.FindIndex(r => !KnownCall(r.CallId));
         }
 
-        if (at < 0 && !rejected && !guard)
+        if (at < 0 && !refusal)
         {
             return;
         }
@@ -261,7 +263,7 @@ internal sealed class Refusals
         }
         else
         {
-            action = _toolNames.TryGetValue(callId, out string? name) ? name : UnknownTool;
+            action = removedTool ?? (_toolNames.TryGetValue(callId, out string? name) ? name : UnknownTool);
             resources = _toolInputs.TryGetValue(callId, out string[]? input) ? input : [];
         }
 
@@ -279,6 +281,96 @@ internal sealed class Refusals
         }
 
         _unjoined.Add(callId);
+    }
+
+    /// <summary>
+    /// Whether a tool failure of error <paramref name="type"/> with <paramref name="message"/> is a refusal: a
+    /// permission.rejected, the guard's throw (type unknown, its prefix), or (#251) while the cap's permissions lock is
+    /// active a tool it removed ("No tool named X", HX-M7 a/b; outside the lock such a failure is the floor's, the tool
+    /// was never offered, and not counted); and for the last, X (null when it cannot be read from the message).
+    /// </summary>
+    private (bool Refusal, string? RemovedTool) Refusal(string? type, string? message)
+    {
+        if (type is "permission.rejected")
+        {
+            return (true, null);
+        }
+
+        if (message is null)
+        {
+            return (false, null);
+        }
+
+        if (type is "unknown")
+        {
+            return (message.StartsWith(GuardPrefix, StringComparison.Ordinal), null);
+        }
+
+        return _lockActive && type is MissingToolType && message.StartsWith(MissingToolPrefix, StringComparison.Ordinal)
+            ? (true, MissingToolName(message))
+            : (false, null);
+    }
+
+    /// <summary>
+    /// The error type of a call to a tool the session does not offer (HX-M7 a/b).
+    /// </summary>
+    internal const string MissingToolType = "tool.execution";
+
+    /// <summary>
+    /// The start of that error's message: <c>No tool named "X" is currently available...</c> (HX-M7 a/b).
+    /// </summary>
+    internal const string MissingToolPrefix = "No tool named ";
+
+    /// <summary>
+    /// #251: the cap's permissions lock is active from now on (V2FinalTurn, just before its permissions PATCH); a
+    /// <see cref="MissingToolType"/> failure "No tool named X" counts as a refusal of X from then on. Never undone.
+    /// </summary>
+    public void LockActive()
+    {
+        lock (_gate)
+        {
+            _lockActive = true;
+        }
+    }
+
+    private bool _lockActive;
+
+    /// <summary>
+    /// X of <c>No tool named "X" ...</c> (quoted, up to the closing quote) or <c>No tool named X ...</c> (up to the
+    /// next whitespace); null when there is none (the call's own tool name, else <see cref="UnknownTool"/>, is used).
+    /// </summary>
+    internal static string? MissingToolName(string message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        if (!message.StartsWith(MissingToolPrefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string rest = message[MissingToolPrefix.Length..];
+        string name;
+        if (rest.StartsWith('"'))
+        {
+            int close = rest.IndexOf('"', 1);
+            if (close < 0)
+            {
+                return null;
+            }
+
+            name = rest[1..close];
+        }
+        else
+        {
+            int end = 0;
+            while (end < rest.Length && !char.IsWhiteSpace(rest[end]))
+            {
+                end++;
+            }
+
+            name = rest[..end];
+        }
+
+        return name.Length is 0 ? null : name;
     }
 
     /// <summary>

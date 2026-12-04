@@ -10,6 +10,10 @@
 //   or a setext underline, which also takes the line above it out of the section), or the end;
 // - a line outside fences that starts with '<' (after up to three spaces) may open an HTML block, which hides what
 //   follows from a reader: the report is then not covered at all;
+// - #250: a line of the section (fenced or not) that a rendered reader may not see as written leaves the report not
+//   covered at all: '<' followed by a letter, '!', '?' or '/' anywhere in it (inline HTML, a comment opened on a list
+//   item), a link reference definition ("[label]: x", also after list or block quote markers), or U+2028, U+2029,
+//   U+0085, a vertical tab or a form feed in it; lines are split on "\n", "\r\n" and "\r" only;
 // - each refused {action, resources} must be named on one list item line of the section (a line starting with "-",
 //   "*" or "+" and a space, or a number with "." or ")" and a space, after any indentation): the action and each
 //   resource literally present (ordinal) on token boundaries (the line's start or end, whitespace, a backtick, a single
@@ -62,7 +66,7 @@ internal static class ReportSections
     {
         ArgumentNullException.ThrowIfNull(report);
         SectionScan scan = new();
-        foreach (string line in report.TrimStart((char)0xFEFF).ReplaceLineEndings("\n").Split('\n'))
+        foreach (string line in Lines(report.TrimStart((char)0xFEFF)))
         {
             if (!scan.Feed(line))
             {
@@ -71,6 +75,132 @@ internal static class ReportSections
         }
 
         return scan.Headings is 1 ? scan.Items : null;
+    }
+
+    /// <summary>
+    /// #250: the report's lines, split as CommonMark splits them: on <c>\r\n</c>, <c>\r</c> and <c>\n</c> only (not on
+    /// U+2028, U+2029, U+0085 or a form feed, which <see cref="string.ReplaceLineEndings()"/> also takes).
+    /// </summary>
+    internal static IEnumerable<string> Lines(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return LinesOf(text);
+    }
+
+    private static IEnumerable<string> LinesOf(string text)
+    {
+        int start = 0;
+        for (int at = 0; at < text.Length; at++)
+        {
+            if (text[at] is not ('\r' or '\n'))
+            {
+                continue;
+            }
+
+            yield return text[start..at];
+            if (text[at] is '\r' && at + 1 < text.Length && text[at + 1] is '\n')
+            {
+                at++;
+            }
+
+            start = at + 1;
+        }
+
+        yield return text[start..];
+    }
+
+    /// <summary>
+    /// #250, fail closed: a section line a rendered reader may not see as written, so the section names nothing. A line
+    /// that holds <c>&lt;</c> followed by a letter, <c>!</c>, <c>?</c> or <c>/</c> anywhere (an HTML tag, comment,
+    /// processing instruction or declaration may hide it and the lines after it); a link reference definition
+    /// (<c>[label]: x</c>, also after list or block quote markers: it renders as nothing, and its title may run on
+    /// over the next lines); a line holding U+2028, U+2029, U+0085, a vertical tab or a form feed (line breaks to some
+    /// readers, not to CommonMark).
+    /// </summary>
+    internal static bool Hidden(string line)
+    {
+        ArgumentNullException.ThrowIfNull(line);
+        if (line.AsSpan().IndexOfAny(_oddBreaks) >= 0)
+        {
+            return true;
+        }
+
+        for (int at = line.IndexOf('<', StringComparison.Ordinal); at >= 0 && at + 1 < line.Length; at = line.IndexOf('<', at + 1))
+        {
+            char next = line[at + 1];
+            if (char.IsLetter(next) || next is '!' or '?' or '/')
+            {
+                return true;
+            }
+        }
+
+        return IsLinkReferenceDefinition(line);
+    }
+
+    // #250: the characters some readers break a line at and CommonMark does not.
+    // Built from code points: U+2028 and U+2029 written in a literal end the C# line.
+    private static readonly System.Buffers.SearchValues<char> _oddBreaks = System.Buffers.SearchValues.Create([(char)0x2028, (char)0x2029, (char)0x0085, (char)0x000B, (char)0x000C]);
+
+    /// <summary>
+    /// Whether the line, past its indentation and any list item or block quote markers, starts with <c>[</c> and has
+    /// <c>]:</c> after it (broader than CommonMark's link reference definition: on doubt, it is one).
+    /// </summary>
+    private static bool IsLinkReferenceDefinition(string line)
+    {
+        int at = 0;
+        for (int next = PastMarker(line, 0); next > at; next = PastMarker(line, at))
+        {
+            at = next;
+        }
+
+        while (at < line.Length && line[at] is ' ' or '\t')
+        {
+            at++;
+        }
+
+        return at < line.Length && line[at] is '[' && line.IndexOf("]:", at + 1, StringComparison.Ordinal) >= 0;
+    }
+
+    /// <summary>
+    /// The index past the whitespace and one block quote or list item marker (<c>&gt;</c>, <c>-</c>, <c>*</c>,
+    /// <c>+</c> or a number with <c>.</c> or <c>)</c>, then a space or tab) at <paramref name="from"/>; else
+    /// <paramref name="from"/>.
+    /// </summary>
+    private static int PastMarker(string line, int from)
+    {
+        int at = from;
+        while (at < line.Length && line[at] is ' ' or '\t')
+        {
+            at++;
+        }
+
+        if (at < line.Length && line[at] is '>')
+        {
+            return at + 1;
+        }
+
+        int marker = ListMarkerEnd(line, at);
+        return marker > 0 && marker < line.Length && line[marker] is ' ' or '\t' ? marker + 1 : from;
+    }
+
+    /// <summary>
+    /// The index just past a list item marker at <paramref name="at"/> (<c>-</c>, <c>*</c>, <c>+</c>, or up to nine
+    /// digits then <c>.</c> or <c>)</c>), or -1.
+    /// </summary>
+    private static int ListMarkerEnd(string line, int at)
+    {
+        if (at < line.Length && line[at] is '-' or '*' or '+')
+        {
+            return at + 1;
+        }
+
+        int end = at;
+        while (end < line.Length && end - at < 9 && char.IsAsciiDigit(line[end]))
+        {
+            end++;
+        }
+
+        return end > at && end < line.Length && line[end] is '.' or ')' ? end + 1 : -1;
     }
 
     /// <summary>
@@ -94,6 +224,12 @@ internal static class ReportSections
         {
             if (_fence is not '\0' || OpensFence(line, out _fence, out _fenceLength))
             {
+                // #250: a fenced line of the section is checked as well (fail closed: it never names a pair anyway).
+                if (_inSection && Hidden(line))
+                {
+                    return false;
+                }
+
                 CloseFenceAt(line);
                 _previous = null;
                 return true;
@@ -117,6 +253,12 @@ internal static class ReportSections
             {
                 DropSetextText(body);
                 _inSection = false;
+            }
+
+            // #250: a section line a rendered reader may not see as written (Hidden) leaves the report uncovered.
+            if (_inSection && Hidden(line))
+            {
+                return false;
             }
 
             if (_inSection && IsListItem(line))
