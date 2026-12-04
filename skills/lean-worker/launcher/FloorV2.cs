@@ -44,9 +44,28 @@ internal static class FloorV2
     public const string BwrapPath = "/usr/bin/bwrap";
 
     /// <summary>
-    /// The shell bwrap runs the model's command with (<c>-- /bin/bash -c '&lt;command&gt;'</c>).
+    /// The shell bwrap runs (<c>-- /bin/bash -c '&lt;ShellScript&gt;' &lt;ShellScriptName&gt; '&lt;command&gt;'</c>).
     /// </summary>
     public const string InnerShell = "/bin/bash";
+
+    /// <summary>
+    /// #331: the fixed outer script every tool shell runs, the model's command its <c>$1</c> (still one single-quoted
+    /// word after the prefix). It runs the command in a child bash, so an <c>exit</c> or <c>exec</c> there, or a signal
+    /// that kills it, ends only the child; then it keeps the command's status, sends SIGKILL to every other process of
+    /// the pid namespace (<c>kill -1</c> reaches all but pid 1 and the caller) and exits with that status. With
+    /// <c>--as-pid-1</c> the outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from
+    /// inside the namespace (<c>kill -KILL $PPID</c> or the command's own <c>kill -KILL -1</c> leave it running, the
+    /// epilogue still runs), and its exit kills every process left in the namespace. So a background process a command
+    /// left running no longer outlives the call (<c>--die-with-parent</c> alone did not end bwrap's pid 1; it is kept for
+    /// the timeout or abort route). A tool shell's <c>$$</c> is 2 and its <c>$PPID</c> 1. The script holds no <c>'</c>, <c>?</c> or <c>*</c>, so the floor's wildcard
+    /// reads it literally (<c>${PIPESTATUS[0]}</c> stands for <c>$?</c>). The guard holds the same text (WRAP_TAIL).
+    /// </summary>
+    public const string ShellScript = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s";
+
+    /// <summary>
+    /// The outer script's <c>$0</c>, after <see cref="ShellScript"/>.
+    /// </summary>
+    public const string ShellScriptName = "lean-worker-shell";
 
     /// <summary>
     /// 2.4.2's shell action (HX-M7-session-config).
@@ -234,9 +253,11 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// The bwrap invocation every tool shell of the session runs in, up to and including <c>-- /bin/bash -c</c>
+    /// The bwrap invocation every tool shell of the session runs in, up to and including
+    /// <c>-- /bin/bash -c '&lt;ShellScript&gt;' lean-worker-shell</c> (<see cref="ShellScript"/>, #331)
     /// (spec section 8a), in this order: a new pid namespace with its own /proc (no other process's environ, cmdline or
-    /// mem, nothing outside to ptrace or pidfd_getfd), die-with-parent, a new session and a new IPC namespace; a
+    /// mem, nothing outside to ptrace or pidfd_getfd) whose pid 1 is the outer script (<c>--as-pid-1</c>, #331),
+    /// die-with-parent, a new session and a new IPC namespace; a
     /// read-only root and /sys; then the writable binds: the worktree (its <c>.git</c> read-only, or an empty read-only
     /// folder when absent; its git dir and common dir read-only but for the allow-list when <see cref="GitWritable"/>;
     /// its <c>.opencode</c> an empty read-only tmpfs), the per-run /tmp and the per-run HOME; then, after every writable
@@ -259,7 +280,7 @@ internal static class FloorV2
         string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
         List<string> a =
         [
-            BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
+            BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
         ];
 
@@ -279,7 +300,7 @@ internal static class FloorV2
         a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
         a.AddRange(["--setenv", "XDG_CONFIG_HOME", shellHome + "/.config", "--setenv", "XDG_DATA_HOME", shellHome + "/.local/share"]);
         a.AddRange(["--setenv", "XDG_STATE_HOME", shellHome + "/.local/state", "--setenv", "XDG_CACHE_HOME", shellHome + "/.cache"]);
-        a.AddRange(["--", InnerShell, "-c"]);
+        a.AddRange(["--", InnerShell, "-c", Quote(ShellScript), ShellScriptName]);
         return string.Join(' ', a);
     }
 
