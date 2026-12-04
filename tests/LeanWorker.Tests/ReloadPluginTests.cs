@@ -42,6 +42,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "R4 shared read:", "R4 shared sweep:", "R4 shared check:", "R4 shared reload:", "R4 shared failing sweep:", "R4 shared abandon:", "R4 shared guard:",
         "#289:", "#290:", "#293:", "#294:", "#298:", "#299:",
         "#291:", "#292:", "#300:", "#301:", "#302:", "#303:", "#304:", "#305:",
+        "#278:", "#280:", "#281:", "#284:", "#328:", "#329:", "#330:",
     ];
 
     /// <summary>
@@ -266,6 +267,29 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 
     [Fact]
     public void Issue_305_the_successor_is_read_before_the_straight_to_archive_an_archived_or_deleted_one_is_successor_create_a_failed_read_retried() => AssertGroup("#305:", 1);
+
+    // ---- reload pack R3 (#278, #280, #281, #284, #328, #329, #330) ----
+
+    [Fact]
+    public void Issue_278_unclassified_sessions_steps_are_kept_apart_from_orchestrator_states_and_a_state_dropped_during_its_check_gets_the_result() => AssertGroup("#278:", 3);
+
+    [Fact]
+    public void Issue_280_the_context_line_window_is_the_divisor_only_when_the_server_lists_no_limit() => AssertGroup("#280:", 1);
+
+    [Fact]
+    public void Issue_281_the_check_reads_newest_first_to_the_newest_finished_step_and_falls_back_to_the_whole_read_when_out_of_order() => AssertGroup("#281:", 3);
+
+    [Fact]
+    public void Issue_284_a_session_read_block_is_lifted_on_a_first_call_and_a_plain_answer_is_other_only_for_a_session_not_known_as_an_orchestrator() => AssertGroup("#284:", 3);
+
+    [Fact]
+    public void Issue_328_the_tool_guard_waits_for_a_marker_post_and_a_marker_without_the_metadata_key_is_written() => AssertGroup("#328:", 3);
+
+    [Fact]
+    public void Issue_329_of_two_different_reloadFailed_writes_the_earlier_by_at_is_kept_and_both_are_logged() => AssertGroup("#329:", 1);
+
+    [Fact]
+    public void Issue_330_a_model_that_is_no_provider_model_name_is_named_in_no_steer() => AssertGroup("#330:", 1);
 
     [Fact]
     public void Every_runner_case_belongs_to_a_group_and_all_ran()

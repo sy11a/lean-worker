@@ -957,7 +957,8 @@ test("fail closed: an unknown limit (absent, 0, not listed, GET /api/model faili
     ["no data", (r) => { r.modelsAnswer = { error: "x" } }, "no context limit for acme/m (C5"],
     ["failing", (r) => { r.modelsFail = "GET /api/model answered 500" }, "GET /api/model failed (GET /api/model answered 500)"],
     ["no model", (r) => { delete r.sessions.get("s1").model; r.checkModel = null }, "the model of this call is not known"],
-    ["option-like model", (r) => { r.checkModel = "-rf/x" }, "\"-rf/x\" is not a provider/model name"],
+    // #330: the unchecked name is not quoted (the "no name" check below holds every variant to it).
+    ["option-like model", (r) => { r.checkModel = "-rf/x" }, "the model of this call is not known (its name is not a provider/model name), so its context limit is not known (C5)"],
   ]
   for (const [label, breakIt, part] of variants) {
     const r = await make()
@@ -971,6 +972,7 @@ test("fail closed: an unknown limit (absent, 0, not listed, GET /api/model faili
     expect(r.steers[0].text.includes(part), label + ": steer " + r.steers[0].text)
     await r.refused("shell", { command: "echo x" }, "(unknown-limit)")
     expect(!r.runs.some((x: any) => String(x.args[2]).startsWith("-")), label + ": an option-like model reached the command")
+    expect(!r.texts().includes("-rf/x"), label + ": the option-like model is named in " + r.texts())
   }
   // An unknown limit is asked again on the next check; once known, the session is unblocked and the limit cached.
   const r = await make()
@@ -1348,7 +1350,8 @@ test("review M3: a failed session read of a known orchestrator blocks it (sessio
 })
 
 test("review M3: a failed session read of an unknown session leaves it untouched and never caches it as \"other\"", async () => {
-  for (const [label, breakIt] of [...badReads, ["a hang", (r: any) => { r.hangGet.add("s1") }] as [string, (r: any) => void]]) {
+  // #284 n5: "no metadata" for a session not known is a good read (cached as "other"), covered by "#284:".
+  for (const [label, breakIt] of [...badReads.filter(([l]) => l !== "no metadata"), ["a hang", (r: any) => { r.hangGet.add("s1") }] as [string, (r: any) => void]]) {
     const r = await make({ probeTimeoutMs: 50 })
     r.orchestrator()
     // The step in the message list only (no step event): the "scope:" cases cover a step event of an unreadable session.
@@ -3405,7 +3408,8 @@ test("#290: a fresh instance reading only the marker (metadata without reloadFai
   await r.after(id)
   await r.end(id)
   await r.drive(id)
-  eq([posts(r).length, metaOf(r, id).reloadFailed, r.steers.length], [0, undefined, 0], "creates, the metadata and steers after a written handoff")
+  // #328 m2: the marker alone (its text names no cause) is written into the metadata: step-read, its time.created.
+  eq([posts(r).length, metaOf(r, id).reloadFailed, r.steers.length], [0, { at: new Date(900).toISOString(), cause: "step-read" }, 0], "creates, the metadata and steers after a written handoff")
   await r.step(tok(150000), id)
   await r.check(id)
   eq([r.state(id).cause, r.steers.length], [null, 0], "a later check")
@@ -3837,22 +3841,29 @@ const page = (data: any[], next?: string): any => next === undefined ? { data } 
 const filler = (n: number, from = 0): any[] => Array.from({ length: n }, (_, i) => user("msg_f" + String(from + i).padStart(6, "0")))
 const MESSAGE_PATH = "/api/session/s1/message"
 const readMake = (o: Opts = {}) => make({ realMessages: true, ...o })
+// #281: the check reads newest first (order=desc) and falls back to the whole asc read when that read is out of order.
+// The asc cases below answer the desc ask with a message without time.created (out of order), so the whole read runs.
+const DESC_PATH = MESSAGE_PATH + "?order=desc&limit=200"
+const ascOnly = (serve: (path: string, signal: AbortSignal) => Promise<Response>) =>
+  async (path: string, signal: AbortSignal): Promise<Response> => path.includes("order=desc") ? json(page([user("msg_d")], "d1")) : await serve(path, signal)
+const fellBack = (r: any): boolean => r.logs.some((l: string) => l.includes("its newest-first message read is not in order") && l.includes("the whole history is read instead"))
 
 test("message read: pages oldest first, 200 a page, following cursor.next; the newest finished step of all pages counts", async () => {
   const r = await readMake()
   r.orchestrator()
-  r.serve = async (path: string) => path.includes("cursor=")
+  r.serve = ascOnly(async (path: string) => path.includes("cursor=")
     ? json(page([assistant("msg_a2", tok(82000)), user("msg_u9")]))
-    : json(page([...filler(199), assistant("msg_a1", tok(10000))], "cur/1+x"))
+    : json(page([...filler(199), assistant("msg_a1", tok(10000))], "cur/1+x")))
   await r.check()
-  eq(r.paths, [MESSAGE_PATH + "?order=asc&limit=200", MESSAGE_PATH + "?cursor=" + encodeURIComponent("cur/1+x") + "&limit=200"], "paths")
+  eq(r.paths, [DESC_PATH, MESSAGE_PATH + "?order=asc&limit=200", MESSAGE_PATH + "?cursor=" + encodeURIComponent("cur/1+x") + "&limit=200"], "paths")
+  expect(fellBack(r), "the fallback's log: " + r.logs.join(" | "))
   eq([r.state().fill, r.state().cause, r.steers.length], [0.41, "line", 1], "fill, cause and steers from the second page")
   // The session id is encoded in the path.
   const q = await readMake()
   q.orchestrator("s 1/x")
   q.serve = async () => json(page([assistant("msg_b1", tok(10000))]))
   await q.check("s 1/x")
-  eq(q.paths, ["/api/session/" + encodeURIComponent("s 1/x") + "/message?order=asc&limit=200"], "path of an id to encode")
+  eq(q.paths, ["/api/session/" + encodeURIComponent("s 1/x") + "/message?order=desc&limit=200", "/api/session/" + encodeURIComponent("s 1/x") + "/message?order=asc&limit=200"], "path of an id to encode")
   eq(q.state("s 1/x").fill, 0.05, "fill")
 })
 
@@ -3860,29 +3871,29 @@ test("message read: an empty page or no cursor.next ends the read; at most 100 p
   // An empty page ends the read even with a cursor.next.
   const r = await readMake()
   r.orchestrator()
-  r.serve = async (path: string) => path.includes("cursor=c2") ? json(page([], "c3")) : path.includes("cursor=") ? json(page([assistant("msg_a1", tok(10000))], "c2")) : json(page(filler(200), "c1"))
+  r.serve = ascOnly(async (path: string) => path.includes("cursor=c2") ? json(page([], "c3")) : path.includes("cursor=") ? json(page([assistant("msg_a1", tok(10000))], "c2")) : json(page(filler(200), "c1")))
   await r.check()
-  eq(r.paths.length, 3, "requests up to the empty page")
+  eq(r.paths.length, 1 + 3, "requests (the desc one, then the asc ones) up to the empty page")
   eq([r.state().fill, r.state().cause], [0.05, null], "fill and cause")
   // An empty cursor.next ends it too.
   const e = await readMake()
   e.orchestrator()
-  e.serve = async () => json(page([assistant("msg_a1", tok(10000))], ""))
+  e.serve = ascOnly(async () => json(page([assistant("msg_a1", tok(10000))], "")))
   await e.check()
-  eq([e.paths.length, e.state().fill], [1, 0.05], "requests and fill with an empty cursor.next")
+  eq([e.paths.length, e.state().fill], [1 + 1, 0.05], "requests and fill with an empty cursor.next")
   // Exactly 100 pages: read.
   const q = await readMake()
   q.orchestrator()
   let n = 0
-  q.serve = async () => { n++; return n < 100 ? json(page(filler(1, n), "c" + String(n))) : json(page([assistant("msg_b1", tok(82000))])) }
+  q.serve = ascOnly(async () => { n++; return n < 100 ? json(page(filler(1, n), "c" + String(n))) : json(page([assistant("msg_b1", tok(82000))])) })
   await q.check()
-  eq([q.paths.length, q.state().fill, q.state().cause], [100, 0.41, "line"], "requests, fill and cause at 100 pages")
+  eq([q.paths.length, q.state().fill, q.state().cause], [1 + 100, 0.41, "line"], "requests, fill and cause at 100 pages")
   // A cursor.next on the 100th page: the read fails (more than 100 pages), the session blocked with step-read.
   const p = await readMake()
   p.orchestrator()
-  p.serve = async () => json(page([assistant("msg_c1", tok(10000))], "more"))
+  p.serve = ascOnly(async () => json(page([assistant("msg_c1", tok(10000))], "more")))
   await p.check()
-  eq([p.paths.length, p.state().cause, p.steers.length], [100, "step-read", 1], "requests, cause and steers past 100 pages")
+  eq([p.paths.length, p.state().cause, p.steers.length], [1 + 100, "step-read", 1], "requests, cause and steers past 100 pages")
   expect(p.steers[0].text.includes("GET /api/session/<id>/message has more than 100 pages"), "steer " + p.steers[0].text)
 })
 
@@ -3897,17 +3908,26 @@ test("message read: a non-2xx, no JSON, no data list or a message that is not an
     ["a number", () => json({ data: [assistant("msg_a1", tok(10000)), 7] }), "GET /api/session/<id>/message answered a message that is not an object"],
     ["an array", () => json({ data: [[1]] }), "GET /api/session/<id>/message answered a message that is not an object"],
   ]
-  for (const [label, answer, part] of variants) {
-    const r = await readMake()
-    r.orchestrator()
-    r.serve = async () => answer()
-    await r.check()
-    eq([r.state().cause, r.steers.length], ["step-read", 1], label + ": cause and steers")
-    expect(r.steers[0].text.includes(part), label + ": steer " + r.steers[0].text)
-    await r.refused("shell", { command: "echo x" }, "(step-read)")
-    r.serve = async () => json(page([assistant("msg_a1", tok(10000))]))
-    await r.check()
-    eq([r.state().cause, r.state().fill], [null, 0.05], label + ": cause and fill after the fix")
+  // #281: each answer to the asc read (after an out-of-order desc read), and to the desc read itself: a failed desc read
+  // other than out of order is no fallback (one request), named "(newest first)". "a number" lists a message without
+  // time.created before the 7, so its desc read is out of order and the asc read's error is the one shown.
+  const descPart = (label: string, part: string): string => label === "a number" ? part : part.replace("/message answered", "/message (newest first) answered")
+  for (const desc of [false, true]) {
+    for (const [label, answer, ascPart] of variants) {
+      const part = desc ? descPart(label, ascPart) : ascPart
+      const what = (desc ? "desc " : "asc ") + label
+      const r = await readMake()
+      r.orchestrator()
+      r.serve = desc ? async () => answer() : ascOnly(async () => answer())
+      await r.check()
+      eq([r.state().cause, r.steers.length], ["step-read", 1], what + ": cause and steers")
+      expect(r.steers[0].text.includes(part), what + ": steer " + r.steers[0].text)
+      if (desc && label !== "a number") eq(r.paths, [DESC_PATH], what + ": no fallback read")
+      await r.refused("shell", { command: "echo x" }, "(step-read)")
+      r.serve = async () => json(page([assistant("msg_a1", tok(10000))]))
+      await r.check()
+      eq([r.state().cause, r.state().fill], [null, 0.05], what + ": cause and fill after the fix")
+    }
   }
   // The server call itself throwing.
   const q = await readMake()
@@ -3922,26 +3942,27 @@ test("message read: more than maxReadBytes over all pages fails the read (step-r
   const first = JSON.stringify(page(filler(10), "c1"))
   const second = JSON.stringify(page([assistant("msg_a1", tok(10000))]))
   const total = Buffer.byteLength(first) + Buffer.byteLength(second)
-  const serve = async (path: string) => json(path.includes("cursor=") ? second : first)
+  // The desc read's own page (out of order) is within each cap; the asc read has its own maxReadBytes.
+  const serve = ascOnly(async (path: string) => json(path.includes("cursor=") ? second : first))
   // At the cap exactly: read.
   const r = await readMake({ maxReadBytes: total })
   r.orchestrator()
   r.serve = serve
   await r.check()
-  eq([r.paths.length, r.state().fill, r.state().cause], [2, 0.05, null], "requests, fill and cause at the cap")
+  eq([r.paths.length, r.state().fill, r.state().cause], [1 + 2, 0.05, null], "requests, fill and cause at the cap")
   // One byte below: the second page goes past what is left.
   const q = await readMake({ maxReadBytes: total - 1 })
   q.orchestrator()
   q.serve = serve
   await q.check()
-  eq([q.paths.length, q.state().cause], [2, "step-read"], "requests and cause one byte past the cap")
+  eq([q.paths.length, q.state().cause], [1 + 2, "step-read"], "requests and cause one byte past the cap")
   expect(q.steers[0].text.includes("GET /api/session/<id>/message answered more than " + String(total - 1 - Buffer.byteLength(first)) + " bytes"), "steer " + q.steers[0].text)
   // A single page past the cap.
   const p = await readMake({ maxReadBytes: 100 })
   p.orchestrator()
   p.serve = serve
   await p.check()
-  eq([p.paths.length, p.state().cause], [1, "step-read"], "requests and cause with the first page past the cap")
+  eq([p.paths.length, p.state().cause], [1 + 1, "step-read"], "requests and cause with the first page past the cap")
   expect(p.steers[0].text.includes("answered more than 100 bytes"), "steer " + p.steers[0].text)
 })
 
@@ -3953,26 +3974,33 @@ test("message read: the whole read is bounded by readTimeoutMs: a GET that never
   for (const [label, answer] of hung) {
     const r = await readMake({ readTimeoutMs: 100 })
     r.orchestrator()
-    r.serve = async (_p: string, signal: AbortSignal) => await answer(signal)
+    r.serve = ascOnly(async (_p: string, signal: AbortSignal) => await answer(signal))
     const started = Date.now()
     await r.check()
     expect(Date.now() - started < 5000, label + ": the check took " + String(Date.now() - started) + " ms")
     eq([r.state().cause, r.steers.length], ["step-read", 1], label + ": cause and steers")
     expect(r.steers[0].text.includes("GET /api/session/<id>/message took longer than its time"), label + ": steer " + r.steers[0].text)
+    // #281: the desc read itself hanging: bounded the same, no fallback.
+    const d = await readMake({ readTimeoutMs: 100 })
+    d.orchestrator()
+    d.serve = async (_p: string, signal: AbortSignal) => await answer(signal)
+    await d.check()
+    eq([d.state().cause, d.paths], ["step-read", [DESC_PATH]], label + ": desc: cause and requests")
+    expect(d.steers[0].text.includes("GET /api/session/<id>/message (newest first) took longer than its time"), label + ": desc: steer " + d.steers[0].text)
   }
   // The time is for the whole read, not per page: two pages of 150 ms each pass 250 ms.
   const wait = (ms: number) => new Promise<void>((done) => { setTimeout(done, ms) })
   const slow = async (path: string) => { await wait(150); return json(path.includes("cursor=") ? page([assistant("msg_a1", tok(10000))]) : page(filler(1), "c1")) }
   const q = await readMake({ readTimeoutMs: 250 })
   q.orchestrator()
-  q.serve = slow
+  q.serve = ascOnly(slow)
   await q.check()
-  eq([q.paths.length, q.state().cause], [2, "step-read"], "requests and cause with two slow pages")
+  eq([q.paths.length, q.state().cause], [1 + 2, "step-read"], "requests and cause with two slow pages")
   expect(q.steers[0].text.includes("took longer than its time"), "steer " + q.steers[0].text)
   // One slow page within the time: read.
   const p = await readMake({ readTimeoutMs: 250 })
   p.orchestrator()
-  p.serve = async () => { await wait(150); return json(page([assistant("msg_a1", tok(10000))])) }
+  p.serve = ascOnly(async () => { await wait(150); return json(page([assistant("msg_a1", tok(10000))])) })
   await p.check()
   eq([p.state().fill, p.state().cause], [0.05, null], "fill and cause with one slow page")
 })
@@ -4017,15 +4045,16 @@ test("message read: the plugin's own GET asks 127.0.0.1:<service.json port> with
   r.orchestrator()
   await r.check()
   const basic = "Basic " + Buffer.from("opencode:" + SECRET, "utf8").toString("base64")
-  eq(seen.map((s) => s.url).sort(), ["/api/model?location%5Bdirectory%5D=" + encodeURIComponent(fx.worktree), MESSAGE_PATH + "?order=asc&limit=200"].sort(), "urls")
-  eq(seen.map((s) => s.authorization), [basic, basic], "authorizations")
+  // #281: the desc read first; its messages have no time.created (out of order), so the asc read follows.
+  eq(seen.map((s) => s.url).sort(), ["/api/model?location%5Bdirectory%5D=" + encodeURIComponent(fx.worktree), DESC_PATH, MESSAGE_PATH + "?order=asc&limit=200"].sort(), "urls")
+  eq(seen.map((s) => s.authorization), [basic, basic, basic], "authorizations")
   eq([r.state().fill, r.state().cause, r.steers.length], [0.41, "line", 1], "fill, cause and steers from the served messages")
   messageReply = { status: 401, body: { error: "unauthorized" } }
   const q = await make({ realModels: true, realMessages: true, realServer: true })
   q.orchestrator()
   await q.check()
   eq(q.state().cause, "step-read", "cause on 401")
-  expect(q.steers[0].text.includes("GET /api/session/<id>/message answered 401"), "steer " + q.steers[0].text)
+  expect(q.steers[0].text.includes("GET /api/session/<id>/message (newest first) answered 401"), "steer " + q.steers[0].text)
   expect(!(r.texts() + q.texts()).includes(SECRET), "the password appears in " + r.texts() + q.texts())
   messageReply = { status: 200, body: page([assistant("msg_a1", tok(82000))]) }
 })
@@ -4639,6 +4668,349 @@ test("#305: a successor an outside actor archived or deleted before the straight
   r.getFails.delete(next)
   await r.drive(id)
   eq([tries(), isArchived(r, id), r.state(id).done, isArchived(r, next)], [2, true, true, false], "the next drive archives the predecessor; the successor live")
+})
+
+// ---- reload pack R3 (#278, #280, #281, #284, #328, #329, #330) ----
+
+test("#278: 1001 unclassified sessions' steps never drop an orchestrator's state; its next check writes it", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.step(tok(10000))
+  await r.check()
+  eq(r.state().fill, 0.05, "fill before")
+  // Sessions the subscriber cannot classify (no such session): their steps are kept apart, never as states.
+  for (let i = 0; i <= 1000; i++) await r.event("msg_u" + String(i), tok(10000), "u" + String(i))
+  eq([r.state("u0"), r.state("u1000")], [null, null], "the unclassified sessions' states")
+  eq([r.state()?.fill, r.state()?.cause], [0.05, null], "the orchestrator's state kept")
+  await r.step(tok(82000))
+  await r.check()
+  eq([r.state().fill, r.state().cause, r.steers.length], [0.41, "line", 1], "its next check")
+})
+
+test("#278: an unclassified step moves into the state when the session is classified as an orchestrator, and is dropped for any other", async () => {
+  const r = await make()
+  r.orchestrator("o1")
+  r.sessions.set("w1", { id: "w1", location: { directory: fx.worktree }, metadata: { track: "repo", role: "worker" }, model: MODEL })
+  r.getThrows = true
+  await r.event("msg_o1", tok(10000), "o1")
+  await r.event("msg_w1", tok(10000), "w1")
+  eq([r.state("o1"), r.state("w1")], [null, null], "no state while unclassified")
+  r.getThrows = false
+  // o1's message list holds no step: the kept step makes the check's empty read a step-read (m1), as a state's would.
+  await r.check("o1")
+  eq(r.state("o1")?.cause, "step-read", "o1 classified: the kept step counts")
+  await r.check("w1")
+  await r.event("msg_w2", tok(10000), "w1")
+  eq(r.state("w1"), null, "w1 classified as other: nothing kept")
+  await r.allowed("shell", { command: "echo x" }, "w1")
+})
+
+test("#278: a state dropped during its own check gets the check's result in the session's current state", async () => {
+  const r = await make()
+  r.orchestrator()
+  r.message(assistant("msg_a1", tok(10000)))
+  const gate = deferred<void>()
+  let hold = true
+  r.readMessages = async (id: string) => { if (id === "s1" && hold) await gate.promise; return (r.msgs.get(id) ?? []).map((m: any) => ({ ...m })) }
+  const c = r.rawCheck()
+  await settle()
+  const ids = Array.from({ length: 1000 }, (_, i) => "o278r" + String(i))
+  for (const id of ids) r.orchestrator(id)
+  await Promise.all(ids.map((id) => r.rawCheck(id)))
+  await settle()
+  eq(r.state(), null, "s1's state dropped by the 1000 others")
+  hold = false
+  gate.resolve()
+  await c
+  await settle()
+  eq([r.state()?.fill, r.state()?.cause], [0.05, null], "the result in the current state")
+  eq(logged(r, "session s1: its state was dropped during the check; the result goes into a new one"), 1, "logs")
+})
+
+// #280: the context-line answer with a resolved.window.
+const windowAnswer = (window: unknown) => (_file: string, args: string[]) =>
+  ({ code: 0, stdout: JSON.stringify({ schema: 1, default: 0.4, resolved: { model: args[2], line: 0.4, window, source: { line: "default (shipped)" } } }) + "\n", stderr: "", error: null })
+
+test("#280: with no server limit the context-line window is the divisor; a server limit wins; no window and no limit, or a window not a positive integer, stays unknown-limit", async () => {
+  const unlisted = limits([["acme", "other", { context: 200000 }]])
+  const r = await make()
+  r.orchestrator()
+  r.modelsAnswer = unlisted
+  r.runAnswer = windowAnswer(200000)
+  await r.step(tok(82000))
+  await r.check()
+  eq([r.state().fill, r.state().cause, r.steers.length], [0.41, "line", 1], "the window as the divisor")
+  const s = await make()
+  s.orchestrator()
+  s.modelsAnswer = limits([["acme", "m", { context: 400000 }]])
+  s.runAnswer = windowAnswer(200000)
+  await s.step(tok(82000))
+  await s.check()
+  eq([s.state().fill, s.state().cause], [0.205, null], "the server's limit wins over the window")
+  for (const w of [undefined, null, 0, -200000, 1.5, 200000.5, "200000", Number.MAX_SAFE_INTEGER + 2, [200000], { n: 1 }]) {
+    const q = await make()
+    q.orchestrator()
+    q.modelsAnswer = unlisted
+    q.runAnswer = windowAnswer(w)
+    await q.step(tok(82000))
+    await q.check()
+    eq([q.state().cause, q.state().fill], ["unknown-limit", null], "window " + JSON.stringify(w) + ": cause and fill")
+    expect(q.steers[0].text.includes("its context-line.json entry has no window either"), "window " + JSON.stringify(w) + ": steer " + q.steers[0].text)
+  }
+})
+
+// #281: a message with its time.created (the desc read's order check needs one).
+const at = (m: any, t: number): any => ({ ...m, time: { created: t } })
+const ASC_PATH = MESSAGE_PATH + "?order=asc&limit=200"
+
+test("#281: the check reads order=desc and stops at the page holding the newest finished step, past zero-token steps", async () => {
+  const r = await readMake()
+  r.orchestrator()
+  r.serve = async (path: string) => path.includes("cursor=n2") ? fail("read past the step's page")
+    : path.includes("cursor=n1") ? json(page([at(assistant("msg_a2", tok(10000)), 20), at(user("msg_u1"), 10)], "n2"))
+      : json(page([at(user("msg_u3"), 50), at(assistant("msg_a3", ZERO), 40), at(user("msg_u2"), 30)], "n1"))
+  await r.check()
+  eq(r.paths, [DESC_PATH, MESSAGE_PATH + "?cursor=n1&limit=200"], "paths")
+  eq([r.state().fill, r.state().cause, r.steers.length], [0.05, null, 0], "fill, cause and steers from the second page")
+  // At its line the marker decides, so the whole history is read too (asc).
+  const q = await readMake()
+  q.orchestrator()
+  const all = [at(user("msg_u1"), 10), at(assistant("msg_a2", tok(82000)), 20)]
+  q.serve = async (path: string) => path.includes("order=asc") ? json(page(all)) : json(page([...all].reverse(), "n1"))
+  await q.check()
+  eq(q.paths, [DESC_PATH, ASC_PATH], "paths at the line")
+  eq([q.state().fill, q.state().cause], [0.41, "line"], "fill and cause at the line")
+})
+
+test("#281: a desc read out of order, within a page or across pages, falls back to the whole asc read", async () => {
+  const asc = [at(user("msg_u1"), 10), at(assistant("msg_a1", tok(10000)), 20)]
+  const variants: Array<[string, (path: string) => Response]> = [
+    ["within a page", () => json(page([at(user("msg_u2"), 10), at(assistant("msg_a1", tok(10000)), 20)], "n1"))],
+    ["across pages", (path) => path.includes("cursor=n1") ? json(page([at(assistant("msg_a1", tok(10000)), 60)])) : json(page([at(user("msg_u3"), 50), at(user("msg_u2"), 40)], "n1"))],
+  ]
+  for (const [label, desc] of variants) {
+    const r = await readMake()
+    r.orchestrator()
+    r.serve = async (path: string) => path.includes("order=asc") ? json(page(asc)) : desc(path)
+    await r.check()
+    expect(fellBack(r), label + ": the fallback's log " + r.logs.join(" | "))
+    eq(r.paths[r.paths.length - 1], ASC_PATH, label + ": the last read")
+    eq([r.state().fill, r.state().cause], [0.05, null], label + ": fill and cause from the asc read")
+  }
+})
+
+test("#281: a history past the page cap whose newest page holds the finished step is checked (no step-read); past the cap in the fallback it stays step-read", async () => {
+  const r = await readMake()
+  r.orchestrator()
+  // Every page has a next cursor (the whole history is longer than 100 pages).
+  r.serve = async () => json(page([at(assistant("msg_a1", tok(10000)), 20), at(user("msg_u1"), 10)], "more"))
+  await r.check()
+  eq([r.paths.length, r.state().fill, r.state().cause, r.steers.length], [1, 0.05, null, 0], "requests, fill, cause and steers")
+  await r.allowed("shell", { command: "echo x" })
+  // Out of order: the asc fallback past 100 pages blocks; checks again do not unblock it.
+  const q = await readMake()
+  q.orchestrator()
+  q.serve = async (path: string) => path.includes("order=desc") ? json(page([at(user("msg_u2"), 10), at(assistant("msg_a1", tok(10000)), 20)], "n1")) : json(page([at(assistant("msg_a1", tok(10000)), 20)], "more"))
+  await q.check()
+  await q.check()
+  eq([q.state().cause, q.steers.length], ["step-read", 1], "cause and steers past the cap in the fallback")
+  expect(q.steers[0].text.includes("GET /api/session/<id>/message has more than 100 pages"), "steer " + q.steers[0].text)
+  await q.refused("shell", { command: "echo x" }, "(step-read)")
+})
+
+test("#284: n3: a session-read block of a session with no step yet is lifted by a good first-call check", async () => {
+  const r = await make()
+  r.orchestrator()
+  await r.check()
+  eq([r.state().cause, r.state().fill], [null, null], "the first check: no step")
+  r.getThrows = true
+  await r.check()
+  eq(r.state().cause, "session-read", "cause with the read failing")
+  r.getThrows = false
+  await r.check()
+  eq([r.state().cause, r.state().blockedSince], [null, null], "lifted by the good read")
+  await r.allowed("shell", { command: "echo x" })
+})
+
+test("#284: n5: an answer without metadata (absent or null) for an unknown session is cached as other and read once", async () => {
+  for (const nullMeta of [false, true]) {
+    const label = nullMeta ? "metadata null" : "no metadata"
+    const r = await make()
+    r.orchestrator()
+    r.message(assistant("msg_a1", tok(82000)))
+    r.getAnswer = (id: string) => ({ data: nullMeta ? { id, metadata: null } : { id } })
+    await r.check()
+    await r.check()
+    await r.allowed("shell", { command: "echo x" })
+    eq([r.state(), r.steers.length, r.reads.length, r.gets], [null, 0, 0, 1], label + ": state, steers, message reads and session reads")
+    expect(!r.logs.some((l: string) => l.includes("cannot be read")), label + ": logs " + r.logs.join(" | "))
+  }
+})
+
+// #284 fix 1: ctx.session.get and the server's GET /api/session/<id> answer `id` plainly (no metadata, or null).
+const plainly = (r: any, id: string, nullMeta: boolean): void => {
+  const answer = (): any => ({ data: nullMeta ? { id, metadata: null } : { id } })
+  r.getAnswer = (x: string) => {
+    if (x === id) return answer()
+    const s = r.sessions.get(x)
+    if (s === undefined) throw new Error("no such session")
+    return { data: s }
+  }
+  const inner = r.serve
+  r.serve = async (path: string, signal: AbortSignal) => path === "/api/session/" + encodeURIComponent(id) ? json(answer()) : await inner(path, signal)
+}
+
+test("#284: fix 1: a plain answer for a known orchestrator (by role, or only by a written check) is a failed read at the check, classify, a drive, the scan and compaction; never cached as other", async () => {
+  for (const nullMeta of [false, true]) {
+    const label = nullMeta ? "metadata null" : "no metadata"
+    // Known by role only (the subscriber classified it; no check yet): the check blocks it (session-read).
+    const r = await make()
+    r.serveSessions()
+    r.orchestrator("k1")
+    await r.step(tok(10000), "k1")
+    plainly(r, "k1", nullMeta)
+    // The scan probes a listed orchestrator no check has written (applied 0): its probe blocks it.
+    await r.api.scan()
+    eq(r.state("k1")?.cause, "session-read", label + ": the scan blocks it")
+    await r.check("k1")
+    eq(r.state("k1")?.cause, "session-read", label + ": by role: cause")
+    await r.refused("shell", { command: "echo x" }, "(session-read)", "k1")
+    const gets = r.gets
+    await r.check("k1")
+    expect(r.gets > gets, label + ": a later check reads the session again")
+    // Compaction: no handoff added, the role not cached.
+    eq(await r.compact(r5Request("k1")), r5Request("k1"), label + ": compaction's request")
+    r.getAnswer = null
+    await r.check("k1")
+    eq([r.state("k1")?.cause, r.state("k1")?.fill], [null, 0.05], label + ": after compaction, a good read")
+    // A drive of a session at its line keeps its state and block.
+    const id = nullMeta ? "k284dn" : "k284da"
+    const d = await atLine({ id })
+    plainly(d, id, nullMeta)
+    await d.drive(id)
+    eq([d.state(id)?.cause, posts(d).length], ["line", 0], label + ": the drive: state, block and creates")
+    await d.check(id)
+    eq(d.state(id)?.cause, "line", label + ": a check after the drive")
+    // Known only by a written check (its role evicted by 10000 other sessions): classify logs, remembers nothing.
+    const q = await make()
+    q.orchestrator("k2")
+    await q.step(tok(10000), "k2")
+    await q.check("k2")
+    const workers = Array.from({ length: 10000 }, (_, i) => "w284" + String(i))
+    for (const w of workers) q.sessions.set(w, { id: w, location: { directory: fx.worktree }, metadata: { role: "worker" } })
+    await Promise.all(workers.map((w) => q.rawCheck(w)))
+    await settle()
+    plainly(q, "k2", nullMeta)
+    await q.step(tok(10000), "k2")
+    await settle()
+    expect(logged(q, "session k2: its metadata cannot be read, so it is not acted on") >= 1, label + ": classify's log " + q.logs.slice(-5).join(" | "))
+    await q.check("k2")
+    eq(q.state("k2")?.cause, "session-read", label + ": by a written check only: cause")
+  }
+})
+
+test("#328: m1: a tool call during a slow marker post waits for it, then reads the decision; a check of another instance during the post does not adopt", async () => {
+  const id = "m328a"
+  const marker = steerIdOf(id, "reloadFailed")
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  const gate = deferred<void>()
+  r.synthetic = async (x: any) => { if (x.id === marker) await gate.promise; return { data: { id: x.id } } }
+  r.clock = 2000
+  const d = r.drive(id)
+  await settle()
+  const c = r.call("shell", { command: "echo x" }, id)
+  expect(!(await settled(c)), "the tool call did not wait for the marker post")
+  gate.resolve()
+  await d
+  await c
+  eq([r.state(id).cause, r.state(id).reloadFailed], [null, true], "unblocked after the post")
+  // Another instance's check during the post.
+  const b = "m328b"
+  const p = await atLine({ id: b, failureWaitMs: 1000 })
+  const gate2 = deferred<void>()
+  p.synthetic = async (x: any) => { if (x.id === steerIdOf(b, "reloadFailed")) await gate2.promise; return { data: { id: x.id } } }
+  p.clock = 2000
+  const e = p.drive(b)
+  await settle()
+  const q = await fresh(p)
+  q.clock = 2000
+  await q.check(b)
+  eq(q.state(b)?.reloadFailed, false, "the other instance's check during the post")
+  gate2.resolve()
+  await e
+  await q.drive(b)
+  eq([q.state(b)?.reloadFailed, q.state(b)?.cause], [true, null], "adopted after the post")
+})
+
+test("#328: m1: a tool call waits at most 5 s for a marker post that never ends", async () => {
+  const id = "m328h"
+  const marker = steerIdOf(id, "reloadFailed")
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  r.synthetic = async (x: any) => { if (x.id === marker) await new Promise(() => undefined); return { data: { id: x.id } } }
+  r.clock = 2000
+  void r.drive(id)
+  await settle()
+  const started = Date.now()
+  try { await r.call("shell", { command: "echo x" }, id) } catch { /* the decision read after the wait */ }
+  const took = Date.now() - started
+  expect(took >= 4500 && took < 9000, "the tool call took " + String(took) + " ms")
+})
+
+test("#328: m2: a marker with no metadata key and fresh marks gets reloadFailed written with the matched cause and its time.created, or the generic cause", async () => {
+  // A real marker's text (no-handoff).
+  const src = "m328s"
+  const s = await atLine({ id: src, failureWaitMs: 1000 })
+  s.clock = 2000
+  await s.drive(src)
+  const text = s.steers.find((x: any) => x.id === steerIdOf(src, "reloadFailed"))?.text
+  expect(typeof text === "string" && text.includes("no-handoff"), "the source marker " + JSON.stringify(s.steers))
+  for (const [id, markerText, cause] of [["m328m", text, "no-handoff"], ["m328g", "marker", "step-read"]] as Array<[string, string, string]>) {
+    const r = await make()
+    r.serveSessions()
+    r.deliver = true
+    r.orchestrator(id, { run: id })
+    r.message({ id: steerIdOf(id, "reloadFailed"), type: "user", text: markerText, time: { created: 1500 } }, id)
+    await r.step(tok(10000), id)
+    await r.check(id)
+    await r.drive(id)
+    eq(metaOf(r, id).reloadFailed, { at: new Date(1500).toISOString(), cause }, id + ": the written reloadFailed")
+    eq([r.state(id).reloadFailed, r.state(id).cause, posts(r).length], [true, null, 0], id + ": state and creates")
+  }
+})
+
+test("#329: another process's different reloadFailed: the earlier by `at` is kept (ours written again when theirs replaced it), both logged once", async () => {
+  for (const [id, theirAt, kept] of [["p329e", 1000, "theirs"], ["p329l", 5000, "ours"]] as Array<[string, number, string]>) {
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    const theirs = { at: new Date(theirAt).toISOString(), cause: "successor-create" }
+    const ours = { at: new Date(2000).toISOString(), cause: "no-handoff" }
+    const inner = r.ctx.session.update
+    let n = 0
+    r.ctx.session.update = async (x: any) => {
+      const answer = await inner(x)
+      // The other process's write lands right after our first.
+      if (++n === 1) r.sessions.get(id).metadata = { ...r.sessions.get(id).metadata, reloadFailed: theirs }
+      return answer
+    }
+    r.clock = 2000
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, r.updates.length], [kept === "theirs" ? theirs : ours, kept === "theirs" ? 1 : 2], id + ": the metadata and writes")
+    const line = `session ${id}: another writer's reloadFailed`
+    eq(logged(r, line), 1, id + ": logs " + r.logs.join(" | "))
+    expect(r.logs.some((l: string) => l.includes(line) && l.includes(String(theirs.at)) && l.includes(ours.at) && l.includes(kept === "theirs" ? "kept: theirs" : "this one, written again")), id + ": both values logged")
+  }
+})
+
+test("#330: a model that is no provider/model name never appears in any steer or refusal", async () => {
+  const bad = ["-rf/x", "acme/m x", "acme/m\u0007z", "a".repeat(401) + "/m", "zz:9/ä"]
+  for (const model of bad) {
+    const r = await make()
+    r.orchestrator()
+    await r.step(tok(82000))
+    await r.check("s1", model)
+    const refusal = await r.refused("shell", { command: "echo x" }, "(unknown-limit)")
+    eq(r.state().cause, "unknown-limit", JSON.stringify(model) + ": cause")
+    expect(!(JSON.stringify(r.steers) + refusal).includes(JSON.stringify(model).slice(1, -1)) && !r.steers.some((s: any) => s.text.includes(model)), JSON.stringify(model) + ": named in " + JSON.stringify(r.steers) + refusal)
+  }
 })
 
 // Registered last: its instance's drive timer keeps running (unref'd) after the case, kicking any pending sweep.

@@ -588,6 +588,16 @@ times. Run on `cf1aad3` (2026-12-03, 15/15 green): the turn made 1 request with 
 delivered; posted again with the same id", the steer was listed once within 120 s, one stub request carried it, and the
 next check found it listed and did not send it again.
 
+## HX-281-desc-cursor (#281, #330)
+
+`SuccessionCases.HX_281_desc_cursorAsync`: three turns of an orchestrator session, then
+`GET /api/session/<id>/message?order=desc&limit=2` and `?cursor=<cursor.next>&limit=2` (no order on a cursor page, as
+the plugin's readNewest sends it) until no next. To record: whether the cursor pages keep the order. Run on the
+working tree over `5f8e5de` (2026-12-04, 1/1 green): 9 messages in 5 pages of at most 2, then a 6th empty page with no
+next; every message has a numeric `time.created`, not increasing within and across pages, and the ids are exactly the
+`order=asc` read's in reverse. The cursor itself is base64 JSON `{"id":<last message id>,"order":"desc","direction":"next"}`,
+so 2.4.2 carries the order in the cursor: a cursor page keeps it without an `order` parameter.
+
 ## HX-R3-reload-realm (P3-13, route 1)
 
 `SuccessionCases.HX_R3_reload_realmAsync`: a probe dropped into the global plugin folder and the reload plugin's entry

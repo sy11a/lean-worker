@@ -576,6 +576,74 @@ public sealed class SuccessionCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// A message's <c>time.created</c> when it is a number, else null.
+    /// </summary>
+    private static double? CreatedOf(JsonNode? message) =>
+        message?["time"]?["created"] is JsonValue v && v.TryGetValue(out double t) ? t : null;
+
+    /// <summary>
+    /// <paramref name="id"/>'s messages newest first, 2 a page: <c>?order=desc&amp;limit=2</c>, then
+    /// <c>?cursor=&lt;next&gt;&amp;limit=2</c> until no next or an empty page (100 pages at most); each page's line and the
+    /// messages' ids and <c>time.created</c> in the order read.
+    /// </summary>
+    private static async Task<(List<string> Pages, List<(string Id, double? Created)> Messages)> DescPagesAsync(OpencodeServer server, string id)
+    {
+        List<string> pages = [];
+        List<(string Id, double? Created)> read = [];
+        string? query = "?order=desc&limit=2";
+        for (int page = 0; page < 100 && query is not null; page++)
+        {
+            (int status, string body) = await server.GetAsync("/api/session/" + Uri.EscapeDataString(id) + "/message" + query, Cancel);
+            Assert.True(status is 200, "GET " + query + ": " + Text(status) + " " + body);
+            JsonNode? doc = JsonNode.Parse(body);
+            JsonArray data = doc?["data"] as JsonArray ?? [];
+            List<(string Id, double? Created)> items = [.. data.Select(m => (HookLog.Text(m?["id"]) ?? "(none)", CreatedOf(m)))];
+            read.AddRange(items);
+            pages.Add(query + ": " + string.Join(", ", items.Select(x => x.Id + "@" + (x.Created?.ToString("R", CultureInfo.InvariantCulture) ?? "none"))));
+            string? next = HookLog.Text(doc?["cursor"]?["next"]);
+            query = string.IsNullOrEmpty(next) || data.Count is 0 ? null : "?cursor=" + Uri.EscapeDataString(next) + "&limit=2";
+        }
+
+        return (pages, read);
+    }
+
+    /// <summary>
+    /// HX-281-desc-cursor (#281, #330): after three turns of an orchestrator session (below its line),
+    /// <c>GET /api/session/&lt;id&gt;/message?order=desc&amp;limit=2</c>, then <c>?cursor=&lt;cursor.next&gt;&amp;limit=2</c>
+    /// as the plugin's readNewest sends it (no order on a cursor page), until no next. Expected: more than one page, every
+    /// message with a numeric <c>time.created</c>, not increasing within and across pages, and the ids the full
+    /// <c>order=asc</c> read's in reverse (the cursor keeps the order).
+    /// </summary>
+    [Fact]
+    public async Task HX_281_desc_cursorAsync()
+    {
+        OpencodeServer server = await StartAsync();
+        await using EventStream events = await EventStream.OpenAsync(server, Cancel);
+        string id = await OrchestratorAsync(server, "20261204-120000-orchestrator-00000281");
+        for (int i = 0; i < 3; i++)
+        {
+            _ = await TurnAsync(server, events, id, "turn " + Text(i + 1) + " of the desc cursor measure", TimeSpan.FromSeconds(2));
+        }
+
+        (List<string> pages, List<(string Id, double? Created)> desc) = await DescPagesAsync(server, id);
+        JsonArray asc = await MessagesAsync(server, id);
+        List<string> ascIds = [.. asc.Select(m => HookLog.Text(m?["id"]) ?? "(none)")];
+        List<string> descIds = [.. desc.Select(x => x.Id)];
+        bool timed = desc.TrueForAll(x => x.Created is not null);
+        bool newestFirst = timed && desc.Zip(desc.Skip(1)).All(p => p.First.Created >= p.Second.Created);
+        bool reversed = descIds.SequenceEqual(Enumerable.Reverse(ascIds), StringComparer.Ordinal);
+        string seen = "session " + id + ", " + Text(pages.Count) + " desc pages of 2, " + Text(descIds.Count) + " messages; asc read " + Text(ascIds.Count)
+            + "\nall timed: " + timed + "; newest first within and across pages: " + newestFirst + "; the asc ids reversed: " + reversed
+            + "\npages:\n" + string.Join('\n', pages) + "\nasc ids: " + string.Join(", ", ascIds);
+        GuardRun.Note(nameof(HX_281_desc_cursorAsync), seen);
+
+        Assert.True(pages.Count > 1, "one desc page only:\n" + seen);
+        Assert.True(timed, "a message without a numeric time.created:\n" + seen);
+        Assert.True(newestFirst, "the desc read is not newest first across its cursor pages:\n" + seen);
+        Assert.True(reversed, "the desc pages are not the asc read reversed:\n" + seen);
+    }
+
+    /// <summary>
     /// HX-R3-reload-realm (the change report's route 1): with the plugins loaded, a probe module is dropped into the global
     /// plugin folder (HX-M7-plugin-load r2: a new file there sets up every plugin again) and the reload plugin's entry is
     /// rewritten unchanged (r1: a rewritten file is evaluated again). The probe logs, when evaluated and at each setup,
