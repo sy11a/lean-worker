@@ -422,6 +422,15 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     private static bool IsMessageRead(FakeV2Server.Seen r) =>
         r.Method is "GET" && r.PathAndQuery.Contains("/message", StringComparison.Ordinal);
 
+    private static bool IsActiveRead(HttpRequestMessage request) =>
+        request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath is "/api/session/active";
+
+    /// <summary>
+    /// M2 (#249): <c>GET /api/session/active</c> answers no session active (idle at the re-read), set explicitly.
+    /// </summary>
+    private static HttpResponseMessage? IdleAnswer(HttpRequestMessage request) =>
+        IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{}}") : null;
+
     /// <summary>
     /// A finished root assistant message of the re-read, priced as <see cref="ModelId"/>.
     /// </summary>
@@ -500,7 +509,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         JsonObject answer = new() { ["data"] = new JsonArray(Message("msg_1", 30_000), Message("msg_2", 100), Message("msg_3", 50_000)) };
         Launched run = await LaunchAsync((server, id, runDir, token) =>
         {
-            server.Before = (request, _) => Task.FromResult(LockAnswer(request)
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request) ?? IdleAnswer(request)
                 ?? (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/message", StringComparison.Ordinal)
                     ? FakeV2Server.Answer(HttpStatusCode.OK, answer.ToJsonString())
                     : null));
@@ -518,14 +527,39 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     [Fact]
     public async Task W2_a_failed_re_read_after_the_stop_is_a_note_and_the_run_still_endsAsync()
     {
-        // #249: the server answers the re-read 404 (no Before route for it).
-        Launched run = await LaunchAsync((server, id, runDir, token) => CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token), o => o.MaxBudgetUsd = 0.01m);
+        // #249: the server answers the re-read 404 (no Before route for it); the session is idle at the re-read.
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request) ?? IdleAnswer(request));
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o => o.MaxBudgetUsd = 0.01m);
 
         Assert.True(run.Code is 1, Why(run));
         Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
         _ = Assert.Single(_seen, r => IsMessageRead(r));
         Assert.Equal(2, run.Summary["api_calls"]!.GetValue<int>());
         Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the session's messages could not be re-read after the stop", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task W2_a_session_only_the_re_read_finds_running_is_still_running_in_the_notes_and_nothing_is_readAsync()
+    {
+        // M2 (#249): the stop saw the session's end (no state read of its own); the re-read's state read fails, so the
+        // session is taken as still running: the run's StillRunning, a note, and no message read.
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request)
+                ?? (IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.InternalServerError, "{}") : null));
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is not 0, Why(run));
+        Assert.NotEqual(RunEnd.Success, run.Summary["status"]!.GetValue<string>(), StringComparer.Ordinal);
+        Assert.Contains(_seen, r => r.Method is "GET" && r.PathAndQuery.StartsWith("/api/session/active", StringComparison.Ordinal));
+        Assert.DoesNotContain(_seen, r => IsMessageRead(r));
+        string note = Assert.Single(Notes(run), n => n.Contains("was still running after the stop", StringComparison.Ordinal));
+        Assert.StartsWith($"the opencode 2 session {run.Id} was still running after the stop (the budget cap's final turn, before the re-read): its state could not be read: ", note, StringComparison.Ordinal);
+        Assert.EndsWith("; a turn the steer started is not metered", note, StringComparison.Ordinal);
     }
 
     [Fact]

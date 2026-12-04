@@ -296,18 +296,97 @@ public sealed class ReportSectionsTests
     }
 
     [Theory]
-    [InlineData("- bash `rm -rf x` since 1 < 2")]
-    [InlineData("- bash `rm -rf x` (a <= b)")]
-    [InlineData("- bash `rm -rf x` <")]
-    [InlineData("- bash `rm -rf x` <1>")]
-    [InlineData("- bash `rm -rf x`, see [the docs](https://example.com/a)")]
-    [InlineData("- bash `rm -rf x`, see [the docs][1]")]
-    [InlineData("- bash `rm -rf x` [a]: b")]
-    public void A_plain_less_than_sign_or_a_normal_link_still_counts(string item)
+    [InlineData("- bash `rm -rf x` since 1 < 2", true)]
+    [InlineData("- bash `rm -rf x` (a <= b)", true)]
+    [InlineData("- bash `rm -rf x` <", true)]
+    [InlineData("- bash `rm -rf x` <1>", true)]
+    [InlineData("- bash `rm -rf x` [a]: b", true)]
+    [InlineData("- bash `rm -rf x`, see [the docs](https://example.com/a)", false)]
+    [InlineData("- bash `rm -rf x`, see [the docs][1]", false)]
+    public void A_plain_less_than_sign_still_counts_and_a_visible_link_fails_closed(string item, bool covered)
+    {
+        Assert.Equal(covered, Covers(Lines("## Refused actions", item)));
+        Assert.Equal(!covered, ReportSections.Hidden(item));
+    }
+
+    // ---- M1 (#250): link targets and titles, image alt text, reference labels, footnote references ----
+
+    [Theory]
+    [InlineData("a link target", "- [done]( bash \"rm -rf x\")", "](")]
+    [InlineData("a link title", "- [done](u ' bash rm -rf x ')", "](")]
+    [InlineData("an image's alt text", "- ok ![ bash rm -rf x ](i.png)", "![")]
+    [InlineData("a full reference link's label", "- [ok][ bash rm -rf x ]", "][")]
+    [InlineData("a footnote reference", "- ok [^ bash rm -rf x ]", "[^")]
+    public void A_pair_named_where_a_rendered_link_hides_it_is_not_covered(string why, string item, string shape)
+    {
+        Assert.False(Covers(Lines("## Refused actions", item)), why);
+        Assert.False(Covers(Lines("[1]: /u", "[^ bash rm -rf x ]: x", "## Refused actions", item)), "with a definition before the section: " + why);
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "- see " + shape)), "on another line: " + why);
+        Assert.True(ReportSections.Hidden(shape), shape);
+        Assert.True(ReportSections.Hidden("x" + shape + "y"), shape);
+    }
+
+    [Theory]
+    [InlineData("- bash rm -rf x [a] (b)")]
+    [InlineData("- bash rm -rf x [a] [b]")]
+    [InlineData("- bash rm -rf x ! [a]")]
+    [InlineData("- bash rm -rf x [ ^a]")]
+    public void Brackets_without_a_hiding_shape_still_count(string item)
     {
         Assert.True(Covers(Lines("## Refused actions", item)), item);
         Assert.False(ReportSections.Hidden(item), item);
     }
+
+    // ---- minor 5 (#250): odd line breaks before the section ----
+
+    [Theory]
+    [InlineData(0x2028)]
+    [InlineData(0x2029)]
+    [InlineData(0x0085)]
+    [InlineData(0x000B)]
+    [InlineData(0x000C)]
+    public void An_odd_line_break_in_a_line_before_the_heading_means_not_covered(int codePoint)
+    {
+        string odd = ((char)codePoint).ToString();
+        Assert.False(Covers(Lines("text" + odd + "<!--", "## Refused actions", "- bash rm -rf x")), "opening a comment");
+        Assert.False(Covers(Lines("text" + odd + "```", "## Refused actions", "- bash rm -rf x")), "opening a fence");
+        Assert.False(Covers(Lines("plain" + odd + "text", "## Refused actions", "- bash rm -rf x")), "harmless fragment");
+        Assert.False(Covers(Lines("```", "a" + odd + "b", "```", "## Refused actions", "- bash rm -rf x")), "inside a fence");
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "## Next", "a" + odd + "b")), "after the section");
+        Assert.True(Covers(Lines("plain text", "## Refused actions", "- bash rm -rf x")), "the same report without it");
+    }
+
+    // ---- minor 6 (#250): control and bidi characters in a section line ----
+
+    public static TheoryData<int> Controls()
+    {
+        TheoryData<int> data = [0x00, 0x01, 0x07, 0x08, 0x1B, 0x1F, 0x200E, 0x200F, 0x061C];
+        foreach (int c in Enumerable.Range(0x202A, 5).Concat(Enumerable.Range(0x2066, 4)))
+        {
+            data.Add(c);
+        }
+
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Controls))]
+    public void A_control_or_bidi_character_in_a_section_line_means_not_covered(int codePoint)
+    {
+        string c = ((char)codePoint).ToString();
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x " + c)), "on the item");
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "text " + c + " more")), "on a later line");
+        Assert.False(Covers(Lines("## Refused actions", "- other" + c, "- bash rm -rf x")), "on an earlier line");
+        Assert.True(ReportSections.Hidden(c));
+    }
+
+    [Fact]
+    public void Esc_hiding_text_on_a_terminal_means_not_covered() =>
+        Assert.False(Covers(Lines("## Refused actions", "- \u001b[8m bash rm -rf x \u001b[0m")));
+
+    [Fact]
+    public void A_tab_is_no_control_that_hides_text() =>
+        Assert.False(ReportSections.Hidden("-\tbash\trm -rf x"));
 
     // ---- partial lists ----
 

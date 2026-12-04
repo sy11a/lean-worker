@@ -489,6 +489,48 @@ public sealed class V2FinalTurnTests : IDisposable
     }
 
     [Fact]
+    public async Task A_close_during_the_lock_with_a_failed_lock_step_is_logged_as_suchAsync()
+    {
+        // #248 (minor 7b): the run's end arrives while the metadata PATCH is held, then the permissions PATCH fails.
+        using SemaphoreSlim entered = new(0);
+        using SemaphoreSlim release = new(0);
+        _api.Before = kind =>
+        {
+            if (kind is not "permissions")
+            {
+                return;
+            }
+
+            throw new LaunchException("HTTP 500");
+        };
+        _api.Hold = async kind =>
+        {
+            if (kind is not "metadata")
+            {
+                return;
+            }
+
+            _ = entered.Release();
+            await release.WaitAsync(TestContext.Current.CancellationToken);
+        };
+        V2FinalTurn turn = Turn();
+        turn.Reached();
+        Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the PATCH never started");
+
+        Task closing = turn.CloseAsync();
+        _ = release.Release();
+        await closing.WaitAsync(TimeSpan.FromSeconds(30), TimeProvider.System, TestContext.Current.CancellationToken);
+
+        Assert.Equal(["metadata", "permissions"], _api.Kinds);
+        Assert.Equal(0, turn.Steers);
+        string failure = turn.Failure!;
+        Assert.StartsWith("the budget cap's final turn: the permissions PATCH (deny all but the report write) failed", failure, StringComparison.Ordinal);
+        Assert.Contains(failure, Logged(), StringComparer.Ordinal);
+        _ = Assert.Single(Logged(), l => l.Equals("the budget cap's final turn: the session ended during the lock; a lock step failed, no steer was sent", StringComparison.Ordinal));
+        Assert.DoesNotContain(Logged(), l => l.Contains("the lock was completed", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task The_lock_is_noted_active_once_after_the_metadata_PATCH_and_before_the_permissions_PATCH_is_sentAsync()
     {
         // #251: refusals after the lock count from the permissions PATCH on.

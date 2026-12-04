@@ -443,6 +443,59 @@ public sealed class RefusalsTests
     public void MissingToolName_reads_the_quoted_or_bare_name(string message, string? name) =>
         Assert.Equal(name, Refusals.MissingToolName(message));
 
+    // ---- minor 3 (#251): a missing-tool failure never joins the asks ----
+
+    private static (string Action, string Resource, int Count)[] Items(Refusals r) =>
+        [.. r.ToJson().Select(i => Item(i)).Select(i => (i.Action, i.Resources.Single(), i.Count)).OrderBy(i => i.Action, StringComparer.Ordinal)];
+
+    [Fact]
+    public void After_the_lock_a_missing_tool_failure_leaves_an_older_rejected_ask_naming_no_call_alone()
+    {
+        Refusals r = new();
+        Call(r, "c1", "bash", "one");
+        Asked(r, "per_1", callId: null, Shell, "ONE");
+        Replied(r, "per_1");
+
+        r.LockActive();
+        Call(r, "c2", "bash", "ls");
+        Failed(r, "c2", Refusals.MissingToolType, NoBash);
+
+        Assert.Equal(2, r.Total);
+        Assert.Equal([("bash", "ls", 1), (Shell, "ONE", 1)], Items(r));
+    }
+
+    [Fact]
+    public void After_the_lock_a_missing_tool_failure_leaves_an_older_rejected_ask_to_its_own_failure()
+    {
+        Refusals r = new();
+        Call(r, "c1", "bash", "one");
+        Asked(r, "per_1", callId: null, Shell, "ONE");
+        Replied(r, "per_1");
+
+        r.LockActive();
+        Call(r, "c2", "bash", "ls");
+        Failed(r, "c2", Refusals.MissingToolType, NoBash);
+        Failed(r, "c1");
+
+        Assert.Equal(2, r.Total);
+        Assert.Equal([("bash", "ls", 1), (Shell, "ONE", 1)], Items(r));
+    }
+
+    [Fact]
+    public void After_the_lock_a_later_rejected_ask_naming_no_call_still_counts_after_a_missing_tool_failure()
+    {
+        Refusals r = new();
+        r.LockActive();
+        Call(r, "c1", "bash", "ls");
+        Failed(r, "c1", Refusals.MissingToolType, NoBash);
+
+        Asked(r, "per_2", callId: null, Shell, "TWO");
+        Replied(r, "per_2");
+
+        Assert.Equal(2, r.Total);
+        Assert.Equal([("bash", "ls", 1), (Shell, "TWO", 1)], Items(r));
+    }
+
     [Fact]
     public void After_the_lock_a_no_tool_named_failure_without_a_readable_name_falls_back_to_the_calls_tool()
     {
