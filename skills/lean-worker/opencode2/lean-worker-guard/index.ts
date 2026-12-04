@@ -41,7 +41,8 @@
 //      control character but tab and newline (m1), pass the redirect scanner shared with v1, and every simple command
 //      of it must be asked by the session's own shell rules (see below); then it is rewritten into the session's
 //      sandbox, `<prefix> '<command>'`, where <prefix> is the bwrap invocation the floor's shell rules carry
-//      (FloorV2.SandboxPrefix, rebuilt here from the session and compared token by token, m9), and that exact text is
+//      (FloorV2.SandboxPrefix, rebuilt here from the session and compared token by token, m9; it ends with the fixed
+//      epilogue script WRAP_TAIL, #331), and that exact text is
 //      recorded for the call id. If bwrap does not run here, the floor holds no sandbox prefix, or evaluate is not
 //      registered, every shell call is refused. Every find, rg and grep piece is also parsed into argv as bash does
 //      (quote removal, escapes): a piece with an expansion the parser does not model (`$`, a backtick, a substitution,
@@ -496,10 +497,25 @@ const scanCommand = (cmd: string, directory: string): string | null => {
 
 const PREFIX = "lean-worker-guard: "
 const BWRAP = "/usr/bin/bwrap"
-const WRAP_TAIL = " -- /bin/bash -c"
+// #331: the end of every sandbox prefix (FloorV2.ShellScript, FloorV2.ShellScriptName): bwrap runs a fixed outer bash
+// script whose $1 is the model's command (still the one single-quoted word after the prefix). The script runs that
+// command in a child bash, so an `exit` or `exec` in it, or a signal that kills it, ends only the child and the rest
+// of the script still runs: it keeps the command's status, sends SIGKILL to every other process of the pid namespace
+// (`kill -1` reaches all but pid 1 and the caller) and exits with that status. With --as-pid-1 (SANDBOX_HEAD) the
+// outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from inside the namespace
+// (`kill -KILL $PPID`, the command's own `kill -KILL -1`), so the epilogue still runs, and its exit kills every process
+// left in the namespace. Before this bwrap's own pid 1 could wait on a background process a command left running
+// (`(sleep 4242 &)`) after its parent bwrap was gone, as --die-with-parent did not end it (kept for the timeout or
+// abort route). A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`). The `kill` runs with its stderr
+// closed (`2>&-`), not sent to /dev/null: a command could replace /dev/null in a writable /dev with a FIFO, and
+// opening it would block pid 1 in the epilogue. The script holds no `'`, `?`, `*` or backslash (the floor's wildcard
+// reads `?` and `*`), so the floor rules match it literally; `${PIPESTATUS[0]}` stands for `$?` for that reason.
+const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
+const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
 const REFUSED = ": 'lean-worker-guard refused' "
-// The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape.
-const SANDBOX_HEAD = [BWRAP, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",
+// The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape. --as-pid-1
+// (#331): the outer script of WRAP_TAIL is the namespace's pid 1; checkBwrap probes with it.
+const SANDBOX_HEAD = [BWRAP, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"]
 const KNOWN_HOOKS = new Set(["tool:execute.before", "tool:execute.after", "permission:evaluate"])
 const HOOKS: ReadonlyArray<readonly [string, string]> = [["tool", "execute.before"], ["tool", "execute.after"], ["permission", "evaluate"]]
@@ -725,9 +741,11 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
   const env = ["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR",
     "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
     "--setenv", "XDG_CONFIG_HOME", home + "/.config", "--setenv", "XDG_DATA_HOME", home + "/.local/share",
-    "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache", "--", "/bin/bash", "-c"]
+    "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache"]
   for (const tok of env) take(tok, "the environment part")
-  if (k !== t.length) bad("tokens after `-- /bin/bash -c`")
+  // #331: exactly the fixed tail with its epilogue script, token by token; the old `-- /bin/bash -c` end is refused.
+  for (const tok of WRAP_TAIL.trim().split(" ")) take(tok, "the shell and its epilogue")
+  if (k !== t.length) bad("tokens after the shell's epilogue")
 }
 
 // Whether <runDir>/wrapup.json is there (W1: the launcher wrote it at the line). Any entry of that name counts, a link
@@ -896,7 +914,7 @@ let bwrapRuns = false
 const checkBwrap = (): boolean => {
   try {
     if (!existsSync(BWRAP)) return false
-    const r = spawnSync(BWRAP, ["--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+    const r = spawnSync(BWRAP, ["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
       { timeout: 10000, stdio: "ignore", env: {} })
     return r.status === 0
   } catch {
@@ -1253,7 +1271,9 @@ const isReportWrite = (tool: string, input: any, session: Session): boolean => {
 // M3: one tool call at a time per session. execute.before takes the session's lock and execute.after releases it, as
 // does every failure path the guard sees (a throw in before, a deny in evaluate for a call it knows, the call's
 // session.tool.failed/success event); a call that cannot take the lock within LOCK_WAIT_MS is refused. So no tool shell
-// runs while a server-side file tool checks and uses its paths (bwrap's pid 1 exit ends whatever a shell left running).
+// runs while a server-side file tool checks and uses its paths (the prefix's epilogue kills whatever a shell left
+// running when its command ends, and its exit as the namespace's pid 1, --as-pid-1, then tears the namespace down;
+// #331, WRAP_TAIL).
 // N1: the lock is held by a token (a guard-wide counter), never by a call id, so only the release of that token frees it.
 type Lock = { holder: number | null; waiters: Array<() => boolean> }
 

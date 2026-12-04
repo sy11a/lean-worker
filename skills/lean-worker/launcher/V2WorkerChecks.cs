@@ -291,7 +291,7 @@ internal static class V2WorkerChecks
             RedirectStandardError = true,
             RedirectStandardInput = true,
         };
-        foreach (string arg in (string[])["--die-with-parent", "--new-session", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"])
+        foreach (string arg in (string[])["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"])
         {
             psi.ArgumentList.Add(arg);
         }

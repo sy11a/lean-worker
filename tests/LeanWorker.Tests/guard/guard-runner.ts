@@ -95,10 +95,15 @@ const makeGuard = async (floor: string | any[] = "bash", opts: Opts = {}, extra:
 const isRefused = (c: any): boolean => String(c.input.command).startsWith(REFUSED)
 // The refusal's text: the marker's quoted word, unquoted.
 const reasonOf = (c: any): string => String(c.input.command).slice(REFUSED.length).replace(/^'|'$/g, "").replaceAll("'\\''", "'")
+// #331: the fixed end of every sandbox prefix (FloorV2.ShellScript, ShellScriptName; the guard's WRAP_TAIL).
+const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
+const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
+// The floor's sandbox prefix: its shell rule's text up to and including the script's name (`lean-worker-shell`), before
+// the rule's own quoted pattern.
 const wrapOf = (floor: string): string => {
   const r = fx.floors[floor].find((x: any) => x.action === "shell" && x.resource.startsWith("/usr/bin/bwrap "))
-  const at = r.resource.indexOf(" -- /bin/bash -c '")
-  return r.resource.slice(0, at + " -- /bin/bash -c".length)
+  const at = r.resource.indexOf(" lean-worker-shell '")
+  return r.resource.slice(0, at + " lean-worker-shell".length)
 }
 const quote = (s: string): string => "'" + s.replace(/'/g, "'\\''") + "'"
 const throws = async (fn: () => Promise<unknown>, part: string): Promise<string> => {
@@ -380,7 +385,14 @@ test("shape: a forged prefix is refused (every tool, as the session cannot be re
     ["a writable bind of the v2 home", forge(fx.floors.bash, "--bind " + fx.runDir + "/sandbox/tmp /tmp", "--bind " + fx.home + " " + fx.home + " --bind " + fx.runDir + "/sandbox/tmp /tmp")],
     ["no --unshare-pid", forge(fx.floors.bash, " --unshare-pid", "")],
     ["a password variable kept", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", "")],
-    ["an extra token at the end", forge(fx.floors.bash, " -- /bin/bash -c", " -- /bin/bash -c -x")],
+    ["an extra token after -c", forge(fx.floors.bash, " -- /bin/bash -c", " -- /bin/bash -c -x")],
+    // #331: the outer script as the namespace's pid 1 and its epilogue, token by token.
+    ["no --as-pid-1", forge(fx.floors.bash, " --as-pid-1", "")],
+    ["the old tail (-- /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
+    ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "")],
+    ["the epilogue's stderr sent to /dev/null (the pre-review script)", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; ")],
+    ["another script name", forge(fx.floors.bash, "' lean-worker-shell", "' lw-shell")],
+    ["an extra token after lean-worker-shell", forge(fx.floors.bash, "' lean-worker-shell", "' lean-worker-shell -x")],
     ["two prefixes", [...fx.floors.bash, { action: "shell", resource: wrap.replace("--new-session", "--new-session --share-net") + " 'x'", effect: "ask" }]],
   ]
   let n = 0
@@ -389,6 +401,46 @@ test("shape: a forged prefix is refused (every tool, as the session cannot be re
     await throws(() => g.call("shell", { command: "echo a" }, "f" + n++), "cannot be read")
     const r = await g.ev({ action: "shell", resources: [wrap + " 'echo a'"], source: { id: "x" } })
     expect(r.effect === "deny", why + ": evaluate " + r.effect)
+  }
+})
+
+test("shape (#331): the prefix has --as-pid-1 after --unshare-pid and ends with the fixed epilogue script, every forge changes it", async () => {
+  const wrap = wrapOf("bash")
+  const t = wrap.split(" ")
+  expect(t.indexOf("--as-pid-1") === t.indexOf("--unshare-pid") + 1, "--as-pid-1 is not right after --unshare-pid: " + wrap)
+  expect(wrap.endsWith(WRAP_TAIL), "the prefix does not end with the epilogue: " + wrap)
+  for (const c of ["'", "?", "*", "\\"]) expect(!SHELL_SCRIPT.includes(c), "the script holds " + c)
+  // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
+  for (const [from, to] of [[" --as-pid-1", ""], [" '" + SHELL_SCRIPT + "' lean-worker-shell", ""], ["kill -KILL -1 2>&-; ", ""],
+    ["kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; "],
+    ["' lean-worker-shell", "' lw-shell"], ["' lean-worker-shell", "' lean-worker-shell -x"]]) {
+    expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge of " + JSON.stringify(from) + " changed nothing")
+  }
+})
+
+test("shape (#331): a command holding the epilogue's text is still one quoted word, and no other text is raised", async () => {
+  const g = await makeGuard("bash")
+  const wrap = wrapOf("bash")
+  // The epilogue's words without its `$` parts (the literal script is refused before any wrap: parameter expansion).
+  const cmd = "echo '/bin/bash -c; kill -KILL -1; exit 0' lean-worker-shell 'x'"
+  await refused(g, "echo '" + SHELL_SCRIPT + "' lean-worker-shell x", "lit", "parameter expansion")
+  const text = wrap + " " + quote(cmd)
+  const others = [
+    wrap + " " + quote("echo x"),
+    wrap.slice(0, wrap.length - WRAP_TAIL.length) + " -- /bin/bash -c " + quote(cmd),
+    text + " lean-worker-shell",
+    text.replace(" --as-pid-1", ""),
+    text.replace(" lean-worker-shell '", " lean-worker-shell x '"),
+  ]
+  // A deny releases the call (M3), so each other text is tried on a call of its own, the issued text last.
+  let n = 0
+  for (const o of [...others, text]) {
+    const c = await g.call("shell", { command: cmd }, "e" + n++)
+    expect(!isRefused(c), "refused: " + reasonOf(c))
+    expect(c.input.command === text, "not one quoted word after the prefix: " + c.input.command)
+    const effect = (await g.ev({ action: "shell", resources: [o], source: { id: c.id } })).effect
+    expect(effect === (o === text ? "allow" : "deny"), "evaluate of " + o + " was " + effect)
+    await g.after(c)
   }
 })
 

@@ -361,13 +361,78 @@ public sealed class FloorV2Tests : IDisposable
     public void The_prefix_starts_with_the_fixed_head_and_ends_with_bash_c()
     {
         string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), Paths()));
+        string[] script = Tokens("'" + FloorV2.ShellScript + "'");
 
         Assert.Equal(
-            [FloorV2.BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"],
-            t.Take(15), StringComparer.Ordinal);
-        Assert.Equal(["--", "/bin/bash", "-c"], t[^3..], StringComparer.Ordinal);
+            [FloorV2.BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"],
+            t.Take(16), StringComparer.Ordinal);
+        Assert.Equal(["--", "/bin/bash", "-c", .. script, "lean-worker-shell"], t[^(script.Length + 4)..], StringComparer.Ordinal);
         Assert.Equal("/usr/bin/bwrap", FloorV2.BwrapPath);
-        Assert.Equal(FloorV2.InnerShell, t[^2]);
+        Assert.Equal(FloorV2.InnerShell, t[^(script.Length + 3)]);
+    }
+
+    /// <summary>
+    /// #331: the tool shell runs a fixed outer script as the namespace's pid 1 (<c>--as-pid-1</c> right after
+    /// <c>--unshare-pid</c>), the model's command its <c>$1</c>; after the command it kills every leftover and exits with
+    /// the command's status.
+    /// </summary>
+    [Fact]
+    public void The_outer_script_is_pid_1_and_kills_every_leftover_after_the_command()
+    {
+        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), Paths());
+        string[] t = Tokens(prefix);
+
+        Assert.Equal(Array.IndexOf(t, "--unshare-pid") + 1, Array.IndexOf(t, "--as-pid-1"));
+        _ = Assert.Single(t, x => x is "--as-pid-1");
+        Assert.Equal("/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s", FloorV2.ShellScript);
+        Assert.DoesNotContain("/dev/null", FloorV2.ShellScript, StringComparison.Ordinal);
+        Assert.Equal("lean-worker-shell", FloorV2.ShellScriptName);
+        Assert.EndsWith(" -- /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
+        Assert.Equal(1, prefix.Split(" -- ").Length - 1);
+    }
+
+    /// <summary>
+    /// #331: the script is quoted as one word with no quote of its own, and the floor's wildcard (<c>?</c>, <c>*</c>)
+    /// reads it literally.
+    /// </summary>
+    [Theory]
+    [InlineData("'")]
+    [InlineData("?")]
+    [InlineData("*")]
+    [InlineData("\\")]
+    public void The_outer_script_holds_no_quote_wildcard_or_backslash(string c) =>
+        Assert.DoesNotContain(c, FloorV2.ShellScript, StringComparison.Ordinal);
+
+    [Fact]
+    public void A_command_is_the_outer_scripts_one_quoted_argument_after_its_name()
+    {
+        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), Paths());
+        const string command = "echo '" + FloorV2.ShellScript + "' lean-worker-shell; exit 3";
+
+        Assert.Equal(prefix + " " + FloorV2.Quote(command), FloorV2.Wrapped(prefix, command));
+        Assert.EndsWith(" lean-worker-shell " + FloorV2.Quote(command), FloorV2.Wrapped(prefix, command), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// #331: the launcher's own bwrap check (<c>V2WorkerChecks.RunsSandbox</c>) probes the prefix's pid head, so it does
+    /// not accept a bwrap the guard (checkBwrap) would refuse: its argument list, read from the source, is the head's
+    /// flags up to <c>--as-pid-1</c>, then the root, /dev and /proc of the head.
+    /// </summary>
+    [Fact]
+    public void The_launchers_bwrap_probe_runs_the_prefixs_pid_head()
+    {
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), Paths()));
+        DirectoryInfo? dir = new(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "skills")))
+        {
+            dir = dir.Parent;
+        }
+
+        string checks = File.ReadAllText(Path.Combine(dir!.FullName, "skills", "lean-worker", "launcher", "V2WorkerChecks.cs"));
+        string[] probe = [.. t[1..5], .. t[6..13], "--", "/bin/true"];
+
+        Assert.Equal(["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1"], t[1..5], StringComparer.Ordinal);
+        Assert.Contains("[" + string.Join(", ", probe.Select(x => "\"" + x + "\"")) + "]", checks, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -384,6 +449,7 @@ public sealed class FloorV2Tests : IDisposable
         { "no write under ~/.config/systemd or anywhere outside the binds (a read-only root)", "--ro-bind / /" },
         { "no TIOCSTI into the server's terminal", "--new-session" },
         { "leftovers die with the shell", "--die-with-parent" },
+        { "a background process does not outlive its call (the outer script is the namespace's pid 1, #331)", "--unshare-pid --as-pid-1" },
         { "no System V IPC with the server", "--unshare-ipc" },
         { "no password variable", "--unsetenv OPENCODE_PASSWORD --unsetenv OPENCODE_SERVER_PASSWORD" },
         { "no user bus address", "--unsetenv XDG_RUNTIME_DIR --unsetenv DBUS_SESSION_BUS_ADDRESS" },

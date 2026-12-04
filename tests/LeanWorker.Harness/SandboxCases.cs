@@ -167,18 +167,116 @@ public sealed class SandboxCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// Measurement 5: a process a shell leaves running in the background ends with the sandbox (bwrap's pid 1 exit kills
-    /// the pid namespace): after the call, no <c>sleep 4242</c> is left on the host.
+    /// Measurement 5 (#331): a process a shell leaves running in the background ends with the sandbox (the outer script,
+    /// the namespace's pid 1, kills every leftover and its exit ends the pid namespace): after the call, no
+    /// <c>sleep 4242</c> and no process of the sandbox (<c>lean-worker-shell</c> in its cmdline: bwrap or the outer
+    /// script) is left on the host.
     /// </summary>
     [Fact]
     public async Task HX_P5_pid1_kills_leftoversAsync()
     {
-        string output = await ShellAsync(nameof(HX_P5_pid1_kills_leftoversAsync), "(sleep 4242 &); sleep 0.5; grep -l 'sleep' /proc/[0-9]*/comm | grep -c .; echo started");
+        (string output, int? exit) = await ShellExitAsync(nameof(HX_P5_pid1_kills_leftoversAsync), "(sleep 4242 &); sleep 0.5; grep -l 'sleep' /proc/[0-9]*/comm | grep -c .; echo started");
 
-        await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, V2LaunchRig.Cancel);
-        string[] left = [.. Directory.GetDirectories("/proc").Where(d => int.TryParse(Path.GetFileName(d), NumberStyles.None, CultureInfo.InvariantCulture, out _) && ReadCmdline(d) is "sleep 4242")];
+        await AssertNothingLeftAsync();
         Assert.Contains("started", output, StringComparison.Ordinal);
-        Assert.True(left.Length is 0, "the background sleep outlived the sandbox: " + string.Join(", ", left));
+        Assert.Equal(0, exit);
+    }
+
+    /// <summary>
+    /// #331: however the command ends, the outer script's epilogue still runs (the command's status kept, nothing left):
+    /// an <c>exit</c> or <c>exec</c> ends only the child bash; a SIGKILL to the outer script (<c>$PPID</c>, pid 1 of the
+    /// namespace) is dropped by the kernel; the command's own <c>kill -KILL -1</c> reaches every process but pid 1 and
+    /// itself. <c>kill -KILL $$</c> is not a variant: the guard refuses <c>$$</c>.
+    /// </summary>
+    [Theory]
+    [InlineData("exit", "exit 3", 3, "")]
+    [InlineData("exec", "exec true", 0, "")]
+    [InlineData("kill_ppid", "kill -KILL $PPID; echo after", 0, "after")]
+    [InlineData("kill_all", "kill -KILL -1; echo x", 0, "x")]
+    public async Task HX_P5_pid1_kills_leftovers_howeverAsync(string variant, string end, int status, string shown)
+    {
+        string name = nameof(HX_P5_pid1_kills_leftovers_howeverAsync) + "-" + variant;
+
+        (string output, int? exit) = await ShellExitAsync(name, "(sleep 4242 &); " + end);
+
+        await AssertNothingLeftAsync();
+        Assert.Equal(status, exit);
+        Assert.Contains(shown, output, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// #331 review minor 1, the <c>--die-with-parent</c> route: the shell call is cut by its own <c>timeout</c> argument
+    /// (3000 ms; the unit per SKILL.md, unmeasured on 2.4.2) while the command still runs, so the epilogue never runs and
+    /// only the parent-death signal of the outer script (pid 1) can end the namespace once the server kills the outer
+    /// bwrap. A few seconds after the call ends: no <c>sleep 4242</c>, no <c>sleep 600</c> and no
+    /// <c>lean-worker-shell</c> process is left. The call must end well before the run's own 3-minute stop (which would be
+    /// the abort route instead); the event that ended it is noted.
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync()
+    {
+        const string Command = "(sleep 4242 &); sleep 600";
+        JsonObject call = GuardRun.Call("shell", new JsonObject { ["command"] = Command, ["timeout"] = 3000 });
+        long started = TimeProvider.System.GetTimestamp();
+
+        GuardRun run = await GuardRun.RunAsync(_rig, GuardRun.Seq(call), o => { o.PermissionMode = "bypassPermissions"; o.TimeoutMinutes = 3; });
+
+        TimeSpan elapsed = TimeProvider.System.GetElapsedTime(started);
+        string took = elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " s";
+        string? id = run.CallIds.Length is 1 ? run.CallIds[0] : null;
+        JsonObject? success = id is null ? null : run.Data("session.tool.success").FirstOrDefault(d => HookLog.Text(d["id"]) == id);
+        JsonObject? failure = id is null ? null : run.Failure(id);
+        GuardRun.Note(nameof(HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync), "command: " + Command + " (timeout 3000)\nrun took: " + took
+            + "\nsuccess metadata: " + success?["metadata"]?.ToJsonString() + "\nfailure: " + failure?.ToJsonString() + "\n" + run.Describe());
+        Assert.True(id is not null, "the shell call was not made; " + run.Describe());
+        Assert.True(success is not null || failure is not null, "the shell call never ended; " + run.Describe());
+        Assert.True(elapsed < TimeSpan.FromSeconds(90), "the call was not cut by its timeout argument (the run took " + took + "); " + run.Describe());
+
+        await AssertNothingLeftAsync("sleep 600");
+    }
+
+    /// <summary>
+    /// #331: a tool shell's parent is the outer script, the pid namespace's pid 1 (<c>--as-pid-1</c>).
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_pid1_is_the_outer_scriptAsync()
+    {
+        (string output, int? exit) = await ShellExitAsync(nameof(HX_P5_pid1_is_the_outer_scriptAsync), "echo $PPID");
+
+        Assert.Equal("1", output.Trim());
+        Assert.Equal(0, exit);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="command"/> as the one shell call of a bypass run; returns its output and its exit status
+    /// (the success event's <c>metadata.exit</c>; the case fails when the call did not succeed).
+    /// </summary>
+    private async Task<(string Output, int? Exit)> ShellExitAsync(string name, string command)
+    {
+        GuardRun run = await GuardRun.RunAsync(_rig, GuardRun.Seq(GuardRun.Shell(command)), o => o.PermissionMode = "bypassPermissions");
+        string? id = run.CallIds.Length is 1 ? run.CallIds[0] : null;
+        JsonObject? success = id is null ? null : run.Data("session.tool.success").FirstOrDefault(d => HookLog.Text(d["id"]) == id);
+        string? output = id is null ? null : run.Output(id);
+        GuardRun.Note(name, "command: " + command + "\noutput:\n" + output + "\nmetadata: " + success?["metadata"]?.ToJsonString() + "\n" + run.Describe());
+        Assert.True(output is not null, "the shell call did not run; " + run.Describe());
+        int? exit = success?["metadata"]?["exit"] is JsonValue v && v.TryGetValue(out int e) ? e : null;
+        return (output, exit);
+    }
+
+    /// <summary>
+    /// After a short wait: no <c>sleep 4242</c> and no process with <c>lean-worker-shell</c> in its cmdline (the
+    /// sandbox's bwrap or its outer script) is left on the host; nor any process whose cmdline is one of
+    /// <paramref name="alsoGone"/>.
+    /// </summary>
+    private static async Task AssertNothingLeftAsync(params string[] alsoGone)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, V2LaunchRig.Cancel);
+        IEnumerable<string> pids = Directory.GetDirectories("/proc").Where(d => int.TryParse(Path.GetFileName(d), NumberStyles.None, CultureInfo.InvariantCulture, out _));
+        (string Dir, string Cmdline)[] all = [.. pids.Select(d => (d, ReadCmdline(d)))];
+        string[] sleeps = [.. all.Where(p => p.Cmdline is "sleep 4242" || alsoGone.Contains(p.Cmdline, StringComparer.Ordinal)).Select(p => p.Dir + ": " + p.Cmdline)];
+        string[] shells = [.. all.Where(p => p.Cmdline.Contains(FloorV2.ShellScriptName, StringComparison.Ordinal)).Select(p => p.Dir + ": " + p.Cmdline)];
+        Assert.True(sleeps.Length is 0, "the background sleep outlived the sandbox: " + string.Join(", ", sleeps));
+        Assert.True(shells.Length is 0, "a process of the sandbox outlived the call: " + string.Join("; ", shells));
     }
 
     private static string ReadCmdline(string procDir)

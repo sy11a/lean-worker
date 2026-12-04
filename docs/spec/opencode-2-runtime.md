@@ -1102,7 +1102,8 @@ As built (wakes pack, #255-#262):
   and the lock's release matches its holder by token, never by id. A provider that reuses ids (`call_0` in every step)
   gets its reused calls refused (and, if one overlaps, its session stopped) rather than another call's lock released.
   So no tool shell can swap a checked folder for a link between a server-side file tool's real-path check and
-  its use (bwrap's pid 1 exit kills anything a shell left running; the test run measures it). `execute.before`: while
+  its use (the sandbox prefix's epilogue kills anything a shell left running when its command ends, and its exit as
+  the namespace's pid 1, `--as-pid-1`, then ends the namespace, section 8a, #331; the test run measures it). `execute.before`: while
   `metadata.blocked` is set, or `<runDir>/wrapup.json` exists (W1; any entry of that name, and an `lstat` failure
   other than `ENOENT`, counts), every tool but a write (`edit`/`write`) of `<runDir>/report.md` is refused (W2); a tool
   name the guard does not know (`shell`, `read`, `edit`, `write`, `apply_patch`, `patch`, `multiedit`, `webfetch`,
@@ -1247,7 +1248,8 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | Flags | Denies | Plan section 9 / spec |
 |---|---|---|
 | `--unshare-pid --proc /proc` | every other process: no `/proc/<pid>/environ` (`/proc/*/task/*/environ` too), `cmdline` or `mem` of the run client (its `OPENCODE_PASSWORD`) or the server, nothing outside to `ptrace` or `pidfd_getfd` | P3-04 (#232) environ; f2 ptrace/pidfd; L1 |
-| `--die-with-parent --new-session` | a process left running after its tool call; `TIOCSTI` into the server's terminal | — |
+| `--as-pid-1` (after `--unshare-pid`) | a command that kills the outer script (`kill -KILL $PPID`, `kill -KILL -1`) and so skips its epilogue (#331, below) | — |
+| `--die-with-parent --new-session` | a process left running after its tool call is aborted or timed out; `TIOCSTI` into the server's terminal | — |
 | `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
 | `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
 | `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind`, the git allow-list `--bind` (below); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
@@ -1258,6 +1260,34 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--ro-bind <p> <p>` (or `--tmpfs <p> --remount-ro <p>` when absent) for each protected folder under a writable bind | writing `~/.config/systemd`, `runtime.json` and the v1 folders through a worktree that holds them | user units; S2 |
 | `--ro-bind /dev/null <socket>` for each known socket on disk that exists (`/run/docker.sock`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock(.ttrpc)`, `/run/snapd(-snap).socket`, `/run/dbus/system_bus_socket`, `/run/libvirt/*-sock*`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `~/.colima/default/docker.sock`, `~/.rd/docker.sock`); a known path whose `statx` fails with `EACCES` (a folder on it the user cannot search, such as a root-only `/run/podman` of mode 700) is treated as absent and not masked, because the user cannot `connect()` to it either; any other `statx` error refuses the run | connecting to a container engine, the system bus or libvirt (a socket in a read-only folder still connects) | — |
 | `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
+| `-- /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, below) | — |
+
+**As built (measurement 5, `HX_P5_pid1_kills_leftovers`; #331).**
+- **The race:** a shell call `(sleep 4242 &); …` returned success, and once in 9 runs of `SandboxCases` bwrap's
+  pid 1 and its child `sleep 4242` stayed alive for minutes, reparented to the user's systemd after the outer bwrap
+  had exited: `--die-with-parent` did not end pid 1, and pid 1 kept waiting on the orphaned `sleep` (its reaper waits
+  for its children, not only the first). Whether the call's end left them depended on which of the two ran first.
+- **The epilogue:** the prefix ends with a fixed outer `bash -c` script whose `$1` is the model's command (still the
+  one single-quoted word after the prefix, quoted as before). It runs the command in a child `bash -c "$1"`, so an
+  `exit` or `exec` in the command, or a signal that kills it, ends only that child; it then keeps the status, runs
+  `kill -KILL -1` (in a pid namespace this reaches every process but pid 1 and the caller) and exits with the kept
+  status. With `--as-pid-1` the outer script is the namespace's pid 1 itself (bwrap runs no init of its own in the namespace):
+  the kernel drops a SIGKILL sent to it from inside the namespace, and its exit kills every process left in the
+  namespace. So a command that kills its parent (`kill -KILL $PPID`) is ignored and the epilogue runs, a command's own
+  `kill -KILL -1` spares the outer script, and even a skipped `kill -1` would leave nothing once pid 1 exits. The
+  epilogue's `kill` runs with its stderr closed (`2>&-`), not sent to `/dev/null`: a command could replace `/dev/null`
+  in a writable `/dev` with a FIFO, and opening it would block pid 1 in the epilogue. The script holds no `'`, `?`,
+  `*` or backslash, so the floor's wildcard reads it literally (`${PIPESTATUS[0]}` in place of `$?`).
+  `FloorV2.SandboxPrefix` writes it and the guard's shape check (m9) takes exactly these tokens after the environment
+  part: a prefix ending in the old `-- /bin/bash -c`, or with any other script, refuses every shell call.
+- **Measured (bwrap on the dev machine, the outer script as above):** without / with `--as-pid-1`:
+  `(sleep &); kill -KILL $PPID; echo after` exit 137, epilogue skipped / ignored, exit 0, epilogue runs;
+  `(sleep &); kill -KILL -1; echo x` exit 137 / outer script spared, exit 0; `exit 3`, `exec true`, `kill -KILL $$`
+  3, 0, 137 either way. A tool shell's `$$ $PPID` reads `2 1` (was `3 2`): the command's bash is pid 2, its parent
+  the outer script, pid 1. Nothing in the guard, the launcher or this spec relies on those values (the guard refuses
+  `$$` in a command, `unsupported shell syntax: pid`; `$PPID` is allowed and now names the outer script).
+- `--die-with-parent` is kept: the timeout or abort route of a shell call (the outer bwrap killed) still rests on it,
+  the one route #331 leaves open.
 
 **Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
 other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an
