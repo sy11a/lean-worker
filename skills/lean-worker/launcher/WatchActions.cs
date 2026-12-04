@@ -13,7 +13,7 @@
 //     keeps the id; only a call with that id that answered drops it (N2).
 //     Once the POST was sent, a timeout or a failure is "outcome unknown (msg_... may have landed)", never "failed".
 //   - An interrupt carries no id (#267): after one whose outcome is unknown, the session's Busy time its re-check saw is
-//     kept; a retry whose re-check shows another Busy is refused ("a new turn began since; choose again"), and the kept
+//     kept; a retry whose re-check shows another Busy is refused ("the session's turn changed since; choose again"), and the kept
 //     time dropped, so choosing again interrupts the turn running now. An interrupt that answered drops it too.
 //   - When the selected row goes away, no row is selected and i or m is refused until up/down selects one (#264 m10).
 //   - q, or a stop signal (Ctrl+C is SIGINT on Unix), with an action in flight waits for its answer up to CallWait
@@ -278,6 +278,8 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
             {
                 _answer = NoSelection;
             }
+
+            Bump();
         }
 
         return Outcome.None;
@@ -518,7 +520,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
 
         if (TurnMoved(target.Session, session.Busy))
         {
-            return "not sent: a new turn began since; choose again";
+            return "not sent: the session's turn changed since; choose again";
         }
 
         call.Busy = session.Busy;

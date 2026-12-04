@@ -272,9 +272,19 @@ internal sealed class WatchFeed : IAsyncDisposable
                 }
                 catch (Exception ex) when (ServerSource.Usable(ex, token))
                 {
-                    // No exception ends the loop: the round is dropped, the connection opened again on the next one.
+                    // No exception ends the loop: the round is dropped, the connection opened again on the next one,
+                    // and the last snapshot reads stale (never a fresh-looking row after a failed round).
                     api?.Dispose();
                     api = null;
+                    lock (_gate)
+                    {
+                        if (_server is { } last)
+                        {
+                            _server = last with { Answered = false, Problem = ServerSource.Problem(ex) };
+                        }
+                    }
+
+                    Bump();
                 }
 
                 await PauseAsync(token).ConfigureAwait(false);
@@ -297,15 +307,28 @@ internal sealed class WatchFeed : IAsyncDisposable
     private async Task<IStatusServer?> SnapshotAsync(IStatusServer? api, CancellationToken token)
     {
         string? problem = null;
+        IStatusServer? opened = null;
         if (api is null)
         {
             (api, problem) = await _sources.OpenAsync(token).ConfigureAwait(false);
+            opened = api;
         }
 
-        long mark = Events.Mark();
-        // #264 m12: the live runs' and the window's sessions are looked up first, within the lookups' bound.
-        List<string> wanted = StatusListing.Wanted(Index, _reader, _reader.Clock.GetUtcNow(), startedAfter: null);
-        ServerSnapshot snapshot = (await _sources.SnapshotAsync(api, problem, wanted, _reader.Clock, token).ConfigureAwait(false))!;
+        ServerSnapshot snapshot;
+        long mark;
+        try
+        {
+            mark = Events.Mark();
+            // #264 m12: the live runs' and the window's sessions are looked up first, within the lookups' bound.
+            List<string> wanted = StatusListing.Wanted(Index, _reader, _reader.Clock.GetUtcNow(), startedAfter: null);
+            snapshot = (await _sources.SnapshotAsync(api, problem, wanted, _reader.Clock, token).ConfigureAwait(false))!;
+            opened = null;
+        }
+        finally
+        {
+            // A connection this round opened is not the caller's to dispose when the round throws.
+            opened?.Dispose();
+        }
         lock (_gate)
         {
             // A source that stops answering marks its rows stale, never lost: the last sessions stay, stale.

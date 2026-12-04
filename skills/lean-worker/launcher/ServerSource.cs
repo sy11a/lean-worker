@@ -89,7 +89,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
         Probes probes = new(_limits, server, v2Home, token.Token);
         await probes.RunAsync(sessions, active, wanted).ConfigureAwait(false);
-        HashSet<string> cutUnchecked = await probes.ConfirmCutsAsync(sessions, active).ConfigureAwait(false);
+        HashSet<string> cutUnchecked = await probes.ConfirmCutsAsync(sessions, active, [.. wanted]).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
         if (probes.Failed > 0)
         {
@@ -544,9 +544,10 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         /// one), then the active set is read once more (a turn begun since is running). Returns the ones the second look
         /// could not settle (past the bound, a lookup that failed or answered 404, a failed active read): they read stale.
         /// </summary>
-        public async Task<HashSet<string>> ConfirmCutsAsync(Dictionary<string, ServerSession> sessions, HashSet<string> active)
+        public async Task<HashSet<string>> ConfirmCutsAsync(Dictionary<string, ServerSession> sessions, HashSet<string> active, IReadOnlyList<string> wanted)
         {
-            List<string> cuts = [.. sessions.Values.Where(s => s.BusyWithoutIdle && !active.Contains(s.Id)).Select(s => s.Id).Order(StringComparer.Ordinal)];
+            List<string> cuts = CutCandidates(sessions, active, wanted);
+            Dictionary<string, double?> listedBusy = cuts.ToDictionary(id => id, id => sessions[id].Busy, StringComparer.Ordinal);
             HashSet<string> unsettled = new(cuts.Skip(limits.MaxProbes), StringComparer.Ordinal);
             if (cuts.Count is 0)
             {
@@ -571,34 +572,62 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
             foreach (string id in looked)
             {
-                bool found;
+                ServerSession? fresh;
                 lock (_gate)
                 {
-                    found = again.TryGetValue(id, out ServerSession? fresh);
-                    if (fresh is not null)
-                    {
-                        sessions[id] = fresh;
-                    }
+                    _ = again.TryGetValue(id, out fresh);
+                }
+
+                if (fresh is not null)
+                {
+                    sessions[id] = fresh;
                 }
 
                 if (activeRead && activeAgain.Contains(id))
                 {
                     _ = active.Add(id);
-                    continue;
                 }
-
-                if (found && !sessions[id].BusyWithoutIdle)
-                {
-                    continue;
-                }
-
-                if (!found || !activeRead)
+                else if (!Settled(fresh, listedBusy[id], activeRead))
                 {
                     _ = unsettled.Add(id);
                 }
             }
 
             return unsettled;
+        }
+
+        /// <summary>
+        /// A cut the second look settles, not running in the second active read: <paramref name="fresh"/> (null: the
+        /// lookup failed or answered 404) shows the turn ended, or shows the listed one still busy after a good active
+        /// read (a cut, failed). A fresh Busy other than <paramref name="listedBusy"/> is a turn begun since the listing
+        /// (it may have ended before the second active read): not the cut the listing showed, so unsettled (stale).
+        /// </summary>
+        private static bool Settled(ServerSession? fresh, double? listedBusy, bool activeRead) =>
+            fresh is not null && (!fresh.BusyWithoutIdle || (activeRead && fresh.Busy == listedBusy));
+
+        /// <summary>
+        /// The cuts to look up again: only the sessions a row shows (the launcher's, or one the run index wants), in the
+        /// waiting reads' order (Rank, then the <paramref name="wanted"/> order, orchestrators first). A cut of another
+        /// session reads failed and is hidden either way, and an old cut that stays busy for good never pushes a shown one
+        /// past the bound.
+        /// </summary>
+        private static List<string> CutCandidates(Dictionary<string, ServerSession> sessions, HashSet<string> active, IReadOnlyList<string> wanted)
+        {
+            HashSet<string> joined = new(wanted, StringComparer.Ordinal);
+            Dictionary<string, int> place = new(StringComparer.Ordinal);
+            for (int i = 0; i < wanted.Count; i++)
+            {
+                _ = place.TryAdd(wanted[i], i);
+            }
+
+            return [.. sessions.Values
+                .Where(s => s.BusyWithoutIdle && !active.Contains(s.Id) && (s.Track is not null || joined.Contains(s.Id)))
+                .OrderBy(s => Rank(s, active, joined))
+                .ThenBy(s => place.TryGetValue(s.Id, out int p) ? p : int.MaxValue)
+                .ThenBy(s => s.Role is SessionMeta.Orchestrator ? 0 : 1)
+                .ThenBy(s => s.Id, StringComparer.Ordinal)
+                .Select(s => s.Id),
+            ];
         }
 
         private async Task LookAgainAsync(string id, Dictionary<string, ServerSession> again)

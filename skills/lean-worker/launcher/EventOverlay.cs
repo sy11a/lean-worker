@@ -165,7 +165,7 @@ internal sealed class EventOverlay(TimeProvider clock)
             }
 
             _entries += e.Items - before;
-            if (!room && type is "permission.asked" or "permission.replied" or "session.inbox.enqueued" or "session.inbox.delivered")
+            if (!room && Entry.Adds(type))
             {
                 // The item was not tracked: a full read gives it (rate-limited).
                 return CapRefresh();
@@ -256,9 +256,15 @@ internal sealed class EventOverlay(TimeProvider clock)
                 return ApplyCost(data, seq);
             }
 
-            // #265 m4: past the overlay's MaxEntries no item is kept (the caller asks for a full read).
-            return room && ApplyItem(type, data, seq);
+            // #265 m4: past the overlay's MaxEntries no item that adds one is kept (the caller asks for a full read); a
+            // reply or a delivery, which removes one, still applies (it stays bounded by the per-session MaxItems).
+            return (room || !Adds(type)) && ApplyItem(type, data, seq);
         }
+
+        /// <summary>
+        /// An event that adds a waiting item (refused past the overlay's MaxEntries).
+        /// </summary>
+        public static bool Adds(string type) => type is "permission.asked" or "session.inbox.enqueued";
 
         private bool ApplyItem(string type, JsonObject data, long seq)
         {

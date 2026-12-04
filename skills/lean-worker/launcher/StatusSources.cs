@@ -156,16 +156,20 @@ internal sealed class StatusSources
 
             return null;
         }
-        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
+            // Every non-fatal failure is header text, so nothing escapes ConnectAsync (an open connection would leak,
+            // and in the connect-failure path the real connect error would be replaced).
             return LaunchProblemText(ex.Message);
         }
     }
 
     /// <summary>
-    /// The header's text of a launch check that failed.
+    /// The header's text of a launch check that failed. It stays while the server is down, hence "as of the last
+    /// connection".
     /// </summary>
-    internal static string LaunchProblemText(string reason) => "v2 launches would refuse: " + TerminalText.Clean(reason, 300);
+    internal static string LaunchProblemText(string reason) =>
+        "v2 launches would refuse (as of the last connection): " + TerminalText.Clean(reason, 300);
 
     /// <summary>
     /// #266: why a v2 launch would refuse, as the last connection's checks found it (null: they passed, or none ran yet).
