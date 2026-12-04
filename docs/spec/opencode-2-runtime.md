@@ -731,7 +731,10 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     - *#284 (R1):* the first call's branch (no finished step read, none had) lifts a `session-read` block too. A
       session reverted before its first finished step, or with only zero-token steps, after one was recorded stays
       `step-read` (fail closed; not changed). A session answer whose `id` matches and whose `metadata` is absent or
-      `null` is a good read: remembered as `other`, not read again on each call.
+      `null` is a good read: remembered as `other`, not read again on each call, only for a session not known as an
+      orchestrator. For a known one (its role remembered as one, or a check has written its state) such an answer is
+      a failed read, as before: the check blocks it with `session-read`, and no caller (the check, the subscriber's
+      classification, the drive, the scan's probe, compaction) changes its role to `other` from it.
     - *#328 (R4):* a shared per-session "posting" mark is set before the `reloadFailed` marker's post is awaited and
       cleared after it; the tool guard waits on it (at most 5 s) and then re-reads the decided mark before it adopts;
       a check's synchronous adopt does not adopt while it is set and kicks a drive (chained behind the deciding one)

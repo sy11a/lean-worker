@@ -8,7 +8,8 @@
 // Which sessions: root sessions (no parentID) whose metadata.role is "orchestrator". Every other session is untouched:
 // no check, no steer, no refusal (the guard owns workers). A session is classified only from a real answer (an object
 // whose id is the session's and whose metadata is an object, or absent or null: #284 n5, a plain session, remembered
-// as "other"); anything else is a failed read. A failed read of a
+// as "other", but only when the session is not known as an orchestrator: for one that is, a plain answer is a failed
+// read and never makes it "other"); anything else is a failed read. A failed read of a
 // session not known as an orchestrator is not acted on, and a line goes to the log (stderr, which the unit's journal
 // keeps); it is never refused for that. A failed read of a session known as one (its role remembered as one, or a state of
 // it written by a check; a state the event subscriber made never counts) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
@@ -1445,8 +1446,12 @@ const setup = async (ctx: any) => {
     if (info.id !== sessionID) throw new Error("the session's answer is not this session (its id differs)")
     const meta = info.metadata
     const archived = timeOf(info.time?.archived) !== null
-    // #284 n5: this session's answer with no metadata (absent or null) is a good read: no role, so not an orchestrator.
+    // #284 n5: this session's answer with no metadata (absent or null) is a good read: no role, so not an orchestrator;
+    // but for a session known as an orchestrator it is a failed read (M3 as before n5): every caller (the check, the
+    // subscriber's classify, driveOnce, the scan through its probe's check, compaction, the R4 write, archive and
+    // sweep reads) sees a throw, so the check blocks it with session-read and nothing remembers it as "other".
     const plain = meta === undefined || meta === null
+    if (plain && knownOrchestrator(sessionID)) throw new Error("the session's answer has no metadata, but this session is known as an orchestrator")
     if (!plain && !isObject(meta)) throw new Error("the session's answer has a metadata that is not an object")
     const parent = info.parentID
     const root = parent === undefined || parent === null || parent === ""
