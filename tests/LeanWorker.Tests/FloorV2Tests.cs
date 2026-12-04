@@ -364,11 +364,31 @@ public sealed class FloorV2Tests : IDisposable
         string[] script = Tokens("'" + FloorV2.ShellScript + "'");
 
         Assert.Equal(
-            [FloorV2.BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"],
-            t.Take(16), StringComparer.Ordinal);
-        Assert.Equal(["--", "/bin/bash", "-c", .. script, "lean-worker-shell"], t[^(script.Length + 4)..], StringComparer.Ordinal);
+            [FloorV2.BwrapPath, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"],
+            t.Take(15), StringComparer.Ordinal);
+        Assert.Equal(["--", "/usr/bin/setpriv", "--pdeathsig", "KILL", "/bin/bash", "-c", .. script, "lean-worker-shell"], t[^(script.Length + 7)..], StringComparer.Ordinal);
         Assert.Equal("/usr/bin/bwrap", FloorV2.BwrapPath);
         Assert.Equal(FloorV2.InnerShell, t[^(script.Length + 3)]);
+    }
+
+    /// <summary>
+    /// #343: bwrap's <c>--die-with-parent</c> armed SIGKILL on the outer bwrap against the short-lived opencode-pty
+    /// thread that spawned it (exit 137 under load); the prefix holds it nowhere, and pid 1's parent-death signal is
+    /// <c>setpriv --pdeathsig KILL</c> right after <c>--</c>, then exactly the outer script.
+    /// </summary>
+    [Fact]
+    public void The_prefix_holds_no_die_with_parent_and_runs_pid_1_through_setpriv()
+    {
+        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), Paths());
+        string[] t = Tokens(prefix);
+
+        Assert.DoesNotContain("--die-with-parent", prefix, StringComparison.Ordinal);
+        Assert.DoesNotContain("die-with-parent", t, StringComparer.Ordinal);
+        Assert.Equal(["/usr/bin/setpriv", "--pdeathsig", "KILL"], FloorV2.PidOneDeathSignal, StringComparer.Ordinal);
+        Assert.EndsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
+        _ = Assert.Single(t, x => x is "/usr/bin/setpriv");
+        _ = Assert.Single(t, x => x is "--pdeathsig");
+        Assert.Equal(Array.IndexOf(t, "--") + 1, Array.IndexOf(t, "/usr/bin/setpriv"));
     }
 
     /// <summary>
@@ -387,7 +407,7 @@ public sealed class FloorV2Tests : IDisposable
         Assert.Equal("/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s", FloorV2.ShellScript);
         Assert.DoesNotContain("/dev/null", FloorV2.ShellScript, StringComparison.Ordinal);
         Assert.Equal("lean-worker-shell", FloorV2.ShellScriptName);
-        Assert.EndsWith(" -- /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
+        Assert.EndsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
         Assert.Equal(1, prefix.Split(" -- ").Length - 1);
     }
 
@@ -429,10 +449,14 @@ public sealed class FloorV2Tests : IDisposable
         }
 
         string checks = File.ReadAllText(Path.Combine(dir!.FullName, "skills", "lean-worker", "launcher", "V2WorkerChecks.cs"));
-        string[] probe = [.. t[1..5], .. t[6..13], "--", "/bin/true"];
+        string[] probe = [.. t[1..4], .. t[5..12], "--"];
 
-        Assert.Equal(["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1"], t[1..5], StringComparer.Ordinal);
-        Assert.Contains("[" + string.Join(", ", probe.Select(x => "\"" + x + "\"")) + "]", checks, StringComparison.Ordinal);
+        Assert.Equal(["--new-session", "--unshare-pid", "--as-pid-1"], t[1..4], StringComparer.Ordinal);
+        Assert.Equal("--unshare-ipc", t[4]);
+        Assert.Equal(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"], t[5..12], StringComparer.Ordinal);
+        // #343: the probe starts pid 1 through the prefix's setpriv (FloorV2.PidOneDeathSignal), so a host without it fails.
+        Assert.Contains("[" + string.Join(", ", probe.Select(x => "\"" + x + "\"")) + ", .. FloorV2.PidOneDeathSignal, \"/bin/true\"]", checks, StringComparison.Ordinal);
+        Assert.DoesNotContain("die-with-parent", checks, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -448,7 +472,7 @@ public sealed class FloorV2Tests : IDisposable
         { "no cgroup write under /sys/fs/cgroup (/sys read-only)", "--ro-bind /sys /sys" },
         { "no write under ~/.config/systemd or anywhere outside the binds (a read-only root)", "--ro-bind / /" },
         { "no TIOCSTI into the server's terminal", "--new-session" },
-        { "leftovers die with the shell", "--die-with-parent" },
+        { "the sandbox dies with the outer bwrap (pid 1's parent-death signal, #343)", "-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c" },
         { "a background process does not outlive its call (the outer script is the namespace's pid 1, #331)", "--unshare-pid --as-pid-1" },
         { "no System V IPC with the server", "--unshare-ipc" },
         { "no password variable", "--unsetenv OPENCODE_PASSWORD --unsetenv OPENCODE_SERVER_PASSWORD" },

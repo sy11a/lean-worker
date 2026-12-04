@@ -99,7 +99,8 @@ internal static class V2GuardSetup
         }
 
         ProcessStartInfo psi = new(FloorV2.BwrapPath) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (string arg in (string[])["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"])
+        // #343: the production probe's arguments (V2WorkerChecks.RunsSandbox): pid 1 through setpriv, no --die-with-parent.
+        foreach (string arg in (string[])["--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", .. FloorV2.PidOneDeathSignal, "/bin/true"])
         {
             psi.ArgumentList.Add(arg);
         }
