@@ -733,6 +733,19 @@ a worker shell loads code into the server within 10 s (root config, hot). The sa
 are second belts. `HX-287-nested-plugin` asserts it per run. `HX-V3-pins`' config probe lists a file entry, which 2.4.2
 drops regardless (HX-M7-plugin-load), so it does not test the config route.
 
+## HX-P5-pid1 (#331)
+
+`SandboxCases`, run on `6dcbc28` (2026-12-04, harness 292/292 green). The sandbox runs the tool shell's outer script as
+the namespace's pid 1 (`--as-pid-1`), and its epilogue kills every leftover before it exits. Each case starts
+`(sleep 4242 &)` first. After each call, nothing named `sleep 4242` or `lean-worker-shell` is left on the host.
+- `exit 3`: `metadata.exit` 3, with the output line `Exit code: 3`. `exec true`: 0.
+- `kill -KILL $PPID; echo after`: 0 with `after` (the kill is dropped by pid 1). `kill -KILL -1; echo x`: 0 with `x`.
+- `echo $PPID`: `1`.
+- **A shell call with `timeout: 3000` is not cut on 2.4.2.** The call answers success with `metadata: {status:
+  "running", shellID, pid}`: the command goes on as a background shell. `(sleep 4242 &); sleep 600` left nothing once
+  the run ended (45.5 s). So `HX_P5_die_with_parent_on_shell_timeout_kills_leftovers` measures the run's end, not the
+  `--die-with-parent` route its name gives. The abort route of a running call is still unmeasured.
+
 ## Measuring on a live machine
 
 A v1 opencode in use on the same machine checkpoints its database every few seconds, so the database's mtime moves
