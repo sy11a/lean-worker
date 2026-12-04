@@ -724,7 +724,7 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
       newest finished assistant message with a positive field (past zero-token steps) or the newest finished one
       without valid tokens. A page out of order (or a message without `time.created`) falls back to the whole `asc`
       read. So does a check where the `reloadFailed` marker decides (the metadata without `reloadFailed`, and the
-      session at its line or the step read at or over it, by the tokens the fill uses: the cached ones when they name
+      session at its line in the check's state or the current one, or the step read at or over it, by the tokens the fill uses: the cached ones when they name
       the same message): the marker may lie past the stop. So does a partial read that does not hold the step the
       subscriber cached last; when no cached step exists, page 1's window is trusted on its order check alone (a
       server that sorts each page but windows from the oldest messages is not detected then). Steps with equal
@@ -752,7 +752,8 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
       earlier (a merge write carries theirs), ours is written, or written again, within the 3 writes when theirs is
       later or has no valid `at`; both values are logged once, and every log line names the value actually read. Past
       the 3 writes with a later value read, the drive fails, the write stays pending and the next drive compares
-      again. Without compare-and-set the two-writer race is not fully closed: the earlier value wins whenever either
+      again, against the earliest value seen: an adopted earlier value (one whose cause the plugin writes) becomes the
+      pending write. Without compare-and-set the two-writer race is not fully closed: the earlier value wins whenever either
       side re-reads after the other's write.
     - *#330 (R2):* the line and failure steers name the model only when it matches `MODEL_NAME` (at most 400
       characters); otherwise "its model", and an `unknown-limit` reason no longer quotes an unnamed model. A model

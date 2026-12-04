@@ -1843,7 +1843,7 @@ const setup = async (ctx: any) => {
       && read.step.kind === "step" && line.ok && limit.divisor !== null) {
       const held = states.get(sessionID) ?? st
       const tokens = held.step !== null && held.step.message === read.step.message ? held.step.tokens : read.step.tokens
-      if (held.atLine || sumOf(tokens) / limit.divisor >= line.line) read = await stepOf(sessionID, true)
+      if (st.atLine || held.atLine || sumOf(tokens) / limit.divisor >= line.line) read = await stepOf(sessionID, true)
     }
     const step = read.step
 
@@ -2084,7 +2084,7 @@ const setup = async (ctx: any) => {
 
   // Fix 4: the succession's R4 decided by any instance (the shared mark) taken over by this one for a state not yet
   // reloadFailed: unblocked at once with that cause, and its {cause, at} kept as this instance's failedWrite, so
-  // whichever instance drives writes it (writeFailure leaves a metadata that already holds reloadFailed as is). True
+  // whichever instance drives writes it (a metadata that already holds reloadFailed keeps the earlier by `at`, #329). True
   // when it adopted. Synchronous: the tool guard, a check and a drive call it before any read or sweep, so neither a
   // failing read nor a failing sweep keeps the predecessor blocked, and no instance decides a second cause.
   // #328 m1: while the deciding call's marker post is in flight (the shared `posting` mark), nothing is adopted here
@@ -2236,7 +2236,8 @@ const setup = async (ctx: any) => {
   }
 
   // R4's metadata write: re-read first and write the whole object (ctx.session.update replaces it; PATCH when that
-  // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) is left as is.
+  // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) keeps the earlier
+  // value by `at` (#329, see writeFailure).
   // The whole metadata written: ctx.session.update (bounded), PATCH /api/session/<id> when it fails.
   const putMeta = async (sessionID: string, metadata: Record<string, unknown>): Promise<void> => {
     const update = ctx?.session?.update
@@ -2279,7 +2280,13 @@ const setup = async (ctx: any) => {
         both = true
         log(`session ${sessionID}: ${where} shows another writer's reloadFailed ${readText}, not this one ${oursText}; the earlier by "at" is kept: ${keep ? "theirs" : "this one, written again"}`)
       }
-      if (keep) target = read
+      if (keep) {
+        target = read
+        // Review note: the adopted value is kept as this instance's failedWrite, so a drive after a throw compares
+        // against the earliest value seen, not ours (when its cause is not one this plugin writes, ours stays).
+        const cause = (read as any).cause
+        if (cause === "step-read" || RELOAD_CAUSES.includes(cause)) st.failedWrite = { cause, at: (read as any).at }
+      }
       return keep
     }
     const without = (meta: Record<string, unknown>): Record<string, unknown> => {
