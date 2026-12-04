@@ -9,7 +9,8 @@
 // no check, no steer, no refusal (the guard owns workers). A session is classified only from a real answer (an object
 // whose id is the session's and whose metadata is an object, or absent or null: #284 n5, a plain session, remembered
 // as "other", but only when the session is not known as an orchestrator: for one that is, a plain answer is a failed
-// read and never makes it "other"); anything else is a failed read. A failed read of a
+// read and never makes it "other"; a plain answer from ctx.session.get counts only when GET /api/session/<id> answers
+// plain for the same id too); anything else is a failed read. A failed read of a
 // session not known as an orchestrator is not acted on, and a line goes to the log (stderr, which the unit's journal
 // keeps); it is never refused for that. A failed read of a session known as one (its role remembered as one, or a state of
 // it written by a check; a state the event subscriber made never counts) blocks it with cause session-read and one steer, as the other fail-closed causes (review M3).
@@ -156,8 +157,9 @@
 //    {at (ISO time), cause} (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id>
 //    {metadata} when it fails), confirmed by a re-read (#299: a key other than reloadFailed changed between the read
 //    and the confirming read is a concurrent writer's: merged, its value kept, and written again, 3 writes at most,
-//    then logged and the last confirmed state kept; #329: a confirming read showing another reloadFailed keeps the
-//    earlier by `at`, ours written again when theirs replaced it, both logged once), and tried again on the next
+//    then logged and the last confirmed state kept; #329: any confirming read, or the read at entry, showing another
+//    reloadFailed keeps the earlier by `at` (theirs never written over when earlier, a merge carries it; ours written
+//    again when theirs is later), both logged once, every line naming the value read), and tried again on the next
 //    drive until it holds. #328 m2: a marker found with no reloadFailed in the metadata and no decided mark is taken
 //    over as this instance's write (cause matched from its text, else step-read; `at` its time.created). No line block
 //    and no line steer for the rest of its life, also after a reload: a session whose metadata has reloadFailed, or
@@ -1478,7 +1480,12 @@ const setup = async (ctx: any) => {
         const answer = await within((async () => {
           try { return await api.get({ sessionID }) } catch { return await api.get(sessionID) }
         })(), API_TIMEOUT_MS, "ctx.session.get")
-        return infoOf(sessionID, answer)
+        const info = infoOf(sessionID, answer)
+        // Review minor 4: a plain answer (this session, no metadata) is not taken alone: GET /api/session/<id> decides
+        // (plain again for this id: not an orchestrator; with metadata: that answer; failed: a failed read).
+        const data: any = isObject((answer as any)?.data) ? (answer as any).data : answer
+        if (!(data.metadata === undefined || data.metadata === null)) return info
+        first = "ctx.session.get answered without metadata"
       } catch (e) {
         first = message(e)
       }
@@ -1734,6 +1741,15 @@ const setup = async (ctx: any) => {
           const r = await readNewest(server, sessionID, readTimeoutMs, maxReadBytes, (n) => newestStep([...n].reverse()).kind !== "none")
           list = r.list
           partial = !r.complete
+          // Review minor 6: a partial read that does not hold the subscriber's cached step (a server that sorts each
+          // page but windows from the oldest messages) is not trusted: the whole read instead. Without a cached step,
+          // page 1's window is trusted on its order check alone.
+          const cached = states.get(sessionID)?.step ?? unclassified.get(sessionID) ?? null
+          if (partial && cached !== null && !idsOf(r.list).has(cached.message)) {
+            log(`session ${sessionID}: its newest-first message read does not hold its last seen step ${clean(cached.message, 100)}; the whole history is read instead`)
+            list = await messages(sessionID)
+            partial = false
+          }
         } catch (e) {
           if (!(e instanceof OutOfOrder)) throw e
           log(`session ${sessionID}: its newest-first message read is not in order (${clean(message(e))}); the whole history is read instead`)
@@ -1822,10 +1838,12 @@ const setup = async (ctx: any) => {
     // #281: a newest-first read stops at the newest finished step, so the reloadFailed marker may lie past it. Where
     // the marker decides anything (the metadata without reloadFailed, the session at its line or this step at or over
     // it), the whole history is read (readMessages, its caps; past them the step-read block, fail closed).
+    // Review minor 3: the trigger uses the tokens conclude's fill uses (the cached ones when they name the same message).
     if (read.partial && !info.reloadFailed && read.ids !== null && !read.ids.has(steerId(sessionID, FAILED_KEY))
-      && read.step.kind === "step" && line.ok && limit.divisor !== null
-      && (st.atLine || sumOf(read.step.tokens) / limit.divisor >= line.line)) {
-      read = await stepOf(sessionID, true)
+      && read.step.kind === "step" && line.ok && limit.divisor !== null) {
+      const held = states.get(sessionID) ?? st
+      const tokens = held.step !== null && held.step.message === read.step.message ? held.step.tokens : read.step.tokens
+      if (held.atLine || sumOf(tokens) / limit.divisor >= line.line) read = await stepOf(sessionID, true)
     }
     const step = read.step
 
@@ -1833,9 +1851,15 @@ const setup = async (ctx: any) => {
     if (states.get(sessionID) !== st) {
       // #278: the state was dropped (or replaced) during the check: the result goes into the session's current state,
       // never into the dropped object; one a later check already wrote into keeps that check's result.
+      // Review minor 5: a session now cached as other (M4 dropped the state) gets no state back from here.
+      if (roles.get(sessionID) === "other") {
+        log(`session ${sessionID}: its state was dropped during the check and it now reads as not an orchestrator, so this check's result is dropped`)
+        return
+      }
       const current = stateFor(sessionID)
-      if (current.applied > 0) {
-        log(`session ${sessionID}: its state was replaced during the check and a later check wrote the new one, so this check's result is dropped`)
+      // Review minor 5: another check running on the new state (started) or one that wrote it (applied) keeps it.
+      if (current.applied > 0 || current.started > 0) {
+        log(`session ${sessionID}: its state was replaced during the check and a later check runs on or wrote the new one, so this check's result is dropped`)
         return
       }
       log(`session ${sessionID}: its state was dropped during the check; the result goes into a new one`)
@@ -2228,58 +2252,87 @@ const setup = async (ctx: any) => {
   }
 
   // #299: the confirming read is compared, on every key but reloadFailed (the one key this write sets), with the read
-  // before the write; a difference is a concurrent writer's: merged (its keys win but reloadFailed, which stays this
-  // write's) and written again, WRITE_ATTEMPTS writes in all, then logged and the last confirmed state kept.
+  // before the write; a difference is a concurrent writer's: merged (its keys win; reloadFailed is the kept one, see
+  // #329) and written again, WRITE_ATTEMPTS writes in all, then logged and the last confirmed state kept.
+  // #329: a reloadFailed other than this instance's (found at entry or on any confirming read) is compared by `at`:
+  // the earlier is kept (theirs is never written over when it is earlier; ours is written, or written again, when it
+  // is earlier), both logged once, and every log line names the value actually read. Without compare-and-set a later
+  // value can still win the plain lost-update race; the earlier wins whenever either side re-reads after the other.
   const writeFailure = async (sessionID: string, st: SessionState): Promise<void> => {
     const f = st.failedWrite
     if (f === null) return
     const info = await readInfo(sessionID)
     if (!info.orchestrator || info.meta === null) throw new Error("the predecessor is no longer an orchestrator session, so reloadFailed is not written")
-    let shown = `{at: ${f.at}, cause: ${f.cause}}`
-    if (!info.reloadFailed) {
-      let base: Record<string, unknown> = info.meta
-      let both = false
-      for (let attempt = 1; ; attempt++) {
-        const ours = { at: f.at, cause: f.cause }
-        const metadata = { ...base, reloadFailed: ours }
-        await putMeta(sessionID, metadata)
-        const again = await readInfo(sessionID)
-        if (!again.orchestrator || again.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session after the reloadFailed write")
-        const changed = changedKeys(base, again.meta, "reloadFailed")
-        if (changed.length === 0) {
-          if (!again.reloadFailed) throw new Error("the metadata does not show reloadFailed after the write")
-          // #329: another process wrote a different reloadFailed: the earlier one by `at` is kept (theirs as it is,
-          // ours written again when theirs replaced it); both logged once.
-          const theirs: any = again.meta.reloadFailed
-          if (sameJson(theirs, ours)) break
-          const theirAt = isObject(theirs) && typeof theirs.at === "string" ? Date.parse(theirs.at) : NaN
-          const ourAt = Date.parse(f.at)
-          const keepTheirs = Number.isFinite(theirAt) && (!Number.isFinite(ourAt) || theirAt <= ourAt)
-          const theirText = clean(safeJson(theirs), 200)
-          if (!both) {
-            both = true
-            log(`session ${sessionID}: another writer's reloadFailed ${theirText} replaced this one {at: ${f.at}, cause: ${f.cause}}; the earlier by "at" is kept: ${keepTheirs ? "theirs" : "this one, written again"}`)
-          }
-          if (keepTheirs) {
-            shown = theirText
-            break
-          }
-          if (attempt >= WRITE_ATTEMPTS) throw new Error(`another writer's reloadFailed ${theirText} replaced this earlier one after ${attempt} writes`)
-          const rest: Record<string, unknown> = { ...again.meta }
-          delete rest.reloadFailed
-          base = rest
-          continue
-        }
-        if (attempt >= WRITE_ATTEMPTS) {
-          if (!again.reloadFailed) throw new Error(`the metadata does not show reloadFailed after ${attempt} writes (a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")})`)
-          log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata after each of ${attempt} reloadFailed writes; the last confirmed metadata (which shows reloadFailed) is kept`)
-          break
-        }
-        log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata during the reloadFailed write; merged and written again`)
-        const theirs: Record<string, unknown> = { ...again.meta }
-        delete theirs.reloadFailed
-        base = theirs
+    const ours = { at: f.at, cause: f.cause }
+    const oursText = `{at: ${f.at}, cause: ${f.cause}}`
+    const atOf = (v: unknown): number => isObject(v) && typeof (v as any).at === "string" ? Date.parse((v as any).at) : NaN
+    // The value to have in the metadata: ours, or a read value whose `at` is not later than it.
+    let target: unknown = ours
+    let both = false
+    // A read reloadFailed against the target: true when it is the one kept (equal, or earlier by `at`).
+    const keepRead = (read: unknown, readText: string, where: string): boolean => {
+      if (sameJson(read, target)) return true
+      const readAt = atOf(read)
+      const targetAt = atOf(target)
+      const keep = Number.isFinite(readAt) && (!Number.isFinite(targetAt) || readAt <= targetAt)
+      if (!both) {
+        both = true
+        log(`session ${sessionID}: ${where} shows another writer's reloadFailed ${readText}, not this one ${oursText}; the earlier by "at" is kept: ${keep ? "theirs" : "this one, written again"}`)
       }
+      if (keep) target = read
+      return keep
+    }
+    const without = (meta: Record<string, unknown>): Record<string, unknown> => {
+      const rest: Record<string, unknown> = { ...meta }
+      delete rest.reloadFailed
+      return rest
+    }
+    let shown = oursText
+    let base: Record<string, unknown> = info.meta
+    let write = true
+    if (info.reloadFailed) {
+      // #329 at entry (another instance's value, or this one's after lost writes): rewritten only when ours is earlier.
+      const read: unknown = info.meta.reloadFailed
+      const readText = sameJson(read, ours) ? oursText : clean(safeJson(read), 200)
+      if (keepRead(read, readText, "the metadata")) {
+        shown = readText
+        write = false
+      } else base = without(info.meta)
+    }
+    for (let attempt = 1; write; attempt++) {
+      const metadata = { ...base, reloadFailed: target }
+      await putMeta(sessionID, metadata)
+      const again = await readInfo(sessionID)
+      if (!again.orchestrator || again.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session after the reloadFailed write")
+      const changed = changedKeys(base, again.meta, "reloadFailed")
+      const changedText = changed.map((k) => clean(k, 40)).join(", ")
+      if (!again.reloadFailed) {
+        if (changed.length === 0) throw new Error("the metadata does not show reloadFailed after the write")
+        if (attempt >= WRITE_ATTEMPTS) throw new Error(`the metadata does not show reloadFailed after ${attempt} writes (a concurrent writer changed ${changedText})`)
+        log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata during the reloadFailed write; merged and written again`)
+        base = without(again.meta)
+        continue
+      }
+      // #329 on every confirming read, before the changed test.
+      const read: unknown = again.meta.reloadFailed
+      const readText = sameJson(read, ours) ? oursText : clean(safeJson(read), 200)
+      const kept = keepRead(read, readText, "the confirming read")
+      if (kept) shown = readText
+      if (changed.length === 0) {
+        if (kept) break
+        if (attempt >= WRITE_ATTEMPTS) throw new Error(`another writer's reloadFailed ${readText} replaced the earlier one after ${attempt} writes`)
+        base = without(again.meta)
+        continue
+      }
+      if (attempt >= WRITE_ATTEMPTS) {
+        // A later value than the kept one is never confirmed as written: failedWrite stays, the next drive compares again.
+        if (!kept) throw new Error(`the metadata shows a later reloadFailed ${readText} after ${attempt} writes (a concurrent writer changed ${changedText})`)
+        log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata after each of ${attempt} reloadFailed writes; the last confirmed metadata (which shows reloadFailed ${readText}) is kept`)
+        break
+      }
+      log(`session ${sessionID}: a concurrent writer changed ${changedText} of its metadata during the reloadFailed write; merged and written again`)
+      // Their keys win; reloadFailed is the kept one (theirs when it is earlier: never ours written over it).
+      base = without(again.meta)
     }
     st.failedWrite = null
     log(`session ${sessionID}: reloadFailed ${shown} is in its metadata`)
