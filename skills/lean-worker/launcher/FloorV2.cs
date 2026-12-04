@@ -57,10 +57,13 @@ internal static class FloorV2
     /// inside the namespace (<c>kill -KILL $PPID</c> or the command's own <c>kill -KILL -1</c> leave it running, the
     /// epilogue still runs), and its exit kills every process left in the namespace. So a background process a command
     /// left running no longer outlives the call (<c>--die-with-parent</c> alone did not end bwrap's pid 1; it is kept for
-    /// the timeout or abort route). A tool shell's <c>$$</c> is 2 and its <c>$PPID</c> 1. The script holds no <c>'</c>, <c>?</c> or <c>*</c>, so the floor's wildcard
-    /// reads it literally (<c>${PIPESTATUS[0]}</c> stands for <c>$?</c>). The guard holds the same text (WRAP_TAIL).
+    /// the timeout or abort route). A tool shell's <c>$$</c> is 2 and its <c>$PPID</c> 1. The <c>kill</c> runs with its
+    /// stderr closed (<c>2&gt;&amp;-</c>), not sent to <c>/dev/null</c>: a command could replace <c>/dev/null</c> in a
+    /// writable <c>/dev</c> with a FIFO, and opening it would block pid 1 in the epilogue. The script holds no <c>'</c>,
+    /// <c>?</c>, <c>*</c> or backslash, so the floor's wildcard reads it literally (<c>${PIPESTATUS[0]}</c> stands for
+    /// <c>$?</c>). The guard holds the same text (WRAP_TAIL).
     /// </summary>
-    public const string ShellScript = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s";
+    public const string ShellScript = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s";
 
     /// <summary>
     /// The outer script's <c>$0</c>, after <see cref="ShellScript"/>.

@@ -506,9 +506,11 @@ const BWRAP = "/usr/bin/bwrap"
 // (`kill -KILL $PPID`, the command's own `kill -KILL -1`), so the epilogue still runs, and its exit kills every process
 // left in the namespace. Before this bwrap's own pid 1 could wait on a background process a command left running
 // (`(sleep 4242 &)`) after its parent bwrap was gone, as --die-with-parent did not end it (kept for the timeout or
-// abort route). A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`). The script holds no `'`, `?` or `*` (the floor's wildcard reads `?` and `*`), so the floor
-// rules match it literally; `${PIPESTATUS[0]}` stands for `$?` for that reason.
-const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s"
+// abort route). A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`). The `kill` runs with its stderr
+// closed (`2>&-`), not sent to /dev/null: a command could replace /dev/null in a writable /dev with a FIFO, and
+// opening it would block pid 1 in the epilogue. The script holds no `'`, `?`, `*` or backslash (the floor's wildcard
+// reads `?` and `*`), so the floor rules match it literally; `${PIPESTATUS[0]}` stands for `$?` for that reason.
+const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
 const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
 const REFUSED = ": 'lean-worker-guard refused' "
 // The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape. --as-pid-1

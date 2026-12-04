@@ -1214,7 +1214,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--ro-bind <p> <p>` (or `--tmpfs <p> --remount-ro <p>` when absent) for each protected folder under a writable bind | writing `~/.config/systemd`, `runtime.json` and the v1 folders through a worktree that holds them | user units; S2 |
 | `--ro-bind /dev/null <socket>` for each known socket on disk that exists (`/run/docker.sock`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock(.ttrpc)`, `/run/snapd(-snap).socket`, `/run/dbus/system_bus_socket`, `/run/libvirt/*-sock*`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `~/.colima/default/docker.sock`, `~/.rd/docker.sock`); a known path whose `statx` fails with `EACCES` (a folder on it the user cannot search, such as a root-only `/run/podman` of mode 700) is treated as absent and not masked, because the user cannot `connect()` to it either; any other `statx` error refuses the run | connecting to a container engine, the system bus or libvirt (a socket in a read-only folder still connects) | — |
 | `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
-| `-- /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>/dev/null; exit $s' lean-worker-shell` (`FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, below) | — |
+| `-- /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, below) | — |
 
 **As built (measurement 5, `HX_P5_pid1_kills_leftovers`; #331).**
 - **The race:** a shell call `(sleep 4242 &); …` returned success, and once in 9 runs of `SandboxCases` bwrap's
@@ -1228,8 +1228,10 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   status. With `--as-pid-1` the outer script is the namespace's pid 1 itself (bwrap runs no init of its own in the namespace):
   the kernel drops a SIGKILL sent to it from inside the namespace, and its exit kills every process left in the
   namespace. So a command that kills its parent (`kill -KILL $PPID`) is ignored and the epilogue runs, a command's own
-  `kill -KILL -1` spares the outer script, and even a skipped `kill -1` would leave nothing once pid 1 exits. The script
-  holds no `'`, `?` or `*`, so the floor's wildcard reads it literally (`${PIPESTATUS[0]}` in place of `$?`).
+  `kill -KILL -1` spares the outer script, and even a skipped `kill -1` would leave nothing once pid 1 exits. The
+  epilogue's `kill` runs with its stderr closed (`2>&-`), not sent to `/dev/null`: a command could replace `/dev/null`
+  in a writable `/dev` with a FIFO, and opening it would block pid 1 in the epilogue. The script holds no `'`, `?`,
+  `*` or backslash, so the floor's wildcard reads it literally (`${PIPESTATUS[0]}` in place of `$?`).
   `FloorV2.SandboxPrefix` writes it and the guard's shape check (m9) takes exactly these tokens after the environment
   part: a prefix ending in the old `-- /bin/bash -c`, or with any other script, refuses every shell call.
 - **Measured (bwrap on the dev machine, the outer script as above):** without / with `--as-pid-1`:
