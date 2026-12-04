@@ -708,6 +708,44 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
       successor (no message read): 404, archived, or not this predecessor's successor takes the confirmation's path
       (`successor-create`, the predecessor unblocked and kept live, the sweep as after any R4); a failed read archives
       nothing now and the next drive tries again (no cause is decided, as before, once the first step was seen).
+  - *Reload pack R3 (#278, #280, #281, #284, #328, #329, #330), as built:*
+    - *#278 (R1):* only known orchestrators have a state. The event subscriber keeps the step of a session not yet
+      classified in a map of its own (1000 at most, the oldest dropped first); classified as an orchestrator, the step
+      moves into its state (a check's step already there is kept), as anything else it is dropped. A state dropped
+      during its own check gets the check's result in the session's current state, unless a later check already wrote
+      that one.
+    - *#280 (C1, C5):* `context-line --model <m> --json` already prints `resolved.window` (the entry's validated
+      window, `null` when none) through `ContextLine.Resolve`; no launcher change. The plugin divides by it only when
+      `GET /api/model` lists no limit for the model (`ModelLimits.Resolve`'s precedence); a value that is not a
+      positive integer is no window; neither: `unknown-limit`.
+    - *#281, #330 (R1):* the check reads `order=desc&limit=200` following `cursor.next` (the cursor query as the asc
+      read sends it; not measured on 2.4.2), with the asc read's page, byte and time caps, each message checked for
+      order by `time.created` across pages (as `OrchestratorReads.NewestFirst`), and stops at the page that holds the
+      newest finished assistant message with a positive field (past zero-token steps) or the newest finished one
+      without valid tokens. A page out of order (or a message without `time.created`) falls back to the whole `asc`
+      read. So does a check where the `reloadFailed` marker decides (the metadata without `reloadFailed`, and the
+      session at its line or the step read at or over it): the marker may lie past the stop. Past the caps the whole
+      read stays a `step-read` block (no unblock after a wait). The drives (the crossing step is the *first* one at the
+      line), the successor's message reads (the prompt's place, or its absence) and R5's write evidence keep the whole
+      read.
+    - *#284 (R1):* the first call's branch (no finished step read, none had) lifts a `session-read` block too. A
+      session reverted before its first finished step, or with only zero-token steps, after one was recorded stays
+      `step-read` (fail closed; not changed). A session answer whose `id` matches and whose `metadata` is absent or
+      `null` is a good read: remembered as `other`, not read again on each call.
+    - *#328 (R4):* a shared per-session "posting" mark is set before the `reloadFailed` marker's post is awaited and
+      cleared after it; the tool guard waits on it (at most 5 s) and then re-reads the decided mark before it adopts;
+      a check's synchronous adopt does not adopt while it is set and kicks a drive (chained behind the deciding one)
+      instead. A marker found (by a check or a drive) with no `reloadFailed` in the metadata and no decided mark is
+      taken over as this instance's write: the cause whose fixed marker text the message holds, else `step-read`; `at`
+      from the marker's `time.created` (else now); the next drive writes it. m3 (both the post and the write fail,
+      then a restart) stays the drive's log line "reloadFailed could not be written".
+    - *#329 (R4):* when the confirming read shows a `reloadFailed` other than the one just written, the earlier by
+      `at` is kept (theirs as it is; ours written again, within the 3 writes, when theirs is later or has no valid
+      `at`), and both values are logged once. Past the 3 writes the drive fails and the next drive leaves a metadata
+      that holds `reloadFailed` as it is.
+    - *#330 (R2):* the line and failure steers name the model only when it matches `MODEL_NAME` (at most 400
+      characters); otherwise "its model", and an `unknown-limit` reason no longer quotes an unnamed model. A model
+      longer than 400 characters is now `unknown-limit` (it was looked up).
   - *Resumption and concurrency:* a timer drives each session at its line every 15 s; a scan (10 s after setup, then
     every 60 s) pages `GET /api/session?parentID=null&archived=false` and probes each orchestrator without a state (no
     steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
