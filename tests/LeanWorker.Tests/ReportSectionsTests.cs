@@ -233,6 +233,82 @@ public sealed class ReportSectionsTests
         Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "## Next", "text", html)), "far after: " + html);
     }
 
+    // ---- #250: section lines a rendered reader may not see as written ----
+
+    [Theory]
+    [InlineData("a tag", "- note <span>x</span>")]
+    [InlineData("a tag glued to text", "- bash `rm -rf x`<b>")]
+    [InlineData("a comment", "- note <!-- x -->")]
+    [InlineData("a processing instruction", "- note <?x ?>")]
+    [InlineData("a closing tag", "- note </div>")]
+    [InlineData("a tag on a plain line", "see <details>")]
+    [InlineData("a tag on an indented line", "    code <x")]
+    [InlineData("a link reference definition", "[x]: /url")]
+    [InlineData("an indented link reference definition", "   [x]: /url 'title'")]
+    [InlineData("a link reference definition after a list marker", "- [x]: /url")]
+    [InlineData("a link reference definition after a numbered list marker", "1. [x]: /url")]
+    [InlineData("a link reference definition after a block quote marker", "> [x]: /url")]
+    [InlineData("a link reference definition after both markers", "> - [x]: /url")]
+    public void A_section_line_with_hidden_text_means_not_covered(string why, string line)
+    {
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", line)), "after: " + why);
+        Assert.False(Covers(Lines("## Refused actions", line, "- bash rm -rf x")), "before: " + why);
+        Assert.True(ReportSections.Hidden(line), why);
+    }
+
+    [Fact]
+    public void A_comment_opened_on_a_list_item_hides_the_items_after_it_so_the_report_is_not_covered() =>
+        Assert.False(Covers(Lines("## Refused actions", "- other <!--", "- bash rm -rf x", "-->")));
+
+    [Fact]
+    public void A_list_item_that_is_a_link_reference_definition_naming_the_pair_is_not_covered() =>
+        Assert.False(Covers(Lines("## Refused actions", "- [x]: /u 'bash rm -rf x'")));
+
+    [Fact]
+    public void A_tag_inside_a_fence_inside_the_section_means_not_covered() =>
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "```", "<div>", "```")));
+
+    [Theory]
+    [InlineData(0x2028)]
+    [InlineData(0x2029)]
+    [InlineData(0x0085)]
+    [InlineData(0x000B)]
+    [InlineData(0x000C)]
+    public void An_odd_line_break_in_a_section_line_means_not_covered(int codePoint)
+    {
+        string odd = ((char)codePoint).ToString();
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x " + odd + " more")), "on the item");
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x", "text" + odd + "more")), "on a later line");
+        Assert.False(Covers(Lines("## Refused actions", "- bash rm -rf x" + odd)), "at the end");
+        Assert.True(ReportSections.Hidden("x" + odd));
+        _ = Assert.Single(ReportSections.Lines("a" + odd + "b"));
+    }
+
+    [Fact]
+    public void Lines_split_on_lf_crlf_and_cr_only()
+    {
+        Assert.Equal(["a", "b", "c", "d", string.Empty], ReportSections.Lines("a\r\nb\rc\nd\n"), StringComparer.Ordinal);
+        Assert.Equal(["a", string.Empty, "b"], ReportSections.Lines("a\n\rb"), StringComparer.Ordinal);
+        Assert.Equal(["a", string.Empty, "b"], ReportSections.Lines("a\r\rb"), StringComparer.Ordinal);
+        Assert.True(Covers("## Refused actions\r- bash rm -rf x\r"));
+        Assert.True(Covers("## Refused actions\r\n- bash rm -rf x\r\n"));
+        Assert.False(Covers("## Refused actions\r- other\r## Next\r- bash rm -rf x\r"));
+    }
+
+    [Theory]
+    [InlineData("- bash `rm -rf x` since 1 < 2")]
+    [InlineData("- bash `rm -rf x` (a <= b)")]
+    [InlineData("- bash `rm -rf x` <")]
+    [InlineData("- bash `rm -rf x` <1>")]
+    [InlineData("- bash `rm -rf x`, see [the docs](https://example.com/a)")]
+    [InlineData("- bash `rm -rf x`, see [the docs][1]")]
+    [InlineData("- bash `rm -rf x` [a]: b")]
+    public void A_plain_less_than_sign_or_a_normal_link_still_counts(string item)
+    {
+        Assert.True(Covers(Lines("## Refused actions", item)), item);
+        Assert.False(ReportSections.Hidden(item), item);
+    }
+
     // ---- partial lists ----
 
     [Fact]

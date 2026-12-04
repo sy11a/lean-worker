@@ -460,6 +460,82 @@ public sealed class V2FinalTurnTests : IDisposable
     }
 
     [Fact]
+    public async Task A_close_during_the_lock_is_logged_as_such_not_as_an_end_before_the_steerAsync()
+    {
+        // #248 (1): the run's end (CloseAsync) arrives while the metadata PATCH is held.
+        using SemaphoreSlim entered = new(0);
+        using SemaphoreSlim release = new(0);
+        _api.Hold = async kind =>
+        {
+            if (kind is not "metadata")
+            {
+                return;
+            }
+
+            _ = entered.Release();
+            await release.WaitAsync(TestContext.Current.CancellationToken);
+        };
+        V2FinalTurn turn = Turn();
+        turn.Reached();
+        Assert.True(await entered.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken), "the PATCH never started");
+
+        Task closing = turn.CloseAsync();
+        _ = release.Release();
+        await closing.WaitAsync(TimeSpan.FromSeconds(30), TimeProvider.System, TestContext.Current.CancellationToken);
+
+        Assert.Equal(["metadata", "permissions"], _api.Kinds);
+        Assert.Equal(0, turn.Steers);
+        Assert.Equal(["the budget cap's final turn: the session ended during the lock; the lock was completed, no steer was sent"], Logged());
+    }
+
+    [Fact]
+    public async Task The_lock_is_noted_active_once_after_the_metadata_PATCH_and_before_the_permissions_PATCH_is_sentAsync()
+    {
+        // #251: refusals after the lock count from the permissions PATCH on.
+        List<string> order = [];
+        _api.Before = kind =>
+        {
+            lock (order)
+            {
+                order.Add(kind);
+            }
+        };
+        V2FinalTurn turn = Turn();
+        turn.LockActive = () =>
+        {
+            lock (order)
+            {
+                order.Add("lock-active");
+            }
+        };
+
+        turn.Reached();
+        await UntilAsync(() => turn.Steers is 1, "the steer");
+        await turn.CloseAsync();
+
+        lock (order)
+        {
+            Assert.Equal(["metadata", "lock-active", "permissions", "steer"], order);
+        }
+    }
+
+    [Fact]
+    public async Task A_lock_active_callback_that_throws_is_logged_and_the_lock_and_steer_go_onAsync()
+    {
+        V2FinalTurn turn = Turn();
+        turn.LockActive = () => throw new InvalidOperationException("boom");
+
+        turn.Reached();
+        await UntilAsync(() => turn.Steers is 1, "the steer");
+        await turn.CloseAsync();
+
+        Assert.Equal(["metadata", "permissions", "steer"], _api.Kinds);
+        Assert.Null(turn.Failure);
+        Assert.Empty(Stops());
+        Assert.Contains("the budget cap's final turn: the lock could not be noted for the refusals: boom", Logged(), StringComparer.Ordinal);
+    }
+
+    [Fact]
     public async Task A_close_while_the_steer_is_in_flight_waits_for_itAsync()
     {
         using SemaphoreSlim entered = new(0);

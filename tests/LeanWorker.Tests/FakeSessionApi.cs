@@ -43,6 +43,11 @@ internal sealed class FakeSessionApi(TimerClock clock) : ISessionApi
 
     public Dictionary<string, List<JsonObject>> Messages { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// When set, answers <see cref="MessagesAsync"/> in place of <see cref="Messages"/> (it may throw or wait).
+    /// </summary>
+    public Func<string, CancellationToken, Task<IReadOnlyList<JsonObject>>>? ReadMessages { get; set; }
+
     public Dictionary<string, List<string>> Children { get; } = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -156,10 +161,15 @@ internal sealed class FakeSessionApi(TimerClock clock) : ISessionApi
         return Task.FromResult(State(id));
     }
 
-    public Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken)
     {
         Record("messages " + id);
-        return Task.FromResult<IReadOnlyList<JsonObject>>(Messages.TryGetValue(id, out List<JsonObject>? m) ? m : []);
+        if (ReadMessages is { } read)
+        {
+            return await read(id, cancellationToken);
+        }
+
+        return Messages.TryGetValue(id, out List<JsonObject>? m) ? m : [];
     }
 
     public Task<IReadOnlyList<string>> ChildSessionsAsync(string id, CancellationToken cancellationToken)

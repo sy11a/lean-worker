@@ -351,4 +351,107 @@ public sealed class RefusalsTests
 
         Assert.Equal(0, r.Total);
     }
+
+    // ---- #251: a tool the cap's permissions lock removed ----
+
+    private const string NoBash = "No tool named \"bash\" is currently available. Available tools: write.";
+
+    [Fact]
+    public void Before_the_lock_a_no_tool_named_failure_is_no_refusal()
+    {
+        Refusals r = new();
+        Call(r, "c1", "bash", "ls");
+
+        Failed(r, "c1", Refusals.MissingToolType, NoBash);
+
+        Assert.Equal(0, r.Total);
+        Assert.Empty(r.ToJson());
+        Assert.Empty(r.Lines());
+    }
+
+    [Fact]
+    public void After_the_lock_a_no_tool_named_failure_is_a_refusal_of_that_tool_with_the_calls_input_as_resources()
+    {
+        Refusals r = new();
+        Call(r, "c0", "bash", "before");
+        Failed(r, "c0", Refusals.MissingToolType, NoBash);
+
+        r.LockActive();
+        Call(r, "c1", "bash", "ls -la");
+        Failed(r, "c1", Refusals.MissingToolType, NoBash);
+
+        Assert.Equal(1, r.Total);
+        AssertItem(Assert.Single(r.ToJson()), "bash", "ls -la", 1);
+        Assert.Equal(["bash ls -la"], r.Lines());
+        Assert.Equal("tool.execution", Refusals.MissingToolType);
+        Assert.Equal("No tool named ", Refusals.MissingToolPrefix);
+    }
+
+    [Fact]
+    public void After_the_lock_the_refusal_names_the_tool_the_message_names()
+    {
+        Refusals r = new();
+        r.LockActive();
+        Call(r, "c1", "webfetch", "https://x");
+
+        Failed(r, "c1", Refusals.MissingToolType, "No tool named websearch here");
+
+        AssertItem(Assert.Single(r.ToJson()), "websearch", "https://x", 1);
+    }
+
+    [Fact]
+    public void After_the_lock_the_same_call_failing_twice_counts_once()
+    {
+        Refusals r = new();
+        r.LockActive();
+        Call(r, "c1", "bash", "ls");
+
+        Failed(r, "c1", Refusals.MissingToolType, NoBash);
+        Failed(r, "c1", Refusals.MissingToolType, NoBash);
+
+        Assert.Equal(1, r.Total);
+    }
+
+    [Theory]
+    [InlineData("unknown", NoBash)]
+    [InlineData("execution", NoBash)]
+    [InlineData("tool.execution", "no tool named \"bash\"")]
+    [InlineData("tool.execution", "Error: No tool named \"bash\"")]
+    [InlineData("tool.execution", "the command failed")]
+    [InlineData("tool.execution", null)]
+    public void After_the_lock_any_other_failure_is_still_no_refusal(string type, string? message)
+    {
+        Refusals r = new();
+        r.LockActive();
+        Call(r, "c1", "bash", "ls");
+
+        Failed(r, "c1", type, message);
+
+        Assert.Equal(0, r.Total);
+    }
+
+    [Theory]
+    [InlineData("No tool named \"bash\" is currently available", "bash")]
+    [InlineData("No tool named \"a b\"", "a b")]
+    [InlineData("No tool named bash is currently available", "bash")]
+    [InlineData("No tool named bash", "bash")]
+    [InlineData("No tool named \"bash", null)]
+    [InlineData("No tool named \"\" x", null)]
+    [InlineData("No tool named ", null)]
+    [InlineData("No tool named  bash", null)]
+    [InlineData("no tool named bash", null)]
+    public void MissingToolName_reads_the_quoted_or_bare_name(string message, string? name) =>
+        Assert.Equal(name, Refusals.MissingToolName(message));
+
+    [Fact]
+    public void After_the_lock_a_no_tool_named_failure_without_a_readable_name_falls_back_to_the_calls_tool()
+    {
+        Refusals r = new();
+        r.LockActive();
+        Call(r, "c1", "bash", "ls");
+
+        Failed(r, "c1", Refusals.MissingToolType, "No tool named \"bash");
+
+        AssertItem(Assert.Single(r.ToJson()), "bash", "ls", 1);
+    }
 }
