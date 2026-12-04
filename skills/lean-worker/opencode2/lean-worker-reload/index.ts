@@ -14,7 +14,9 @@
 //
 // What it reads: the session (ctx.session.get: parentID, metadata.role, metadata.handoff, location.directory, model);
 // from the environment only LEAN_WORKER_BIN (the launcher) and LEAN_WORKER_CONFIG_DIR (the operator's lean-worker config
-// directory), both set by the unit (plan G18), and LEAN_WORKER_RELOAD_WAIT_SECONDS (R4's two waits, 10.); <v2 home>/.config/opencode/service.json ({port, password}) for
+// directory), both set by the unit (plan G18), and LEAN_WORKER_RELOAD_WAIT_SECONDS (R4's two waits, 10.); once at setup
+// (#298) the operator's home (os.userInfo() under node, /etc/passwd under Bun) and <config dir>/runtime.json's
+// opencode2.passwordFile (only that key); <v2 home>/.config/opencode/service.json ({port, password}) for
 // GET /api/model and GET /api/session/<id>/message. The password goes only into those calls' Authorization header:
 // never into argv, the log, a steer or an error text. Every server answer is bounded in size and time and read field by
 // field (a field of the wrong type is a failed read).
@@ -54,10 +56,17 @@
 // 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
 //    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
-//    control character) is blocked all the same, and its steer names the missing key.
+//    control character, whose real path is not inside /proc, /sys, /dev, the v2 home, ~/.ssh, ~/.gnupg, ~/.aws,
+//    ~/.docker, ~/.kube, ~/.config/gh, ~/.config/opencode, ~/.local/share/opencode, ~/.nuget or
+//    ~/.local/state/lean-worker and is not ~/.netrc, ~/.git-credentials or the server's password file; `~` both the
+//    passwd entry's home (M1: HOME is the v2 home in the server; an unknown passwd home refuses every handoff) and
+//    $HOME: #298, defence in depth; an existing regular file at it, links followed, with a link count other than 1: m3)
+//    is blocked all the same, and its steer names the missing key; R3 and R5 never read it. Their read checks the opened
+//    file again: its real path (/proc/self/fd/<fd>) on the same list, its link count 1.
 // 6. The block: tool.hook("execute.before") throws for every call of a blocked session (the throw reads as
 //    session.tool.failed {type: "unknown"}), except a read, write or edit naming exactly one path, with no `..` part,
-//    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's. A session with
+//    whose real path (the deepest existing ancestor resolved, as the guard resolves it) is the handoff's and whose
+//    handoff passes 5.'s checks again at that call (m3: a link placed since the check, a hard link). A session with
 //    no usable handoff allows nothing. A session with no state whose role is not known as "other" (after a plugin
 //    reload or a server restart, the state is gone) is checked first: execute.before awaits its session read and one
 //    check (one per session at a time, at most PROBE_TIMEOUT_MS) and then decides; a session that proves to be an
@@ -79,8 +88,8 @@
 //
 // P3-13 (#196 part 2; #279, #282, #283):
 // 8. R3, the trigger: a session at its line (blocked, no reloadFailed) whose handoff was written and whose turn then
-//    ended. Written: a write or edit of exactly the handoff path seen in tool.hook("execute.after") with a status that is
-//    not a failure, or, from the message read (what survives a reload), a tool part of an assistant message after the
+//    ended. Written: a write or edit of exactly the handoff path seen in tool.hook("execute.after") with status
+//    "completed" (the measured success status; any other status is not a write, #289), or, from the message read (what survives a reload), a tool part of an assistant message after the
 //    crossing step (the first finished step whose fill reached the line; the line steer's message when the fill cannot
 //    be recomputed) with that name, state.status "completed" and the handoff path. Ended: a session.execution.* end
 //    event after the write, or an `idle` message after the write in the read. And the file reads back non-empty
@@ -88,11 +97,13 @@
 // 9. R3, the succession (drive(), one step per call, every step decided from what the server holds): the successor's
 //    id is `ses_lw` + 24 hex of SHA-256(`<track>/<run>#<generation + 1>`) of the predecessor's metadata, so a reload,
 //    a second plugin instance or a retry finds the same session. A predecessor whose metadata has no track, owner, run
-//    and integer generation is R4 successor-create at the trigger (before it, it stays blocked as at its line). Absent
+//    and integer generation (track and owner as the launcher's OwnerKeys.ValidTrack, run as its OwnerKeys.RunId, #293)
+//    is R4 successor-create at the trigger (before it, it stays blocked as at its line). Absent
 //    and triggered: POST /api/session {id, metadata: {track, role: "orchestrator", run, owner, generation + 1, handoff,
 //    predecessor}, location: {directory}, model, agent} (model {id, providerID, variant} and agent from the predecessor's
-//    newest finished assistant message, else from the predecessor session; each left out when neither names one; an
-//    existing id is answered unchanged, I4), confirmed with GET /api/session/<id> (id, those keys, the directory); a
+//    newest finished assistant message, else from the predecessor session; each left out when neither names one, and
+//    left out, with a log line, when the one named is not a MODEL_NAME with `/`-parts of at most 200 characters or an
+//    agent that is not a plain name of at most 200 characters, #294; an existing id is answered unchanged, I4), confirmed with GET /api/session/<id> (id, those keys, the directory); a
 //    failed create or confirmation is tried again on the next drive, CREATE_ATTEMPTS in all. Present: it must be this
 //    predecessor's successor; it is prompted by ctx.session.synthetic with the fixed id steerId(successor,
 //    "succession") (delivery "steer"; to an idle session it starts one call, HX-K5 a) until its message read lists that
@@ -119,11 +130,15 @@
 //    the wait (M1' b). The clocks and firstStepSeen are succession marks in a map under a registered Symbol of
 //    globalThis, shared by every instance and every reload in the server process (M1' a). After the last failed create
 //    a successor read goes on with it (m4); a session read as a non-orchestrator loses its state and block (M4). On
-//    any: the predecessor's metadata is re-read and written whole with reloadFailed {at (ISO time), cause}
-//    (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id> {metadata} when it fails),
-//    confirmed by a re-read, and tried again on the next drive until it holds; the predecessor is unblocked at once (no
-//    line block and no line steer for the rest of its life, also after a reload: a session whose metadata has
-//    reloadFailed is never at its line). No retry of the succession. The sweep (n1, n3): after any R4 (this
+//    any (#290): first the reloadFailed marker, a synthetic steer with the fixed id steerId(predecessor,
+//    "reloadFailed") and a fixed text naming the cause (bounded; a failed post is logged and the session unblocked all
+//    the same); then the predecessor is unblocked; then its metadata is re-read and written whole with reloadFailed
+//    {at (ISO time), cause} (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id>
+//    {metadata} when it fails), confirmed by a re-read (#299: a key other than reloadFailed changed between the read
+//    and the confirming read is a concurrent writer's: merged, its value kept, and written again, 3 writes at most,
+//    then logged and the last confirmed state kept), and tried again on the next drive until it holds. No line block
+//    and no line steer for the rest of its life, also after a reload: a session whose metadata has reloadFailed, or
+//    whose message read lists the marker's id, is never at its line and never succeeded. No retry of the succession. The sweep (n1, n3): after any R4 (this
 //    instance's own cause, or another's reloadFailed read by a drive, a check or the archive's re-read), a shared
 //    "sweep pending" mark keeps the predecessor driven, unblocked, until a read shows its successor at 404, not its
 //    successor, archived, or with a finished step after its succession prompt (kept: a log line names both
@@ -142,7 +157,12 @@
 // 12. R5: session.hook("compaction") gets the compaction model request (sessionID, model, system, messages, options,
 //    agent, tools: HX-M7-plugin-api d). 2.4.2 ignores a `summary` set there: the summary model call still runs, and the
 //    handoff reached neither that call nor the messages (HX-R5-compaction-backstop on 0067f4f). So for an orchestrator
-//    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) the hook adds the handoff's
+//    whose handoff file reads back non-empty (MAX_HANDOFF_BYTES at most, as R3's read-back) and whose current contents
+//    are its own write (#289, M2: this session's last completed write or edit of the current handoff path, the later of
+//    R3's written mark when it names that path and the newest such tool part of its message read, the part's own
+//    time.completed (m1; none: no evidence from that part); and the later of the file's mtime and ctime (m2), by fstat
+//    on the descriptor the text is read from, not later than that + WRITE_MARGIN_MS; the mtime alone is no evidence;
+//    otherwise nothing is added, a log line says why), the hook adds the handoff's
 //    text, with a line asking the summary to carry it whole, to the request the summary model sees: to `system` (a
 //    string: appended; a list of strings, of {type: "text", text} or of {role: "system", content}: one more entry of
 //    that shape), else to `messages` (one user message, of the last message's content shape, before the last, which is
@@ -179,7 +199,8 @@
 import { execFile } from "node:child_process"
 import { Buffer } from "node:buffer"
 import { createHash } from "node:crypto"
-import { closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, constants as fsConstants } from "node:fs"
+import { closeSync, fstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync, constants as fsConstants } from "node:fs"
+import { homedir, userInfo } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -204,6 +225,8 @@ const SCAN_FIRST_MS = 10000
 const SCAN_INTERVAL_MS = 60000
 const REPOST_WAIT_MS = 60000
 const CREATE_ATTEMPTS = 3
+// #299: the most writes of R4's reloadFailed in one drive when a concurrent writer changes the metadata meanwhile.
+const WRITE_ATTEMPTS = 3
 // The most pages of the scan's session list (50 a page, as the launcher's I7 listing), and the most bytes of an answer
 // of a single session call (create, get, patch, a list page).
 const SCAN_PAGE = 50
@@ -211,8 +234,11 @@ const MAX_SCAN_PAGES = 100
 const MAX_SESSION_BYTES = 4 << 20
 // The most bytes of the handoff file read back (R3's non-empty check) and added to the compaction request (R5).
 const MAX_HANDOFF_BYTES = 64 << 10
-// A tool state that ended without success, as execute.after may report it (R3: such a write never counts).
-const FAILED_STATUSES = new Set(["error", "failed", "failure", "denied", "rejected", "aborted", "cancelled", "canceled", "interrupted"])
+// The execute.after status of a write that succeeded (R3, #289): exactly the measured one. MEASURED.md records only
+// that execute.after adds `status` (HX-M7-plugin-api a) and, for a done write, the message part's state.status
+// "completed" (HX-R3-succession, P3-13); it records no other success status. Every other status, an unknown one
+// included, is not a write.
+const WRITTEN_STATUS = "completed"
 // The key of the drive chains every instance of this plugin in one server process shares (14.).
 const DRIVES = Symbol.for("lean-worker-reload.drives")
 // The key of the succession marks (Marks) every instance of this plugin in one server process shares (M1'), and the
@@ -225,6 +251,8 @@ const CONFIG_DIR_VARIABLE = "LEAN_WORKER_CONFIG_DIR"
 const PASSWORD_VARIABLES = ["OPENCODE_PASSWORD", "OPENCODE_SERVER_PASSWORD"]
 const LINE_FILE = "context-line.json"
 const MESSAGE_PREFIX = "msg_lw"
+// #290: the steer key of the reloadFailed marker (its id steerId(session, FAILED_KEY)).
+const FAILED_KEY = "reloadFailed"
 // The most sessions whose state is kept, and the most sessions whose role is remembered.
 const MAX_SESSIONS = 1000
 const MAX_ROLES = 10000
@@ -254,6 +282,33 @@ const PATH_KEYS = ["filePath", "path", "file_path", "file"]
 // A provider/model name as the launcher's --model takes it: no leading `-` (never read as an option), no space or
 // control character.
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+:-]*\/[A-Za-z0-9._@+:\/-]+$/
+// #294: the longest `/`-part of a successor's model, and the longest agent name; an agent is a plain name (the class
+// of a MODEL_NAME part, no `/`), as is a model's variant.
+const MAX_REF_PART = 200
+// #294 (minor 8): the longest whole "provider/model" name of a successor's model.
+const MAX_MODEL_NAME = 400
+// #289 (M2): R5 adds the handoff only when the file's mtime is not later than this session's last write of it plus this.
+const WRITE_MARGIN_MS = 2000
+// #298 (minor 4): where the real path of an opened descriptor is read.
+const FD_LINKS = "/proc/self/fd/"
+// #298 (M1): the passwd database read for the operator's home when the runtime cannot be trusted to ignore HOME, and the
+// most bytes read of it and of runtime.json.
+const PASSWD_FILE = "/etc/passwd"
+const MAX_SMALL_FILE = 4 << 20
+const RUNTIME_FILE = "runtime.json"
+const PLAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+:-]*$/
+// #293: a track and a run id as the launcher checks them. Mirrors OwnerKeys.ValidTrack / OwnerKeys.TrackPart
+// (skills/lean-worker/launcher/OwnerKeys.cs: 1 or 2 `/` parts, each 1..TrackPartLength (64) of [A-Za-z0-9._-]) and
+// OwnerKeys.RunId (the run-id check SessionMeta.Checked uses; OrchestratorCommand.NewRunId makes one: 1..196
+// (MaxLength 200 - "run:".length) of [A-Za-z0-9._-], not "." or "..").
+const TRACK_PART = /^[A-Za-z0-9._-]{1,64}$/
+const validTrack = (t: unknown): t is string => {
+  if (typeof t !== "string") return false
+  const parts = t.split("/")
+  return (parts.length === 1 || parts.length === 2) && parts.every((p) => TRACK_PART.test(p))
+}
+const validRunId = (r: unknown): r is string =>
+  typeof r === "string" && r !== "." && r !== ".." && /^[A-Za-z0-9._-]{1,196}$/.test(r)
 // The in-process seams of a test (never set by opencode): the ctx a test hands to setup carries them under this key, an
 // unregistered Symbol only an importer of this module can name (m9); taken only from a ctx without `location`.
 export const SEAMS: unique symbol = Symbol("lean-worker-reload.seams")
@@ -284,6 +339,8 @@ type Info = {
   orchestrator: boolean; directory: string; handoff: unknown; model: string | null
   meta: Record<string, unknown> | null; archived: boolean; reloadFailed: boolean; created: number | null
   ref: ModelRef | null; agent: string | null
+  // #294: why the session's model or agent, named but not kept, was left out (logged when the successor takes them).
+  refused: string[]
 }
 
 type SessionState = {
@@ -324,6 +381,8 @@ type SessionState = {
   // end event (0: none); the turn ended after the write when endSeq > writeSeq.
   writeSeq: number
   endSeq: number
+  // #289 (M2): the R3 written mark's path (the handoff the hook saw written) and when (now()), null before any.
+  written: { path: string; at: number } | null
   // Failed successor creates so far, the time of the last #279 re-post and of the last succession prompt.
   createFailures: number
   repostAt: number | null
@@ -361,6 +420,11 @@ type ReloadState = {
   reloadFailed: boolean; done: boolean
 }
 
+// The handoff file read back: its text, its mtime and its ctime in ms (null when unknown; a seam's read without a
+// ctime counts its mtime only), or not read (`refused` null: absent, empty or not a regular file; else why the opened
+// file is refused).
+type HandoffRead = { ok: true; text: string; mtime: number | null; ctime?: number | null } | { ok: false; refused: string | null }
+
 type Seams = {
   env?: Record<string, string | undefined>
   now?: () => number
@@ -378,8 +442,19 @@ type Seams = {
   probeTimeoutMs?: number
   // The call with a body under the succession (default: the same service.json access as `server`).
   send?: Send
-  // The handoff file read back (R3, R5): its text, at most `max` bytes, or null when it is not a non-empty regular file.
-  readHandoff?: (path: string, max: number) => string | null
+  // The handoff file read back (R3, R5) in place of defaultReadHandoff (which also runs the deny list on the opened
+  // file): its text, at most `max` bytes, or null when it is not a non-empty regular file; or a HandoffRead.
+  readHandoff?: (path: string, max: number) => string | HandoffRead | null
+  // With a readHandoff seam that answers a string only: the file's modification time in ms, or null (R5, #289).
+  handoffMtime?: (path: string) => number | null
+  // The homes and the v2 home the handoff path may not be in (#298): `home` is $HOME's side (default os.homedir();
+  // null or "": not checked), `passwdHome` the operator's passwd entry's (default passwdHomeOf(); null or not absolute:
+  // every handoff refused), `v2Home` this file's v2 home; `passwordFile` the server's password file (default:
+  // runtime.json's opencode2.passwordFile, null when it names none).
+  home?: string | null
+  passwdHome?: string | null
+  v2Home?: string | null
+  passwordFile?: string | null
   // The timers (0 switches one off; a test drives by hand through ready's drive).
   driveIntervalMs?: number
   scanFirstMs?: number
@@ -464,12 +539,22 @@ const successorId = (track: string, run: string, generation: number): string =>
   SESSION_PREFIX + createHash("sha256").update(`${track}/${run}#${generation}`, "utf8").digest("hex").slice(0, 24)
 
 // The handoff file's text: at most `max` bytes of a regular file (opened without following a final link, as O_NOFOLLOW),
-// or null when it is absent, not a regular file, unreadable, or holds nothing but white space.
-const defaultReadHandoff = (path: string, max: number): string | null => {
+// with its mtime and ctime taken by fstat on the same descriptor (#289, minor 7; m2); `refused` null when it is absent, not a regular
+// file, unreadable, or holds nothing but white space, else why the opened file is refused (#298: minor 4, its real path
+// /proc/self/fd/<fd> is on the deny list `check` runs, or cannot be read; minor 5, a link count other than 1).
+const defaultReadHandoff = (path: string, max: number, check: (real: string) => string | null): HandoffRead => {
   let fd: number | null = null
   try {
     fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0))
-    if (!fstatSync(fd).isFile()) return null
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) return { ok: false, refused: null }
+    if (stat.nlink !== 1) return { ok: false, refused: `the opened handoff file has ${stat.nlink} links, not 1 (a hard link is refused: #298)` }
+    let real: string
+    try { real = readlinkSync(FD_LINKS + fd) } catch (e) {
+      return { ok: false, refused: `the opened handoff file's real path cannot be read from ${FD_LINKS}<fd> (${clean(message(e), 80)}; refused: #298)` }
+    }
+    const problem = check(real)
+    if (problem !== null) return { ok: false, refused: `the opened handoff file's real path is refused: ${problem}` }
     const buffer = Buffer.alloc(max)
     let used = 0
     while (used < max) {
@@ -478,9 +563,13 @@ const defaultReadHandoff = (path: string, max: number): string | null => {
       used += n
     }
     const text = buffer.subarray(0, used).toString("utf8")
-    return text.trim() === "" ? null : text
+    if (text.trim() === "") return { ok: false, refused: null }
+    // m2: the ctime from the same fstat (a rename, utime, chmod or link changes it, and no user can set it); either one
+    // not known gives an unknown mtime, so R5 adds nothing.
+    const known = Number.isFinite(stat.mtimeMs) && Number.isFinite(stat.ctimeMs)
+    return { ok: true, text, mtime: known ? stat.mtimeMs : null, ctime: known ? stat.ctimeMs : null }
   } catch {
-    return null
+    return { ok: false, refused: null }
   } finally {
     if (fd !== null) try { closeSync(fd) } catch { /* closed */ }
   }
@@ -498,6 +587,24 @@ const pathOf = (input: any): string | null => {
   return paths.size === 1 ? [...paths][0] : null
 }
 
+// Whether two JSON values are equal (objects by their keys, in any order; depth bounded, deeper counts as different).
+const sameJson = (a: unknown, b: unknown, depth = 0): boolean => {
+  if (a === b) return true
+  if (depth > 32 || a === null || b === null || typeof a !== "object" || typeof b !== "object") return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const ka = Object.keys(a as object)
+  const kb = Object.keys(b as object)
+  if (ka.length !== kb.length) return false
+  return ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && sameJson((a as any)[k], (b as any)[k], depth + 1))
+}
+
+// #299: the keys (but `own`) whose values differ between two metadata objects (a key present in one only included).
+const changedKeys = (before: Record<string, unknown>, after: Record<string, unknown>, own: string): string[] => {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)])
+  keys.delete(own)
+  return [...keys].filter((k) => !(Object.prototype.hasOwnProperty.call(before, k) && Object.prototype.hasOwnProperty.call(after, k) && sameJson(before[k], after[k])))
+}
+
 // A millisecond time of the server (a finite non-negative number), else null.
 const timeOf = (v: unknown): number | null => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null
 
@@ -512,25 +619,44 @@ const modelOf = (m: any): string | null => {
 }
 
 // A model reference as the create body's Model.Ref ({id, providerID, variant?}, fixtures/2.4.2/openapi.json), read as
-// modelOf reads one ("provider/model" split at its first `/`), or null.
-const refOf = (m: any): ModelRef | null => {
+// modelOf reads one ("provider/model" split at its first `/`), or null. #294: kept only when "provider/id" matches
+// MODEL_NAME, is at most MAX_MODEL_NAME characters and each `/`-part at most MAX_REF_PART; a variant only when a plain name of at most
+// MAX_REF_PART (else left out). `refused` (when given) gets why a model that was named is not kept.
+const refOf = (m: any, refused?: (why: string) => void): ModelRef | null => {
+  let ref: ModelRef | null = null
   if (typeof m === "string") {
     const at = m.indexOf("/")
-    return at > 0 && at < m.length - 1 ? { id: m.slice(at + 1), providerID: m.slice(0, at) } : null
+    ref = at > 0 && at < m.length - 1 ? { id: m.slice(at + 1), providerID: m.slice(0, at) } : null
+  } else if (m !== null && typeof m === "object") {
+    const provider = typeof m.providerID === "string" ? m.providerID : typeof m.provider?.id === "string" ? m.provider.id : null
+    const id = typeof m.modelID === "string" ? m.modelID : typeof m.id === "string" ? m.id : null
+    if (provider !== null && provider !== "" && id !== null && id !== "") {
+      ref = { id, providerID: provider }
+      if (typeof m.variant === "string" && m.variant !== "") {
+        if (m.variant.length <= MAX_REF_PART && PLAIN_NAME.test(m.variant)) ref.variant = m.variant
+        else refused?.("its variant is not a plain name of at most " + MAX_REF_PART + " characters (left out)")
+      }
+    }
   }
-  if (m === null || typeof m !== "object") return null
-  const provider = typeof m.providerID === "string" ? m.providerID : typeof m.provider?.id === "string" ? m.provider.id : null
-  const id = typeof m.modelID === "string" ? m.modelID : typeof m.id === "string" ? m.id : null
-  if (provider === null || provider === "" || id === null || id === "") return null
-  const ref: ModelRef = { id, providerID: provider }
-  if (typeof m.variant === "string" && m.variant !== "") ref.variant = m.variant
+  if (ref === null) {
+    if (m !== undefined && m !== null) refused?.("it is not a provider/model reference")
+    return null
+  }
+  const name = ref.providerID + "/" + ref.id
+  if (name.length > MAX_MODEL_NAME || !MODEL_NAME.test(name) || name.split("/").some((p) => p.length > MAX_REF_PART)) {
+    refused?.(`it is not a provider/model name of at most ${MAX_MODEL_NAME} characters with parts of at most ${MAX_REF_PART}`)
+    return null
+  }
   return ref
 }
 
-// An agent id (Agent.ID, a string; or an object's string id or name), or null.
-const agentOf = (a: any): string | null => {
+// An agent id (Agent.ID, a string; or an object's string id or name), or null. #294: only a plain name (PLAIN_NAME)
+// of at most MAX_REF_PART characters; `refused` (when given) gets why an agent that was named is not kept.
+const agentOf = (a: any, refused?: (why: string) => void): string | null => {
   const v = typeof a === "string" ? a : typeof a?.id === "string" ? a.id : typeof a?.name === "string" ? a.name : null
-  return v !== null && v !== "" && v.length <= 200 ? v : null
+  if (v !== null && v !== "" && v.length <= MAX_REF_PART && PLAIN_NAME.test(v)) return v
+  if (a !== undefined && a !== null) refused?.(`it is not a plain name of at most ${MAX_REF_PART} characters`)
+  return null
 }
 
 // R4's wait from the server's environment (WAIT_VARIABLE): whole seconds within its bounds; unset is the default, and
@@ -548,11 +674,18 @@ const waitOf = (raw: string | undefined): { ms: number; problem: string | null }
 // A wait as the log and R4's reason name it.
 const waitText = (ms: number): string => ms % 60000 === 0 ? `${ms / 60000} minutes` : `${Math.round(ms / 1000)} seconds`
 
-// R5: the text the compaction request gets (the handoff whole, with what the summary must do with it).
+// R5: the text the compaction request gets (the handoff whole, with what the summary must do with it). #289: added
+// only when this session evidently wrote it, so the text says just that.
 const carriedText = (path: string, text: string): string =>
   `${PREFIX}This orchestrator session wrote its handoff to ${path} before this compaction. The summary must carry the `
-  + `handoff below whole, word for word, as the state to resume from; it is newer than anything the conversation says.\n\n`
+  + `handoff below whole, word for word: it is the handoff this session wrote before the compaction.\n\n`
   + `<handoff path="${path}">\n${text}\n</handoff>`
+
+// #290: the text of the reloadFailed marker (posted with the fixed id steerId(session, "reloadFailed") before R4
+// unblocks the session): fixed per cause.
+const failedText = (cause: ReloadCause): string =>
+  `${PREFIX}The reload of this orchestrator session failed (${cause}). It is no longer held at its context line and its `
+  + `tools are unblocked; go on with the work in this session.`
 
 // R5: `note` added to the compaction request where the summary model sees it (12.): `system` when its shape is known,
 // else `messages`; which one, or null when neither has a known shape (the request is then left as is).
@@ -599,15 +732,161 @@ const divisorOf = (answer: any, model: string): number | null => {
   return null
 }
 
-// Why metadata.handoff cannot be the handoff path, or null when it can.
-const handoffProblem = (h: unknown): string | null => {
+// #298: where a handoff may never be (defence in depth: metadata.handoff is set by the launcher, but R1's block would
+// let the session read and write it, R3 reads it back and R5 sends it to a model). Folders below the home (and the
+// v2 home itself, given apart), refused with everything inside them; files refused themselves.
+// `.local/state/lean-worker` is the launcher's default state folder (StatusIndex.StateRoot without LEAN_WORKER_STATE_DIR
+// or XDG_STATE_HOME), which holds the default password file <state>/opencode2/server.password (minor 5).
+const REFUSED_HOME_FOLDERS = [".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".config/opencode", ".local/share/opencode", ".nuget", ".local/state/lean-worker"]
+const REFUSED_HOME_FILES = [".netrc", ".git-credentials"]
+// #298 (minor 5): the kernel's and the devices' trees (/proc/self/environ holds the server's environment).
+const REFUSED_ROOTS = ["/proc", "/sys", "/dev"]
+
+// Where a handoff may not be (#298): `passwdHome` the operator's home from the passwd entry (null: unknown, `passwdWhy`
+// says why, and every handoff is refused), `home` $HOME's (null or "": not checked; the v2 home in production), the
+// v2 home and the server's password file (null or "": not checked).
+type DenyPlaces = { passwdHome: string | null; passwdWhy: string; home: string | null; v2Home: string | null; passwordFile: string | null }
+
+// Why metadata.handoff cannot be the handoff path, or null when it can: REFUSED_ROOTS, the v2 home, the password file,
+// and REFUSED_HOME_* under both homes (M1: the passwd home, which ignores HOME, and $HOME, as the launcher's
+// V2Home.ThisUsersV1Folders). The path's real path (realOf) and the places' real paths are compared too, so a link into
+// one is refused; an existing regular file with a link count other than 1 is refused (m3). The reason names the rule,
+// never the path's content.
+const handoffProblem = (h: unknown, places: DenyPlaces): string | null => {
   if (h === undefined || h === null) return "the session's metadata has no \"handoff\" key"
   if (typeof h !== "string" || h === "") return "the session's metadata \"handoff\" is not a non-empty string"
   if (h.length > MAX_HANDOFF) return `the session's metadata "handoff" is longer than ${MAX_HANDOFF} characters`
   if (/[\u0000-\u001f\u007f-\u009f]/.test(h)) return "the session's metadata \"handoff\" holds a control character"
   if (!isAbsolute(h)) return "the session's metadata \"handoff\" is not an absolute path"
   if (h.split("/").includes("..")) return "the session's metadata \"handoff\" holds a \"..\" part"
+  const passwd = places.passwdHome
+  if (passwd === null || passwd === "" || !isAbsolute(passwd)) {
+    return `the operator's home (its passwd entry) is not known (${passwd === null || passwd === "" ? places.passwdWhy : "not an absolute path"}), so the handoff cannot be checked against ~/.ssh and the other refused places (refused: #298)`
+  }
+  const known = (p: string | null): p is string => p !== null && p !== "" && isAbsolute(p)
+  try {
+    const paths = new Set([resolve(h), realOf(h)])
+    const under = (dir: string, exact: boolean): boolean => {
+      for (const d of new Set([resolve(dir), realOf(dir)])) {
+        for (const p of paths) if (p === d || (!exact && p.startsWith(d.endsWith("/") ? d : d + "/"))) return true
+      }
+      return false
+    }
+    for (const r of REFUSED_ROOTS) if (under(r, false)) return `the session's metadata "handoff" is inside ${r} (refused: #298)`
+    if (known(places.v2Home) && under(places.v2Home, false)) {
+      return "the session's metadata \"handoff\" is inside the opencode 2 home (refused: #298)"
+    }
+    if (known(places.passwordFile) && under(places.passwordFile, true)) {
+      return "the session's metadata \"handoff\" is the server's password file (refused: #298)"
+    }
+    const homes = [passwd, ...(known(places.home) && resolve(places.home) !== resolve(passwd) ? [places.home] : [])]
+    for (const home of homes) {
+      for (const f of REFUSED_HOME_FOLDERS) {
+        if (under(join(home, f), false)) return `the session's metadata "handoff" is inside ~/${f} (refused: #298)`
+      }
+      for (const f of REFUSED_HOME_FILES) {
+        if (under(join(home, f), true)) return `the session's metadata "handoff" is ~/${f} (refused: #298)`
+      }
+    }
+  } catch {
+    return "the session's metadata \"handoff\" cannot be resolved to a real path"
+  }
+  // m3: when the file exists, a regular file (links followed) with a link count other than 1 (a hard link) is refused;
+  // a stat failing other than as absent (ENOENT, ENOTDIR, or ENAMETOOLONG: no file can exist at such a path) is
+  // refused too.
+  let links: number | null = null
+  try {
+    const s = statSync(h)
+    if (s.isFile()) links = s.nlink
+  } catch (e: any) {
+    if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR" && e?.code !== "ENAMETOOLONG") {
+      return `the session's metadata "handoff" cannot be checked for hard links (${clean(String(e?.code ?? message(e)), 40)}; refused: #298)`
+    }
+  }
+  if (links !== null && links !== 1) return `the session's metadata "handoff" is a file with ${links} links, not 1 (a hard link is refused: #298)`
   return null
+}
+
+// A small file's text (at most MAX_SMALL_FILE bytes), or null when it is absent; throws when it cannot be read.
+const smallFile = (path: string): string | null => {
+  let fd: number
+  try { fd = openSync(path, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)) } catch (e: any) {
+    if (e?.code === "ENOENT") return null
+    throw e
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) throw new Error("not a regular file")
+    if (stat.size > MAX_SMALL_FILE) throw new Error(`larger than ${MAX_SMALL_FILE} bytes`)
+    const buffer = Buffer.alloc(MAX_SMALL_FILE)
+    let used = 0
+    while (used < MAX_SMALL_FILE) {
+      const n = readSync(fd, buffer, used, MAX_SMALL_FILE - used, null)
+      if (n <= 0) break
+      used += n
+    }
+    return buffer.subarray(0, used).toString("utf8")
+  } finally {
+    try { closeSync(fd) } catch { /* closed */ }
+  }
+}
+
+// M1: the operator's home from the passwd entry of this process's effective uid, which HOME does not change (the v2
+// server runs with HOME = the v2 home). Under node, os.userInfo() is getpwuid_r (libuv's uv_os_get_passwd) and
+// ignores HOME. Under Bun (the v2 server's runtime) that is not established, so there the entry is read from
+// PASSWD_FILE, and os.userInfo().homedir is taken only when it differs from $HOME (so it cannot have come from HOME).
+// Null, with why, when none of these gives an absolute path.
+const passwdHomeOf = (): { home: string | null; why: string } => {
+  const bun = typeof (process as any).versions?.bun === "string"
+  let fromInfo: string | null = null
+  let infoWhy = ""
+  try { fromInfo = userInfo().homedir } catch (e) { infoWhy = `os.userInfo() failed: ${clean(message(e), 80)}` }
+  if (!bun && fromInfo !== null) {
+    return isAbsolute(fromInfo) ? { home: fromInfo, why: "" } : { home: null, why: "os.userInfo().homedir is not an absolute path" }
+  }
+  const uid = typeof process.geteuid === "function" ? process.geteuid() : null
+  let fileWhy: string
+  if (uid === null) fileWhy = "no effective uid"
+  else {
+    try {
+      const text = smallFile(PASSWD_FILE)
+      fileWhy = `${PASSWD_FILE} has no entry for uid ${uid}`
+      if (text !== null) {
+        for (const line of text.split("\n")) {
+          const fields = line.split(":")
+          if (fields.length >= 7 && fields[2] === String(uid)) {
+            if (isAbsolute(fields[5])) return { home: fields[5], why: "" }
+            fileWhy = `the home of uid ${uid} in ${PASSWD_FILE} is not an absolute path`
+            break
+          }
+        }
+      }
+    } catch (e) {
+      fileWhy = `${PASSWD_FILE} cannot be read (${clean(message(e), 80)})`
+    }
+  }
+  if (fromInfo !== null && isAbsolute(fromInfo) && fromInfo !== process.env.HOME) return { home: fromInfo, why: "" }
+  return { home: null, why: `${fileWhy}; ${infoWhy !== "" ? infoWhy : "under Bun, os.userInfo().homedir equal to $HOME may be HOME itself"}` }
+}
+
+// minor 5: the server's password file as runtime.json in the operator's config folder names it (opencode2.passwordFile,
+// `~/` the passwd home, as RuntimeConfig.Expand), else null (the default <state>/opencode2/server.password lies under
+// the refused default state folder); `why` says why a named one is not known.
+const passwordFileOf = (configDir: string | undefined, passwdHome: string | null): { file: string | null; why: string | null } => {
+  if (configDir === undefined || configDir === "" || !isAbsolute(configDir)) return { file: null, why: null }
+  let doc: any
+  try {
+    const text = smallFile(join(configDir, RUNTIME_FILE))
+    if (text === null) return { file: null, why: null }
+    doc = JSON.parse(text)
+  } catch (e) {
+    return { file: null, why: `${RUNTIME_FILE} cannot be read (${clean(message(e), 80)})` }
+  }
+  const v = doc?.opencode2?.passwordFile
+  if (v === undefined) return { file: null, why: null }
+  if (typeof v !== "string") return { file: null, why: `${RUNTIME_FILE}'s opencode2.passwordFile is not a string` }
+  const file = v === "~" || v.startsWith("~/") ? (passwdHome === null ? null : passwdHome + v.slice(1)) : v
+  return file !== null && isAbsolute(file) ? { file, why: null } : { file: null, why: `${RUNTIME_FILE}'s opencode2.passwordFile is not an absolute path (or ~/ without a known home)` }
 }
 
 // The real path of `p`, as the guard's realOf: its deepest existing ancestor resolved (links followed), the rest appended.
@@ -625,13 +904,40 @@ const realOf = (p: string): string => {
 
 // Whether a blocked session's call reads or writes exactly its handoff: a read, write or edit, every path field a string,
 // exactly one distinct path, no `..` part, its real path the handoff's.
-const isHandoffCall = (tool: string, input: any, st: SessionState): boolean => {
+const isHandoffCall = (tool: string, input: any, st: { handoff: string | null; directory: string | null }): boolean => {
   if (st.handoff === null || st.directory === null) return false
   if (!READ_TOOLS.has(tool) && !WRITE_TOOLS.has(tool)) return false
   const p = pathOf(input)
   if (p === null) return false
   if (p.split(/[\\/]/).includes("..")) return false
   try { return realOf(resolve(st.directory, p)) === realOf(st.handoff) } catch { return false }
+}
+
+// A completed write or edit of exactly the handoff in an assistant message's tool parts (R3's read, R5's evidence).
+const wroteHandoff = (m: any, where: { handoff: string | null; directory: string | null }): boolean =>
+  isObject(m) && m.type === "assistant" && Array.isArray(m.content)
+  && m.content.some((p: any) => isObject(p) && p.type === "tool" && typeof p.name === "string" && WRITE_TOOLS.has(p.name)
+    && isObject(p.state) && p.state.status === WRITTEN_STATUS && isHandoffCall(p.name, p.state.input ?? {}, where))
+
+// #289 (M2, R5's evidence): when this session last completed a write or edit of exactly the handoff in its message read:
+// the newest such tool part's own time.completed (m1: 2.4.2's Session.Message.Assistant.Tool `time.{created, ran,
+// completed}`; its ToolState.Completed has no time); a part without one is no evidence (no fallback to the message's
+// time); null when none has one.
+const lastHandoffWrite = (messages: unknown, where: { handoff: string | null; directory: string | null }): number | null => {
+  if (!Array.isArray(messages)) return null
+  let last: number | null = null
+  for (const m of messages) {
+    if (!isObject(m) || (m as any).type !== "assistant" || !Array.isArray((m as any).content)) continue
+    for (const p of (m as any).content) {
+      if (!isObject(p) || (p as any).type !== "tool" || typeof (p as any).name !== "string" || !WRITE_TOOLS.has((p as any).name)) continue
+      const state: any = (p as any).state
+      if (!isObject(state) || state.status !== WRITTEN_STATUS || !isHandoffCall((p as any).name, state.input ?? {}, where)) continue
+      const time: any = (p as any).time
+      const at = isObject(time) ? timeOf(time.completed) : null
+      if (at !== null && (last === null || at > last)) last = at
+    }
+  }
+  return last
 }
 
 const defaultRun = (file: string, args: string[], env: Record<string, string>): Promise<RunResult> =>
@@ -836,7 +1142,23 @@ const setup = async (ctx: any) => {
   const steerWaitMs = seams.steerWaitMs ?? STEER_WAIT_MS
   const probeTimeoutMs = seams.probeTimeoutMs ?? PROBE_TIMEOUT_MS
   const send = seams.send ?? defaultSend
-  const readHandoff = seams.readHandoff ?? defaultReadHandoff
+  const home = seams.home !== undefined ? seams.home : ((): string | null => { try { return homedir() } catch { return null } })()
+  const v2Home = seams.v2Home !== undefined ? seams.v2Home : V2_HOME
+  // #298 (M1, minor 5): the passwd home and the password file, found once.
+  const passwd = seams.passwdHome !== undefined ? { home: seams.passwdHome, why: "the test's passwd home is null" } : passwdHomeOf()
+  if (passwd.home === null) log(`the operator's home (passwd entry) is not known (${passwd.why}); every handoff path is refused (#298)`)
+  const password = seams.passwordFile !== undefined ? { file: seams.passwordFile, why: null } : passwordFileOf(env[CONFIG_DIR_VARIABLE], passwd.home)
+  if (password.why !== null) log(`the server's password file is not known (${password.why}); a handoff is not checked against it (#298)`)
+  const places: DenyPlaces = { passwdHome: passwd.home, passwdWhy: passwd.why, home, v2Home, passwordFile: password.file }
+  const problemOf = (h: unknown): string | null => handoffProblem(h, places)
+  // The handoff read back (R3, R5): the seam's (a plain string gets the handoffMtime seam's mtime), else
+  // defaultReadHandoff with the deny list run again on the opened file's real path (#298, minor 4).
+  const readHandoff = (path: string): HandoffRead => {
+    if (seams.readHandoff === undefined) return defaultReadHandoff(path, MAX_HANDOFF_BYTES, problemOf)
+    const r = seams.readHandoff(path, MAX_HANDOFF_BYTES)
+    if (r === null) return { ok: false, refused: null }
+    return typeof r === "string" ? { ok: true, text: r, mtime: seams.handoffMtime?.(path) ?? null } : r
+  }
   const driveIntervalMs = seams.driveIntervalMs ?? DRIVE_INTERVAL_MS
   const scanFirstMs = seams.scanFirstMs ?? SCAN_FIRST_MS
   const scanIntervalMs = seams.scanIntervalMs ?? SCAN_INTERVAL_MS
@@ -928,7 +1250,7 @@ const setup = async (ctx: any) => {
         step: null, directory: null, handoff: null, handoffProblem: null, model: null, fill: null, line: null,
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
         inFlight: new Map(), started: 0, applied: 0, divisor: null, reloadFailed: false, failedWrite: null, done: false,
-        lineSince: null, writeSeq: 0, endSeq: 0, createFailures: 0, repostAt: null, promptAt: null,
+        lineSince: null, writeSeq: 0, endSeq: 0, written: null, createFailures: 0, repostAt: null, promptAt: null,
         steerCreated: null,
       }
     } else {
@@ -957,13 +1279,15 @@ const setup = async (ctx: any) => {
     const root = parent === undefined || parent === null || parent === ""
     const orchestrator = root && meta.role === ORCHESTRATOR
     const archived = timeOf(info.time?.archived) !== null
-    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null }
+    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null, refused: [] }
     const directory = info.location?.directory
     if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the orchestrator session has no absolute location.directory")
+    const refused: string[] = []
     return {
       orchestrator: true, directory, handoff: meta.handoff, model: modelOf(info.model), meta: { ...meta }, archived,
       reloadFailed: meta.reloadFailed !== undefined && meta.reloadFailed !== null, created: timeOf(info.time?.created),
-      ref: refOf(info.model), agent: agentOf(info.agent),
+      ref: refOf(info.model, (why) => refused.push(`the session's model: ${why}`)),
+      agent: agentOf(info.agent, (why) => refused.push(`the session's agent: ${why}`)), refused,
     }
   }
 
@@ -1259,15 +1583,22 @@ const setup = async (ctx: any) => {
     }
     if (number < st.applied) return
     st.applied = number
-    const problem = handoffProblem(info.handoff)
+    const problem = problemOf(info.handoff)
     st.directory = info.directory
     st.handoff = problem === null ? info.handoff as string : null
     st.handoffProblem = problem
     st.model = model
     // R4 holds for the session's life: its metadata's reloadFailed (any instance's decision) never lets it be at its line.
-    if (info.reloadFailed) {
+    // #290: the reloadFailed marker in the message read counts exactly as the metadata's reloadFailed.
+    const marked = read.ids !== null && read.ids.has(steerId(sessionID, FAILED_KEY))
+    if (info.reloadFailed || marked) {
       if (st.atLine) noteDecided(sessionID, info.meta)
-      st.reloadFailed = true
+      // The marker without the metadata's reloadFailed while the shared marks hold a decided {cause, at} (its write still
+      // pending): left to conclude's adopt (unblocked with that cause, logged, kept as this instance's write, a drive
+      // kicked to write it). Setting reloadFailed here first would make adopt a no-op, so the write would be lost.
+      const d = successions.get(sessionID)?.decided ?? null
+      const adoptable = marked && !info.reloadFailed && d !== null && !st.reloadFailed && !st.done
+      if (!adoptable) st.reloadFailed = true
     }
     if (limit.divisor !== null) st.divisor = limit.divisor
     let failure: Failure | null = null
@@ -1370,7 +1701,15 @@ const setup = async (ctx: any) => {
     if (adopt(sessionID, st)) kick(sessionID)
     if (!blocked(st)) return
     const tool = String(call?.tool ?? "")
-    if (isHandoffCall(tool, call?.input ?? {}, st)) return
+    if (isHandoffCall(tool, call?.input ?? {}, st)) {
+      // m3: every allowed handoff call runs the deny list again (a link placed since the check) and the link count (a
+      // hard link: handoffProblem's statSync, links followed).
+      const problem = problemOf(st.handoff)
+      if (problem === null) return
+      log(`session ${sessionID}: a ${clean(tool, 20)} of its handoff is refused: ${problem}`)
+      throw new Error(`${PREFIX}this orchestrator session's handoff path is refused now (${problem}), so this ${clean(tool, 20)} is refused`
+        + (st.atLine ? "; end your turn" : ""))
+    }
     if (st.atLine) {
       throw new Error(st.handoff === null
         ? `${PREFIX}this orchestrator session is at its context line and has no usable handoff path (${st.handoffProblem}), so every tool is refused; end your turn`
@@ -1452,6 +1791,15 @@ const setup = async (ctx: any) => {
     st.failedWrite ??= mk.decided ?? { cause, at: new Date(now()).toISOString() }
     mk.decided ??= st.failedWrite
     const f = st.failedWrite
+    // #290: the decision made durable before the unblock: the marker (fixed id, so every instance and retry posts the
+    // same one; bounded by API_TIMEOUT_MS). A failed post still unblocks (no session held for ever): the metadata
+    // write below is then the only durable record.
+    try {
+      await postSteer(sessionID, steerId(sessionID, FAILED_KEY), failedText(f.cause))
+      log(`session ${sessionID}: the reloadFailed marker ${steerId(sessionID, FAILED_KEY)} (${f.cause}) is posted`)
+    } catch (e) {
+      log(`session ${sessionID}: the reloadFailed marker could not be posted (${clean(message(e))}); it is unblocked all the same, its metadata write follows`)
+    }
     unblock(sessionID, st, f.cause === cause ? `${cause}: ${why}` : `${f.cause}: decided for this succession at ${f.at} (not ${cause}: ${why})`)
     mk.sweep = true
     try {
@@ -1537,25 +1885,50 @@ const setup = async (ctx: any) => {
 
   // R4's metadata write: re-read first and write the whole object (ctx.session.update replaces it; PATCH when that
   // fails), then a re-read must show reloadFailed. A metadata that already has it (another instance) is left as is.
+  // The whole metadata written: ctx.session.update (bounded), PATCH /api/session/<id> when it fails.
+  const putMeta = async (sessionID: string, metadata: Record<string, unknown>): Promise<void> => {
+    const update = ctx?.session?.update
+    if (typeof update === "function") {
+      try {
+        await within(Promise.resolve().then(() => update.call(ctx.session, { sessionID, metadata })), API_TIMEOUT_MS, "ctx.session.update")
+        return
+      } catch (e) {
+        log(`session ${sessionID}: ctx.session.update failed (${clean(message(e))}); PATCH /api/session/<id> instead`)
+      }
+    }
+    await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(sessionID)}`, { metadata }, "PATCH /api/session/<id>")
+  }
+
+  // #299: the confirming read is compared, on every key but reloadFailed (the one key this write sets), with the read
+  // before the write; a difference is a concurrent writer's: merged (its keys win but reloadFailed, which stays this
+  // write's) and written again, WRITE_ATTEMPTS writes in all, then logged and the last confirmed state kept.
   const writeFailure = async (sessionID: string, st: SessionState): Promise<void> => {
     const f = st.failedWrite
     if (f === null) return
     const info = await readInfo(sessionID)
     if (!info.orchestrator || info.meta === null) throw new Error("the predecessor is no longer an orchestrator session, so reloadFailed is not written")
     if (!info.reloadFailed) {
-      const metadata = { ...info.meta, reloadFailed: { at: f.at, cause: f.cause } }
-      let wrote = false
-      const update = ctx?.session?.update
-      if (typeof update === "function") {
-        try {
-          await within(Promise.resolve().then(() => update.call(ctx.session, { sessionID, metadata })), API_TIMEOUT_MS, "ctx.session.update")
-          wrote = true
-        } catch (e) {
-          log(`session ${sessionID}: ctx.session.update failed (${clean(message(e))}); PATCH /api/session/<id> instead`)
+      let base: Record<string, unknown> = info.meta
+      for (let attempt = 1; ; attempt++) {
+        const metadata = { ...base, reloadFailed: { at: f.at, cause: f.cause } }
+        await putMeta(sessionID, metadata)
+        const again = await readInfo(sessionID)
+        if (!again.orchestrator || again.meta === null) throw new Error("the predecessor no longer reads as an orchestrator session after the reloadFailed write")
+        const changed = changedKeys(base, again.meta, "reloadFailed")
+        if (changed.length === 0) {
+          if (!again.reloadFailed) throw new Error("the metadata does not show reloadFailed after the write")
+          break
         }
+        if (attempt >= WRITE_ATTEMPTS) {
+          if (!again.reloadFailed) throw new Error(`the metadata does not show reloadFailed after ${attempt} writes (a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")})`)
+          log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata after each of ${attempt} reloadFailed writes; the last confirmed metadata (which shows reloadFailed) is kept`)
+          break
+        }
+        log(`session ${sessionID}: a concurrent writer changed ${changed.map((k) => clean(k, 40)).join(", ")} of its metadata during the reloadFailed write; merged and written again`)
+        const theirs: Record<string, unknown> = { ...again.meta }
+        delete theirs.reloadFailed
+        base = theirs
       }
-      if (!wrote) await sendJson(send, "PATCH", `/api/session/${encodeURIComponent(sessionID)}`, { metadata }, "PATCH /api/session/<id>")
-      if (!(await readInfo(sessionID)).reloadFailed) throw new Error("the metadata does not show reloadFailed after the write")
     }
     st.failedWrite = null
     log(`session ${sessionID}: reloadFailed {at: ${f.at}, cause: ${f.cause}} is in its metadata`)
@@ -1575,13 +1948,7 @@ const setup = async (ctx: any) => {
     if (anchor < 0) anchor = steerAt
     let write = -1
     if (anchor >= 0) {
-      for (let i = anchor + 1; i < list.length; i++) {
-        const m: any = list[i]
-        if (!isObject(m) || m.type !== "assistant" || !Array.isArray(m.content)) continue
-        const wrote = m.content.some((p: any) => isObject(p) && p.type === "tool" && typeof p.name === "string" && WRITE_TOOLS.has(p.name)
-          && isObject(p.state) && p.state.status === "completed" && isHandoffCall(p.name, p.state.input ?? {}, st))
-        if (wrote) write = i
-      }
+      for (let i = anchor + 1; i < list.length; i++) if (wroteHandoff(list[i], st)) write = i
     }
     const readEnded = write >= 0 && list.slice(write + 1).some((m: any) => isObject(m) && m.type === "idle")
     const hookEnded = st.writeSeq > 0 && st.endSeq > st.writeSeq
@@ -1592,7 +1959,9 @@ const setup = async (ctx: any) => {
   type Inherited = { track: string; run: string; owner: string; generation: number; handoff: string }
   const inherited = (meta: Record<string, unknown>, handoff: string): Inherited | null => {
     const { track, run, owner, generation } = meta as any
-    if (typeof track !== "string" || track === "" || typeof run !== "string" || run === "" || typeof owner !== "string" || owner === "") return null
+    // #293: track and owner as OwnerKeys.ValidTrack, run as OwnerKeys.RunId (SessionMeta.Checked's checks), so nothing
+    // unchecked reaches the succession prompt, the successor's metadata or its id's hash input.
+    if (!validTrack(track) || !validRunId(run) || !validTrack(owner)) return null
     if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) return null
     return { track, run, owner, generation, handoff }
   }
@@ -1663,6 +2032,8 @@ const setup = async (ctx: any) => {
     if (marks.firstStepSeen && marks.successor !== null) return await archive(sessionID, st, marks.successor)
     const list = await messages(sessionID)
     if (!Array.isArray(list)) throw new Error("the predecessor's messages are not a list")
+    // #290: the reloadFailed marker counts exactly as the metadata's reloadFailed (no new succession).
+    if (idsOf(list).has(steerId(sessionID, FAILED_KEY))) return await abandon(sessionID, st, info, "its reloadFailed marker is in its messages")
     const lineId = steerId(sessionID, "line")
     const steerAt = list.findIndex((m: any) => isObject(m) && m.id === lineId)
     if (steerAt >= 0) st.steerCreated ??= timeOf((list[steerAt] as any).time?.created)
@@ -1674,7 +2045,7 @@ const setup = async (ctx: any) => {
       // 9.: the metadata to inherit is checked at the trigger; before it the session stays blocked as at its line
       // (#279 and no-handoff below still apply).
       if (h === null && fired) {
-        return await fail(sessionID, st, "successor-create", "the predecessor's metadata has no track, owner, run and integer generation to inherit")
+        return await fail(sessionID, st, "successor-create", "the predecessor's metadata has no track, owner, run and integer generation to inherit (each valid as the launcher checks it: ValidTrack, RunId)")
       }
       if (h !== null) {
         const nextId = successorId(h.track, h.run, h.generation + 1)
@@ -1689,8 +2060,11 @@ const setup = async (ctx: any) => {
         }
         if (existing !== null) return await afterCreate(sessionID, st, info, nextId, expected, h, existing)
         if (fired) {
-          if (readHandoff(h.handoff, MAX_HANDOFF_BYTES) !== null) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
-          log(`session ${sessionID}: its handoff ${h.handoff} was written but does not read back as a non-empty file`)
+          const back = readHandoff(h.handoff)
+          if (back.ok) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
+          log(back.refused !== null
+            ? `session ${sessionID}: its handoff ${h.handoff} was written but is not read: ${back.refused}`
+            : `session ${sessionID}: its handoff ${h.handoff} was written but does not read back as a non-empty file`)
         }
       }
     }
@@ -1712,19 +2086,37 @@ const setup = async (ctx: any) => {
 
   // R3 (9.): the successor's model and agent, from the predecessor's newest finished assistant message, else
   // from the predecessor session (each on its own; null when neither names one).
-  const lineage = (list: unknown[], info: Info): { model: ModelRef | null; agent: string | null } => {
-    for (let i = list.length - 1; i >= 0; i--) {
+  // #294: a model or agent named there but refused by refOf/agentOf is left out (the server default), with a log line;
+  // one not named falls back to the session's (itself checked the same way).
+  const lineage = (sessionID: string, list: unknown[], info: Info): { model: ModelRef | null; agent: string | null } => {
+    const refused: string[] = []
+    let from: { model: ModelRef | null; agent: string | null } | null = null
+    for (let i = list.length - 1; i >= 0 && from === null; i--) {
       const m: any = list[i]
-      if (isObject(m) && finished(m)) return { model: refOf(m.model) ?? info.ref, agent: agentOf(m.agent) ?? info.agent }
+      if (!isObject(m) || !finished(m)) continue
+      // Named: a model modelOf reads, an agent of a string id or name (any other shape is not named, as before).
+      const a: any = m.agent
+      const modelNamed = modelOf(m.model) !== null
+      const agentNamed = typeof a === "string" || typeof a?.id === "string" || typeof a?.name === "string"
+      const model = modelNamed ? refOf(m.model, (why) => refused.push(`the newest step's model: ${why}`)) : info.ref
+      const agent = agentNamed ? agentOf(a, (why) => refused.push(`the newest step's agent: ${why}`)) : info.agent
+      if (!modelNamed) refused.push(...info.refused.filter((r) => r.startsWith("the session's model")))
+      if (!agentNamed) refused.push(...info.refused.filter((r) => r.startsWith("the session's agent")))
+      from = { model, agent }
     }
-    return { model: info.ref, agent: info.agent }
+    if (from === null) {
+      refused.push(...info.refused)
+      from = { model: info.ref, agent: info.agent }
+    }
+    for (const r of refused) log(`session ${sessionID}: the successor's create leaves out ${r}`)
+    return from
   }
 
   // R3: the successor created and confirmed (CREATE_ATTEMPTS in all, one per drive), then the next step at once.
   const createSuccessor = async (sessionID: string, st: SessionState, info: Info, nextId: string, expected: Record<string, unknown>,
     h: Inherited, list: unknown[]): Promise<void> => {
     let got: unknown
-    const from = lineage(list, info)
+    const from = lineage(sessionID, list, info)
     const body: Record<string, unknown> = { id: nextId, metadata: expected, location: { directory: info.directory } }
     if (from.model !== null) body.model = from.model
     if (from.agent !== null) body.agent = from.agent
@@ -1919,8 +2311,13 @@ const setup = async (ctx: any) => {
       if (!WRITE_TOOLS.has(tool) || !isHandoffCall(tool, call?.input ?? {}, st)) return
       const status = call?.status
       const text = typeof status === "string" ? status : typeof status?.status === "string" ? status.status : ""
-      if (text === "" || FAILED_STATUSES.has(text.toLowerCase()) || (call?.error !== undefined && call?.error !== null)) return
+      // #289: only the measured success status counts; any other (an unknown one included) is not a write.
+      if (text !== WRITTEN_STATUS || (call?.error !== undefined && call?.error !== null)) {
+        log(`session ${sessionID}: a ${clean(tool, 20)} of its handoff ended with status ${JSON.stringify(clean(text, 40))}, not "${WRITTEN_STATUS}", so it does not count as written`)
+        return
+      }
       st.writeSeq = ++sequence
+      if (st.handoff !== null) st.written = { path: st.handoff, at: now() }
       hookTrigger(sessionID, st)
       log(`session ${sessionID}: its handoff ${st.handoff} was written (${clean(tool, 20)}, ${clean(text, 40)})`)
       kick(sessionID)
@@ -1937,14 +2334,52 @@ const setup = async (ctx: any) => {
       if (sessionID === "" || roles.get(sessionID) === "other") return
       const info = await readInfo(sessionID)
       if (!info.orchestrator) return remember(sessionID, "other")
-      if (handoffProblem(info.handoff) !== null) return
+      const problem = problemOf(info.handoff)
+      if (problem !== null) {
+        log(`session ${sessionID}: compaction: no handoff is added: ${problem}`)
+        return
+      }
       const path = info.handoff as string
-      const text = readHandoff(path, MAX_HANDOFF_BYTES)
-      if (text === null) return
+      const read = readHandoff(path)
+      if (!read.ok) {
+        if (read.refused !== null) log(`session ${sessionID}: compaction: its handoff ${path} is not added: ${read.refused}`)
+        return
+      }
+      const text = read.text
+      // #289 (M2): only a handoff whose current contents are this session's own write. This session's last completed
+      // write or edit of the current path: R3's written mark (only when it names this path), and the newest completed
+      // write or edit of it in the session's message read (bounded as R1's; the part's time.completed, m1); the later of
+      // the two. The file's mtime and ctime (fstat on the descriptor the text came from, m2) must not be later than that
+      // plus WRITE_MARGIN_MS.
+      const mark = states.get(sessionID)?.written ?? null
+      let at: number | null = null
+      let evidence = ""
+      if (mark !== null && mark.path === path) { at = mark.at; evidence = "R3's written mark" }
+      let list: unknown = null
+      try { list = await messages(sessionID) } catch (e) {
+        log(`session ${sessionID}: compaction: its messages could not be read (${clean(message(e))})`)
+      }
+      const fromRead = lastHandoffWrite(list, { handoff: path, directory: info.directory })
+      if (fromRead !== null && (at === null || fromRead > at)) { at = fromRead; evidence = "a completed write of it in the session's messages" }
+      if (at === null) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: nothing shows this session wrote it (${mark === null ? "no R3 written mark" : "R3's written mark is of another path"}, no completed write or edit of it with a time in the session's messages read)`)
+        return
+      }
+      if (read.mtime === null) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: its modification time is not known, so it cannot be shown to be this session's write`)
+        return
+      }
+      // m2: the later of mtime and ctime (a file moved or copied over the handoff keeps an old mtime, not an old ctime).
+      const ctime = typeof read.ctime === "number" && Number.isFinite(read.ctime) ? read.ctime : null
+      const changed = ctime === null ? read.mtime : Math.max(read.mtime, ctime)
+      if (changed > at + WRITE_MARGIN_MS) {
+        log(`session ${sessionID}: compaction: its handoff ${path} is not added: it was modified after this session's last write of it (${ctime === null ? "mtime" : "max(mtime, ctime)"} ${Math.round(changed)} > ${Math.round(at)} + ${WRITE_MARGIN_MS} ms; another writer)`)
+        return
+      }
       const where = carry(request, carriedText(path, text))
       log(where === null
         ? `session ${sessionID}: compaction: its handoff ${path} is not added: the request has neither a system nor a messages list of a known shape`
-        : `session ${sessionID}: compaction: its handoff ${path} (${text.length} characters) is added to the request's ${where}`)
+        : `session ${sessionID}: compaction: its handoff ${path} (${text.length} characters; ${evidence}, not modified since) is added to the request's ${where}`)
     } catch (e) {
       log(`the compaction hook of session ${String(request?.sessionID ?? "")} failed (${message(e)})`)
     }

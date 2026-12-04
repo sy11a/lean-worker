@@ -177,6 +177,12 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `ses_lw` + the first 24 hex of SHA-256 of `<track>/<run>#<generation + 1>`, so every plugin instance and every retry
   names the same session. `SessionMeta` reads R4's `reloadFailed` (`{at, cause}`, written by the plugin only), so a
   track whose reload failed is still found by I3, I7 and K3.
+  As built (#293): the plugin inherits `track` and `owner` only when each passes the launcher's
+  `OwnerKeys.ValidTrack` (1 or 2 `/` parts, each 1 to 64 of `[A-Za-z0-9._-]`) and `run` only when it passes
+  `OwnerKeys.RunId` (1 to 196 of `[A-Za-z0-9._-]`, not `.` or `..`; the check `SessionMeta.Checked` applies to what
+  `OrchestratorCommand.NewRunId` makes), ported with a comment naming that source. Either failing is the existing
+  R4 `successor-create` at the trigger, so nothing unchecked reaches the succession prompt, the successor's metadata
+  or its id's hash input.
 - **I7** Sessions of a track are found by paging `GET /api/session?parentID=null&archived=false` (50 a page,
   `cursor`) and matching `metadata.track` in the client: the list route has no metadata filter. A later page sends
   only `cursor` (it carries the first page's filters). At most 100 pages are read; more is refused (exit 2). (D6)
@@ -439,7 +445,7 @@ As built (P3-10):
   - *At the line* (fill >= line): the session stays blocked for its life (P3-13 ends it). One steer per session
     (`ctx.session.synthetic`, `delivery: "steer"`) names `metadata.handoff` and asks for the handoff written there and
     the turn ended; a session without a usable handoff (absolute, at most 4,096 characters, no `..`, no control
-    character) is blocked from every tool and its steer names the missing key. Each steer's id is `msg_lw` + the first
+    character, not in a refused folder, not a hard link: #298 below) is blocked from every tool and its steer names the missing key. Each steer's id is `msg_lw` + the first
     24 hex of SHA-256(session id + NUL + key), the key `line` or the fail-closed cause, so every plugin instance and
     every retry sends the same id. What keeps a resend (a retry, a plugin reload, a server restart) from a second
     delivery is the server's id dedupe of `synthetic` (MEASURED `HX-R2-steer-repeat`: the same id posted twice, both
@@ -452,7 +458,8 @@ As built (P3-10):
     sent from the `context` hook reaches the next model call, not the one the hook precedes (MEASURED HX-R1); the tools
     of the call in between are already blocked.
   - *Block:* `execute.before` throws for every call but a `read`, `write` or `edit` naming exactly one path, with no
-    `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's.
+    `..` part, whose real path (deepest existing ancestor resolved, as the guard resolves it) is the handoff's, and
+    whose handoff passes #298's check again at that call (follow-up m3).
   - *Concurrency:* a check reads the cache and writes its result only after its last await, in one synchronous run;
     a check whose result a later-started check of the same session already wrote drops its own; one call is in
     flight per steer key, so overlapping checks send it once; `execute.before` awaits nothing for a session a check
@@ -488,12 +495,14 @@ As built (P3-10):
   `HX-R5-compaction-backstop`
 - **R3, R4, R5 as built** (P3-13, the same plugin; #279, #282, #283 folded in):
   - *Trigger (R3):* a session at its line (blocked, no `reloadFailed`) whose handoff was written and whose turn then
-    ended. Written: a `write` or `edit` of exactly the handoff path seen in `tool.hook("execute.after")` with a status
-    that is not a failure, or, from the message read (what survives a plugin reload), a tool part of an assistant
+    ended. Written: a `write` or `edit` of exactly the handoff path seen in `tool.hook("execute.after")` with status
+    `completed` (#289 below; any other status is not a write), or, from the message read (what survives a plugin reload), a tool part of an assistant
     message after the crossing step (the first finished step whose fill reached the line; the line steer's message
     when the fill cannot be recomputed) with that name, `state.status: "completed"` and the handoff path. Ended: a
     `session.execution.*` end event after the write, or an `idle` message after it in the read. And the file reads back
-    non-empty (a regular file, opened without following a final link, at most 64 KiB read). Until then it stays blocked.
+    non-empty (a regular file, opened without following a final link, at most 64 KiB read; the opened file's real path
+    passes #298's list again and its link count is 1, else it is not read and a log line says why). Until then it
+    stays blocked.
   - *Succession (R3, I6):* one step per drive, every step decided from what the server holds. The successor's id is
     deterministic (I6). Absent and triggered: `POST /api/session {id, metadata, location: {directory}, model, agent}`
     (an existing id is answered unchanged, I4; `model` as 2.4.2's create body's `Model.Ref` `{id, providerID,
@@ -558,6 +567,68 @@ As built (P3-10):
   - *#279:* while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and
     the line steer's id not listed posts the line steer again with the same id (`msg_lw` + SHA-256(id + NUL + `line`));
     listed means delivered. At most once a minute per plugin instance.
+  - *Reload pack R1 (#289, #290, #293, #294, #298, #299), as built:*
+    - *#289 (R3, R5):* R3's hook path counts a handoff write only for `execute.after` status `completed`, the one
+      success status MEASURED.md records (the message part's `state.status` of a done write, `HX-R3-succession`;
+      HX-M7-plugin-api a records only that `execute.after` adds `status`); every other status, an unknown one included,
+      is not a write. R5 adds the handoff to the compaction request only when its current contents are this session's
+      own write (review round, M2): the time of this session's last completed `write` or `edit` of the *current*
+      handoff path is the later of the R3 written mark (which stores the path and the time; a mark of another path is
+      no evidence) and the newest such tool part in the session's message read (bounded as R1's; the part's own
+      `time.completed`, 2.4.2's `Session.Message.Assistant.Tool` `time.{created, ran, completed}`, since its
+      `ToolState.Completed` has no time; a part without `time.completed` is no evidence, with no fallback to the
+      message's time: follow-up m1). The later of the file's mtime and ctime, both taken with `fstat` on the descriptor
+      the text is read from, must not be later than that time + 2 s (follow-up m2: a file moved, copied with `cp -p` or
+      `touch`ed over the handoff keeps an old mtime but gets a new ctime, which no user can set). No such write, an
+      unknown mtime or ctime, or a later one (another session's write, such as a second track's orchestrator in the
+      same repository or a kept successor, or a file moved over it): nothing is added, and a log line names why. An mtime after the session's `time.created` is no evidence on its own. The added
+      text no longer claims the handoff is newer than the conversation; it says it is the handoff this session wrote
+      before the compaction.
+    - *#290 (R4):* a decided failure is made durable before the unblock: first a `synthetic` steer with the fixed id
+      `steerId(predecessor, "reloadFailed")` (`msg_lw` + 24 hex of SHA-256(id + NUL + `reloadFailed`)) and a fixed text
+      naming the cause, bounded by 5 s; then the unblock; then the metadata write as before. A failed post is logged and
+      the session unblocked all the same (no session held for ever; the metadata write is then the only record). Any
+      read of the session's messages that lists that id (a check's, a drive's) treats it exactly as `reloadFailed` in
+      its metadata: never at its line again, no new succession, the sweep as after another instance's decision. The
+      marker, as any steer, is listed only once delivered (`HX-R2-steer-visible`) and to an idle session starts one
+      call (HX-K5 a); its text tells the session its tools are unblocked.
+    - *#293 (I6):* see I6 as built: track, owner and run are inherited only as the launcher checks them.
+    - *#294 (R3):* the successor's `model` is kept only when `<providerID>/<id>` matches the plugin's `MODEL_NAME`
+      (no leading `-`, no space or control character), is at most 400 characters in all and each `/`-part is at most
+      200 characters (a `variant` only
+      when a plain name of at most 200); the `agent` only when a plain name (the class of a `MODEL_NAME` part, no `/`)
+      of at most 200 characters. A value named but refused is left out of the create body (the server's default), with a
+      log line; a value not named falls back to the predecessor session's, itself checked the same way.
+    - *#298 (R1-R5):* the handoff path is not usable (so R1's block refuses every tool, and R3 and R5 never read or send
+      it) when its path or its real path (the deepest existing ancestor resolved) is inside `/proc`, `/sys`, `/dev`, the
+      v2 home (the plugin's own), `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.docker`, `~/.kube`, `~/.config/gh`,
+      `~/.config/opencode`, `~/.local/share/opencode`, `~/.nuget` or `~/.local/state/lean-worker` (the launcher's
+      default state folder, with the default password file) (each also by its own real path), or is `~/.netrc`,
+      `~/.git-credentials` or the server's password file as `<LEAN_WORKER_CONFIG_DIR>/runtime.json`'s
+      `opencode2.passwordFile` names it (read once at setup; `~/` is the passwd home). `~` is checked under both homes,
+      as the launcher's `V2Home.ThisUsersV1Folders` (review round, M1): the passwd entry's home, which `HOME` does not
+      change (the server and every v2 client run with `HOME` = the v2 home, so `os.homedir()` alone protected only the
+      v2 home), and `$HOME`. The v2 server runs plugins under Bun: there the passwd home is read from `/etc/passwd`
+      (the entry of the effective uid), else taken from `os.userInfo().homedir` only when that differs from `$HOME`;
+      under node (the tests) it is `os.userInfo().homedir` (getpwuid_r). No absolute passwd home: every handoff is
+      refused, the reason naming why. Read-back (R3, R5; review minors 4, 5): the opened file's real path
+      (`/proc/self/fd/<fd>`) is checked on the same list (unreadable: refused) and a link count other than 1 (a hard
+      link, or a file removed since) is refused; then nothing is read and a log line says why. The path check itself
+      (follow-up m3) also refuses an existing regular file at the path (links followed) whose link count is not 1, so
+      the R2 steer names it; and R1's guard runs the whole check again for every read, write or edit of the handoff it
+      would allow, refusing the call when it fails (a link placed at the path or a parent folder since the check, a hard
+      link). Not covered: a state folder or password file the operator moved with `LEAN_WORKER_STATE_DIR` or
+      `XDG_STATE_HOME` and runtime.json does not name (the server's environment carries neither); and an operator `HOME`
+      other than the passwd home (follow-up m4): the plugin cannot see it (the server's `HOME` is the v2 home), so the
+      refused `~` places under it are not checked, and `opencode2.passwordFile`'s `~/` is taken against the passwd home,
+      while the launcher (`RuntimeConfig.Expand`) takes it against its own `HOME`, so such a file is not refused either. One constant list, defence in depth; the reason names
+      the rule, not the path. `<git root>/.lean-worker/handoff.md` and repository paths such as
+      `docs/handoff/next-session.md` stay usable.
+    - *#299 (R4):* after the confirming read of the `reloadFailed` write, every key but `reloadFailed` is compared
+      with the read before the write; a difference is a concurrent writer's: merged (its keys win, `reloadFailed` stays
+      this write's) and written again, 3 writes in all in one drive; past that, a confirmed `reloadFailed` is kept with
+      a log line (else the next drive writes again, as before). No new wait. A change that lands between the read and
+      the write is overwritten unseen (no version or ETag to compare; not closed).
   - *Resumption and concurrency:* a timer drives each session at its line every 15 s; a scan (10 s after setup, then
     every 60 s) pages `GET /api/session?parentID=null&archived=false` and probes each orchestrator without a state (no
     steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
@@ -575,7 +646,7 @@ As built (P3-10):
     (`HX-R5-compaction-backstop` on 0067f4f): a `summary` set on it is ignored; the summary model call still runs
     (5 stub requests, none with the handoff text) and the handoff is not in the session's messages; the summary
     instruction is the last user message of that call. So the hook, for an orchestrator whose handoff file reads back
-    non-empty (at most 64 KiB, read as R3's read-back), adds the handoff's text, under a line asking the summary to
+    non-empty (at most 64 KiB, read as R3's read-back) and whose current contents are its own write (#289 above), adds the handoff's text, under a line asking the summary to
     carry it whole, to the request: to `system` (a string: appended; a list of strings, of `{type: "text", text}` or
     of `{role: "system", content}`: one more entry of that shape), else to `messages` (one user message, in the last
     message's content shape, before the last). A request of neither shape is left as is, with a log line naming it.

@@ -6,7 +6,8 @@ namespace LeanWorker.Harness;
 
 /// <summary>
 /// The behaviour markers of one stub request, read from its last user message (spec H1): <c>PROMPT_TOKENS=&lt;n&gt;</c>,
-/// <c>CACHED=&lt;n&gt;</c>, <c>SLOW=&lt;s&gt;</c>, <c>USE_TOOL=&lt;name&gt;:&lt;json&gt;</c>, <c>NO_USAGE</c>, <c>HANG</c>, and
+/// <c>CACHED=&lt;n&gt;</c>, <c>SLOW=&lt;s&gt;</c> (without it, <c>SLOW-&lt;n&gt;</c> as a whole track part, see
+/// <see cref="SlowPart"/>), <c>USE_TOOL=&lt;name&gt;:&lt;json&gt;</c>, <c>NO_USAGE</c>, <c>HANG</c>, and
 /// a provider failure (issue #186): <c>FAIL_STATUS=&lt;code&gt;</c> (100-599) with an optional
 /// <c>FAIL_BODY=&lt;json&gt;</c>, <c>FAIL_TIMES=&lt;n&gt;</c> (fail the first n requests of the same message and kind,
 /// then answer; absent: fail every one) and <c>RETRY_AFTER=&lt;s&gt;</c> (the <c>Retry-After</c> header).
@@ -83,7 +84,7 @@ internal sealed record StubMarkers(
         ArgumentNullException.ThrowIfNull(text);
         int prompt = IntAfter(text, "PROMPT_TOKENS=") ?? DefaultPromptTokens;
         int cached = IntAfter(text, "CACHED=") ?? 0;
-        double slow = DoubleAfter(text, "SLOW=") ?? 0;
+        double slow = DoubleAfter(text, "SLOW=") ?? SlowPart(text) ?? 0;
         (string? tool, string? arguments) = ToolAfter(text);
         string[] words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         return new StubMarkers(
@@ -135,6 +136,36 @@ internal sealed record StubMarkers(
     private static int? IntAfter(string text, string marker) => int.TryParse(TokenAfter(text, marker), NumberStyles.None, CultureInfo.InvariantCulture, out int value) ? value : null;
 
     private static double? DoubleAfter(string text, string marker) => double.TryParse(TokenAfter(text, marker), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out double value) ? value : null;
+
+    /// <summary>
+    /// The seconds of a <c>SLOW-&lt;n&gt;</c> (1 to 4 digits) that is a whole track part (#293): neither the character
+    /// before it nor the one after it is a letter, digit, <c>.</c>, <c>_</c> or <c>-</c>; the first such, or null. A track
+    /// such as <c>hx-succession/SLOW-60</c> is valid as the launcher checks it (<c>OwnerKeys.ValidTrack</c>), where
+    /// <c>SLOW=60</c> is not, so the reload plugin's succession prompt (which names the track) can carry it.
+    /// </summary>
+    private static int? SlowPart(string text)
+    {
+        const string Marker = "SLOW-";
+        for (int at = text.IndexOf(Marker, StringComparison.Ordinal); at >= 0; at = text.IndexOf(Marker, at + 1, StringComparison.Ordinal))
+        {
+            int start = at + Marker.Length;
+            int end = start;
+            while (end < text.Length && char.IsAsciiDigit(text[end]))
+            {
+                end++;
+            }
+
+            bool whole = (at is 0 || !TrackCharacter(text[at - 1])) && (end == text.Length || !TrackCharacter(text[end]));
+            if (whole && end - start is >= 1 and <= 4)
+            {
+                return int.Parse(text[start..end], NumberStyles.None, CultureInfo.InvariantCulture);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TrackCharacter(char c) => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-';
 
     private static (string? Name, string? Arguments) ToolAfter(string text)
     {
