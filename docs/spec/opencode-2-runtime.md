@@ -523,8 +523,9 @@ As built (P3-10):
     successor's messages (the predecessor stays held, the successor works). That mark, and R4's clocks below, are
     succession marks kept in a map under a registered Symbol of `globalThis`, so every plugin instance in the server
     process and every reload shares them (a server restart loses them).
-  - *Failures (R4):* `no-handoff` (10 minutes after the line steer, its message's `time.created` when the read lists
-    it, else when this plugin instance first saw the line, with no trigger and no successor), `successor-create` (3
+  - *Failures (R4):* `no-handoff` (10 minutes after the crossing step's `time.created` when a read lists it, #292
+    below; else after the line steer, its message's `time.created` when the read lists it, else when this plugin
+    instance first saw the line; with no trigger and no successor), `successor-create` (3
     failed attempts, unless a re-read then finds the successor, whose answer was lost: the drive goes on with it; a session holding the successor's id that is not this predecessor's successor, or a predecessor
     without track, owner, run and an integer generation, decided at the trigger: before it such a session stays
     blocked as at its line), `successor-first-step` (no finished step within 10 minutes of the successor's
@@ -541,7 +542,7 @@ As built (P3-10):
     the re-read failing again, nothing is decided until twice the wait has passed, then `no-handoff` (a successor
     read that never answers cannot hold the session for good). Likewise `successor-first-step` by a failed drive is
     decided only after a re-read of the successor's messages: a step after its prompt there sets the first-step mark
-    and decides nothing; the re-read failing, nothing is decided until twice the wait. A session that no longer reads
+    and decides nothing; the re-read failing, nothing is decided until twice the wait (and #302 below). A session that no longer reads
     as an orchestrator loses its state and any block (one log line); the guard owns it. A `reloadFailed` found in the
     predecessor's metadata (another instance's decision, read by a drive, a check or the archive's re-read) unblocks
     it. On any: the predecessor is unblocked at once (no line block
@@ -557,7 +558,8 @@ As built (P3-10):
     although the metadata says `reloadFailed`), and a check that unblocks on `reloadFailed` drives at once. A successor
     that already took its step stays, with a log line naming both: `status` then shows two live orchestrators of the
     track (the predecessor marked `! reload failed (<cause>)`), I3 refuses a new start, and K3 wakes the higher
-    generation. An archived successor whose first step is still running is not stopped (that turn may finish).
+    generation. An archived successor whose first step is still running is interrupted after its archive (#300
+    below); when that fails, the turn finishes in the archived session.
     One cause per succession: the decided `{cause, at}` is a shared succession mark beside the sweep's, set wherever a
     decision sets the sweep. Another instance that holds the predecessor at its line adopts it at once (its tool
     guard, a check or a drive, before any read or sweep): unblocked with that cause, and the same `{cause, at}` kept
@@ -629,12 +631,48 @@ As built (P3-10):
       this write's) and written again, 3 writes in all in one drive; past that, a confirmed `reloadFailed` is kept with
       a log line (else the next drive writes again, as before). No new wait. A change that lands between the read and
       the write is overwritten unseen (no version or ETag to compare; not closed).
+  - *Reload pack R2 (#291, #292, #300-#305), as built:*
+    - *#291 (resumption):* each plugin instance takes a number at setup from a process-wide counter under a registered
+      Symbol of `globalThis`. The timers (the 15 s drive, the scan) and the drives of an instance that is not the
+      newest return at once; a timer that fires then is not scheduled again (one log line). Its hooks (context,
+      `execute.before`/`after`, compaction) still run, and a kick from them drives nothing; the newest instance's
+      timer and scan drive the session. The shared marks and the drive chain stay shared.
+    - *#292 (R4):* `no-handoff`'s clock starts at the crossing step's `time.created` (the first finished step whose
+      fill reached the line, the anchor R3's trigger uses), kept once a read lists it; only when no read found it (the
+      divisor or the line not known) the line steer's `time.created`, else when this instance saw the line. A reload
+      before the line steer is listed no longer restarts the clock; the hold is never shorter than the wait from the
+      crossing.
+    - *#300 (sweep):* MEASURED.md records an abort route for a running turn on 2.4.2 (`HX-T3-states`:
+      `POST /api/session/<id>/interrupt` ends a running turn `outcome: "interrupted"`), so after the sweep's confirmed
+      archive of a successor it calls that route (bounded by 5 s, its answer's `interrupted` logged; a failure logged
+      only, the sweep is settled all the same). Not measured: the interrupt of an *archived* session; when it fails, the
+      running first step finishes in the archived session, a one-turn overlap with the unblocked predecessor.
+    - *#301 (R3, R4, sweep):* one rule decides whether the successor took its first step: a finished step after its
+      succession prompt, with no failed `idle` before it, that is not itself a failed step (finish `error` or an
+      error). The create's next step, the failed drive's re-read and the sweep all use it; the sweep archives a
+      successor whose first step failed (it used to keep it as a second live orchestrator).
+    - *#302 (R4):* a failed re-read of the successor's messages sets a shared `rereadFailedAt` once in the process;
+      `successor-first-step` by a failed drive is decided only when, besides twice the wait from the successor's
+      `time.created`, the wait has passed since the later of that and `rereadFailedAt`. After a server restart (fresh
+      marks, an old `time.created`) two failed reads alone no longer decide it.
+    - *#303 (sweep):* a predecessor read at 404 settles its sweep (logged). The sweep has a deadline: twice the wait
+      after this process first ran it (a shared `sweepSince`); past it the sweep settles with a log line naming the
+      successor and its last failure (an archive refused every time, a message read past its caps, a read that never
+      answers). Settling never unblocks or archives anything; a later sweep starts a new deadline.
+    - *#304 (R4):* when a check puts a session at its line anew and the shared marks hold no successor, no decided
+      cause and no sweep, the succession clocks (trigger, successor, #302's `rereadFailedAt`, #303's `sweepSince`)
+      start again (logged), so a session rebuilt below its line by a compaction does not inherit an old trigger.
+      This also restarts a trigger clock another instance set in the same life before a reload (longer, not shorter).
+    - *#305 (R3):* before the straight-to-archive path (first step seen) archives the predecessor, one read of the
+      successor (no message read): 404, archived, or not this predecessor's successor takes the confirmation's path
+      (`successor-create`, the predecessor unblocked and kept live, the sweep as after any R4); a failed read archives
+      nothing now and the next drive tries again (no cause is decided, as before, once the first step was seen).
   - *Resumption and concurrency:* a timer drives each session at its line every 15 s; a scan (10 s after setup, then
     every 60 s) pages `GET /api/session?parentID=null&archived=false` and probes each orchestrator without a state (no
     steer), so an idle predecessor is found again after a plugin reload or a server restart; the execution end events
     and a handoff write in `execute.after` drive at once. Drives of one session never overlap within the server
     process: they are chained on a map under a registered Symbol of `globalThis`, shared by every instance of the
-    plugin there (an old instance after a reload keeps its timers), as are the succession marks (R4's clocks, the
+    plugin there (an old instance after a reload keeps its hooks, but its timers and drives stop: #291 below), as are the succession marks (R4's clocks, the
     first-step mark, the sweep, the decided cause). Each drive re-reads the predecessor, the successor
     and their messages; a second instance that gets there finds the same successor id, the same prompt id (deduped)
     and an archive that repeats as a no-op. Not closed: instances in separate realms would not share the chain (not
