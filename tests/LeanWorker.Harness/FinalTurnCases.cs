@@ -113,6 +113,83 @@ public sealed class FinalTurnCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// The line of the shipped guard that reads the blocked mode (W2's metadata.blocked, W1's wrapup.json marker).
+    /// </summary>
+    private const string BlockedLine = "const blocked = (meta.blocked !== undefined && meta.blocked !== null && meta.blocked !== false) || wrapUpMarked(meta.runDir)";
+
+    /// <summary>
+    /// #252: a harness-only copy of the shipped guard whose blocked mode is out of play (a session is never blocked);
+    /// everything else as shipped. Fails when the shipped guard no longer has <see cref="BlockedLine"/> exactly once.
+    /// </summary>
+    private static List<PluginFile> UnblockedGuardFiles()
+    {
+        List<PluginFile> files = [];
+        foreach (PluginFile file in V2GuardSetup.GuardFiles())
+        {
+            if (file.RelativePath is not "index.ts")
+            {
+                files.Add(file);
+                continue;
+            }
+
+            string text = System.Text.Encoding.UTF8.GetString(file.Content);
+            int at = text.IndexOf(BlockedLine, StringComparison.Ordinal);
+            Assert.True(at >= 0 && text.IndexOf(BlockedLine, at + 1, StringComparison.Ordinal) < 0, "the guard's blocked line is not there exactly once");
+            files.Add(new PluginFile(file.RelativePath, System.Text.Encoding.UTF8.GetBytes(text.Replace(BlockedLine, "const blocked = false", StringComparison.Ordinal))));
+        }
+
+        Assert.Contains(files, f => f.RelativePath is "index.ts");
+        return files;
+    }
+
+    /// <summary>
+    /// #252, HX-W2-lock-alone: the permissions lock holds on its own. The guard is the harness copy without its blocked
+    /// mode (<see cref="UnblockedGuardFiles"/>); the floor allows <c>echo</c> (the first call, before the cap, runs). As
+    /// in <see cref="HX_W2_budget_capAsync"/> the first step reaches the budget; every shell call after it is refused all
+    /// the same, by the server (permission.rejected or "No tool named", HX-M7 a/b), never by the guard's blocked mode,
+    /// and the refusals are counted in summary.json.
+    /// </summary>
+    [Fact]
+    public async Task HX_W2_lock_aloneAsync()
+    {
+        _rig.ListNoPlugin();
+        _rig.PinPlugin(V2WorkerChecks.GuardName, UnblockedGuardFiles());
+        string task = GuardRun.Seq(GuardRun.Shell("echo one"), GuardRun.Shell("echo two"), WriteReport())
+                      + " NEXT_SEQ=" + new JsonArray(WithId(GuardRun.Shell("echo three"), "call_next_1"), WithId(WriteReport(), "call_next_2")).ToJsonString()
+                      + " PROMPT_TOKENS=20000 SLOW=3 work until the budget runs out";
+
+        GuardRun run = await GuardRun.RunAsync(_rig, task, o =>
+        {
+            Profile("Read,Edit,Write,Bash", "Bash(echo:*)")(o);
+            o.MaxBudgetUsd = 0.005m;
+        });
+
+        string why = run.Describe();
+        GuardRun.Note(nameof(HX_W2_lock_aloneAsync), why);
+        Assert.True(run.Status is "budget-exceeded", why);
+
+        // The floor allows echo: the first call, before the cap, ran.
+        string[] ids = run.CallIds;
+        string[] names = [.. run.Called.Select(c => ToolOf(c))];
+        Assert.True(ids.Length > 0 && names[0] is "shell" && run.Failure(ids[0]) is null, "the first echo did not run; " + why);
+
+        // No failure is the guard's blocked mode: it is out of play.
+        JsonObject[] failed = run.Data("session.tool.failed");
+        Assert.DoesNotContain(failed, f => HookLog.Text(f["error"]?["message"])?.Contains("the run is blocked", StringComparison.Ordinal) is true);
+
+        // Every shell call after the first is refused, and there is at least one: a called shell with a failure, or a
+        // call of a tool the lock removed ("No tool named", which may carry no session.tool.called).
+        int[] shellsAfterFirst = [.. Enumerable.Range(1, ids.Length - 1).Where(i => names[i] is "shell")];
+        Assert.All(shellsAfterFirst, i => Assert.True(run.Failure(ids[i]) is not null, "shell call " + Text(i) + " after the cap ran; " + why));
+        int removed = failed.Count(f => HookLog.Text(f["error"]?["message"])?.StartsWith("No tool named", StringComparison.Ordinal) is true && !ids.Contains(HookLog.Text(f["id"]) ?? string.Empty, StringComparer.Ordinal));
+        Assert.True(shellsAfterFirst.Length + removed > 0, "no call after the cap was made, so the lock was not probed; " + why);
+
+        // The refusals are counted (#251 for the removed tool).
+        Assert.True(run.Refused is not "null" and not "[]", "no refusal in summary.json; " + why);
+        await _rig.FinishAsync();
+    }
+
+    /// <summary>
     /// The tool of a <c>session.tool.called</c> event, which names none: the event carries the call's raw input, so the
     /// write is the call with a <c>path</c> (opencode 2.4.2's <c>write</c> key), a shell call the one with a <c>command</c>.
     /// </summary>

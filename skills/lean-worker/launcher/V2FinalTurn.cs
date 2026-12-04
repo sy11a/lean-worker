@@ -8,10 +8,15 @@
 //      to apply mid-run in HX-M7-session-config: a call already chosen fails permission.rejected, later steps are not
 //      offered the tool),
 //   3. sends exactly one steer asking for the report (one input id per run, so a retry never doubles the turn, K5 b),
-//      unless the session has already ended (a steer to an ended session would start a turn nobody follows),
+//      unless the session has already ended (a steer to an ended session would start a turn nobody follows) or the
+//      run was closed during the lock (#248: the lock is completed, the log says so, no steer; also when a lock step
+//      failed); a turn the steer starts after the follower saw the end is metered by one re-read after the stop, once
+//      the session is idle (#249, SessionFollower.MeterAfterStopAsync: finished messages only, the meter only; a
+//      session still active after the bound is StillRunning),
 //   4. lets that turn end: the run waits for the session's end, but stops it once MaxSteps root steps ended after the
 //      cap (the step in flight, the report write, the closing text),
 //   5. stops through the one stop (V2Stop, run by WorkerProcess.FeedAndFollowAsync once the turn ended, whatever way).
+// From the permissions PATCH on, a "No tool named X" failure counts as a refusal of X (#251, LockActive).
 // A failed marker write, PATCH or steer does not leave the run uncapped: the stop is asked at once (fail closed) and
 // Failure names each failed step for the summary. A failed lock step does not skip the other lock steps: the marker
 // and both PATCHes are each attempted, so one failure never leaves the session less locked than it can be until the
@@ -226,7 +231,15 @@ internal sealed class V2FinalTurn
     {
         try
         {
-            if (await LockedAsync().ConfigureAwait(false) && TakeSteer()
+            bool closedBefore = Closed;
+            bool locked = await LockedAsync().ConfigureAwait(false);
+            if (!locked && !closedBefore && Closed)
+            {
+                // #248 (minor 7b): the close came during the lock and a lock step failed (TakeSteer is not reached).
+                _log("the budget cap's final turn: the session ended during the lock; a lock step failed, no steer was sent");
+            }
+
+            if (locked && TakeSteer()
                 && await StepAsync("the steer asking for the report", async () =>
                     await _api.SteerAsync(_sessionId, SessionMeta.BudgetSteerId(_meta.Track, _meta.Run), SteerText(_runDir), CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false))
             {
@@ -253,6 +266,10 @@ internal sealed class V2FinalTurn
 
         bool metadata = await StepAsync("the metadata PATCH (blocked: budget)", async () =>
             await _api.PatchSessionAsync(_sessionId, new JsonObject { ["metadata"] = _meta.WithBudgetBlock().ToJson() }, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
+
+        // #251: from the permissions PATCH on (set before it is sent: the server may apply it before its answer comes
+        // back), a tool the lock removed fails "No tool named X", counted as a refusal of X.
+        NoteLockActive();
         bool permissions = await StepAsync("the permissions PATCH (deny all but the report write)", async () =>
             await _api.PatchSessionAsync(_sessionId, new JsonObject { ["permissions"] = LockRules(_floor, _runDir) }, CancellationToken.None).ConfigureAwait(false)).ConfigureAwait(false);
         lock (_gate)
@@ -271,7 +288,15 @@ internal sealed class V2FinalTurn
         bool ended = _sessionEnded();
         lock (_gate)
         {
-            if (ended || _closed)
+            if (_closed)
+            {
+                // #248: the run's end (CloseAsync) came while the lock was applied: the lock was still completed (the
+                // close waits for it), only the steer is not sent.
+                _log("the budget cap's final turn: the session ended during the lock; the lock was completed, no steer was sent");
+                return false;
+            }
+
+            if (ended)
             {
                 _log("the budget cap's final turn: the session ended before the steer; none was sent");
                 return false;
@@ -284,6 +309,27 @@ internal sealed class V2FinalTurn
 
             _steers = 1;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// #251: told once, just before the permissions PATCH is sent, that the lock is active (the run's
+    /// <see cref="Refusals.LockActive"/>; null: nobody is told). Set before <see cref="Reached"/> can be called.
+    /// </summary>
+    public Action? LockActive { get; set; }
+
+    /// <summary>
+    /// Tells <see cref="LockActive"/>; never throws (a failure is logged, the lock goes on).
+    /// </summary>
+    private void NoteLockActive()
+    {
+        try
+        {
+            LockActive?.Invoke();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException and not AccessViolationException and not StackOverflowException)
+        {
+            _log("the budget cap's final turn: the lock could not be noted for the refusals: " + EvidenceBlock.OneLine(ex.Message));
         }
     }
 

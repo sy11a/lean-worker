@@ -414,6 +414,183 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         _ = Assert.Single(Directory.GetDirectories(Path.GetDirectoryName(run.RunDir)!));
     }
 
+    // ---- #248, #249, #251 through a launch ----
+
+    private static string StatusLine(Launched run) =>
+        Assert.Single(run.Stdout.Split('\n'), l => l.StartsWith("status:   ", StringComparison.Ordinal));
+
+    private static bool IsMessageRead(FakeV2Server.Seen r) =>
+        r.Method is "GET" && r.PathAndQuery.Contains("/message", StringComparison.Ordinal);
+
+    private static bool IsActiveRead(HttpRequestMessage request) =>
+        request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath is "/api/session/active";
+
+    /// <summary>
+    /// M2 (#249): <c>GET /api/session/active</c> answers no session active (idle at the re-read), set explicitly.
+    /// </summary>
+    private static HttpResponseMessage? IdleAnswer(HttpRequestMessage request) =>
+        IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{}}") : null;
+
+    /// <summary>
+    /// A finished root assistant message of the re-read, priced as <see cref="ModelId"/>.
+    /// </summary>
+    private static JsonObject Message(string id, long input)
+    {
+        JsonObject message = V2Events.Message(id, input);
+        message["model"] = new JsonObject { ["id"] = ModelId, ["providerID"] = "anthropic" };
+        return message;
+    }
+
+    /// <summary>
+    /// As <see cref="CapAsync"/>, with <paramref name="beforeCap"/>'s events before the capping step and
+    /// <paramref name="afterSteer"/>'s once the steer was seen.
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> CapWithAsync(FakeV2Server server, string id, string runDir, Func<string, IEnumerable<JsonObject>> beforeCap,
+                                                                   Func<string, IEnumerable<JsonObject>> afterSteer, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        yield return V2Events.Started(id);
+        foreach (JsonObject e in beforeCap(id))
+        {
+            yield return e;
+        }
+
+        foreach (JsonObject e in Step(id, "msg_1", 30_000, finish: "tool-calls"))
+        {
+            yield return e;
+        }
+
+        await UntilSeenAsync(server, r => IsSteer(r), cancellationToken);
+        foreach (JsonObject e in afterSteer(id))
+        {
+            yield return e;
+        }
+
+        await File.WriteAllTextAsync(Path.Combine(runDir, "report.md"), WorkerReport + "\n", cancellationToken);
+        foreach (JsonObject e in Step(id, "msg_2", 100, "I wrote the report."))
+        {
+            yield return e;
+        }
+
+        yield return V2Events.Succeeded(id);
+    }
+
+    /// <summary>
+    /// A call to <paramref name="tool"/> with <paramref name="command"/> failing "No tool named" (HX-M7 a/b).
+    /// </summary>
+    private static IEnumerable<JsonObject> NoTool(string id, string call, string tool, string command)
+    {
+        yield return V2Events.ToolStarted(id, call, tool);
+        yield return V2Events.Of("session.tool.called", id, new JsonObject { ["id"] = call, ["name"] = tool, ["assistantMessageID"] = "a", ["input"] = new JsonObject { ["command"] = command } });
+        yield return V2Events.Of("session.tool.failed", id, new JsonObject
+        {
+            ["id"] = call,
+            ["assistantMessageID"] = "a",
+            ["error"] = new JsonObject { ["type"] = "tool.execution", ["message"] = "No tool named \"" + tool + "\" is currently available. Available tools: write." },
+        });
+    }
+
+    [Fact]
+    public async Task W3_the_status_line_of_a_permission_denied_run_shows_the_launchers_exit_1_not_the_workersAsync()
+    {
+        // #248 (2): the worker exits 0; W3 makes the round permission-denied and the launcher exits 1.
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: true, leave: null, token));
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.PermissionDenied, run.Summary["status"]!.GetValue<string>());
+        string line = StatusLine(run);
+        Assert.StartsWith("status:   permission-denied  (subtype=", line, StringComparison.Ordinal);
+        Assert.EndsWith(", exit=1)", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task W2_a_turn_the_steer_started_that_the_follower_never_saw_is_metered_once_after_the_stopAsync()
+    {
+        // #249: the session's messages hold msg_1 and msg_2 (metered from the events) and msg_3, which no event carried.
+        JsonObject answer = new() { ["data"] = new JsonArray(Message("msg_1", 30_000), Message("msg_2", 100), Message("msg_3", 50_000)) };
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request) ?? IdleAnswer(request)
+                ?? (request.Method == HttpMethod.Get && request.RequestUri!.AbsolutePath.EndsWith("/message", StringComparison.Ordinal)
+                    ? FakeV2Server.Answer(HttpStatusCode.OK, answer.ToJsonString())
+                    : null));
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        _ = Assert.Single(_seen, r => IsMessageRead(r));
+        Assert.True(Array.FindIndex(_seen, r => IsMessageRead(r)) > Array.FindIndex(_seen, r => IsSteer(r)), "the re-read came before the steer");
+        Assert.Equal(3, run.Summary["api_calls"]!.GetValue<int>());
+        Assert.DoesNotContain(Notes(run), n => n.Contains("could not be re-read", StringComparison.Ordinal) || n.Contains("no valid tokens", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task W2_a_failed_re_read_after_the_stop_is_a_note_and_the_run_still_endsAsync()
+    {
+        // #249: the server answers the re-read 404 (no Before route for it); the session is idle at the re-read.
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request) ?? IdleAnswer(request));
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        _ = Assert.Single(_seen, r => IsMessageRead(r));
+        Assert.Equal(2, run.Summary["api_calls"]!.GetValue<int>());
+        Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the session's messages could not be re-read after the stop", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task W2_a_session_only_the_re_read_finds_running_is_still_running_in_the_notes_and_nothing_is_readAsync()
+    {
+        // M2 (#249): the stop saw the session's end (no state read of its own); the re-read's state read fails, so the
+        // session is taken as still running: the run's StillRunning, a note, and no message read.
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) => Task.FromResult(LockAnswer(request)
+                ?? (IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.InternalServerError, "{}") : null));
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is not 0, Why(run));
+        Assert.NotEqual(RunEnd.Success, run.Summary["status"]!.GetValue<string>(), StringComparer.Ordinal);
+        Assert.Contains(_seen, r => r.Method is "GET" && r.PathAndQuery.StartsWith("/api/session/active", StringComparison.Ordinal));
+        Assert.DoesNotContain(_seen, r => IsMessageRead(r));
+        string note = Assert.Single(Notes(run), n => n.Contains("was still running after the stop", StringComparison.Ordinal));
+        Assert.StartsWith($"the opencode 2 session {run.Id} was still running after the stop (the budget cap's final turn, before the re-read): its state could not be read: ", note, StringComparison.Ordinal);
+        Assert.EndsWith("; a turn the steer started is not metered", note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Without_a_steer_the_session_is_not_re_read_after_the_stopAsync()
+    {
+        // #249: no cap, no steer, no re-read.
+        Launched run = await LaunchAsync((_, id, runDir, token) => RefusedAsync(id, runDir, "DONE", refusal: false, leave: null, token));
+
+        Assert.True(run.Code is 0, Why(run));
+        Assert.DoesNotContain(_seen, r => IsSteer(r));
+        Assert.DoesNotContain(_seen, r => IsMessageRead(r));
+    }
+
+    [Fact]
+    public async Task W2_a_no_tool_named_failure_after_the_lock_is_a_refusal_in_the_result_block_and_summary_one_before_it_is_notAsync()
+    {
+        // #251: webfetch fails "No tool named" before the cap (the floor's: not counted); bash fails so after the lock.
+        Launched run = await LaunchAsync((server, id, runDir, token) => CapWithAsync(server, id, runDir,
+            sid => NoTool(sid, "c0", "webfetch", "https://example.com"),
+            sid => NoTool(sid, "c9", "bash", "ls -la"), token), o => o.MaxBudgetUsd = 0.01m);
+
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        JsonObject item = Assert.Single(run.Summary["refused"]!.AsArray())!.AsObject();
+        Assert.Equal("bash", item["action"]!.GetValue<string>());
+        Assert.Equal(["ls -la"], item["resources"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);
+        Assert.Equal(1, item["count"]!.GetValue<int>());
+        Assert.Contains("\nrefused:  bash ls -la\n", run.Stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("webfetch", run.Stdout, StringComparison.Ordinal);
+    }
+
     // ---- the worker's own report.md, read bounded and without a link ----
 
     [Fact]

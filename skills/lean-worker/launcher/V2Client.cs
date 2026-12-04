@@ -16,6 +16,9 @@ internal sealed class V2Client
     /// </summary>
     public static readonly TimeSpan EndWait = TimeSpan.FromSeconds(30);
 
+    // #249: the bound of the one re-read of the session's messages after the stop of a run whose final turn steered.
+    internal static readonly TimeSpan LateTurnReadTimeout = TimeSpan.FromSeconds(15);
+
     // How often WaitOwnEndAsync reads the session after a crashed end.
     private static readonly TimeSpan _ownEndPoll = TimeSpan.FromSeconds(1);
 
@@ -275,7 +278,7 @@ internal sealed class V2Client
         }
         finally
         {
-            await AfterRunAsync(follower, stop, outcome).ConfigureAwait(false);
+            await AfterRunAsync(follower, stop, outcome, live).ConfigureAwait(false);
         }
     }
 
@@ -288,7 +291,11 @@ internal sealed class V2Client
     {
         SessionFollower follower = new(api, _sessionId, meter, outcome, live, _spec.Model, requestStop, line => Log(line));
         follower.FinalTurn = new V2FinalTurn(api, _sessionId, Opencode2Runtime.WorkerMeta(_ownerTrack, _spec.RunDir, _spec.Generation), _floor,
-            _spec.RunDir, () => follower.End is not null, requestStop, line => Log(line), () => meter.WriteBudgetMarkerFile());
+            _spec.RunDir, () => follower.End is not null, requestStop, line => Log(line), () => meter.WriteBudgetMarkerFile())
+        {
+            // #251: refusals after the permissions lock ("No tool named X") are counted from the PATCH on.
+            LockActive = () => (outcome.Refused ??= new Refusals()).LockActive(),
+        };
         return follower;
     }
 
@@ -297,16 +304,30 @@ internal sealed class V2Client
     /// too); the refusals settled (M6: the rejected asks no failure joined are counted now); the plugin list checked
     /// again (m8).
     /// </summary>
-    private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome)
+    private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome, RunStatus? live)
     {
+        // #249: a steer sent as the session ended may have started a turn the follower (stopped at the end) never saw;
+        // the follower has stopped and the run's stop has completed here, so one bounded re-read meters it (never throws).
+        // M2: it waits (bounded) for the session to be idle first; one still active is StillRunning (never a success).
+        string? lateRunning = null;
+        if (follower.FinalTurn is { Steers: > 0 })
+        {
+            lateRunning = await follower.MeterAfterStopAsync(LateTurnReadTimeout).ConfigureAwait(false);
+            if (lateRunning is not null && stop.StillRunning is null)
+            {
+                live?.SessionNote(lateRunning);
+                live?.SessionEnded(V2Stop.StillRunningState);
+            }
+        }
+
         End = follower.End;
         MeteringFailed = follower.MeteringFailed;
         ResumedAfterRestart = follower.ResumedAfterRestart;
-        StillRunning = stop.StillRunning;
+        StillRunning = stop.StillRunning ?? lateRunning;
         outcome.Denials = outcome.Refused?.Total ?? outcome.Denials;
         PluginsAfterRun = await PluginsAfterRunAsync().ConfigureAwait(false);
         List<string> all = [.. follower.Notes];
-        if (stop.StillRunning is { } running)
+        if (StillRunning is { } running)
         {
             all.Add(running);
         }
