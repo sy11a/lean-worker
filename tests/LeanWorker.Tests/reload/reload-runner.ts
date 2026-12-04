@@ -4838,11 +4838,13 @@ test("#284: n5: an answer without metadata (absent or null) for an unknown sessi
     const r = await make()
     r.orchestrator()
     r.message(assistant("msg_a1", tok(82000)))
-    r.getAnswer = (id: string) => ({ data: nullMeta ? { id, metadata: null } : { id } })
+    // Review minor 4: a plain ctx.session.get answer counts only when GET /api/session/<id> answers plain too.
+    r.serveSessions()
+    plainly(r, "s1", nullMeta)
     await r.check()
     await r.check()
     await r.allowed("shell", { command: "echo x" })
-    eq([r.state(), r.steers.length, r.reads.length, r.gets], [null, 0, 0, 1], label + ": state, steers, message reads and session reads")
+    eq([r.state(), r.steers.length, r.reads.length, r.gets, r.paths.filter((p: string) => p === "/api/session/s1").length], [null, 0, 0, 1, 1], label + ": state, steers, message reads, session reads and GETs")
     expect(!r.logs.some((l: string) => l.includes("cannot be read")), label + ": logs " + r.logs.join(" | "))
   }
 })
@@ -4994,10 +4996,295 @@ test("#329: another process's different reloadFailed: the earlier by `at` is kep
     r.clock = 2000
     await r.drive(id)
     eq([metaOf(r, id).reloadFailed, r.updates.length], [kept === "theirs" ? theirs : ours, kept === "theirs" ? 1 : 2], id + ": the metadata and writes")
-    const line = `session ${id}: another writer's reloadFailed`
+    // Review MAJOR 1: the line now says where the value was read (the confirming read) before naming it.
+    const line = `session ${id}: the confirming read shows another writer's reloadFailed`
     eq(logged(r, line), 1, id + ": logs " + r.logs.join(" | "))
     expect(r.logs.some((l: string) => l.includes(line) && l.includes(String(theirs.at)) && l.includes(ours.at) && l.includes(kept === "theirs" ? "kept: theirs" : "this one, written again")), id + ": both values logged")
   }
+})
+
+// ---- reload pack R3, fixes 2 and 3 (review MAJOR 1-2, minors 3-6, rr3r2 notes) ----
+
+// #329: ours T2 (the drive at clock 2000, no-handoff); theirs earlier T1 and later T3.
+const T1 = { at: new Date(1000).toISOString(), cause: "successor-create" }
+const T2 = { at: new Date(2000).toISOString(), cause: "no-handoff" }
+const T3 = { at: new Date(5000).toISOString(), cause: "successor-create" }
+const jsonText = (v: any): string => JSON.stringify(v)
+const plainText = (v: any): string => `{at: ${v.at}, cause: ${v.cause}}`
+// Another writer acting right after the n-th metadata write: `after` returns the metadata it leaves (undefined: none).
+const racing = (r: any, id: string, after: (n: number, meta: any) => any): void => {
+  const inner = r.ctx.session.update
+  let n = 0
+  r.ctx.session.update = async (x: any) => {
+    const answer = await inner(x)
+    const next = after(++n, { ...r.sessions.get(id).metadata })
+    if (next !== undefined) r.sessions.get(id).metadata = next
+    return answer
+  }
+}
+const writtenValues = (r: any): any[] => r.updates.map((u: any) => u.metadata?.reloadFailed)
+// The first drive's reloadFailed write fails whole (ctx.session.update and the PATCH), so failedWrite stays.
+const writeFails = (r: any, id: string): void => {
+  r.updateFail = "update down"
+  r.onSend = async (method: string, path: string) => method === "PATCH" && path === "/api/session/" + id ? json({ error: "boom" }, 500) : undefined
+}
+const writeWorks = (r: any): void => { r.updateFail = null; r.onSend = null }
+
+test("#329: MAJOR 1: a confirming read that changes another key and shows an earlier reloadFailed: the next write carries theirs and their key", async () => {
+  const id = "q329m"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  racing(r, id, (n, meta) => n === 1 ? { ...meta, other: 1, reloadFailed: T1 } : undefined)
+  r.clock = 2000
+  await r.drive(id)
+  eq(writtenValues(r), [T2, T1], "the two writes' reloadFailed")
+  eq([r.updates[1].metadata.other, metaOf(r, id).reloadFailed, metaOf(r, id).other], [1, T1, 1], "the merge carries their key; the metadata")
+  eq(logged(r, `session ${id}: the confirming read shows another writer's reloadFailed ${jsonText(T1)}, not this one ${plainText(T2)}; the earlier by "at" is kept: theirs`), 1, "the compare's log " + r.logs.join(" | "))
+  eq(logged(r, `session ${id}: reloadFailed ${jsonText(T1)} is in its metadata`), 1, "the last line names the value read")
+  await r.drive(id)
+  eq(r.updates.length, 2, "no write once it holds")
+})
+
+test("#329: MAJOR 1: a later reloadFailed on every confirming read with another key changed: the cap throws naming it, failedWrite kept, the next drive writes ours", async () => {
+  const id = "q329a"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  let on = true
+  racing(r, id, (n, meta) => on ? { ...meta, n, reloadFailed: T3 } : undefined)
+  r.clock = 2000
+  await r.drive(id)
+  eq(writtenValues(r), [T2, T2, T2], "three writes of ours")
+  eq(metaOf(r, id).reloadFailed, T3, "the metadata after the cap")
+  expect(r.logs.some((l: string) => l.includes(`the metadata shows a later reloadFailed ${jsonText(T3)} after 3 writes (a concurrent writer changed n)`)), "the throw's log names the value read " + r.logs.join(" | "))
+  eq(logged(r, "is in its metadata"), 0, "never logged as written")
+  eq(logged(r, `session ${id}: the confirming read shows another writer's reloadFailed ${jsonText(T3)}, not this one ${plainText(T2)}; the earlier by "at" is kept: this one, written again`), 1, "the compare logged once")
+  on = false
+  r.clock = 3000
+  await r.drive(id)
+  eq([r.updates.length, metaOf(r, id).reloadFailed], [4, T2], "failedWrite kept: the next drive writes ours over the later one")
+  eq(logged(r, `session ${id}: reloadFailed ${plainText(T2)} is in its metadata`), 1, "then logged as written")
+})
+
+test("#329: MAJOR 1: an earlier reloadFailed at the cap: the loop stops, the log names it, nothing written after", async () => {
+  const id = "q329c"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  racing(r, id, (n, meta) => n === 3 ? { ...meta, n, reloadFailed: T1 } : n < 3 ? { ...meta, n } : undefined)
+  r.clock = 2000
+  await r.drive(id)
+  eq([writtenValues(r), metaOf(r, id).reloadFailed], [[T2, T2, T2], T1], "writes and the metadata")
+  eq(logged(r, `session ${id}: a concurrent writer changed n of its metadata after each of 3 reloadFailed writes; the last confirmed metadata (which shows reloadFailed ${jsonText(T1)}) is kept`), 1, "the cap's log " + r.logs.join(" | "))
+  eq(logged(r, `session ${id}: reloadFailed ${jsonText(T1)} is in its metadata`), 1, "the last line names theirs")
+  await r.drive(id)
+  eq(r.updates.length, 3, "no write after the loop stopped")
+})
+
+test("#329: MAJOR 2: the read at entry with failedWrite set: a later reloadFailed is written over with ours, an earlier one is kept with no write, each logged once", async () => {
+  for (const [id, theirs, kept] of [["q329x", T3, false], ["q329y", T1, true]] as Array<[string, any, boolean]>) {
+    const r = await atLine({ id, failureWaitMs: 1000 })
+    writeFails(r, id)
+    r.clock = 2000
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, r.updates.length], [undefined, 1], id + ": the failed first write")
+    r.sessions.get(id).metadata = { ...metaOf(r, id), reloadFailed: theirs }
+    writeWorks(r)
+    r.clock = 3000
+    await r.drive(id)
+    eq([metaOf(r, id).reloadFailed, r.updates.length], [kept ? theirs : T2, kept ? 1 : 2], id + ": the metadata and writes")
+    eq(logged(r, `session ${id}: the metadata shows another writer's reloadFailed ${jsonText(theirs)}, not this one ${plainText(T2)}; the earlier by "at" is kept: ${kept ? "theirs" : "this one, written again"}`), 1, id + ": the entry's log " + r.logs.join(" | "))
+    eq(logged(r, `session ${id}: reloadFailed ${kept ? jsonText(theirs) : plainText(T2)} is in its metadata`), 1, id + ": the last line names the value in the metadata")
+    await r.drive(id)
+    eq([r.updates.length, logged(r, "another writer's reloadFailed")], [kept ? 1 : 2, 1], id + ": a later drive writes and logs nothing")
+  }
+})
+
+test("#329: equal `at`, another cause (the other instance's value): kept as read on the confirming read and at entry, no write ping-pong", async () => {
+  const same = { at: T2.at, cause: "successor-create" }
+  // On the confirming read.
+  const id = "q329e"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  racing(r, id, (n, meta) => n === 1 ? { ...meta, reloadFailed: same } : undefined)
+  r.clock = 2000
+  await r.drive(id)
+  await r.drive(id)
+  eq([r.updates.length, metaOf(r, id).reloadFailed], [1, same], "confirming read: writes and the metadata")
+  eq(logged(r, "kept: theirs"), 1, "confirming read: logs " + r.logs.join(" | "))
+  // At entry (failedWrite pending, the other instance's equal value already there).
+  const e = "q329f"
+  const q = await atLine({ id: e, failureWaitMs: 1000 })
+  writeFails(q, e)
+  q.clock = 2000
+  await q.drive(e)
+  q.sessions.get(e).metadata = { ...metaOf(q, e), reloadFailed: same }
+  writeWorks(q)
+  await q.drive(e)
+  await q.drive(e)
+  eq([q.updates.length, metaOf(q, e).reloadFailed], [1, same], "entry: writes and the metadata")
+})
+
+test("#329: fix 3: T1 adopted on the first confirming read, T3 through write 3, the cap throws; the next drive writes T1, not ours T2", async () => {
+  const id = "q329t"
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  let on = true
+  racing(r, id, (n, meta) => !on ? undefined : n === 1 ? { ...meta, other: 1, reloadFailed: T1 } : { ...meta, n, reloadFailed: T3 })
+  r.clock = 2000
+  await r.drive(id)
+  eq([writtenValues(r), metaOf(r, id).reloadFailed], [[T2, T1, T1], T3], "writes and the metadata after the cap")
+  expect(r.logs.some((l: string) => l.includes(`the metadata shows a later reloadFailed ${jsonText(T3)} after 3 writes`)), "the throw " + r.logs.join(" | "))
+  on = false
+  r.clock = 3000
+  await r.drive(id)
+  eq([writtenValues(r)[3], metaOf(r, id).reloadFailed, r.updates.length], [T1, T1, 4], "the next drive writes the adopted T1")
+  eq(logged(r, `session ${id}: reloadFailed ${plainText(T1)} is in its metadata`), 1, "logged as written")
+  await r.drive(id)
+  eq(r.updates.length, 4, "failedWrite cleared")
+})
+
+test("#329: fix 3: an earlier value whose cause this plugin does not write is kept in the metadata but failedWrite stays ours: after the cap the next drive writes T2", async () => {
+  const id = "q329u"
+  const odd = { at: T1.at, cause: "manual" }
+  const r = await atLine({ id, failureWaitMs: 1000 })
+  let on = true
+  racing(r, id, (n, meta) => !on ? undefined : n === 1 ? { ...meta, other: 1, reloadFailed: odd } : { ...meta, n, reloadFailed: T3 })
+  r.clock = 2000
+  await r.drive(id)
+  eq(writtenValues(r), [T2, odd, odd], "the merge writes carry the earlier value")
+  on = false
+  r.clock = 3000
+  await r.drive(id)
+  eq([writtenValues(r)[3], metaOf(r, id).reloadFailed], [T2, T2], "the next drive writes ours")
+})
+
+// Review minor 3: the cached step names the read's message with higher tokens (crossing the line): the whole read runs.
+test("#281: minor 3: a cached step of the read's message with tokens over the line triggers the whole-history read: the marker past the desc window is found", async () => {
+  const r = await readMake()
+  r.orchestrator()
+  const marker = { id: steerIdOf("s1", "reloadFailed"), type: "user", text: "marker", time: { created: 5 } }
+  const a1 = at(assistant("msg_a1", tok(10000)), 20)
+  r.serve = async (path: string) => path.includes("order=asc") ? json(page([marker, at(user("msg_u1"), 10), a1]))
+    : json(page([a1, at(user("msg_u1"), 10)], "n1"))
+  await r.event("msg_a1", tok(82000))
+  await r.check()
+  eq(r.paths.filter((p: string) => p.startsWith(MESSAGE_PATH)), [DESC_PATH, ASC_PATH], "paths")
+  eq([r.state().reloadFailed, r.state().cause], [true, null], "the marker counts: reloadFailed, never at its line")
+  expect(!r.steers.some((s: any) => s.id === steerIdOf("s1", "line")), "no line steer " + JSON.stringify(r.steers))
+})
+
+// Review minor 6: a server whose desc pages are sorted but windowed from the oldest messages.
+test("#281: minor 6: desc pages windowed from the oldest messages: with a cached step not in the read, the whole read (correct fill); without one, the documented gap (page 1 trusted)", async () => {
+  const asc = [at(user("msg_u1"), 10), at(assistant("msg_a1", tok(10000)), 20), at(user("msg_u2"), 30), at(assistant("msg_a2", tok(82000)), 40)]
+  const serve = async (path: string) => path.includes("order=asc") ? json(page(asc)) : json(page([asc[1], asc[0]], "n1"))
+  const r = await readMake()
+  r.orchestrator()
+  r.serve = serve
+  await r.event("msg_a2", tok(82000))
+  await r.check()
+  eq(r.paths, [DESC_PATH, ASC_PATH], "with a cached step: paths")
+  eq([r.state().fill, r.state().cause], [0.41, "line"], "with a cached step: fill and cause from the whole read")
+  eq(logged(r, "session s1: its newest-first message read does not hold its last seen step msg_a2; the whole history is read instead"), 1, "logs " + r.logs.join(" | "))
+  // The gap (documented in the spec): with no cached step, page 1's window passes its order check and is trusted.
+  const q = await readMake({ noEvents: true })
+  q.orchestrator()
+  q.serve = serve
+  await q.check()
+  eq(q.paths, [DESC_PATH], "the gap: paths")
+  eq([q.state().fill, q.state().cause], [0.05, null], "the gap: today's fill from the oldest window (the newest step not seen)")
+})
+
+// Review minor 4: ctx.session.get answers s1 plainly; GET /api/session/s1 decides.
+test("#284: minor 4: a plain ctx.session.get answer asks the GET: plain again is other (read once), metadata is checked, a failure or 404 is a failed read (not cached)", async () => {
+  for (const nullMeta of [false, true]) {
+    const label = nullMeta ? "metadata null" : "no metadata"
+    const plain = (): any => ({ data: nullMeta ? { id: "s1", metadata: null } : { id: "s1" } })
+    const variants: Array<[string, (r: any) => Response]> = [
+      ["GET plain", () => json(plain())],
+      ["GET with metadata", (r) => json({ data: r.sessions.get("s1") })],
+      ["GET failing", () => json({ error: "boom" }, 500)],
+      ["GET 404", () => json({ error: "not found" }, 404)],
+    ]
+    for (const [name, answer] of variants) {
+      const what = label + ", " + name
+      const r = await make()
+      r.serveSessions()
+      r.orchestrator()
+      r.message(assistant("msg_a1", tok(82000)))
+      r.getAnswer = () => plain()
+      const own = r.serve
+      r.serve = async (path: string, signal: AbortSignal) => path !== "/api/session/s1" ? await own(path, signal) : answer(r)
+      await r.check()
+      await r.check()
+      const gets = r.paths.filter((p: string) => p === "/api/session/s1").length
+      if (name === "GET plain") {
+        await r.allowed("shell", { command: "echo x" })
+        eq([r.state(), r.steers.length, r.reads.length, r.gets, gets], [null, 0, 0, 1, 1], what + ": state, steers, message reads, session reads and GETs")
+      } else if (name === "GET with metadata") {
+        eq([r.state()?.fill, r.state()?.cause, r.steers.length, gets], [0.41, "line", 1, 2], what + ": checked from the GET's answer")
+        await r.refused("shell", { command: "echo x" }, "")
+      } else {
+        eq([r.state(), r.steers.length, r.reads.length, r.gets, gets], [null, 0, 0, 2, 2], what + ": a failed read each check, never cached")
+        expect(logged(r, "session s1: its metadata cannot be read, so it is not checked (ctx.session.get answered without metadata; GET /api/session/<id> " + (name === "GET 404" ? "answered 404" : "failed too")) === 2, what + ": logs " + r.logs.join(" | "))
+        await r.allowed("shell", { command: "echo x" })
+      }
+    }
+  }
+})
+
+// Review minor 5: a check held at its message read (the messages seam) for s1, per call.
+const heldReads = (r: any): Array<{ gate: { promise: Promise<void>; resolve: () => void }; list: any[] }> => {
+  const held: Array<{ gate: any; list: any[] }> = []
+  r.readMessages = async (id: string) => {
+    if (id !== "s1") return (r.msgs.get(id) ?? []).map((m: any) => ({ ...m }))
+    const list = (r.msgs.get(id) ?? []).map((m: any) => ({ ...m }))
+    const h = { gate: deferred<void>(), list }
+    held.push(h)
+    await h.gate.promise
+    return h.list
+  }
+  return held
+}
+
+test("#278: minor 5: a check held while its state is replaced and a second check starts on the new state: the older writes nothing, the newer's result counts", async () => {
+  const r = await make()
+  r.orchestrator()
+  r.message(assistant("msg_a1", tok(82000)))
+  const held = heldReads(r)
+  const c1 = r.rawCheck()
+  await settle()
+  const ids = Array.from({ length: 1000 }, (_, i) => "o278m" + String(i))
+  for (const id of ids) r.orchestrator(id)
+  await Promise.all(ids.map((id) => r.rawCheck(id)))
+  await settle()
+  eq(r.state(), null, "s1's state dropped by the 1000 others")
+  r.msgs.set("s1", [assistant("msg_a2", tok(10000))])
+  const c2 = r.rawCheck()
+  await settle()
+  eq(held.length, 2, "both checks held at their read")
+  held[0].gate.resolve()
+  await c1
+  await settle()
+  eq([r.state()?.fill, r.state()?.cause, r.steers.length], [null, null, 0], "the older check wrote nothing")
+  eq(logged(r, "session s1: its state was replaced during the check and a later check runs on or wrote the new one, so this check's result is dropped"), 1, "logs " + r.logs.join(" | "))
+  held[1].gate.resolve()
+  await c2
+  await settle()
+  eq([r.state()?.fill, r.state()?.cause, r.steers.length], [0.05, null, 0], "the newer check's result")
+  await r.allowed("shell", { command: "echo x" })
+})
+
+test("#278: minor 5: a check held while the session is remembered as other (M4): no state brought back, no stuck block", async () => {
+  const r = await make()
+  r.orchestrator()
+  r.message(assistant("msg_a1", tok(82000)))
+  const held = heldReads(r)
+  const c1 = r.rawCheck()
+  await settle()
+  eq(held.length, 1, "the check held at its read")
+  r.sessions.get("s1").metadata = { ...r.sessions.get("s1").metadata, role: "worker" }
+  await r.check()
+  eq(r.state(), null, "dropped as other")
+  held[0].gate.resolve()
+  await c1
+  await settle()
+  eq([r.state(), r.steers.length], [null, 0], "no state brought back, no steer")
+  eq(logged(r, "session s1: its state was dropped during the check and it now reads as not an orchestrator, so this check's result is dropped"), 1, "logs " + r.logs.join(" | "))
+  await r.allowed("shell", { command: "echo x" })
 })
 
 test("#330: a model that is no provider/model name never appears in any steer or refusal", async () => {
