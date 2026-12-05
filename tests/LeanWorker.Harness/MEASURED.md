@@ -207,6 +207,14 @@ prompts go through `POST /api/session/<id>/prompt` (the shell tool allowed) and 
 Consequence for C6: on these versions a no-usage step reaches the launcher as a usage line with all-zero tokens, so
 the stop comes from the usage branch of the stream handler (after the cap check), not from the "no tokens" branch.
 
+**Through the real launcher (HX-C6-no-usage-launch, #215):** `NoUsageLaunchCases.cs` runs `Launcher.RunAsync` in
+process (`V1LaunchRig`) with `--opencode v1 --tools Read` against 1.19.6 and the task `NO_USAGE TOOL_STEPS=3 SLOW=2
+USE_TOOL=read:{"filePath": <a file in the work folder>}` (the `read` tool is what the launcher's deny-by-default
+permissions allow for `Read`; `SLOW=2` keeps the answer step at the stub when the stop comes). Run 2026-12-05: three
+`step_finish` lines with all-zero tokens, then the stop: `status: no-usage`, worker `exit_code` 137, launcher exit 1,
+`no_usage_steps_max` 3, the evidence line `- no-usage: 3 steps in a row without token numbers`, cost $0. The run took
+1m31s to 2m33s across runs for about 8 s of stub time (not investigated; the rule-level 1.19.6 runs above take seconds).
+
 The five HX-M7 cases (phase 3, P3-00) are in `SessionConfigCases.cs` and `PluginLoadCases.cs`, with helpers in
 `M7Probe.cs` and probe plugins in `fixtures/2.4.2/plugins/`. Unlike the sections above, they do **not** assert their
 findings. They assert only that the server started and the calls answered, so a later version that behaves
@@ -740,8 +748,13 @@ The run: 1/1 green, 9m40s. "-" in (8)/(9): no new evaluation at C2/D2, but the p
 Consequence: the v2 server's `OPENCODE_DISABLE_PROJECT_CONFIG` (`V2Home.ProjectConfigSwitches`) is what keeps a
 worker-written `.opencode/plugin(s)` (any depth) and a root or nested `opencode.json(c)` out of the server; without it
 a worker shell loads code into the server within 10 s (root config, hot). The sandbox's `.opencode` mask and D16 item 1
-are second belts. `HX-287-nested-plugin` asserts it per run. `HX-V3-pins`' config probe lists a file entry, which 2.4.2
-drops regardless (HX-M7-plugin-load), so it does not test the config route.
+are second belts. `HX-287-nested-plugin` asserts it per run. `HX-V3-pins`' config probe (#307) is a project
+`opencode.json` with `plugins: [<abs folder with package.json main>]` in the home and in a client folder (it was listed
+under the legacy `plugin` key, and its control row was not asserted), and its control row (no project-config switches)
+now must load it. Run 2026-12-05: the control lists `lw-v3-home-config` and `lw-v3-client-config` active and both are
+evaluated; the switches row loads nothing. With the entry changed back to a file (`<folder>/index.js`) the control
+loads neither and the case fails. It covers only config written before the server starts; the nested and hot routes
+are HX-287's.
 
 ## HX-P5-pid1 (#331)
 

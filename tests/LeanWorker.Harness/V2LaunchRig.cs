@@ -1,7 +1,6 @@
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
 using Xunit;
-using Xunit.v3;
 
 namespace LeanWorker.Harness;
 
@@ -11,12 +10,13 @@ namespace LeanWorker.Harness;
 /// the state directory), the runs root and a stub <c>opencode</c> on PATH (which records that it was started) all live in
 /// the case's temp root, reached through LEAN_WORKER_CONFIG_DIR and LEAN_WORKER_STATE_DIR. The process environment is
 /// changed for the call only, so the cases run alone (<see cref="LauncherInProcessDefinition"/>).
-/// Isolation (P3-04 round 2): a rig refuses a case outside a collection that never runs in parallel, and refuses to be
-/// made while another rig's launch environment is still in place (a launch of an earlier case still running); one
-/// launch environment at a time; a launch still running when the case ends (one the case ran in the background and
-/// failed before awaiting) is waited for when the rig is disposed, and a disposed rig makes no launch environment; and
-/// the rig reads the real home once, before any launch, so nothing of the case resolves a harness path (the fetched
-/// binary) from a HOME a launch environment changed.
+/// Isolation (P3-04 round 2, shared with <see cref="V1LaunchRig"/> through <see cref="InProcessLaunch"/>): a rig refuses
+/// a case outside a collection that never runs in parallel, and refuses to be made while another rig's launch
+/// environment is still in place (a launch of an earlier case still running); one launch environment at a time; a
+/// launch still running when the case ends (one the case ran in the background and failed before awaiting) is waited
+/// for when the rig is disposed, and a disposed rig makes no launch environment; and the rig reads the real home once,
+/// before any launch, so nothing of the case resolves a harness path (the fetched binary) from a HOME a launch
+/// environment changed.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 internal sealed class V2LaunchRig : IAsyncDisposable
@@ -24,30 +24,9 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     public const string Unit = "lean-worker-opencode2.service";
 
     /// <summary>
-    /// How long the dispose waits for a background launch to end once the server is stopped (the follower's reconnect
-    /// window, the stop's waits and the client's grace fit in it).
-    /// </summary>
-    private static readonly TimeSpan _launchDrain = TimeSpan.FromMinutes(5);
-
-    /// <summary>
-    /// The rig whose launch environment is in place (its root), or null.
-    /// </summary>
-    private static string? _environmentOwner;
-
-    /// <summary>
     /// The owner track of the rig's passing launches.
     /// </summary>
     public const string Track = "hx-track";
-
-    /// <summary>
-    /// The variables that give a launch an owner track (the track variable, and a calling session whose repository
-    /// name would be used); every call clears them.
-    /// </summary>
-    private static readonly string[] _trackVariables =
-    [
-        OwnerKeys.TrackVariable, OwnerKeys.OwnerVariable, OwnerKeys.RunIdVariable, OwnerKeys.ClaudeSessionVariable, OwnerKeys.ClaudePidVariable,
-        OwnerKeys.OpencodeSessionVariable, OwnerKeys.OpencodePidVariable,
-    ];
 
     private readonly V1Sentinel _sentinel;
     private readonly string _config;
@@ -61,7 +40,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// </summary>
     public V2LaunchRig()
     {
-        RequireAlone();
+        InProcessLaunch.RequireAlone(nameof(V2LaunchRig));
         _sentinel = new V1Sentinel();
         Home = HarnessHome.Create();
         Stub = StubModel.Start();
@@ -78,19 +57,10 @@ internal sealed class V2LaunchRig : IAsyncDisposable
         Prices = Path.Combine(Home.Root, "lw-prices.json");
         // The shipped book prices zai-coding-plan as "zai" and bills it as a subscription (a quota read at api.z.ai before
         // the run): here it is metered and priced as itself, so Model's own entry below is the price the run meters.
-        File.WriteAllText(Prices, new JsonObject
-        {
-            ["unknownModel"] = "error",
-            ["providers"] = new JsonObject { [Provider] = new JsonObject { ["billing"] = "metered", ["priceAs"] = Provider } },
-            ["models"] = new JsonObject { [Model] = new JsonObject { ["input"] = StubInputPrice, ["output"] = StubOutputPrice } },
-        }.ToJsonString());
+        InProcessLaunch.WriteMeteredPrices(Prices, Provider, Model, StubInputPrice, StubOutputPrice);
         // The user's context-line.json (the config directory): the stub's window, the limit.context the V3 config gives
         // Model, so the launch's fill gauge has that limit for Model (the shipped window, 1000000, is the real model's).
-        File.WriteAllText(Path.Combine(_config, ContextLine.FileName), new JsonObject
-        {
-            ["schema"] = 1,
-            ["models"] = new JsonObject { [Model] = new JsonObject { ["window"] = StubWindow } },
-        }.ToJsonString());
+        InProcessLaunch.WriteWindow(_config, Model, StubWindow);
         string stub = Path.Combine(_stubBin, "opencode");
         File.WriteAllText(stub, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + Marker + "'\nexit 1\n");
         File.SetUnixFileMode(stub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -220,26 +190,6 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// environment, which may be in place while a background launch runs).
     /// </summary>
     private string Binary => OpencodeBinary.Require(OpencodeBinary.Version, Home.RealHome);
-
-    /// <summary>
-    /// The rig's case runs alone: its collection never runs in parallel with another (the launch environment changes
-    /// the process's HOME, XDG folders, PATH and working directory), and no earlier rig's launch environment is still in
-    /// place (a harness home made now would see that HOME).
-    /// </summary>
-    private static void RequireAlone()
-    {
-        if (TestContext.Current.TestCollection is not IXunitTestCollection { DisableParallelization: true })
-        {
-            throw new InvalidOperationException("harness guard: a V2LaunchRig case changes the process environment; put its class in the "
-                + LauncherInProcessDefinition.Name + " collection (DisableParallelization); nothing is started");
-        }
-
-        string? owner = Volatile.Read(ref _environmentOwner);
-        _ = owner is null
-            ? owner
-            : throw new InvalidOperationException("harness guard: the launch environment of the rig in " + owner
-                + " is still in place (a launch of an earlier case still runs); nothing is started");
-    }
 
     /// <summary>
     /// Starts the 2.4.2 server in the temp home (the V3 config in place, <see cref="KeyVariable"/> in its environment) and
@@ -565,13 +515,7 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     {
         // A launch a case started in the background must not change the environment after its case ended.
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-        if (Interlocked.CompareExchange(ref _environmentOwner, Home.Root, comparand: null) is { } owner)
-        {
-            throw new InvalidOperationException("harness guard: the launch environment of the rig in " + owner + " is already in place; one launch at a time");
-        }
-
-        Dictionary<string, string?> old = new(StringComparer.Ordinal);
-        (string Name, string? Value)[] vars =
+        return InProcessLaunch.Enter(Home.Root, cwd,
         [
             (ConfigDir.OverrideVariable, _config),
             (StatusIndex.StateDirVariable, State),
@@ -582,44 +526,9 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             ("XDG_CONFIG_HOME", null),
             ("PATH", _stubBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")),
             ("ANTHROPIC_API_KEY", "dummy-test-key"),
-            .. _trackVariables.Select(v => (v, (string?)null)),
+            .. InProcessLaunch.TrackVariables.Select(v => (v, (string?)null)),
             .. extra,
-        ];
-        Restore restore = new(Directory.GetCurrentDirectory(), old);
-        try
-        {
-            foreach ((string name, string? value) in vars)
-            {
-                old[name] = Environment.GetEnvironmentVariable(name);
-                Environment.SetEnvironmentVariable(name, value);
-            }
-
-            Directory.SetCurrentDirectory(cwd);
-            return restore;
-        }
-        catch
-        {
-            restore.Dispose();
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Puts the working directory and the variables a launch environment changed back, then lets the next launch
-    /// environment in.
-    /// </summary>
-    private sealed class Restore(string cwd, Dictionary<string, string?> variables) : IDisposable
-    {
-        public void Dispose()
-        {
-            Directory.SetCurrentDirectory(cwd);
-            foreach ((string name, string? value) in variables)
-            {
-                Environment.SetEnvironmentVariable(name, value);
-            }
-
-            Volatile.Write(ref _environmentOwner, null);
-        }
+        ]);
     }
 
     /// <summary>
@@ -661,19 +570,13 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             await Server.DisposeAsync();
         }
 
-        long start = TimeProvider.System.GetTimestamp();
-        while (Volatile.Read(ref _environmentOwner) == Home.Root && TimeProvider.System.GetElapsedTime(start) < _launchDrain)
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(100), TimeProvider.System, CancellationToken.None);
-        }
-
-        bool ended = Volatile.Read(ref _environmentOwner) != Home.Root;
+        bool ended = await InProcessLaunch.DrainAsync(Home.Root);
         await Stub.DisposeAsync();
         Home.Dispose();
         if (!ended)
         {
             throw new InvalidOperationException("harness guard: a background launch of the rig in " + Home.Root + " did not end within "
-                + _launchDrain.TotalMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture) + " min of its server's stop; its launch environment is still in place");
+                + InProcessLaunch.Drain.TotalMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture) + " min of its server's stop; its launch environment is still in place");
         }
     }
 }
