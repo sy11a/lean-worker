@@ -126,15 +126,34 @@ internal static class StatusMerge
         HashSet<string> joined = new(listing.Rows.Select(r => JoinedId(r, inputs.Server)).OfType<string>(), StringComparer.Ordinal);
         (List<StatusRow> sessions, int hidden) = ServerRows(inputs, joined, track);
         rows.AddRange(sessions);
-        rows.AddRange(inputs.Records.Where(r => InScope(r.Track)).Select(r => RecordRow(r)));
+        List<ClaudeRecordSource.Record> records = [.. inputs.Records.Where(r => InScope(r.Track))];
+        int deadTaken = records.Count(r => DeadTaken(r));
+        rows.AddRange(records.Where(r => !DeadTaken(r)).Select(r => RecordRow(r)));
         HashSet<string> runs = new(listing.Rows.Select(r => r.RunId), StringComparer.Ordinal);
         rows.AddRange(inputs.Wakes.Open.Where(w => !runs.Contains(w.Run) && InScope(w.Track)).Select(w => WakeRow(w)));
-        if (hidden is 0)
+        if (hidden > 0)
+        {
+            notes.Add(string.Create(CultureInfo.InvariantCulture, $"{hidden} idle opencode 2 sessions of other tools not shown"));
+        }
+
+        if (deadTaken is 0)
         {
             return;
         }
 
-        notes.Add(string.Create(CultureInfo.InvariantCulture, $"{hidden} idle opencode 2 sessions of other tools not shown"));
+        notes.Add(string.Create(CultureInfo.InvariantCulture, $"{deadTaken} lost track-taken records not shown"));
+    }
+
+    /// <summary>
+    /// #271: a refused session's <c>.taken.</c> file (its name and its <c>takenBy</c>) whose pid is provably not live
+    /// (lost) is left out of the table as an idle session of another tool is, and counted in the header. A stale one (its
+    /// pid cannot be checked) and one that cannot be read are still rows (#264 m1: nothing that may be live is hidden).
+    /// <c>status</c> still only reads: the hook removes the file.
+    /// </summary>
+    internal static bool DeadTaken(ClaudeRecordSource.Record r)
+    {
+        ArgumentNullException.ThrowIfNull(r);
+        return r.TakenBy is not null && r.State is StatusStates.Lost && Path.GetFileName(r.File).Contains(ClaudeRecordSource.TakenInfix, StringComparison.Ordinal);
     }
 
     private static void AddSourceNotes(List<string> notes, Inputs inputs)

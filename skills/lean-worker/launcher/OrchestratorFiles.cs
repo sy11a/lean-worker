@@ -14,9 +14,16 @@ namespace LeanWorker;
 internal static class OrchestratorFiles
 {
     /// <summary>
-    /// How long the hook waits for another hook's lock on the track.
+    /// How long the hook waits for the track's lock (held by another hook, or by an `opencode2 orchestrator` start); past
+    /// it, the hook writes nothing.
     /// </summary>
     public static readonly TimeSpan LockWait = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// #273: how long an `opencode2 orchestrator` start waits for the track's lock (another start holds it across its
+    /// server calls, a hook for at most its server check and file work); past it, the start is refused (exit 2).
+    /// </summary>
+    public static readonly TimeSpan StartLockWait = TimeSpan.FromSeconds(30);
 
     public const string What = "an orchestrator record";
     public const string Rule = " (T5)";
