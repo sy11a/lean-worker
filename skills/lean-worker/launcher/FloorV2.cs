@@ -15,9 +15,12 @@
 // lean-worker-guard/index.ts). Every v1 shell deny is also kept in its raw form, as its twin, v1's project plugin deny
 // `*.opencode/plugin*` included (#236).
 //
-// Worktree tools (#239): 2.4.2 offers `opencode_worktree_remove` under the `*` deny; the floor denies every candidate
-// action name of its worktree tools outright (WorktreeActions; which key 2.4.2 checks is not measured yet), so that the
-// floor, not only the guard, refuses them.
+// Worktree tools (#239): 2.4.2 offers `opencode_worktree_remove` to the model, and its permission request is
+// `{edit, [<the worktree's path relative to the location>]}` (HX-239-worktree-remove), the same action and resource
+// shape as a file edit. The floor cannot tell a worktree removal from an edit, so a profile that allows `edit` lets the
+// floor allow it: the guard's execute.before refusal of a tool it does not know is the only refusal, and the launcher
+// runs a worker only after GET /api/plugin lists the guard active for the session's location (V2WorkerChecks,
+// V2Client.RunAsync). WorktreeActions is a redundant belt: the `*` deny already denies those names, and 2.4.2 uses none.
 //
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
@@ -119,12 +122,13 @@ internal static class FloorV2
     public static readonly string[] WalkingActions = ["list", "glob", "grep"];
 
     /// <summary>
-    /// #239: the action names 2.4.2's worktree tools (<c>opencode_worktree_remove</c> is offered under the floor's
-    /// <c>*</c> deny, HX_P5_denied_call_hooks) may evaluate as, each denied for every resource after every allow. Which
-    /// key 2.4.2 checks is not measured (the guard refuses the call in <c>execute.before</c>, before any permission
-    /// request): the tool's own name, the plugin context's member and API tag <c>worktree</c>, and the prefix wildcards
-    /// (the floor's action is matched as a wildcard, its <c>*</c> rule matches every action). A deny on an action name
-    /// 2.4.2 does not use is inert, and none of these names is one a profile allows, so a wrong guess costs nothing.
+    /// #239, a redundant belt that changes no decision: action names guessed for 2.4.2's worktree tools before the key
+    /// was measured, each denied for every resource after every allow. 2.4.2 uses none of them: its
+    /// <c>opencode_worktree_remove</c> asks <c>edit</c> on the worktree's path relative to the location
+    /// (HX-239-worktree-remove), so these denies match nothing. No allow or ask names any of them either, so the floor's
+    /// first rule <c>{*, *, deny}</c> already denies them. The floor cannot refuse a worktree removal without refusing
+    /// file edits too (same action, a path resource). The only refusal is the guard's <c>execute.before</c> refusal of a
+    /// tool it does not know (<c>KNOWN_TOOLS</c> in lean-worker-guard/index.ts).
     /// </summary>
     public static readonly string[] WorktreeActions = ["worktree", "worktree*", "opencode_worktree_remove", "opencode_worktree*"];
 
@@ -247,6 +251,7 @@ internal static class FloorV2
         }
 
         rules.Add(Rule(ExternalDirectory, "*", "deny"));
+        // WorktreeActions: redundant with the first rule, kept as a belt (#239: 2.4.2's worktree removal asks `edit`).
         foreach (string action in WalkingActions.Concat(WorktreeActions))
         {
             rules.Add(Rule(action, "*", "deny"));

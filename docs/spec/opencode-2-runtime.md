@@ -1151,8 +1151,9 @@ As built (wakes pack, #255-#262):
   project). Built from the same profile inputs as v1's floor, in this order: (1) `{*, *, deny}`; (2) the allows: each
   profile tool's actions with `*` (`Read`: `read`; `Edit`: `edit`, `apply_patch`; `Write`: `edit`, `write`;
   `WebFetch`, `WebSearch`: their own), and the shell asks (`Bash`, and `Glob`/`Grep`, below); (3) the denies:
-  `{external_directory, *, deny}`; `list`, `glob` and `grep` (below); the worktree tools' candidate actions
-  (`worktree`, `worktree*`, `opencode_worktree_remove`, `opencode_worktree*`, `FloorV2.WorktreeActions`, #239);
+  `{external_directory, *, deny}`; `list`, `glob` and `grep` (below); the guessed worktree-tool actions
+  (`worktree`, `worktree*`, `opencode_worktree_remove`, `opencode_worktree*`, `FloorV2.WorktreeActions`, #239; a
+  redundant belt that changes no decision: 2.4.2's worktree removal asks `edit`, see "As built (floor pack)");
   every v1 shell deny (`Denied`, which holds `DeniedFloor`) both raw and in the wrapped form, then v1's project plugin
   deny `*.opencode/plugin*` (#236) raw and wrapped; for every
   edit-like action (`edit`, `write`, `patch`, `apply_patch`, `multiedit`; a deny on a name 2.4.2 does not use is
@@ -1459,19 +1460,37 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   `--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv BASH_ENV --unsetenv ENV` before `--setenv HOME`, and the guard's
   `checkShape` takes the same tokens in the same place, token by token: a prefix without them (or in another order) is
   refused, so every shell call of a session with an older floor is refused (fail closed).
-- **#239, the worktree tools:** 2.4.2 offers `opencode_worktree_remove` under the floor's `{*, *, deny}`
-  (`HX_P5_denied_call_hooks`, `HX_P5_tool_names`); only the guard refused it (in `execute.before`, a tool it does not
-  know). Which permission key 2.4.2's worktree tools evaluate is **not measured**: the guard's throw comes before any
-  permission request, and neither MEASURED.md nor the pinned `openapi.json` names one (it has the `worktree` API tag
-  and the plugin context has a `worktree` member, HX-M7-plugin-api). The floor therefore denies every candidate name
-  for every resource, after every allow (`FloorV2.WorktreeActions`: `worktree`, `worktree*`,
-  `opencode_worktree_remove`, `opencode_worktree*`). A wrong name is inert (no profile allows any of them, and a
-  deny on an unused action matches nothing); a right one makes the floor refuse the call without the guard. Still to
-  measure (harness case for the test run): with the guard unloaded, a session with the production floor and a call of
-  `opencode_worktree_remove`: the `permission.asked`/evaluate action it raises (its key), and that the call fails
-  `permission.rejected` from the floor. Should it raise no permission request at all, no floor rule can reach it and
-  the guard stays its only refusal (a stated limit). Whether the tool is still offered to the model is a separate
-  question (the deny-all floor did not hide it).
+- **#239, the worktree tools: the floor cannot refuse them; the guard is the only refusal (a stated limit).**
+  2.4.2 offers `opencode_worktree_remove` to the model under the production floor (`HX_P5_tool_names`,
+  `HX-239-worktree-remove`). Measured with the guard unloaded (`HX-239-worktree-remove`), its permission request
+  uses the key **`edit`**, and the resource is the worktree's path relative to the location (`lw-239-wt/lw-239`).
+  That is the same action and resource shape as a file edit. So a profile that allows `edit` (`Edit`, `Write`,
+  bypass) makes the floor allow the call: it removed a project worktree, untracked file included, with
+  `force: true`. The floor cannot tell a worktree removal from an edit. A deny on `edit` for the worktree's path
+  is not expressible either: a worktree may have any name at any depth, and the resource is just a path.
+  - **`FloorV2.WorktreeActions` changes no decision.** It denies `worktree`, `worktree*`,
+    `opencode_worktree_remove` and `opencode_worktree*`. 2.4.2 uses none of these names, and no allow names them,
+    so the floor's first rule `{*, *, deny}` already denied them. They are kept only as a redundant belt.
+  - **The only refusal is the guard's.** In `execute.before` it refuses a tool it does not know (`KNOWN_TOOLS`,
+    `lean-worker-guard/index.ts`, `HX_P5_denied_call_hooks`), before any permission request.
+  - **What keeps a worker off a server without the guard** is the launcher, not the server:
+    - before the launch, `GET /api/plugin` for the server's default location must list the guard active
+      (`Options` → `V2WorkerChecks.CheckPluginsAsync`);
+    - after the worker session's create and before the client starts, the same check runs for the session's own
+      location (`V2Client.RunAsync` → `V2WorkerChecks.CheckPluginsAtAsync`). A refusal runs no tool.
+  - **Not covered:**
+    - a guard that goes away during the run is seen only by the check after the run (m8), which makes the run not a
+      success but stops no call;
+    - a session that something other than the launcher creates on the server is not checked.
+  - **Not found: a switch that keeps the tool from being offered.** 2.4.2 offers it with
+    `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` set (`V2Home.CodeLoadSwitches`; that switch concerns the npm default plugins).
+    Two config routes are unmeasured candidates:
+    - a `plugins` entry `-<id>` that removes a plugin by id (the loader, HX-M7-plugin-load). The built-in that
+      provides the tool is not identified; `opencode.config.worktree` and `opencode.tools` are listed built-ins;
+    - the config's `policies: [{action: "tool.use", resource, effect: "deny"}]` (`Config.InfoEncoded`).
+
+    Either one would need a harness measurement against the production config writer and a V3 config check (today
+    `PluginPins.ConfigKeys` and the pinned-folder rule for `plugins` refuse both) before it can be relied on.
 - **#236, a nested `.opencode/plugin`:** the boundary is #287's: under the server's project-config switches
   (`V2Home.ProjectConfigSwitches`, `OPENCODE_DISABLE_PROJECT_CONFIG`) no project plugin folder at any depth, hot or
   cold, shell-written or not, loads (`HX-287-nested-plugin`, asserted on every harness run, with a positive control),
