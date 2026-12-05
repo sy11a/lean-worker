@@ -198,9 +198,8 @@ public sealed class ContinueFromPinnedTests : IDisposable
 
     /// <summary>
     /// The link leads to the validated folder itself (same device and inode), and is still refused: the run dir is opened
-    /// without following its last part. (Linux gives ENOTDIR, not ELOOP, for <c>O_DIRECTORY|O_NOFOLLOW</c> on a link, so
-    /// the reason reads "is not a folder" today, not "is a symbolic link"; the wording is a finding of the test report,
-    /// not pinned here.)
+    /// without following its last part. Linux gives ENOTDIR, not ELOOP, for <c>O_DIRECTORY|O_NOFOLLOW</c> on a link; an
+    /// lstat tells the link apart, so the reason reads "is a symbolic link", not "is not a folder".
     /// </summary>
     [Fact]
     public void A_link_at_the_run_dir_to_the_validated_folder_itself_is_refused()
@@ -213,7 +212,8 @@ public sealed class ContinueFromPinnedTests : IDisposable
 
         string problem = Problem(run);
 
-        Assert.Contains("report.md cannot be read: its run dir " + run.Path + " is ", problem, StringComparison.Ordinal);
+        Assert.Contains("report.md cannot be read: its run dir " + run.Path + " is a symbolic link", problem, StringComparison.Ordinal);
+        Assert.DoesNotContain("is not a folder", problem, StringComparison.Ordinal);
         Assert.DoesNotContain("not the folder that was validated", problem, StringComparison.Ordinal);
         _ = Assert.Throws<LaunchException>(() => ContinueFrom.ReportText(run.Path, run));
     }

@@ -8,8 +8,10 @@ namespace LeanWorker.Tests;
 /// #243, #358 through whole launches that wrap up on the context line (lean mode, one step over the 40 % line): git
 /// failing is not "outside git". A repository git cannot read (a broken <c>gitdir:</c> file, a corrupt config) records
 /// <c>git_metadata_verified: false</c>, offers no <c>continue:</c> line, and <c>--continue-from</c> of that run is
-/// refused; a non-git workspace where the worker creates <c>.git</c> withholds the line with a note and records false; a
-/// non-git workspace with nothing of git offers the line, leaves the field out, and its continuation is accepted; a normal
+/// refused; a non-git workspace where the worker creates a (non-empty) <c>.git</c>, or makes the root a bare-style
+/// repository (<c>HEAD</c>, <c>objects/</c>, <c>refs/</c>), withholds the line with a note and records false; a non-git
+/// workspace with nothing of git, or only an empty <c>.git</c> folder, offers the line, leaves the field out, and its
+/// continuation is accepted; a normal
 /// repository is unchanged (true, the line offered). The launcher's working directory is the workspace (set in the
 /// options hook, after <see cref="RunAsyncGolden.RunAsync"/> moved it), so a task anchor git cannot resolve falls back
 /// to it.
@@ -141,12 +143,78 @@ public sealed class GitPlaceLaunchTests : IDisposable
         string root = _dirs.NewRoot();
         Assert.DoesNotContain(GitPlaces.Entries(workspace)!, e => e.StartsWith(workspace, StringComparison.Ordinal));
 
-        (_, string stdout, JsonObject s) = await WrapUpAsync(root, workspace, "mkdir '" + Path.Combine(workspace, ".git") + "'");
+        // A non-empty .git: an empty real .git folder is no marker (see the empty-.git case below).
+        (_, string stdout, JsonObject s) = await WrapUpAsync(root, workspace, "mkdir -p '" + Path.Combine(workspace, ".git", "objects") + "'");
 
         Assert.True(Directory.Exists(Path.Combine(workspace, ".git")), "the worker did not create .git");
         Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
         Assert.Contains(GitEntryAppeared, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
         Assert.False(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
+    }
+
+    /// <summary>
+    /// The worker makes the workspace root a bare-style repository without any <c>.git</c> (<c>HEAD</c>, <c>objects/</c>,
+    /// <c>refs/</c>): no <c>continue:</c> line, the note, <c>git_metadata_verified: false</c>, and the continuation of that
+    /// run is refused before its worker starts.
+    /// </summary>
+    [Fact]
+    public async Task A_non_git_workspace_the_worker_makes_a_bare_style_repository_offers_no_line_records_false_and_its_continuation_is_refusedAsync()
+    {
+        string workspace = _dirs.Create("lw-gpl-ws");
+        string root = _dirs.NewRoot();
+        Assert.DoesNotContain(GitPlaces.Entries(workspace)!, e => e.StartsWith(workspace, StringComparison.Ordinal));
+        string worker =
+            "printf 'ref: refs/heads/main\\n' > '" + Path.Combine(workspace, "HEAD") + "'\n" +
+            "mkdir -p '" + Path.Combine(workspace, "objects") + "' '" + Path.Combine(workspace, "refs", "heads") + "'";
+
+        (_, string stdout, JsonObject s) = await WrapUpAsync(root, workspace, worker);
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+
+        Assert.True(File.Exists(Path.Combine(workspace, "HEAD")), "the worker did not write HEAD");
+        Assert.True(Directory.Exists(Path.Combine(workspace, "objects")) && Directory.Exists(Path.Combine(workspace, "refs")), "the worker did not create objects/ and refs/");
+        Assert.False(Path.Exists(Path.Combine(workspace, ".git")), "a .git exists: this case is about a repository without one");
+        Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
+        Assert.Contains(GitEntryAppeared, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
+        Assert.False(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
+
+        string marker = Path.Combine(_dirs.Create("lw-gpl-marker"), "worker-ran");
+        (int code, string again) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(workspace, runDir));
+
+        Assert.Equal(1, code);
+        Assert.Contains("continue: refused:", again, StringComparison.Ordinal);
+        Assert.Contains("git metadata not verified", again, StringComparison.Ordinal);
+        Assert.False(File.Exists(marker), "the worker ran although the continuation was refused");
+    }
+
+    /// <summary>
+    /// A workspace holding only an empty <c>.git</c> folder (what the v2 sandbox's mask leaves behind): it is no marker,
+    /// so the run offers the line, leaves the field out, and its continuation is accepted.
+    /// </summary>
+    [Fact]
+    public async Task A_workspace_with_only_an_empty_dot_git_folder_offers_the_line_and_is_continuedAsync()
+    {
+        string workspace = _dirs.Create("lw-gpl-ws");
+        string root = _dirs.NewRoot();
+        string dotGit = Path.Combine(workspace, ".git");
+        _ = Directory.CreateDirectory(dotGit);
+        Assert.Equal(GitPlace.Outside, GitPlaces.Classify(await Git.RunUntranslatedResultAsync(workspace, "rev-parse", "--show-toplevel"), GitPlaces.Entries(workspace), workspace));
+
+        (int first, string stdout, JsonObject s) = await WrapUpAsync(root, workspace);
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+
+        Assert.True(Directory.Exists(dotGit) && !Directory.EnumerateFileSystemEntries(dotGit).Any(), "the empty .git folder changed");
+        Assert.Equal(3, first);
+        Assert.Contains(ContinueLine(runDir), stdout, StringComparison.Ordinal);
+        Assert.False(s.ContainsKey("git_metadata_verified"), s.ToJsonString());
+        Assert.DoesNotContain(GitEntryAppeared, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
+
+        string marker = Path.Combine(_dirs.Create("lw-gpl-marker"), "worker-ran");
+        (int code, string again) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(workspace, runDir));
+
+        Assert.DoesNotContain("continue: refused:", again, StringComparison.Ordinal);
+        Assert.Equal(0, code);
+        Assert.True(File.Exists(marker), "the worker did not run");
+        Assert.NotNull(RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(again))["continuesFrom"]);
     }
 
     [Fact]
