@@ -12,7 +12,12 @@
 // shell call is an ask, which the run client rejects; a prefix the model typed itself is never in the guard's set, so
 // the belt denies it. The floor sees the whole command as one quoted word, so it cannot split a compound command; the
 // guard does that on the model's command itself, evaluating each simple command against these same rules (see
-// lean-worker-guard/index.ts). Every v1 shell deny is also kept in its raw form, as its twin.
+// lean-worker-guard/index.ts). Every v1 shell deny is also kept in its raw form, as its twin, v1's project plugin deny
+// `*.opencode/plugin*` included (#236).
+//
+// Worktree tools (#239): 2.4.2 offers `opencode_worktree_remove` under the `*` deny; the floor denies every candidate
+// action name of its worktree tools outright (WorktreeActions; which key 2.4.2 checks is not measured yet), so that the
+// floor, not only the guard, refuses them.
 //
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
@@ -112,6 +117,28 @@ internal static class FloorV2
     /// (spec P1), until a harness case measures that 2.4.2 does not follow links.
     /// </summary>
     public static readonly string[] WalkingActions = ["list", "glob", "grep"];
+
+    /// <summary>
+    /// #239: the action names 2.4.2's worktree tools (<c>opencode_worktree_remove</c> is offered under the floor's
+    /// <c>*</c> deny, HX_P5_denied_call_hooks) may evaluate as, each denied for every resource after every allow. Which
+    /// key 2.4.2 checks is not measured (the guard refuses the call in <c>execute.before</c>, before any permission
+    /// request): the tool's own name, the plugin context's member and API tag <c>worktree</c>, and the prefix wildcards
+    /// (the floor's action is matched as a wildcard, its <c>*</c> rule matches every action). A deny on an action name
+    /// 2.4.2 does not use is inert, and none of these names is one a profile allows, so a wrong guess costs nothing.
+    /// </summary>
+    public static readonly string[] WorktreeActions = ["worktree", "worktree*", "opencode_worktree_remove", "opencode_worktree*"];
+
+    /// <summary>
+    /// #236: v1's deny of every shell command naming a project plugin folder (<c>.opencode/plugin</c>, <c>plugins</c>;
+    /// <see cref="OpencodeRuntime.ProjectPluginDeny"/>), kept raw and wrapped like every other shell deny, so the floor
+    /// and the guard (each simple command, wrapped) refuse a tool shell's <c>sub/.opencode/plugin</c> by text. A list,
+    /// not a boundary: the boundary is the server's project-config switch (#287, <c>V2Home.ProjectConfigSwitches</c>).
+    /// </summary>
+    public const string ProjectPluginDeny = OpencodeRuntime.ProjectPluginDeny;
+
+    // ProjectPluginDeny as a profile deny entry, appended after the profile's own (its key holds no ":*", so it is kept
+    // as written).
+    private const string ProjectPluginDenyEntry = "Bash(" + ProjectPluginDeny + ")";
 
     // The tool sockets on disk that the read-only root would leave connectable (spec 8a, stated limits): each one that
     // exists and is not a folder or a regular file is masked with /dev/null. Paths under the user's home are relative.
@@ -220,12 +247,12 @@ internal static class FloorV2
         }
 
         rules.Add(Rule(ExternalDirectory, "*", "deny"));
-        foreach (string action in WalkingActions)
+        foreach (string action in WalkingActions.Concat(WorktreeActions))
         {
             rules.Add(Rule(action, "*", "deny"));
         }
 
-        AddShellDenies(spec.Denied, prefix, rules);
+        AddShellDenies(spec.Denied.Append(ProjectPluginDenyEntry), prefix, rules);
         if (prefix is not null && searches.Count > 0)
         {
             foreach (string deny in _searchDenies)
@@ -281,7 +308,8 @@ internal static class FloorV2
     /// bind so none can uncover them: <c>/run/user/&lt;uid&gt;</c> hidden, the v2 home hidden under an empty read-only
     /// tmpfs (only its <c>.gitconfig</c> identity shown, read-only), the password file's folder hidden likewise, the
     /// protected user folders a writable bind holds bound read-only again, and the known sockets masked; the password
-    /// variables unset. The server's git pins (<c>GIT_CONFIG_COUNT</c>, <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c>,
+    /// variables, the user bus's, and <c>BASH_ENV</c> and <c>ENV</c> (#335: a file a non-interactive bash would source)
+    /// unset. The server's git pins (<c>GIT_CONFIG_COUNT</c>, <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c>,
     /// V2Home.ServerGitPins) are kept, not cleared: worker git then recurses into no nested repository and runs no
     /// fsmonitor or hook, as the server's git does (a repository's own hooks do not run for a worker commit).
     /// </summary>
@@ -314,7 +342,10 @@ internal static class FloorV2
         RefuseOverlaps(worktree, writable, hidden, protectedFolders);
         AddHiding(a, home, passwordDir, runtimeDir, protectedFolders, writable);
         a.AddRange(["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR"]);
-        a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
+        // #335: a non-interactive bash (pid 1's outer script and the inner `bash -c "$1"`) sources the file BASH_ENV (ENV
+        // in sh mode) names; the server's environment must not lead every tool shell to one. The guard requires both.
+        a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "BASH_ENV", "--unsetenv", "ENV"]);
+        a.AddRange(["--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
         a.AddRange(["--setenv", "XDG_CONFIG_HOME", shellHome + "/.config", "--setenv", "XDG_DATA_HOME", shellHome + "/.local/share"]);
         a.AddRange(["--setenv", "XDG_STATE_HOME", shellHome + "/.local/state", "--setenv", "XDG_CACHE_HOME", shellHome + "/.cache"]);
         a.Add("--");

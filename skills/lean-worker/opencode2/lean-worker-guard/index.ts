@@ -743,8 +743,11 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
     k += 3
   }
 
+  // #335: BASH_ENV and ENV unset too (a non-interactive bash, pid 1's outer script and the inner `bash -c "$1"`, would
+  // source the file either names from the server's environment); a prefix without them is refused.
   const env = ["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR",
-    "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
+    "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "BASH_ENV", "--unsetenv", "ENV",
+    "--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
     "--setenv", "XDG_CONFIG_HOME", home + "/.config", "--setenv", "XDG_DATA_HOME", home + "/.local/share",
     "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache"]
   for (const tok of env) take(tok, "the environment part")

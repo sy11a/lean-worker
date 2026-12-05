@@ -1151,8 +1151,10 @@ As built (wakes pack, #255-#262):
   project). Built from the same profile inputs as v1's floor, in this order: (1) `{*, *, deny}`; (2) the allows: each
   profile tool's actions with `*` (`Read`: `read`; `Edit`: `edit`, `apply_patch`; `Write`: `edit`, `write`;
   `WebFetch`, `WebSearch`: their own), and the shell asks (`Bash`, and `Glob`/`Grep`, below); (3) the denies:
-  `{external_directory, *, deny}`; `list`, `glob` and `grep` (below); every v1 shell deny (`Denied`, which holds
-  `DeniedFloor`) both raw and in the wrapped form; for every
+  `{external_directory, *, deny}`; `list`, `glob` and `grep` (below); the worktree tools' candidate actions
+  (`worktree`, `worktree*`, `opencode_worktree_remove`, `opencode_worktree*`, `FloorV2.WorktreeActions`, #239);
+  every v1 shell deny (`Denied`, which holds `DeniedFloor`) both raw and in the wrapped form, then v1's project plugin
+  deny `*.opencode/plugin*` (#236) raw and wrapped; for every
   edit-like action (`edit`, `write`, `patch`, `apply_patch`, `multiedit`; a deny on a name 2.4.2 does not use is
   inert) `.git`, `.git/**`, `**/.git`, `**/.git/**`, `.opencode`, `.opencode/**`, `**/.opencode`, `**/.opencode/**`,
   `**/.opencode/plugin*/**`, the worktree's `.git` and `.opencode` as absolute paths, and the whole v2 home
@@ -1311,7 +1313,8 @@ As built (wakes pack, #255-#262):
   `.git` folder, such as the sandbox mask's leftover mount point, which git skips too; with no other `.git` above,
   every folder up to the outermost skipped one is checked), and when `GET /api/plugin` lists a local plugin outside the version's
   pinned folders or a plugin of any source type but `builtin` and `local`; v1's floor denies edits of `.opencode`
-  and every bash command naming `.opencode/plugin` (a list, not a boundary: v2's check after the run is). Stated
+  and every bash command naming `.opencode/plugin` (a list, not a boundary: v2's check after the run is; v2's floor
+  keeps the same deny as its twin, #236, section 8a). Stated
   limits: the guard's matcher reimplements opencode's wildcard (a difference refuses or allows a simple command the
   floor would treat otherwise, while the floor still holds the whole command); shell keywords and groups (`if`, `{`)
   are simple commands of their own, so a profile without a broad allow refuses them; in a bypass profile the deny
@@ -1387,6 +1390,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--ro-bind <p> <p>` (or `--tmpfs <p> --remount-ro <p>` when absent) for each protected folder under a writable bind | writing `~/.config/systemd`, `runtime.json` and the v1 folders through a worktree that holds them | user units; S2 |
 | `--ro-bind /dev/null <socket>` for each known socket on disk that exists (`/run/docker.sock`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock(.ttrpc)`, `/run/snapd(-snap).socket`, `/run/dbus/system_bus_socket`, `/run/libvirt/*-sock*`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `~/.colima/default/docker.sock`, `~/.rd/docker.sock`); a known path whose `statx` fails with `EACCES` (a folder on it the user cannot search, such as a root-only `/run/podman` of mode 700) is treated as absent and not masked, because the user cannot `connect()` to it either; any other `statx` error refuses the run | connecting to a container engine, the system bus or libvirt (a socket in a read-only folder still connects) | — |
 | `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
+| `--unsetenv BASH_ENV ENV` (after `DBUS_SESSION_BUS_ADDRESS`, #335) | a start-up file named by the server's environment, which pid 1's outer script and the inner `bash -c "$1"` would source in every tool shell | — |
 | `-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.PidOneDeathSignal`, `FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, #343, below) | — |
 
 **As built (measurement 5, `HX_P5_pid1_kills_leftovers`; #331).**
@@ -1447,6 +1451,39 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   whichever `opencode-pty` thread the race left). The outer bwrap then lives until pid 1 exits, at the latest when the
   unit stops. Unverified: whether `opencode-pty` is a separate process that can die alone at all (its source was not
   read); if it is only threads of the server, this case does not arise.
+
+**As built (floor pack: #335, #239, #236).**
+- **#335, `BASH_ENV` and `ENV`:** a non-interactive bash sources the file `BASH_ENV` names (`ENV` in sh mode), and
+  since #331 two run per call (pid 1's outer script, the inner `bash -c "$1"`). The operator, not the model, sets the
+  server's environment, so this is hardening, not a model escape. `FloorV2.SandboxPrefix` now has
+  `--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv BASH_ENV --unsetenv ENV` before `--setenv HOME`, and the guard's
+  `checkShape` takes the same tokens in the same place, token by token: a prefix without them (or in another order) is
+  refused, so every shell call of a session with an older floor is refused (fail closed).
+- **#239, the worktree tools:** 2.4.2 offers `opencode_worktree_remove` under the floor's `{*, *, deny}`
+  (`HX_P5_denied_call_hooks`, `HX_P5_tool_names`); only the guard refused it (in `execute.before`, a tool it does not
+  know). Which permission key 2.4.2's worktree tools evaluate is **not measured**: the guard's throw comes before any
+  permission request, and neither MEASURED.md nor the pinned `openapi.json` names one (it has the `worktree` API tag
+  and the plugin context has a `worktree` member, HX-M7-plugin-api). The floor therefore denies every candidate name
+  for every resource, after every allow (`FloorV2.WorktreeActions`: `worktree`, `worktree*`,
+  `opencode_worktree_remove`, `opencode_worktree*`). A wrong name is inert (no profile allows any of them, and a
+  deny on an unused action matches nothing); a right one makes the floor refuse the call without the guard. Still to
+  measure (harness case for the test run): with the guard unloaded, a session with the production floor and a call of
+  `opencode_worktree_remove`: the `permission.asked`/evaluate action it raises (its key), and that the call fails
+  `permission.rejected` from the floor. Should it raise no permission request at all, no floor rule can reach it and
+  the guard stays its only refusal (a stated limit). Whether the tool is still offered to the model is a separate
+  question (the deny-all floor did not hide it).
+- **#236, a nested `.opencode/plugin`:** the boundary is #287's: under the server's project-config switches
+  (`V2Home.ProjectConfigSwitches`, `OPENCODE_DISABLE_PROJECT_CONFIG`) no project plugin folder at any depth, hot or
+  cold, shell-written or not, loads (`HX-287-nested-plugin`, asserted on every harness run, with a positive control),
+  and lean-worker never creates a session whose location lies below the worktree. As the second belt the floor keeps
+  v1's deny `*.opencode/plugin*` (`FloorV2.ProjectPluginDeny`, the same text as `OpencodeRuntime.ProjectPluginDeny`)
+  raw and wrapped, after the profile's denies, in every floor (raw only without a shell). The guard checks each simple
+  command of the model's in the wrapped form against the floor, so `mkdir -p sub/.opencode/plugins` is refused there,
+  and 2.4.2 refuses the whole text. Like every shell deny it is a list, not a boundary (a path built at run time passes).
+  Chosen over a refusal at session create for a folder below the worktree: it adds two rules and no new code path, it
+  catches the write during the run (a create-time walk sees only what is there before the first tool call, and the
+  session's location is always the worktree anyway, which `RefuseProjectPlugins` already checks with every folder up to
+  its git root).
 
 **Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
 other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an
