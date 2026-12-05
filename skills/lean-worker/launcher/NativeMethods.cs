@@ -1,6 +1,7 @@
 // The few libc calls the opencode 2 checks need and .NET does not offer (Linux only; callers check
 // OperatingSystem.IsLinux first): the effective uid, the passwd entry's home, an open that cannot block on a FIFO,
-// an open-or-create that never follows a final link (the state directory's held files),
+// an open-or-create that never follows a final link (the state directory's held files), a folder opened once without
+// following a final link and a file opened relative to it (openat, #245: a continued run's run dir),
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
 // link count), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
@@ -25,6 +26,10 @@ internal static partial class NativeMethods
     // O_NOFOLLOW is the one flag here that differs: 0400000 on x86_64 (the generic value), 0100000 on arm and aarch64.
     private const int ONoFollowGeneric = 0x20000;
     private const int ONoFollowArm = 0x8000;
+
+    // O_DIRECTORY differs the same way: 0200000 on x86_64 (the generic value), 040000 on arm and aarch64.
+    private const int ODirectoryGeneric = 0x10000;
+    private const int ODirectoryArm = 0x4000;
     private const int OCloExec = 0x80000;
 
     // <sys/stat.h>, <linux/stat.h>.
@@ -113,6 +118,33 @@ internal static partial class NativeMethods
         return fd >= 0 ? fd : throw Failed("open");
     }
 
+    /// <summary>
+    /// #245: opens the folder <paramref name="path"/> read-only with <c>O_DIRECTORY</c> (anything but a folder fails the
+    /// open with <c>ENOTDIR</c>) and <c>O_NOFOLLOW</c> (a symlink as the last component fails it with <c>ELOOP</c>), and
+    /// <c>O_NONBLOCK</c>, <c>O_NOCTTY</c>, <c>O_CLOEXEC</c>; returns the descriptor, which the caller closes
+    /// (<see cref="Close"/>), for <see cref="OpenAtNoFollow"/>. Throws <see cref="NativeCallException"/> naming the
+    /// errno when the open fails.
+    /// </summary>
+    public static int OpenDirectoryNoFollow(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        int fd = open(path, ORdOnly | ONonBlock | ONoCtty | OCloExec | NoFollowFlag() | DirectoryFlag());
+        return fd >= 0 ? fd : throw Failed("open");
+    }
+
+    /// <summary>
+    /// #245: opens <paramref name="name"/> relative to the folder open on <paramref name="dirFd"/> (<c>openat</c>, so a
+    /// folder above it renamed since cannot redirect the open) read-only with <c>O_NOFOLLOW</c>, <c>O_NONBLOCK</c>,
+    /// <c>O_NOCTTY</c> and <c>O_CLOEXEC</c>; returns the descriptor, which the caller closes. Throws
+    /// <see cref="NativeCallException"/> naming the errno when the open fails.
+    /// </summary>
+    public static int OpenAtNoFollow(int dirFd, string name)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        int fd = openat(dirFd, name, ORdOnly | ONonBlock | ONoCtty | OCloExec | NoFollowFlag());
+        return fd >= 0 ? fd : throw Failed("openat");
+    }
+
     private static int NoFollowFlag()
     {
         return RuntimeInformation.ProcessArchitecture switch
@@ -120,6 +152,16 @@ internal static partial class NativeMethods
             Architecture.X64 or Architecture.X86 => ONoFollowGeneric,
             Architecture.Arm64 or Architecture.Arm => ONoFollowArm,
             Architecture other => throw new IOException($"O_NOFOLLOW is not known for the {other} architecture"),
+        };
+    }
+
+    private static int DirectoryFlag()
+    {
+        return RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.X64 or Architecture.X86 => ODirectoryGeneric,
+            Architecture.Arm64 or Architecture.Arm => ODirectoryArm,
+            Architecture other => throw new IOException($"O_DIRECTORY is not known for the {other} architecture"),
         };
     }
 
@@ -331,6 +373,10 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int open(string pathname, int flags);
+
+    [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int openat(int dirfd, string pathname, int flags);
 
     [LibraryImport(LibC, EntryPoint = "open", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

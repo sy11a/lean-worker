@@ -332,8 +332,9 @@ The launcher checks the end states in this order (the first that applies wins): 
   same profile and the full budget again. The previous run's `report.md` is copied into the new run's
   inbox as `previous-report.md`, and the new run records `continuesFrom` (the previous run id) and its
   `generation` (the previous one's + 1) in `summary.json` and `status.json`. A run without a
-  `report.md` cannot be continued (exit 2). Never resume the old session; it would re-read the whole
-  context.
+  `report.md` cannot be continued (exit 2). The `continue:` line is offered in a folder that is not a
+  git working tree too (there is no git metadata to check there). Never resume the old session; it
+  would re-read the whole context.
 - An `escalate:` line means the run failed on a model that has a next one in the profile's chain.
   Offer it to the user in one sentence; run it only on their go.
 - `status: budget-exceeded`: the spend reached the budget. The worker's tools were blocked and it got
@@ -366,8 +367,8 @@ The launcher checks the end states in this order (the first that applies wins): 
   list and ask what to do with it; do not accept the run as it is. Such a run gets no continuation
   invitation, and `--continue-from` on its run directory is refused (exit 1): look at the metadata
   before running anything else.
-- A wrap-up without a `continue:` line, or a failed run without an `escalate:` line: the launcher
-  could not verify the repository's own git metadata (its `summary.json` records
+- A wrap-up without a `continue:` line in a git working tree, or a failed run without an `escalate:`
+  line: the launcher could not verify the repository's own git metadata (its `summary.json` records
   `git_metadata_verified: false`), so it invites nothing. Look at the metadata before running
   anything else; `--continue-from` on that run directory is refused (exit 1) too.
 - Otherwise the worker's session is not kept. Sharpen `task.md` (goal, start-here paths, scope) or

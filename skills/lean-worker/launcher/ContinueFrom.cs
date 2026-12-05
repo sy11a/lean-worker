@@ -10,6 +10,15 @@
 // validated, never the pointer's own path. The report is handed on only when it is a regular file, not a link,
 // directly in the run dir, of at most ReportLimit (1 MiB) bytes; else exit 2. On Linux it is opened once without
 // following a link on its last part, checked on that descriptor and read from it (the cap on the bytes read).
+// #245 (Linux): a run dir accepted from a pointer is pinned. The validation opens it once (O_DIRECTORY|O_NOFOLLOW),
+// checks that the descriptor is the folder at the validated path, reads status.json relative to it (openat, O_NOFOLLOW)
+// and records its device and inode; every later read of the report opens the run dir again the same way, refuses it
+// unless it is that same folder, re-reads status.json relative to it and reads report.md relative to it. A parent
+// folder or the run dir renamed after the check (a real folder moved into its place) cannot redirect a read: it is
+// refused, naming the path. What remains: off Linux nothing is pinned (the fallback reads by path, ReadByPath, and a
+// folder renamed between the check and the read is followed); a run dir given as a path, not a run id, is not pinned
+// either (no validation precedes it; only report.md's last part is not followed); summary.json and task.md of the
+// continued run are read by path (LaunchRun).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -55,37 +64,61 @@ internal static class ContinueFrom
     /// names the run id); any other pointer is skipped, as if absent. Two different accepted run dirs under one run id
     /// are a <see cref="LaunchException"/> (exit 2): the caller names the run dir instead.
     /// </summary>
-    public static string Resolve(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots)
+    public static string Resolve(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots) =>
+        ResolveRun(value, env, runsRoots).Path;
+
+    /// <summary>
+    /// <see cref="Resolve(string, Func{string, string?}, IReadOnlyCollection{string})"/> with what was validated: a run
+    /// dir accepted from a pointer carries, on Linux, the device and inode of the folder whose status.json named the run
+    /// (<see cref="ValidatedRun.Folder"/>, #245), which every later read of its report checks
+    /// (<see cref="MissingReport(string, ValidatedRun?)"/>); <paramref name="value"/> returned unchanged carries none.
+    /// </summary>
+    internal static ValidatedRun ResolveRun(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots)
     {
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(env);
         ArgumentNullException.ThrowIfNull(runsRoots);
         if (Directory.Exists(value) || OwnerKeys.RunId(value) is not { } run || StatusIndex.Folder(env) is not { } folder)
         {
-            return value;
+            return new ValidatedRun(value, Folder: null);
         }
 
         ReadBudget budget = ReadBudget.Default();
         (List<string> names, _) = StatusIndex.List(folder, budget);
-        IEnumerable<string> named = names.Order(StringComparer.Ordinal)
+        IEnumerable<ValidatedRun> named = names.Order(StringComparer.Ordinal)
             .Select(name => PointerOf(folder, name, budget))
             .OfType<StatusIndexScan.Pointer>()
             .Where(p => string.Equals(p.RunId, run, StringComparison.Ordinal))
             .Select(p => p.RunDir)
             .Distinct(StringComparer.Ordinal)
-            .Select(dir => budget.Run(() => AcceptedRun(dir, run, folder, runsRoots), out string? real) ? real : null)
-            .OfType<string>()
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        List<string> dirs = [.. named];
+            .Select(dir => budget.Run(() => AcceptedRunDir(dir, run, folder, runsRoots), out ValidatedRun? accepted) ? accepted : null)
+            .OfType<ValidatedRun>()
+            .Distinct();
+        // One path validated twice as two different folders (renamed between the two checks) counts as two: refused.
+        List<ValidatedRun> dirs = [.. named];
         return dirs.Count switch
         {
-            0 => value,
+            0 => new ValidatedRun(value, Folder: null),
             1 => dirs[0],
             _ => throw new LaunchException($"--continue-from {ContextLine.Escape(run)}: the run index names {dirs.Count.ToString(CultureInfo.InvariantCulture)} run dirs for that run id " +
-                                           $"({string.Join(", ", dirs.Select(d => ContextLine.Escape(d)))}); pass the run dir instead"),
+                                           $"({string.Join(", ", dirs.Select(d => ContextLine.Escape(d.Path)))}); pass the run dir instead"),
         };
     }
+
+    /// <summary>
+    /// The device and inode of a folder (#245): what tells the validated run dir from a folder moved into its place.
+    /// </summary>
+    internal readonly record struct FolderId(uint DevMajor, uint DevMinor, ulong Inode)
+    {
+        public static FolderId Of(NativeMethods.FileIdentity identity) => new(identity.DevMajor, identity.DevMinor, identity.Inode);
+    }
+
+    /// <summary>
+    /// A run dir as <see cref="AcceptedRunDir"/> validated it: its real <c>Path</c> and, on Linux, the <c>Folder</c>
+    /// (device and inode) whose status.json named the run; null off Linux (nothing pinned,
+    /// the fallback reads by path) and for a run dir that was given, not looked up.
+    /// </summary>
+    internal sealed record ValidatedRun(string Path, FolderId? Folder);
 
     /// <summary>
     /// The run id of the run in <paramref name="runDir"/> (its folder name).
@@ -109,22 +142,39 @@ internal static class ContinueFrom
     /// directly in the run dir (a link, a folder, a device) or is larger than <see cref="ReportLimit"/>, is refused
     /// (exit 2).
     /// </summary>
-    public static string? MissingReport(string runDir)
+    public static string? MissingReport(string runDir) => MissingReport(runDir, pinned: null);
+
+    /// <summary>
+    /// <see cref="MissingReport(string)"/> of a run dir <see cref="ResolveRun"/> validated (<paramref name="pinned"/>;
+    /// null for one that was given): on Linux the run dir is opened once and refused unless it is the folder that was
+    /// validated (#245); a <paramref name="runDir"/> other than <paramref name="pinned"/>'s path is refused.
+    /// </summary>
+    public static string? MissingReport(string runDir, ValidatedRun? pinned)
     {
-        _ = ReadReport(runDir, out string? problem);
+        _ = ReadReport(runDir, pinned, out string? problem);
         return problem;
     }
 
     /// <summary>
-    /// The bytes of the report of the run in <paramref name="runDir"/> (<see cref="MissingReport"/>'s rules; an empty
-    /// regular file gives none); a report the rules refuse is a <see cref="LaunchException"/> (exit 2).
+    /// The bytes of the report of the run in <paramref name="runDir"/> (<see cref="MissingReport(string)"/>'s rules; an
+    /// empty regular file gives none, on Linux); a report the rules refuse is a <see cref="LaunchException"/> (exit 2).
     /// </summary>
-    public static byte[] Report(string runDir) => ReadReport(runDir, out string? problem) ?? throw new LaunchException(problem!);
+    public static byte[] Report(string runDir) => Report(runDir, pinned: null);
 
     /// <summary>
-    /// <see cref="Report"/> as UTF-8 text, a leading byte order mark dropped.
+    /// <see cref="Report(string)"/> under <see cref="MissingReport(string, ValidatedRun?)"/>'s rules.
     /// </summary>
-    public static string ReportText(string runDir) => Json.Utf8.GetString(Report(runDir)).TrimStart((char)0xFEFF);
+    public static byte[] Report(string runDir, ValidatedRun? pinned) => ReadReport(runDir, pinned, out string? problem) ?? throw new LaunchException(problem!);
+
+    /// <summary>
+    /// <see cref="Report(string)"/> as UTF-8 text, a leading byte order mark dropped.
+    /// </summary>
+    public static string ReportText(string runDir) => ReportText(runDir, pinned: null);
+
+    /// <summary>
+    /// <see cref="Report(string, ValidatedRun?)"/> as UTF-8 text, a leading byte order mark dropped.
+    /// </summary>
+    public static string ReportText(string runDir, ValidatedRun? pinned) => Json.Utf8.GetString(Report(runDir, pinned)).TrimStart((char)0xFEFF);
 
     /// <summary>
     /// The runs roots a <c>--continue-from</c> run id's pointer may lead into, known before the workspace is: the given
@@ -152,12 +202,18 @@ internal static class ContinueFrom
     /// <summary>
     /// Copies the report of the run in <paramref name="previousRunDir"/> to <c>previous-report.md</c> in
     /// <paramref name="inbox"/> (made when missing; an earlier copy is replaced) and returns the copy's path. The report
-    /// is read under <see cref="MissingReport"/>'s rules again (a report the rules refuse is a
+    /// is read under <see cref="MissingReport(string)"/>'s rules again (a report the rules refuse is a
     /// <see cref="LaunchException"/>, exit 2), and the bytes read are what is written: a link never reaches the copy.
     /// </summary>
-    public static string CopyReport(string previousRunDir, string inbox)
+    public static string CopyReport(string previousRunDir, string inbox) => CopyReport(previousRunDir, inbox, pinned: null);
+
+    /// <summary>
+    /// <see cref="CopyReport(string, string)"/>, the report read under <see cref="MissingReport(string, ValidatedRun?)"/>'s
+    /// rules (#245).
+    /// </summary>
+    public static string CopyReport(string previousRunDir, string inbox, ValidatedRun? pinned)
     {
-        byte[] report = Report(previousRunDir);
+        byte[] report = Report(previousRunDir, pinned);
         _ = Directory.CreateDirectory(inbox);
         string target = Path.Combine(inbox, PreviousReportFile);
         File.WriteAllBytes(target, report);
@@ -165,7 +221,7 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// The report.md in <paramref name="runDir"/> read under <see cref="MissingReport"/>'s rules, through the same read
+    /// The report.md in <paramref name="runDir"/> read under <see cref="MissingReport(string)"/>'s rules, through the same read
     /// (Linux: one descriptor opened without following a link; elsewhere <see cref="ReadByPath"/>): (bytes, null) is
     /// the report, (null, null) none there, (null, reason) a refusal. W2/W3 read a v2 worker's own report.md with it.
     /// </summary>
@@ -185,11 +241,11 @@ internal static class ContinueFrom
         return bytes is null ? null : Json.Utf8.GetString(bytes).TrimStart((char)0xFEFF).Trim();
     }
 
-    private static byte[]? ReadReport(string runDir, out string? problem)
+    private static byte[]? ReadReport(string runDir, ValidatedRun? pinned, out string? problem)
     {
         string path = Path.Combine(runDir, ReportFile);
         string shown = ContextLine.Escape(Path.GetFullPath(path));
-        (byte[]? bytes, string? reason) = ReadRunReport(runDir);
+        (byte[]? bytes, string? reason) = pinned is null ? ReadRunReport(runDir) : ReadValidated(runDir, pinned);
         if (bytes is not null)
         {
             problem = null;
@@ -203,6 +259,188 @@ internal static class ContinueFrom
               $"is a regular file, not a link, directly in the run dir, of at most {ReportLimit.ToString(CultureInfo.InvariantCulture)} bytes); " +
               "look at that run dir, or start a fresh run with --task instead";
         return null;
+    }
+
+    /// <summary>
+    /// #245: report.md of the run dir <paramref name="pinned"/> names, read as <see cref="ReadPinned"/> reads it, under a
+    /// deadline, when the run dir was pinned (Linux); else (off Linux, or nothing pinned) <see cref="ReadRunReport"/>, the
+    /// fallback by path. A <paramref name="runDir"/> other than the validated path is refused.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadValidated(string runDir, ValidatedRun pinned)
+    {
+        if (!SamePath(Path.GetFullPath(runDir), Path.GetFullPath(pinned.Path)))
+        {
+            return (null, $"cannot be read: {ContextLine.Escape(runDir)} is not the run dir that was validated ({ContextLine.Escape(pinned.Path)})");
+        }
+
+        if (pinned.Folder is not { } folder || !OperatingSystem.IsLinux())
+        {
+            return ReadRunReport(runDir);
+        }
+
+        try
+        {
+            return ReadBudget.Default().Run(() => ReadPinned(pinned.Path, RunOf(pinned.Path), folder, ReportFile), out PinnedRead? read) && read is not null
+                ? (read.Bytes, read.Reason)
+                : (null, "did not answer in time");
+        }
+        catch (IOException)
+        {
+            return (null, "cannot be read");
+        }
+    }
+
+    /// <summary>
+    /// What <see cref="ReadPinned"/> found: the folder opened (null when it was refused, <c>Reason</c> then says why),
+    /// and the file read relative to it (<c>Bytes</c>; both null when it is not there).
+    /// </summary>
+    private sealed record PinnedRead(FolderId? Folder, byte[]? Bytes, string? Reason);
+
+    /// <summary>
+    /// Linux (#245): the run dir <paramref name="dir"/> opened once (<c>O_DIRECTORY|O_NOFOLLOW</c>); refused unless that
+    /// descriptor is the folder <paramref name="expected"/> names (device and inode; any folder when null) and the folder
+    /// at <paramref name="dir"/> after the open, and unless its status.json, read relative to the descriptor
+    /// (<see cref="ReadAt"/>), names <paramref name="run"/>; then <paramref name="file"/> (when given) is read relative
+    /// to the same descriptor. Every refusal names the path.
+    /// </summary>
+    private static PinnedRead ReadPinned(string dir, string run, FolderId? expected, string? file)
+    {
+        string shown = ContextLine.Escape(dir);
+        if (OpenRunDir(dir, shown, out int dirFd) is { } refused)
+        {
+            return refused;
+        }
+
+        try
+        {
+            (FolderId? pinned, string? why) = CheckPinned(dirFd, dir, run, expected);
+            if (pinned is not { } folder)
+            {
+                return RefusedDir(why ?? $"its run dir {shown} cannot be read");
+            }
+
+            if (file is null)
+            {
+                return new PinnedRead(folder, Bytes: null, Reason: null);
+            }
+
+            (byte[]? content, string? reason) = ReadAt(dirFd, file);
+            return new PinnedRead(folder, content, reason);
+        }
+        catch (IOException)
+        {
+            return RefusedDir($"its run dir {shown} cannot be read");
+        }
+        finally
+        {
+            NativeMethods.Close(dirFd);
+        }
+    }
+
+    private static PinnedRead RefusedDir(string why) => new(Folder: null, Bytes: null, "cannot be read: " + why);
+
+    /// <summary>
+    /// Linux (#245): the run dir <paramref name="dir"/> opened with <c>O_DIRECTORY|O_NOFOLLOW</c> into
+    /// <paramref name="dirFd"/> (the caller closes it); null when it opened, else the refusal, naming the path
+    /// (<paramref name="shown"/>), and <paramref name="dirFd"/> is -1.
+    /// </summary>
+    private static PinnedRead? OpenRunDir(string dir, string shown, out int dirFd)
+    {
+        dirFd = -1;
+        try
+        {
+            dirFd = NativeMethods.OpenDirectoryNoFollow(dir);
+            return null;
+        }
+        catch (NativeCallException ex) when (ex.Errno is Eloop)
+        {
+            return RefusedDir($"its run dir {shown} is a symbolic link");
+        }
+        catch (NativeCallException ex) when (ex.Errno is Enotdir)
+        {
+            return RefusedDir($"its run dir {shown} is not a folder");
+        }
+        catch (NativeCallException ex) when (ex.Errno is Enoent)
+        {
+            return RefusedDir($"its run dir {shown} is gone");
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            return RefusedDir($"its run dir {shown} cannot be opened");
+        }
+    }
+
+    /// <summary>
+    /// Linux (#245): the folder open on <paramref name="dirFd"/>, checked: a folder, the one <paramref name="expected"/>
+    /// names (device and inode; any when null), the folder at <paramref name="dir"/> after the open (an lstat), and its
+    /// status.json, read relative to the descriptor (<see cref="ReadAt"/>), names <paramref name="run"/>. (folder, null)
+    /// when it passes; (null, why) naming the path otherwise. Throws <see cref="IOException"/> when statx fails.
+    /// </summary>
+    private static (FolderId? Folder, string? Why) CheckPinned(int dirFd, string dir, string run, FolderId? expected)
+    {
+        string shown = ContextLine.Escape(dir);
+        NativeMethods.FileIdentity opened = NativeMethods.IdentityOf(dirFd);
+        FolderId folder = FolderId.Of(opened);
+        if (opened.Type is not EntryType.Directory)
+        {
+            return (null, $"its run dir {shown} is not a folder");
+        }
+
+        if (expected is { } validated && folder != validated)
+        {
+            return (null, $"its run dir {shown} is not the folder that was validated (another device or inode: renamed since the check)");
+        }
+
+        if (NativeMethods.IdentityOf(dir) is not { Type: EntryType.Directory } there || FolderId.Of(there) != folder)
+        {
+            return (null, $"its run dir {shown} changed while it was opened");
+        }
+
+        string status = ContextLine.Escape(Path.Combine(dir, RunStatus.FileName));
+        (byte[]? bytes, string? problem) = ReadAt(dirFd, RunStatus.FileName);
+        if (bytes is null)
+        {
+            return (null, $"its run dir's {status} {problem ?? "does not exist"}");
+        }
+
+        return NamesRun(bytes, run) ? (folder, null) : (null, $"its run dir's {status} does not name the run {ContextLine.Escape(run)}");
+    }
+
+    /// <summary>
+    /// Whether the status.json <paramref name="bytes"/> are a JSON object whose <c>run.id</c> is <paramref name="run"/>.
+    /// </summary>
+    private static bool NamesRun(byte[]? bytes, string run)
+    {
+        return bytes is not null && StatusFile.ParseObject(bytes, out _) is { } doc
+               && string.Equals(Json.Str(doc["run"] as JsonObject, "id"), run, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Linux (#245): the file <paramref name="name"/> directly in the folder open on <paramref name="dirFd"/>, opened
+    /// relative to it (<c>openat</c>, <c>O_NOFOLLOW</c>, <c>O_NONBLOCK</c>) and read as <see cref="ReadOpen"/> reads it:
+    /// (bytes, null), (null, null) when it is not there, (null, reason) a refusal.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadAt(int dirFd, string name)
+    {
+        int fd;
+        try
+        {
+            fd = NativeMethods.OpenAtNoFollow(dirFd, name);
+        }
+        catch (NativeCallException ex) when (ex.Errno is Enoent)
+        {
+            return (null, null);
+        }
+        catch (NativeCallException ex) when (ex.Errno is Eloop)
+        {
+            return (null, "is a symbolic link");
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            return (null, "cannot be read");
+        }
+
+        return ReadOpen(fd);
     }
 
     // <errno.h> on Linux (the same values on x86_64 and aarch64).
@@ -248,6 +486,15 @@ internal static class ContinueFrom
             return (null, "cannot be read");
         }
 
+        return ReadOpen(fd);
+    }
+
+    /// <summary>
+    /// Linux: the file open on <paramref name="fd"/> (closed here) checked on that descriptor to be a regular file and
+    /// read up to <see cref="ReportLimit"/> + 1 bytes, the cap checked on the bytes actually read.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadOpen(int fd)
+    {
         try
         {
             if (!NativeMethods.StatOf(fd).Regular)
@@ -272,7 +519,11 @@ internal static class ContinueFrom
     /// <summary>
     /// Elsewhere (.NET 8 has no <c>O_NOFOLLOW</c> or file-type check on a handle without P/Invoke): the layered checks
     /// of <see cref="StatusFile"/>, which also re-check the length on the handle and stop the read one byte past it.
-    /// Internal so tests call it directly on Linux to cover this fallback.
+    /// Every zero-length entry is refused ("is empty or not a regular file"), an empty regular file too (#246): .NET
+    /// reports a FIFO or a character device as length 0 without the Device attribute, and telling an empty regular file
+    /// from one would need an lstat P/Invoke this fallback does not have. (On Linux an empty regular report.md is a report
+    /// with nothing in it.) <see cref="StatusFile.ReadLimit"/> is <see cref="ReportLimit"/>, so the status reader's cap
+    /// is the report's. Internal so tests call it directly on Linux to cover this fallback.
     /// </summary>
     internal static (byte[]? Bytes, string? Reason) ReadByPath(string path)
     {
@@ -281,17 +532,8 @@ internal static class ContinueFrom
             return (null, null);
         }
 
-        // An empty regular file (not a link) is a report with nothing in it; the status reader refuses empty files.
-        FileInfo info = new(path);
-        if (!StatusFile.IsLink(path) && info.Exists && info.Length is 0 && !info.Attributes.HasFlag(FileAttributes.Device))
-        {
-            return ([], null);
-        }
-
         StatusFile.Content content = StatusFile.Read(path);
-        return content.Bytes is { } bytes && bytes.Length <= ReportLimit
-            ? (bytes, null)
-            : (null, content.Bytes is not null ? "is larger than 1 MiB" : content.Problem ?? "does not exist");
+        return content.Bytes is { } bytes ? (bytes, null) : (null, content.Problem ?? "does not exist");
     }
 
     /// <summary>
@@ -309,7 +551,16 @@ internal static class ContinueFrom
     /// caller uses this path, never <paramref name="runDir"/>: a folder above the pointer's path swapped for a link after
     /// the check cannot lead the launcher into a run dir it never validated.
     /// </summary>
-    internal static string? AcceptedRun(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
+    internal static string? AcceptedRun(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots) =>
+        AcceptedRunDir(runDir, run, indexFolder, runsRoots)?.Path;
+
+    /// <summary>
+    /// <see cref="AcceptedRun"/> with what was validated (#245). On Linux the run dir's status.json is read through the
+    /// run dir opened once (<see cref="ReadPinned"/>: <c>O_DIRECTORY|O_NOFOLLOW</c>, the descriptor the folder at the
+    /// real path after the open, status.json read relative to it), and the result carries that folder's device and
+    /// inode; off Linux status.json is read by path and nothing is pinned.
+    /// </summary>
+    internal static ValidatedRun? AcceptedRunDir(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
     {
         try
         {
@@ -332,16 +583,27 @@ internal static class ContinueFrom
                 return null;
             }
 
-            StatusFile.Content status = StatusFile.ReadHere(Path.Combine(real, RunStatus.FileName));
-            return status.Bytes is { } bytes && StatusFile.ParseObject(bytes, out _) is { } doc
-                   && string.Equals(Json.Str(doc["run"] as JsonObject, "id"), run, StringComparison.Ordinal)
-                ? real
-                : null;
+            return StatusNamesRun(real, run);
         }
         catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// The real run dir <paramref name="real"/> accepted when its own status.json names <paramref name="run"/>: on Linux
+    /// read through the run dir opened once (<see cref="ReadPinned"/>), the folder pinned (#245); off Linux by path
+    /// (<see cref="StatusFile.ReadHere"/>), nothing pinned. Null otherwise.
+    /// </summary>
+    private static ValidatedRun? StatusNamesRun(string real, string run)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return ReadPinned(real, run, expected: null, file: null).Folder is { } folder ? new ValidatedRun(real, folder) : null;
+        }
+
+        return NamesRun(StatusFile.ReadHere(Path.Combine(real, RunStatus.FileName)).Bytes, run) ? new ValidatedRun(real, Folder: null) : null;
     }
 
     private static bool SamePath(string a, string b) =>

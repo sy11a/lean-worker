@@ -533,6 +533,19 @@ internal sealed class LaunchRun
     private bool TamperAllowsDecision() => _gitTamperKnown && _gitTamper.Count is 0;
 
     /// <summary>
+    /// #243: whether a wrapped-up run may offer the <c>continue:</c> line. In a git working tree the rule of the
+    /// worktree decision holds (<see cref="TamperAllowsDecision"/>, issue #114). Outside one (no git root resolved
+    /// before the worker, no worktree, no git snapshot taken) there is no metadata to vouch for, the summary carries no
+    /// <c>git_metadata_verified</c>, and <c>--continue-from</c> of the run refuses nothing for git: the line is offered.
+    /// Any sign of a git tree falls back to the git rule (fail closed).
+    /// </summary>
+    private bool ContinuationAllowed()
+    {
+        return TamperAllowsDecision()
+            || (!_gitWatched && _worktree is null && _gitBefore is null && _treeBefore is null && _invokingBefore is null && _gitTamper.Count is 0);
+    }
+
+    /// <summary>
     /// The reason a worktree is kept because the repository's own git metadata cannot be trusted:
     /// the finding itself when there is one, the missing verdict otherwise.
     /// </summary>
@@ -3017,13 +3030,14 @@ internal sealed class LaunchRun
         }
 
         Meter meter = NonNull(_meter);
-        if (meter.WrappedUp && _status is not "out-of-scope" && TamperAllowsDecision())
+        if (meter.WrappedUp && _status is not "out-of-scope" && ContinuationAllowed())
         {
             // A run whose repository metadata the launcher cannot vouch for must not invite a
             // continuation, wrap-up or not: the operator has to look at the metadata first, and a
             // fresh worker would run on a repository whose config may carry what this one planted
             // (issue #114). The rule is the one of the worktree decision: a known verdict and no
             // findings — an unknown verdict (the watch never started) is no invitation either.
+            // Outside a git working tree there is no metadata, and the line is offered (#243).
             await Console.Out.WriteLineAsync($"continue: --continue-from \"{Path.GetFullPath(RunDir)}\" (fresh worker, original task + this handoff; ask the operator first)").ConfigureAwait(false);
         }
         else if (_next is not null)
