@@ -18,4 +18,11 @@ internal class LaunchException(string message) : Exception(message)
     /// id already on another session, MEASURED.md HX-K5 c; issue #259), else null.
     /// </summary>
     public string? Tag { get; init; }
+
+    /// <summary>
+    /// #355 (review m3): a create's confirmation (<see cref="Opencode2Api.ConfirmAsync"/>) found a session that is not
+    /// this create's: the server answered the create with another id, or an existing session with this id unchanged.
+    /// `opencode2 orchestrator` then archives nothing (it may be a live session) and refuses.
+    /// </summary>
+    public bool NotAskedFor { get; init; }
 }

@@ -90,11 +90,19 @@ internal static class ClaudeRecordSource
 
         /// <summary>
         /// #271: the file was read but holds no usable record (not a JSON object; no schema 1, track or pid; empty or over
-        /// 1 MiB as the reader saw it). Never set for a file that could not be read at all (missing, a link, no answer in
-        /// time, no access, changed while read): that one may be fine on the next read. An empty file and a FIFO read
-        /// alike, so a caller that acts on this checks the entry's type itself.
+        /// 1 MiB as the reader saw it): its content is known and names no holder. Never set for a file that could not be
+        /// read at all (<see cref="ReadFailed"/>; or missing): its content is unknown and may be a live holder's whole
+        /// record. An empty file and a FIFO read alike, so a caller that acts on this checks the entry's type itself.
         /// </summary>
         public bool Unparseable { get; init; }
+
+        /// <summary>
+        /// #354: the file is there but its content could not be read (no access, an I/O error, no answer in time, changed
+        /// while read, a link or a folder): nothing is known of it, so it may be a live holder's record. Never set with
+        /// <see cref="Unparseable"/>, nor for a file that was gone by the time it was read. Both false and no
+        /// <see cref="Pid"/>: the file was missing.
+        /// </summary>
+        public bool ReadFailed { get; init; }
 
         /// <summary>
         /// The fill cell of a running record ("23%", "41%!" at or above the line); null when there is none.
@@ -256,10 +264,12 @@ internal static class ClaudeRecordSource
         StatusFile.Content content = StatusFile.Read(file, budget);
         if (content.Bytes is not { } bytes || StatusFile.ParseObject(bytes, out _) is not { } o)
         {
+            bool unparseable = content.Bytes is not null || content.Problem is StatusFile.EmptyProblem or StatusFile.LargeProblem;
             return new Record(file, Track: null, SessionId: null, Pid: null, StartedAt: null, StatusStates.Stale,
                 "the record " + (content.Problem ?? (content.Missing ? "is not there" : "is not a JSON object")))
             {
-                Unparseable = content.Bytes is not null || content.Problem is StatusFile.EmptyProblem or StatusFile.LargeProblem,
+                Unparseable = unparseable,
+                ReadFailed = !unparseable && !content.Missing,
             };
         }
 

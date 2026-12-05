@@ -194,7 +194,9 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// one asked for. With <paramref name="floor"/> (a worker's permission floor, spec P1), the session's
     /// <c>permissions</c> must equal it exactly: an existing session with this id and another floor is refused. #355:
     /// also called on its own after <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/>, so
-    /// the caller knows the create answer's id when the confirmation fails.
+    /// the caller knows the create answer's id when the confirmation fails. A session that is not this create's (another
+    /// id, or an existing one answered unchanged) throws a <see cref="LaunchException"/> with
+    /// <see cref="LaunchException.NotAskedFor"/> set.
     /// </summary>
     internal async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken,
                                                   JsonArray? floor = null)
@@ -205,7 +207,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         ArgumentNullException.ThrowIfNull(directory);
         if (!string.Equals(created.Id, id, StringComparison.Ordinal))
         {
-            throw new LaunchException($"the opencode 2 server created session {ContextLine.Escape(created.Id)} instead of {id}");
+            throw new LaunchException($"the opencode 2 server created session {ContextLine.Escape(created.Id)} instead of {id}") { NotAskedFor = true };
         }
 
         (bool found, JsonNode? data, string what) = await SessionDataAsync(id, cancellationToken).ConfigureAwait(false);
@@ -215,7 +217,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         string? problem = Mismatch(confirmed, id, meta, directory)
             ?? (floor is not null && !SameRules(data?["permissions"], floor) ? "its permissions are not the floor sent (spec P1)" : null);
         return problem is not null
-            ? throw new LaunchException($"the opencode 2 session {id} is not the one the launcher asked for ({problem}); an existing session with this id is answered unchanged")
+            ? throw new LaunchException($"the opencode 2 session {id} is not the one the launcher asked for ({problem}); an existing session with this id is answered unchanged") { NotAskedFor = true }
             : confirmed;
     }
 

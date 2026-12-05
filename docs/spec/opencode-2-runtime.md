@@ -188,9 +188,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   pid), is `stale` by the reader's pid rule (a pid that cannot be checked, an old record without `startedAt`), or is
   `running` but names another track or carries `takenBy` (`ClaudeRecordSource.TrackHolder`). The message names the
   file and the reason and says to remove the file if no Claude session holds the track. Only a `lost` record (pid
-  provably not live) or no file at all lets the start go on. After the create every failure archives the session the
-  create answered with, before refusing: the confirming `GET /api/session/<id>` (fails, finds nothing, or another
-  session; #355), the plugin check after the create and the second list. The archive (`PATCH {archived: true}`) is
+  provably not live) or no file at all lets the start go on. After the create every failure archives the start's own
+  session before refusing: the confirming `GET /api/session/<id>` (fails or finds nothing; #355), the plugin check
+  after the create and the second list. A confirmation that finds a session that is not this start's (the create
+  answered another id than the one asked for, or an existing session with this id unchanged) archives nothing (it may
+  be a live one) and refuses with "... is not archived: not this start's session". The archive (`PATCH {archived: true}`) is
   confirmed by reading the session back; a PATCH that fails, a read back that fails or finds nothing, or a session that
   reads back not archived is reported as not archived, "archive it by hand". A server check refused there (exit 8,
   `LaunchRefusedException`, e.g. the server stops answering) keeps its exit code, its fixed message and its detail,
@@ -314,15 +316,33 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     a stderr line). Claude Code sources that file, in order, before each Bash command, so the later unset wins over
     an `export` an earlier start of the same session appended when it held the track; its worker launches no longer
     carry the track (I5 falls back to `--owner-track` or the repository rule). It is appended on every refusal, also
-    when the session never held the track, and also when the variable came from the user's own environment.
+    when the session never held the track, and also when the variable came from the user's own environment. It does
+    not change the owner for the repository's default track (a session started without `--track`, the common case):
+    I5's repository rule gives the same name the hook used as the default track (`OrchestratorCommand.DefaultTrackAsync`),
+    so that session's worker launches still carry the held track. It only takes effect for an explicit `--track`. The
+    owner is attribution only, no gate.
   - *A record that cannot be judged (#354):* a whole record of the track of another session (schema 1, track, pid,
     no `takenBy`) that is `stale` (its pid cannot be checked, an old record's start cannot be read or it has no
     `startedAt`) now takes the track like a `running` one: the hook writes no record and refuses with `track <t> has an
     orchestrator record that cannot be judged (<file>: <reason>; Claude session <id>, pid <pid>); this session is not
     that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with
-    another track`, plus the `.taken.` file and the unset above. A file at the record path that holds no usable record
-    (cannot be read, a FIFO, empty, not JSON, no schema 1, track or pid) names no holder and is still replaced by the
-    new record, as before: the hook cleans it up rather than refusing every later session over it.
+    another track`, plus the `.taken.` file and the unset above. A file at the record path whose content could not be
+    read (no access, an I/O error, no answer within the 2 s read budget, changed while it was read, a folder) or that
+    is no regular file with one link (a FIFO, a hard link) may hold a live holder's record, so it takes the track too
+    (fails closed): `track <t> has an orchestrator record file that cannot be read (<file>: <reason>); this session is
+    not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it
+    with another track` (`ClaudeRecordSource.Record.ReadFailed`). Only a regular file whose content was read and holds
+    no usable record (empty, not JSON, no schema 1, track or pid: `Record.Unparseable`) names no holder and is still
+    replaced by the new record, as before: the hook cleans it up rather than refusing every later session over it.
+  - *The hook and the opencode start judge some files differently (#354):* `opencode2 orchestrator` refuses (I3 as
+    built), and the hook replaces: a regular file of unparseable content, a `running` file that carries `takenBy`, and
+    a `stale` record that names another track than the one of its path. Both fail closed for the opencode start (its
+    message says to remove the file); the hook cleans them up.
+  - *An old-name `.taken.` file and the track `<t>.taken.<8 hex>` (#352):* an old-name file `<t@>.taken.<H>.json` is at
+    the record path of the track `<t>.taken.<H>`. While the refused Claude session that wrote it runs, it reads
+    `running` with `takenBy`, so `opencode2 orchestrator --track <t>.taken.<H>` is refused ("it is a refused session's
+    file"). The block ends when that session ends (the file reads `lost` and the start goes on; the next hook of `<t>`
+    removes it). It fails closed and needs such a track name.
 - **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `LEAN_WORKER_STATE_DIR`, else
   `$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<run>` is the run id of the index). Phase 3
   applies it to **v2 runs only** (plan G10): their worktree keeps `.lean-worker/inbox/` only (no `runs/<run>/`, no

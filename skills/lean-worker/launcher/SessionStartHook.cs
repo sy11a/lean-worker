@@ -15,8 +15,10 @@
 //   - I3 (G8), under an exclusive lock on <state>/orchestrators/<track@>.lock (OrchestratorFiles), the lock
 //     `opencode2 orchestrator` takes around its own I3 check and session create (#273): an existing record of the same
 //     session (a resume, clear or compact fires the hook again), or one whose pid is not live by the reader's rule
-//     (ClaudeRecordSource.Check: lost, or a file that holds no usable record), is replaced; a running record of another
-//     session, a whole record of the track whose pid cannot be checked (stale, #354: it may be live), or a live opencode
+//     (ClaudeRecordSource.Check: lost, or a regular file whose content was read and holds no usable record), is
+//     replaced; a running record of another session, a whole record of the track whose pid cannot be checked (stale,
+//     #354: it may be live), a record file whose content could not be read or that is no regular file with one link (a
+//     FIFO, a folder; #354: its content is unknown), or a live opencode
 //     orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to OpencodeWait and
 //     asked under the lock; a server that does not answer is a note in the session's context, not a refusal), takes the
 //     track. The lock is waited for up to OrchestratorFiles.LockWait; not had, the session is told in its context that
@@ -45,6 +47,16 @@ internal static class SessionStartHook
     public const string Usage = "usage: LeanWorker hook session-start [--track <repo>[/<name>]]";
 
     public const string EnvFileVariable = "CLAUDE_ENV_FILE";
+
+    /// <summary>
+    /// The advice of a refusal by a live holder (<see cref="RefusalOf"/>).
+    /// </summary>
+    private const string EndIt = "end it or start it with another track";
+
+    /// <summary>
+    /// The advice of a refusal by a record file that cannot be judged or read (<see cref="RefusalOf"/>, #354).
+    /// </summary>
+    private const string RemoveIt = "if that session is gone, remove the file and start this session again, or start it with another track";
 
     /// <summary>
     /// How long the opencode 2 check (I3) may take; it runs under the track's lock, so it is also the longest another
@@ -155,7 +167,7 @@ internal static class SessionStartHook
     }
 
     /// <summary>
-    /// The budget of the hook's record reads: a file that blocks (a FIFO put there) costs at most 2 s, then reads stale.
+    /// The budget of the hook's record reads: a file that blocks (a FIFO put there) costs at most 2 s, then reads as not read (#354: the session is refused).
     /// </summary>
     private static ReadBudget NewBudget() => new(TimeSpan.FromSeconds(2), ReadBudget.DefaultFloor);
 
@@ -265,37 +277,52 @@ internal static class SessionStartHook
     /// <summary>
     /// I3: the refusal of this session (its <c>takenBy</c> set in the plan's record), or null when it takes the track: a
     /// running record of another session, a whole record of the track of another session that cannot be judged (#354),
-    /// or a live opencode orchestrator session.
+    /// a record file whose content could not be read or that is no regular file (#354), or a live opencode orchestrator
+    /// session.
     /// </summary>
     private static string? RefusalOf(Plan plan, ClaudeRecordSource.Record? existing, string? opencodeHolder)
     {
         if (existing is not null && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
         {
+            string holder = existing.SessionId ?? "unknown";
             if (existing is { State: StatusStates.Running, TakenBy: null })
             {
-                plan.Record["takenBy"] = existing.SessionId ?? "unknown";
-                return string.Create(CultureInfo.InvariantCulture,
-                    $"track {plan.Track} already has a live orchestrator (Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}); this session is not that track's orchestrator: end it or start it with another track");
+                return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
+                    $"already has a live orchestrator (Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), EndIt);
             }
 
             // #354: a whole record of this track whose pid cannot be checked (stale) may be a live holder: it takes the
-            // track (fails closed), as it refuses `opencode2 orchestrator`. A file that holds no usable record (cannot be
-            // read, a FIFO, no schema 1, track or pid) names no holder and is replaced, as before.
+            // track (fails closed), as it refuses `opencode2 orchestrator`.
             if (Unjudged(existing, plan.Track))
             {
-                plan.Record["takenBy"] = existing.SessionId ?? "unknown";
-                return string.Create(CultureInfo.InvariantCulture,
-                    $"track {plan.Track} has an orchestrator record that cannot be judged ({plan.RecordFile}: {existing.Problem ?? "its state cannot be told"}; Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track");
+                return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
+                    $"has an orchestrator record that cannot be judged ({plan.RecordFile}: {existing.Problem ?? "its state cannot be told"}; Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), RemoveIt);
+            }
+
+            // #354: a file whose content could not be read (no access, an I/O error, no answer in time, changed while
+            // read), or that is no regular file with one link (a FIFO, a folder), may hold a live holder's record: it
+            // takes the track too. Only content that was read and is no record (Unparseable) names no holder and is
+            // replaced, so one damaged file does not block every later session.
+            if (existing.ReadFailed || (existing.Unparseable && !RegularFile(plan.RecordFile)))
+            {
+                string problem = existing.ReadFailed ? existing.Problem ?? "the record cannot be read" : "it is not a regular file with one link";
+                return Refused(plan, holder, $"has an orchestrator record file that cannot be read ({plan.RecordFile}: {problem})", RemoveIt);
             }
         }
 
-        if (opencodeHolder is null)
-        {
-            return null;
-        }
+        return opencodeHolder is null
+            ? null
+            : Refused(plan, opencodeHolder, $"already has a live orchestrator (opencode session {opencodeHolder})", EndIt);
+    }
 
-        plan.Record["takenBy"] = opencodeHolder;
-        return $"track {plan.Track} already has a live orchestrator (opencode session {opencodeHolder}); this session is not that track's orchestrator: end it or start it with another track";
+    /// <summary>
+    /// The refusal sentence of <see cref="RefusalOf"/>: the plan's record's <c>takenBy</c> set to <paramref name="holder"/>,
+    /// and "track &lt;track&gt; <paramref name="what"/>; this session is not that track's orchestrator: <paramref name="advice"/>".
+    /// </summary>
+    private static string Refused(Plan plan, string holder, string what, string advice)
+    {
+        plan.Record["takenBy"] = holder;
+        return $"track {plan.Track} {what}; this session is not that track's orchestrator: {advice}";
     }
 
     /// <summary>

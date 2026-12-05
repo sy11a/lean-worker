@@ -10,8 +10,9 @@
 // read, no usable record, a pid that cannot be checked; fails closed, the message names the file). Else the session is
 // created with metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's
 // git root (location.directory), confirmed with a get, the git root's plugin list checked again, and its id and the TUI
-// line are printed. A failure after the create (the confirm, #355; the plugin check; the second list) archives the
-// session the create answered with, confirmed by reading it back (#285; else "archive it by hand"), and refuses: exit
+// line are printed. A failure after the create (the confirm's GET failing or finding nothing, #355; the plugin check;
+// the second list) archives the start's own session, confirmed by reading it back (#285; else "archive it by hand"),
+// and refuses; a confirm that finds a session not this start's archives nothing ("not this start's session"): exit
 // 8 or 9 with the server check's detail when that is the failure (#285), else exit 2. 2.4.2 has no `attach`, the TUI
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
@@ -212,28 +213,46 @@ internal static class OrchestratorCommand
         }
         catch (Exception ex) when (StepFailure(ex))
         {
-            string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
-            throw Refusal(ex, $"the new orchestrator session {ContextLine.Escape(sessionId)} {archived}, and no orchestrator was started");
+            throw await ArchivedRefusalAsync(api, ex, sessionId, archived => $"the new orchestrator session {ContextLine.Escape(sessionId)} {archived}").ConfigureAwait(false);
         }
     }
 
     /// <summary>
     /// #355: the confirmation of the create (L1, <see cref="Opencode2Api.ConfirmAsync"/>). The server answered the
-    /// create with <paramref name="created"/>, so a confirmation that fails (its GET fails or finds nothing, or the
-    /// session is not the one asked for) archives the session by the create answer's id and refuses, as the steps after
-    /// it do: no orphan orchestrator session is left holding the track.
+    /// create with <paramref name="created"/>; a confirmation whose GET fails or finds nothing archives that session (its
+    /// id is the one the start asked for) and refuses, as the steps after it do: no orphan orchestrator session is left
+    /// holding the track. A session that is not this start's (the create answered another id, or an existing session
+    /// with this id unchanged: <see cref="LaunchException.NotAskedFor"/>) is not archived (it may be a live one), and the start
+    /// is refused.
     /// </summary>
     private static async Task<SessionInfo> ConfirmOrArchiveAsync(Opencode2Api api, SessionInfo created, SessionMeta meta, string root)
     {
+        string id = meta.SessionId();
         try
         {
-            return await api.ConfirmAsync(created, meta.SessionId(), meta, root, CancellationToken.None).ConfigureAwait(false);
+            return await api.ConfirmAsync(created, id, meta, root, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (StepFailure(ex))
         {
-            string archived = await ArchiveAsync(api, created.Id).ConfigureAwait(false);
-            throw Refusal(ex, $"the orchestrator session {ContextLine.Escape(created.Id)} the server answered the create with {archived}, and no orchestrator was started");
+            string session = $"the orchestrator session {ContextLine.Escape(created.Id)} the server answered the create with";
+            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
+            {
+                throw Refusal(ex, $"{session} is not archived: not this start's session, and no orchestrator was started");
+            }
+
+            throw await ArchivedRefusalAsync(api, ex, created.Id, archived => $"{session} {archived}").ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// The refusal of a step after the create that failed with <paramref name="ex"/> (<see cref="Refusal"/>): the
+    /// session <paramref name="sessionId"/> archived (<see cref="ArchiveAsync"/>), and the note
+    /// <paramref name="note"/> gives of the archive's outcome, then "and no orchestrator was started".
+    /// </summary>
+    private static async Task<LaunchException> ArchivedRefusalAsync(Opencode2Api api, Exception ex, string sessionId, Func<string, string> note)
+    {
+        string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
+        return Refusal(ex, $"{note(archived)}, and no orchestrator was started");
     }
 
     /// <summary>
@@ -353,11 +372,8 @@ internal static class OrchestratorCommand
         }
         catch (Exception ex) when (StepFailure(ex))
         {
-            string archived = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
-            string note = $"the new orchestrator session {ContextLine.Escape(own.Id)} {archived}, and no orchestrator was started";
-            throw ex is LaunchRefusedException
-                ? Refusal(ex, $"track {track} could not be listed again after the create (I3); {note}")
-                : new LaunchException($"track {track} could not be listed again after the create (I3): {ex.Message}; {note}");
+            throw await ArchivedRefusalAsync(api, ex, own.Id,
+                archived => $"track {track} could not be listed again after the create (I3); the new orchestrator session {ContextLine.Escape(own.Id)} {archived}").ConfigureAwait(false);
         }
 
         List<TrackSession> older = [.. after.Live(SessionMeta.Orchestrator).Where(s => Older(s.Info, own))];
