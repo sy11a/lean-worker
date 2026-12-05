@@ -89,7 +89,8 @@ public sealed class OrchestratorRelistTests : IDisposable
         string id = _rig.CreatedId();
         Assert.NotEqual(otherId, id, StringComparer.Ordinal);
         Assert.Equal(2, _rig.Server.Lists.Count);
-        Assert.Equal(ListTrack, _rig.Calls()[^(refused ? 2 : 1)]);
+        // #285: a refusal ends with the archive and its read-back.
+        Assert.Equal(ListTrack, _rig.Calls()[^(refused ? 3 : 1)]);
         await _rig.AssertLockFreeAsync();
         if (!refused)
         {
@@ -101,8 +102,9 @@ public sealed class OrchestratorRelistTests : IDisposable
 
         Assert.Equal(2, code);
         Assert.Empty(stdout);
-        Assert.Equal("PATCH /api/session/" + id, _rig.Calls()[^1]);
+        Assert.Equal(["PATCH /api/session/" + id, "GET /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
         Assert.True(JsonNode.DeepEquals(new JsonObject { ["archived"] = true }, JsonNode.Parse(Assert.Single(_rig.Server.Requests, r => r.Method is "PATCH").Body!)));
+        Assert.NotNull(_rig.Server.Find(id)!["time"]!["archived"]);
         Assert.Contains($"track {RepoName} already has a live orchestrator session ({otherId}), created before this start's (I3); the new orchestrator session {id} is archived, and no orchestrator was started", stderr, StringComparison.Ordinal);
     }
 
@@ -123,7 +125,10 @@ public sealed class OrchestratorRelistTests : IDisposable
         Assert.Equal(2, code);
         Assert.Empty(stdout);
         string id = _rig.CreatedId();
-        Assert.Equal([ListTrack, "PATCH /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
+        // #285: an answered archive is read back; a refused one (404) is not.
+        string[] tail = archiveAnswers ? [ListTrack, "PATCH /api/session/" + id, "GET /api/session/" + id] : [ListTrack, "PATCH /api/session/" + id];
+        Assert.Equal(tail, _rig.Calls()[^tail.Length..], StringComparer.Ordinal);
+        Assert.Equal(archiveAnswers, _rig.Server.Find(id)!["time"]!["archived"] is not null);
         Assert.Contains($"track {RepoName} could not be listed again after the create (I3): ", stderr, StringComparison.Ordinal);
         Assert.Contains($"the new orchestrator session {id} " + (archiveAnswers ? "is archived" : "could not be archived ("), stderr, StringComparison.Ordinal);
         Assert.Contains((archiveAnswers ? "is archived" : "archive it by hand") + ", and no orchestrator was started", stderr, StringComparison.Ordinal);
@@ -170,7 +175,10 @@ public sealed class OrchestratorRelistTests : IDisposable
         Assert.Equal(2, code);
         Assert.Empty(stdout);
         string id = _rig.CreatedId();
-        Assert.Equal([ListTrack, "PATCH /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
+        // #285: an archive that went through is read back; one that threw is not.
+        string[] tail = archiveThrows ? [ListTrack, "PATCH /api/session/" + id] : [ListTrack, "PATCH /api/session/" + id, "GET /api/session/" + id];
+        Assert.Equal(tail, _rig.Calls()[^tail.Length..], StringComparer.Ordinal);
+        Assert.Equal(!archiveThrows, _rig.Server.Find(id)!["time"]!["archived"] is not null);
         Assert.Contains($"track {RepoName} could not be listed again after the create (I3): {Thrown(kind, RelistFails).Message}; the new orchestrator session {id} ", stderr, StringComparison.Ordinal);
         if (archiveThrows)
         {
@@ -200,6 +208,7 @@ public sealed class OrchestratorRelistTests : IDisposable
         Assert.DoesNotContain("the lock of track", stderr, StringComparison.Ordinal);
         string id = _rig.CreatedId();
         Assert.Contains($"track {RepoName} already has a live orchestrator session ({_lowestId}), created before this start's (I3); the new orchestrator session {id} is archived", stderr, StringComparison.Ordinal);
-        Assert.Equal([ListTrack, "PATCH /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
+        Assert.Equal([ListTrack, "PATCH /api/session/" + id, "GET /api/session/" + id], _rig.Calls()[^3..], StringComparer.Ordinal);
+        Assert.NotNull(_rig.Server.Find(id)!["time"]!["archived"]);
     }
 }

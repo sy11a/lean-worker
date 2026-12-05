@@ -89,6 +89,53 @@ public sealed class StatusLostTakenTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Lost_taken_files_of_the_new_and_the_old_name_are_both_hidden_and_a_running_new_name_one_is_a_marked_rowAsync()
+    {
+        // #352: <track@>+taken.<8 hex>.json now, <track@>.taken.<8 hex>.json before (still read).
+        _ = _rig.AddJoined();
+        Idx.Proc.Boot(StatusDocs.Now - TimeSpan.FromHours(1));
+        string folder = Path.Combine(Idx.State, ClaudeRecordSource.FolderName);
+        _ = Directory.CreateDirectory(folder);
+        (string Name, JsonObject Content)[] files =
+        [
+            ("repo.json", Record("sess-holder", StatusDocs.LauncherPid, takenBy: null, startedAt: true)),
+            ("repo+taken.0000000a.json", Record("sess-lost-new", GonePid, "sess-holder", startedAt: true)),
+            ("repo.taken.0000000b.json", Record("sess-lost-old", GonePid, "sess-holder", startedAt: true)),
+            ("repo+taken.0000000c.json", Record("sess-running-new", StatusDocs.LauncherPid, "sess-holder", startedAt: true)),
+        ];
+        foreach ((string name, JsonObject content) in files)
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, name), content.ToJsonString(), Token);
+        }
+
+        string[] before = Snapshot(folder);
+
+        StatusServerRig.Call call = await _rig.CallAsync(new StatusSources(connect: null, Idx.State, configProblem: null), terminal: null, "--all");
+
+        string[] lines = StatusIndexRig.Lines(call.Output);
+        Assert.Equal(0, call.Code);
+        Assert.Contains("2 lost track-taken records not shown", lines[0], StringComparison.Ordinal);
+        Assert.DoesNotContain("sess-lost-", call.Output, StringComparison.Ordinal);
+        Assert.Contains(lines, l => l.Contains("claude sess-running-new", StringComparison.Ordinal) && l.Contains("track-taken", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains("claude sess-holder", StringComparison.Ordinal) && l.Contains("running", StringComparison.Ordinal));
+        Assert.Equal(before, Snapshot(folder), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void A_lost_taken_file_of_either_name_is_hidden()
+    {
+        static ClaudeRecordSource.Record Read(string name, string state, string? takenBy) =>
+            new("/state/orchestrators/" + name, "repo", "c0ffee", 4242, StatusDocs.Now, state, Problem: null) { TakenBy = takenBy };
+
+        Assert.True(StatusMerge.DeadTaken(Read("repo+taken.0123abcd.json", StatusStates.Lost, "sess-holder")));
+        Assert.True(StatusMerge.DeadTaken(Read("repo@feat+taken.0123abcd.json", StatusStates.Lost, "sess-holder")));
+        Assert.True(StatusMerge.DeadTaken(Read("repo.taken.0123abcd.json", StatusStates.Lost, "sess-holder")));
+        Assert.False(StatusMerge.DeadTaken(Read("repo+taken.0123abcd.json", StatusStates.Stale, "sess-holder")));
+        Assert.False(StatusMerge.DeadTaken(Read("repo+taken.0123abcd.json", StatusStates.Running, "sess-holder")));
+        Assert.False(StatusMerge.DeadTaken(Read("repo+taken.0123abcd.json", StatusStates.Lost, takenBy: null)));
+    }
+
+    [Fact]
     public void Only_a_lost_taken_file_with_its_holder_is_hidden()
     {
         static ClaudeRecordSource.Record Read(string name, string state, string? takenBy) =>

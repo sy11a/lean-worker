@@ -122,7 +122,9 @@ public sealed class SessionStartHookTrackTests : IDisposable
         Assert.Equal(refusal, result.Context);
         Assert.Equal(SessionStartRig.Prefix + refusal, Assert.Single(result.ErrorLines));
         string taken = _rig.TakenFile(SessionStartRig.Session);
-        Assert.Matches("/repo\\.taken\\.[0-9a-f]{8}\\.json$", taken);
+        // #352: "+" is no track character, so the name is no track's record name.
+        Assert.Matches("/repo\\+taken\\.[0-9a-f]{8}\\.json$", taken);
+        Assert.True(File.Exists(taken));
         JsonObject o = _rig.ReadRecord(taken);
         Assert.Equal(["schema", "track", "sessionId", "pid", "transcriptPath", "startedAt", "startTicks", "bootId", "takenBy"], o.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal((SessionStartRig.Session, SessionStartRig.Claude, SessionStartRig.ClaudeTicks, Other),
@@ -296,7 +298,7 @@ public sealed class SessionStartHookTrackTests : IDisposable
     }
 
     [Fact]
-    public async Task A_refused_session_gets_no_line_in_the_env_fileAsync()
+    public async Task A_refused_session_gets_no_export_only_an_unset_in_the_env_fileAsync()
     {
         await File.WriteAllTextAsync(EnvFile, string.Empty, Token);
         _rig.Env[SessionStartHook.EnvFileVariable] = EnvFile;
@@ -305,7 +307,8 @@ public sealed class SessionStartHookTrackTests : IDisposable
 
         _ = await _rig.RunAsync();
 
-        Assert.Equal(string.Empty, await File.ReadAllTextAsync(EnvFile, Token));
+        // #353: no export, and the unset that drops a track an earlier start of the session may have exported.
+        Assert.Equal("unset LEAN_WORKER_TRACK\n", await File.ReadAllTextAsync(EnvFile, Token));
     }
 
     [Fact]
