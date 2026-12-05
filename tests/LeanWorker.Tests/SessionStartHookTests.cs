@@ -227,8 +227,10 @@ public sealed class SessionStartHookTests : IDisposable
     [Fact]
     public async Task The_first_ancestor_that_is_not_skipped_is_recordedAsync()
     {
+        // No ancestor is Claude Code itself (#274: that one would win, SessionStartHookPackTests), so the skip list decides:
+        // node (700) is the first not skipped, not tmux above it.
         _rig.Proc.Add(SessionStartRig.Claude, SessionStartRig.ClaudeTicks, comm: "node", ppid: 600);
-        _rig.Proc.Add(600, 60_000, comm: "claude", ppid: 1);
+        _rig.Proc.Add(600, 60_000, comm: "tmux", ppid: 1);
 
         _ = await _rig.RunAsync();
 

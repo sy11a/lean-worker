@@ -13,8 +13,14 @@
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
 //
-// Not closed here: two starts racing past the I3 check both create a session (each with its own id), and a Claude
-// session's hook racing an opencode start can pass both checks (neither holds the other's lock).
+// One lock for the track (#273, #228): after the server checks and before I3 the start takes the session-start hook's
+// exclusive flock on <state>/orchestrators/<track@>.lock (waited for up to Host.LockWait, else exit 2), and holds it
+// across the Claude record check (again), the opencode I3 list, the create, the list after it and the plugin check
+// after it; it is the only lock taken, released when the start ends or dies (the kernel drops a dead holder's flock).
+// The hook holds the same lock across its own opencode check and its record, so a start and a hook, or two starts,
+// cannot both pass I3. The list after the create (#228's second belt) still runs: starts with no shared lock (another
+// state directory, none known, a track that names no record file, another host on the same server) are kept apart
+// there, the newer session archived.
 
 using System.Globalization;
 using System.Security.Cryptography;
@@ -53,6 +59,11 @@ internal static class OrchestratorCommand
         /// into the launcher unless a test gives its own (the same list <see cref="Connect"/> checks against).
         /// </summary>
         public OpencodeVersions Versions { get; init; } = OpencodeVersions.Shipped();
+
+        /// <summary>
+        /// #273: how long the start waits for the track's lock (on <see cref="Clock"/>) before it is refused.
+        /// </summary>
+        public TimeSpan LockWait { get; init; } = OrchestratorFiles.StartLockWait;
     }
 
     /// <summary>
@@ -99,16 +110,7 @@ internal static class OrchestratorCommand
             // a refusal here creates no session.
             await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api api = new(server);
-            TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
-            if (sessions.Live(SessionMeta.Orchestrator) is { Count: > 0 } live)
-            {
-                throw new LaunchException($"track {track} already has a live orchestrator session ({string.Join(", ", live.Select(s => $"{ContextLine.Escape(s.Info.Id)} generation {s.Meta.Generation.ToString(CultureInfo.InvariantCulture)}"))}) (I3); "
-                                          + "open that one, archive it first, or start under another track with --track <repo>/<name>");
-            }
-
-            SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
-            SessionInfo session = await api.CreateConfirmedAsync(meta, root, CancellationToken.None).ConfigureAwait(false);
-            await CheckAfterCreateAsync(api, server, home, entry, root, session.Id).ConfigureAwait(false);
+            SessionInfo session = await CreateHeldAsync(host, api, new Checked(server, home, entry, root), track, handoff).ConfigureAwait(false);
             await output.WriteLineAsync($"opencode2 orchestrator: session {session.Id} (track {track}, generation 1, handoff {ContextLine.Escape(handoff)}, directory {ContextLine.Escape(root)})").ConfigureAwait(false);
             await output.WriteLineAsync(TuiLine(home, server.Url, session.Id)).ConfigureAwait(false);
             return 0;
@@ -128,6 +130,53 @@ internal static class OrchestratorCommand
             await error.WriteLineAsync($"lean-worker opencode2 orchestrator: {ex.Message}").ConfigureAwait(false);
             return 2;
         }
+    }
+
+    /// <summary>
+    /// What the checks before I3 gave: the verified server, the v2 home, the version's entry and the git root.
+    /// </summary>
+    private sealed record Checked(V2Connection Server, V2Home Home, OpencodeVersion Entry, string Root);
+
+    /// <summary>
+    /// #273, #228: under the track's lock (<see cref="TrackLockAsync"/>, the one the session-start hook holds), both I3
+    /// checks, the create and the checks after it, so neither another start nor a Claude session's hook can pass I3
+    /// between them. The confirmed session; a refusal throws.
+    /// </summary>
+    private static async Task<SessionInfo> CreateHeldAsync(Host host, Opencode2Api api, Checked at, string track, string handoff)
+    {
+        FileStream? held = await TrackLockAsync(host, track).ConfigureAwait(false);
+        try
+        {
+            RefuseClaudeHolder(host, track);
+            await RefuseOpencodeHolderAsync(api, track).ConfigureAwait(false);
+            SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
+            SessionInfo session = await api.CreateConfirmedAsync(meta, at.Root, CancellationToken.None).ConfigureAwait(false);
+            await CheckAfterCreateAsync(api, at.Server, at.Home, at.Entry, at.Root, session.Id).ConfigureAwait(false);
+            await RefuseOlderHolderAsync(api, track, session).ConfigureAwait(false);
+            return session;
+        }
+        finally
+        {
+            if (held is not null)
+            {
+                await held.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// I3, the opencode side: a live orchestrator session of <paramref name="track"/> refuses the start (exit 2).
+    /// </summary>
+    private static async Task RefuseOpencodeHolderAsync(Opencode2Api api, string track)
+    {
+        TrackSessions sessions = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
+        if (sessions.Live(SessionMeta.Orchestrator) is not { Count: > 0 } live)
+        {
+            return;
+        }
+
+        throw new LaunchException($"track {track} already has a live orchestrator session ({string.Join(", ", live.Select(s => $"{ContextLine.Escape(s.Info.Id)} generation {s.Meta.Generation.ToString(CultureInfo.InvariantCulture)}"))}) (I3); "
+                                  + "open that one, archive it first, or start under another track with --track <repo>/<name>");
     }
 
     /// <summary>
@@ -156,21 +205,116 @@ internal static class OrchestratorCommand
         {
             await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (StepFailure(ex))
         {
-            string archived;
-            try
-            {
-                await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
-                archived = "is archived";
-            }
-            catch (Exception archive) when (archive is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
-            {
-                archived = $"could not be archived ({archive.Message}); archive it by hand";
-            }
-
+            string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
             throw new LaunchException($"{ex.Message}; the new orchestrator session {ContextLine.Escape(sessionId)} {archived}, and no orchestrator was started");
         }
+    }
+
+    /// <summary>
+    /// <c>PATCH {archived: true}</c> of the new session: "is archived", or why not and that it is to be archived by hand.
+    /// </summary>
+    private static async Task<string> ArchiveAsync(Opencode2Api api, string sessionId)
+    {
+        try
+        {
+            await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
+            return "is archived";
+        }
+        catch (Exception archive) when (StepFailure(archive))
+        {
+            return $"could not be archived ({archive.Message}); archive it by hand";
+        }
+    }
+
+    /// <summary>
+    /// #273: the track's lock (<c>&lt;state&gt;/orchestrators/&lt;track@&gt;.lock</c>, <see cref="OrchestratorFiles.LockPath"/>,
+    /// the session-start hook's), held exclusively, waited for up to <see cref="Host.LockWait"/> on the host's clock; not
+    /// had in that time (or a link or other entry at its path, or no access), the start is refused (exit 2). Null, and no
+    /// lock, when no state directory is known or the track cannot name a record file: then no Claude record of the track
+    /// can exist there either, and two opencode starts are kept apart by <see cref="RefuseOlderHolderAsync"/> alone.
+    /// </summary>
+    private static async Task<FileStream?> TrackLockAsync(Host host, string track)
+    {
+        if (host.StateRoot is not { } state || ClaudeRecordSource.RecordPath(state, track) is not { } record)
+        {
+            return null;
+        }
+
+        string folder = Path.GetDirectoryName(record)!;
+        string path = OrchestratorFiles.LockPath(folder, track);
+        try
+        {
+            OrchestratorFiles.EnsureFolder(folder);
+            return await HeldFile.OpenAsync(path, host.Clock, host.LockWait, OrchestratorFiles.What, OrchestratorFiles.Rule, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (RefusedPath(path))
+            {
+                // Refused at once (not waited for, held by nobody): a link or another entry at the lock's path.
+                throw new LaunchException($"the lock path of track {track} ({ContextLine.Escape(path)}) is refused ({ContextLine.Escape(ex.Message)}): "
+                                          + "a link or an entry other than a regular file with one link is there; remove it and try again (I3)");
+            }
+
+            throw new LaunchException(string.Create(CultureInfo.InvariantCulture,
+                $"the lock of track {track} ({ContextLine.Escape(path)}) could not be had within {host.LockWait.TotalSeconds:0} s ({ContextLine.Escape(ex.Message)}): another orchestrator start or a Claude session's start holds it (I3); try again"));
+        }
+    }
+
+    /// <summary>
+    /// Whether the lock's <paramref name="path"/> holds what <see cref="HeldFile.RefuseOther"/> refuses; false when that
+    /// cannot be told.
+    /// </summary>
+    private static bool RefusedPath(string path)
+    {
+        try
+        {
+            return HeldFile.IsOther(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The failures of a server step after the create (#228) that archive the new session and refuse; the same set for
+    /// the archive itself, so a failed archive never replaces the step's reason.
+    /// </summary>
+    private static bool StepFailure(Exception ex) =>
+        ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException;
+
+    /// <summary>
+    /// #228, after the create and under the lock: the track listed again; another live orchestrator session created
+    /// before <paramref name="own"/> (an older <c>time.created</c>; the same, and a lower id) holds the track, so the own
+    /// session is archived and the start refused (exit 2). The newer of two always yields, so of two starts that both got
+    /// past I3 (no shared lock: another state directory, none known, another host on the same server) one stays. A list
+    /// that fails here archives the own session too: nothing is guessed.
+    /// </summary>
+    private static async Task RefuseOlderHolderAsync(Opencode2Api api, string track, SessionInfo own)
+    {
+        TrackSessions after;
+        try
+        {
+            after = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StepFailure(ex))
+        {
+            string archived = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
+            throw new LaunchException($"track {track} could not be listed again after the create (I3): {ex.Message}; the new orchestrator session {ContextLine.Escape(own.Id)} {archived}, and no orchestrator was started");
+        }
+
+        List<TrackSession> older = [.. after.Live(SessionMeta.Orchestrator).Where(s => Older(s.Info, own))];
+        if (older.Count is 0)
+        {
+            return;
+        }
+
+        string holder = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
+        throw new LaunchException($"track {track} already has a live orchestrator session ({string.Join(", ", older.Select(s => ContextLine.Escape(s.Info.Id)))}), created before this start's (I3); "
+                                  + $"the new orchestrator session {ContextLine.Escape(own.Id)} {holder}, and no orchestrator was started");
     }
 
     /// <summary>
@@ -186,6 +330,20 @@ internal static class OrchestratorCommand
 
         throw new LaunchException($"track {track} already has a live orchestrator: Claude session {ContextLine.Escape(claude.SessionId ?? "(unknown)")}, pid {claude.Pid?.ToString(CultureInfo.InvariantCulture)} (I3, {ContextLine.Escape(claude.File)}); "
                                   + "end that session first, or start under another track with --track <repo>/<name>");
+    }
+
+    /// <summary>
+    /// Whether <paramref name="other"/> (not <paramref name="own"/> itself) was created before <paramref name="own"/>: an
+    /// older <c>time.created</c>, or the same and a lower id (so of two, exactly one is older).
+    /// </summary>
+    private static bool Older(SessionInfo other, SessionInfo own)
+    {
+        if (string.Equals(other.Id, own.Id, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        return other.Created < own.Created || (other.Created.Equals(own.Created) && string.CompareOrdinal(other.Id, own.Id) < 0);
     }
 
     /// <summary>

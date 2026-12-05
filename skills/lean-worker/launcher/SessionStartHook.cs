@@ -12,14 +12,20 @@
 //   - pid: the Claude Code process, not this hook's shell (ClaudeAncestor); none found: no record. Off Linux: no record
 //     (the reader could not tell its pid from a reused one). startTicks is that pid's /proc/<pid>/stat starttime, bootId
 //     the current boot id: the reader compares both directly (#268).
-//   - I3 (G8), under an exclusive lock on <state>/orchestrators/<track@>.lock (OrchestratorFiles): an existing record of
-//     the same session (a resume, clear or compact fires the hook again), or one whose pid is not live by the reader's
-//     rule (ClaudeRecordSource.Check: lost or stale), is replaced; a running record of another session, or a live
-//     opencode orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to
-//     OpencodeWait; a server that does not answer is a note in the session's context, not a refusal), takes the track.
+//   - I3 (G8), under an exclusive lock on <state>/orchestrators/<track@>.lock (OrchestratorFiles), the lock
+//     `opencode2 orchestrator` takes around its own I3 check and session create (#273): an existing record of the same
+//     session (a resume, clear or compact fires the hook again), or one whose pid is not live by the reader's rule
+//     (ClaudeRecordSource.Check: lost or stale), is replaced; a running record of another session, or a live opencode
+//     orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to OpencodeWait and
+//     asked under the lock; a server that does not answer is a note in the session's context, not a refusal), takes the
+//     track. The lock is waited for up to OrchestratorFiles.LockWait; not had, the session is told in its context that
+//     it is not recorded, and nothing is written. The lock covers the server check, the reads, the removals and the
+//     writes; it is one flock, released by the kernel when its holder dies.
 //     A refused session gets no record: the refusal goes into its context (hookSpecificOutput.additionalContext) and to
 //     stderr, and <track@>.taken.<8 hex of SHA-256 of its session id>.json (the record's fields plus takenBy) makes it a
-//     marked row. Every run removes the track's .taken. files whose pid is not live; the new holder's own goes too.
+//     marked row; a refusal by opencode also removes the session's own earlier record (#272). Every run removes the
+//     track's .taken. files (regular files with one link) whose pid is not live or that are unparseable (#271); the new
+//     holder's own goes too.
 //   - Files (OrchestratorFiles): the folder 0700, every file 0600, written atomically, never through a link.
 //   - I5: with the record written and CLAUDE_ENV_FILE set, `export LEAN_WORKER_TRACK=<track>` is appended to that file
 //     (the track is I1-valid, so it needs no quoting; never through a link), so the session's worker launches carry it.
@@ -38,7 +44,8 @@ internal static class SessionStartHook
     public const string EnvFileVariable = "CLAUDE_ENV_FILE";
 
     /// <summary>
-    /// How long the opencode 2 check (I3) may take.
+    /// How long the opencode 2 check (I3) may take; it runs under the track's lock, so it is also the longest another
+    /// hook of the track waits for it.
     /// </summary>
     public static readonly TimeSpan OpencodeWait = TimeSpan.FromSeconds(3);
 
@@ -111,13 +118,15 @@ internal static class SessionStartHook
         try
         {
             Plan plan = await PlanAsync(args, host).ConfigureAwait(false);
-            string? opencodeHolder = await OpencodeHolderAsync(host, plan.Track, context).ConfigureAwait(false);
             OrchestratorFiles.EnsureFolder(plan.Folder);
-            // The track's lock, held exclusively; another hook's is waited for up to LockWait, then this run writes nothing.
-            FileStream held = await HeldFile.OpenAsync(OrchestratorFiles.LockPath(plan.Folder, plan.Track), host.Clock, OrchestratorFiles.LockWait,
-                OrchestratorFiles.What, OrchestratorFiles.Rule, CancellationToken.None).ConfigureAwait(false);
+            // The track's lock (#273), held exclusively, shared with `opencode2 orchestrator`; another holder is waited for
+            // up to LockWait, then this run writes nothing and tells the session so (a refusal, never a run without it).
+            FileStream held = await LockAsync(host, plan, context).ConfigureAwait(false);
             await using (held.ConfigureAwait(false))
             {
+                // Under the lock, so an opencode start cannot create its session between this check and the record
+                // (#273); bounded to OpencodeWait, so another hook of the track waits at most that long for it.
+                string? opencodeHolder = await OpencodeHolderAsync(host, plan.Track, context).ConfigureAwait(false);
                 Decide(host, plan, opencodeHolder, context);
             }
         }
@@ -148,6 +157,25 @@ internal static class SessionStartHook
     private static ReadBudget NewBudget() => new(TimeSpan.FromSeconds(2), ReadBudget.DefaultFloor);
 
     private static void Note(Host host, string text) => host.Error.WriteLine("lean-worker hook session-start: " + TerminalText.Clean(text, 1000));
+
+    /// <summary>
+    /// The track's lock (<see cref="OrchestratorFiles.LockPath"/>), waited for up to <see cref="OrchestratorFiles.LockWait"/>
+    /// on the host's clock. Not had (held past the wait, or a link or other entry at its path): the session is told in its
+    /// context that it is not recorded, and the <see cref="IOException"/> goes on (one stderr line, no record).
+    /// </summary>
+    private static async Task<FileStream> LockAsync(Host host, Plan plan, List<string> context)
+    {
+        try
+        {
+            return await HeldFile.OpenAsync(OrchestratorFiles.LockPath(plan.Folder, plan.Track), host.Clock, OrchestratorFiles.LockWait,
+                OrchestratorFiles.What, OrchestratorFiles.Rule, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            context.Add($"lean-worker: the lock of track {plan.Track} could not be had, so the track was not checked for another orchestrator and this session is not recorded as its orchestrator");
+            throw;
+        }
+    }
 
     /// <summary>
     /// The input, the track, the files and the record to write; a <see cref="LaunchException"/> when there is to be none.
@@ -214,6 +242,23 @@ internal static class SessionStartHook
             context.Add(refusal);
             Note(host, refusal);
             OrchestratorFiles.WriteAtomic(plan.Folder, own, plan.Record);
+            // #272: the session's own earlier record (an earlier start of it held the track; a resume, clear or compact
+            // fires the hook again after an opencode orchestrator took it) goes, so the track never shows two
+            // orchestrators. Only a refusal by opencode can meet it: a Claude holder is another session's record, in
+            // that same file.
+            if (existing is not null && string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
+            {
+                try
+                {
+                    _ = RemoveRegular(plan.RecordFile);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The .taken. file is already written: the line says so, and what was not removed.
+                    throw new LaunchException($"{own} was written, but this session's earlier record {plan.RecordFile} could not be removed: {ex.Message}");
+                }
+            }
+
             return;
         }
 
@@ -224,20 +269,73 @@ internal static class SessionStartHook
     }
 
     /// <summary>
-    /// The track's <c>.taken.</c> files whose pid is not live by the reader's rule are removed, and
-    /// <paramref name="alsoRemove"/> (the new holder's own, from an earlier refusal) whatever its pid.
+    /// The track's <c>.taken.</c> files (their names of this track's shape, <see cref="OrchestratorFiles.TakenFiles"/>)
+    /// that are regular files with one link and either not live by the reader's rule or (#271) unparseable are removed,
+    /// and <paramref name="alsoRemove"/> (the new holder's own, from an earlier refusal) whatever its pid. Unparseable:
+    /// read, but no JSON object, no schema 1, track or pid, no <c>takenBy</c>, empty or over 1 MiB; a file that names
+    /// another track in its content stays (never another track's), as does one whose name has a <c>.lock</c> beside it
+    /// (it may be the record of the track named like it), and one that could not be read now (no answer in time, no
+    /// access, changed while read: it may read fine next time).
     /// </summary>
     private static void RemoveDeadTaken(Host host, Plan plan, string? alsoRemove)
     {
         foreach (string file in OrchestratorFiles.TakenFiles(plan.Folder, plan.Track).ToList())
         {
-            ClaudeRecordSource.Record taken = ClaudeRecordSource.ReadFile(file, host.Proc, plan.Boot, NewBudget());
-            bool dead = taken.TakenBy is not null && string.Equals(taken.Track, plan.Track, StringComparison.Ordinal) && taken.State is not StatusStates.Running;
-            if (dead || string.Equals(file, alsoRemove, StringComparison.Ordinal))
+            if (!RegularFile(file))
             {
-                File.Delete(file);
+                continue;
+            }
+
+            ClaudeRecordSource.Record taken = ClaudeRecordSource.ReadFile(file, host.Proc, plan.Boot, NewBudget());
+            bool shaped = !taken.Unparseable && taken.Track is not null;
+            bool ours = taken.Track is null || string.Equals(taken.Track, plan.Track, StringComparison.Ordinal);
+            // A name <track@>.taken.<8 hex>.json is also the record name of the track "<track>.taken.<8 hex>" (I1 allows
+            // it): an unparseable file whose name has a lock beside it (<name>.lock, made by that track's hook, never
+            // removed) may be that track's record, and stays.
+            bool unparseable = (taken.Unparseable || (shaped && taken.TakenBy is null))
+                               && StatusFile.Exists(Path.ChangeExtension(file, ".lock")) is false;
+            bool dead = shaped && taken.TakenBy is not null && taken.State is not StatusStates.Running;
+            if ((ours && (unparseable || dead)) || string.Equals(file, alsoRemove, StringComparison.Ordinal))
+            {
+                _ = RemoveRegular(file);
             }
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="file"/> itself (not followed) is a regular file with one link; false when it is anything
+    /// else, gone, or cannot be told.
+    /// </summary>
+    private static bool RegularFile(string file)
+    {
+        if (!OperatingSystem.IsLinux() || StatusFile.IsLink(file))
+        {
+            return false;
+        }
+
+        try
+        {
+            return NativeMethods.EntryOf(file) is { Type: EntryType.Regular, Links: <= 1 };
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes <paramref name="file"/> when it is a regular file with one link (<see cref="RegularFile"/>); whether it
+    /// did. A removal that fails throws (the caller's stderr line).
+    /// </summary>
+    private static bool RemoveRegular(string file)
+    {
+        if (!RegularFile(file))
+        {
+            return false;
+        }
+
+        File.Delete(file);
+        return true;
     }
 
     /// <summary>

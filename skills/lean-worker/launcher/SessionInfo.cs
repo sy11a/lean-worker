@@ -1,6 +1,6 @@
 // One opencode 2 session as the launcher reads it (Session.Info of the 2.4.2 openapi.json; api.json's
 // "GET /api/session/<id>"; MEASURED.md's shapes): the keys it uses, checked; every other key ignored. Required: id
-// (Session.ID, "ses..."), location.directory, time.created and time.updated. Optional: time.archived (a number when
+// (Session.ID, "ses..."), location.directory, time.created (kept, #228) and time.updated. Optional: time.archived (a number when
 // set; R3 archives by PATCH {archived: true}) and metadata (an object, opaque to opencode; JSON null counts as none).
 // 2.4.2 has no "lost" state: outcome is succeeded, failed or interrupted, and time has created, updated, busy, idle,
 // viewed and archived, nothing else.
@@ -40,8 +40,26 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
         JsonObject? metadata = o.TryGetPropertyValue("metadata", out JsonNode? m) && m is not null
             ? m as JsonObject ?? throw Bad(what, $"session {ContextLine.Escape(id)} has metadata that is not an object")
             : null;
-        return new SessionInfo(id, directory, archived, metadata);
+        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id) };
     }
+
+    /// <summary>
+    /// <c>time.created</c> as a finite number of milliseconds; else a <see cref="LaunchException"/>.
+    /// </summary>
+    private static double CreatedOf(JsonObject time, string what, string id)
+    {
+        // Read from its JSON text: a number node built in code (an int, a long) gives no double through TryGetValue.
+        return time["created"] is JsonValue c && double.TryParse(c.ToJsonString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double ms)
+                                              && double.IsFinite(ms)
+            ? ms
+            : throw Bad(what, $"session {ContextLine.Escape(id)} has a time.created that is not a finite number");
+    }
+
+    /// <summary>
+    /// <c>time.created</c> (milliseconds since the epoch, as the server gives it): which of two orchestrator sessions of
+    /// a track is older (#228). 0 for a session built in code rather than read.
+    /// </summary>
+    public double Created { get; init; }
 
     /// <summary>
     /// The metadata's <c>track</c> when it is a string (any session may hold any metadata; null otherwise).

@@ -71,6 +71,27 @@ internal sealed class ProcFs(string root)
     }
 
     /// <summary>
+    /// #274: the executable of a process (the target of <c>&lt;root&gt;/&lt;pid&gt;/exe</c>, not followed further);
+    /// null when it cannot be read (gone, another user's process, a kernel thread).
+    /// </summary>
+    public string? Exe(int pid)
+    {
+        if (pid <= 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            return new FileInfo(Path.Combine(Root, pid.ToString(CultureInfo.InvariantCulture), "exe")).LinkTarget;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// The boot id (/proc/sys/kernel/random/boot_id), trimmed; null when it cannot be read.
     /// </summary>
     public string? BootId()

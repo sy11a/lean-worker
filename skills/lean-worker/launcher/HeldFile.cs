@@ -2,8 +2,11 @@
 // T5): opened with FileShare.None, which .NET on Unix takes as an exclusive flock(2) (non-blocking), so one writer holds
 // it at a time; a held file is tried again every Poll up to the caller's wait, then the open's IOException is thrown.
 // Never through a link: a link at the path is refused, and on Linux anything but a regular file with one link, checked
-// before every try (and by the caller again after the open); on Linux the open itself never follows a final link either
-// (m4, #257: O_NOFOLLOW with O_CREAT, then the stream opened on that same inode through /proc/self/fd).
+// before every try; callers do not check again after the open. On Linux the open itself never follows a final link
+// (m4, #257: O_NOFOLLOW with O_CREAT, then the stream opened on that same inode through /proc/self/fd), so it holds the
+// inode at the path at the moment of the open, and every holder of one path holds the same inode as long as nothing
+// replaces the path. The launcher never does; a same-user process could, but it can already write the state folder
+// (0700, the user's own) directly, so a check of the path after the open would guard against nothing new.
 
 namespace LeanWorker;
 
@@ -70,12 +73,22 @@ internal static class HeldFile
     public static void RefuseOther(string path, string what, string rule)
     {
         RefuseLink(path, what, rule);
-        if (!OperatingSystem.IsLinux() || NativeMethods.EntryOf(path) is not { } entry || (entry.Type is EntryType.Regular && entry.Links <= 1))
+        if (!IsOther(path))
         {
             return;
         }
 
         throw new IOException($"{ContextLine.Escape(path)} is not a regular file with one link; {what} is not written to it{rule}");
+    }
+
+    /// <summary>
+    /// Whether <see cref="RefuseOther"/> refuses <paramref name="path"/>: a symbolic link, or on Linux anything but a
+    /// regular file with one link (nothing there is not).
+    /// </summary>
+    public static bool IsOther(string path)
+    {
+        return StatusFile.IsLink(path)
+               || (OperatingSystem.IsLinux() && NativeMethods.EntryOf(path) is { } entry && !(entry.Type is EntryType.Regular && entry.Links <= 1));
     }
 
     /// <summary>
