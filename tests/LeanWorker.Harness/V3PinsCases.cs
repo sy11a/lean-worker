@@ -10,7 +10,8 @@ namespace LeanWorker.Harness;
 /// servers started as the unit starts them. Part 1: an npm entry is refused by <see cref="PluginPins.Check"/>; the
 /// pinned local plugin folder is loaded (listed active by <c>/api/plugin</c>); the check still passes after a start; a
 /// one-byte change is refused. Part 2: the project-config switches keep a probe in the home and in a client directory
-/// from loading (a hard gate), with a control run without them. Part 3 (measurements): <c>bunfig.toml</c> and
+/// from loading (a hard gate), with a control run without them that must load the config probes (folder entries of a
+/// project <c>opencode.json</c>, #307; the nested and hot config routes are HX-287-nested-plugin's). Part 3 (measurements): <c>bunfig.toml</c> and
 /// <c>.env</c> in the server's working directory (the allow-list must refuse them), and a pinned plugin's unsatisfied
 /// bare import. Part 4: a probe in an ancestor folder of the home must not load (hard gate); what a start and one prompt
 /// write into <c>.cache</c> and <c>.local</c>, the default plugins with and without the switch, git in the snapshot
@@ -132,7 +133,9 @@ public sealed class V3PinsCases
 
     /// <summary>
     /// Probes in <paramref name="dir"/>: <c>.opencode/plugin/probe.js</c>, <c>.opencode/plugins/probe.js</c>, and an
-    /// <c>opencode.json</c> whose <c>plugin</c> lists a probe folder (package.json with main, the form 2.4.2 loads).
+    /// <c>opencode.json</c> whose <c>plugins</c> lists a probe <em>folder</em> (package.json with main: 2.4.2 drops an
+    /// absolute file entry regardless of the switches, MEASURED.md HX-M7-plugin-load, and loads a folder entry,
+    /// HX-287-nested-plugin (6)/(8)); <see cref="SwitchesAsync"/> asserts the control row loads it (#307).
     /// </summary>
     private static void PlaceProjectProbes(MeasureRig rig, string dir, string tag)
     {
@@ -148,7 +151,7 @@ public sealed class V3PinsCases
             File.WriteAllBytes(Path.Combine(probe, file.RelativePath), file.Content);
         }
 
-        File.WriteAllText(Path.Combine(dir, "opencode.json"), new JsonObject { ["plugin"] = new JsonArray(probe) }.ToJsonString());
+        File.WriteAllText(Path.Combine(dir, "opencode.json"), new JsonObject { ["plugins"] = new JsonArray(probe) }.ToJsonString());
     }
 
     private static void RemoveProjectProbes(string dir)
@@ -166,6 +169,12 @@ public sealed class V3PinsCases
 
     private static string[] ProbeTags(string tag) => [tag + "-dotopencode-plugin", tag + "-dotopencode-plugins", tag + "-config"];
 
+    /// <summary>
+    /// The config probes (the <c>opencode.json</c> folder entries of the home and of the client directory), which the
+    /// control row (no project-config switches) must load, so the switches row's "no" for them means something (#307).
+    /// </summary>
+    private static readonly string[] _configProbes = ["home-config", "client-config"];
+
     private static async Task SwitchesAsync(V3Home v3, List<string> findings, CancellationToken cancel)
     {
         string client = Directory.CreateDirectory(Path.Combine(v3.Rig.Home.Work, "v3-client")).FullName;
@@ -179,6 +188,14 @@ public sealed class V3PinsCases
             if (switches && loaded.Length > 0)
             {
                 findings.Add("[part 2] 2.4.2 loads project config despite OPENCODE_DISABLE_PROJECT_CONFIG and the other switches: " + Join(loaded));
+            }
+
+            if (!switches)
+            {
+                // Not a production finding: a control that does not load the config probes makes the switches row vacuous.
+                string[] missing = [.. _configProbes.Where(tag => !loaded.Contains(tag, StringComparer.Ordinal))];
+                Assert.True(missing.Length is 0, "[part 2] the control row (no project-config switches) did not load the config probe(s) "
+                    + string.Join(", ", missing) + ", so the switches row's \"no\" proves nothing for the config route:\n" + v3.Rig.Seen);
             }
         }
 

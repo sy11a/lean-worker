@@ -12,9 +12,10 @@ namespace LeanWorker.Harness;
 /// all-zero usage-line branch) and counts them with the launcher's own parsers (<see cref="StepTokens"/>,
 /// <see cref="FillGauge"/>, <see cref="OpencodeRuntime"/>) and the meter's stop decision
 /// (<see cref="Meter.StopForNoUsage"/>): the streak reaches 3 and the stop decision fires there once, and the step
-/// with numbers resets it. It does not run the launcher: the stream handler's loop (HandleUsageLine,
-/// WorkerProcess's kill, the run's status) is re-implemented by <see cref="Rule"/>, and is covered by the stub-worker
-/// launch tests (NoUsageLaunchTests).
+/// with numbers resets it. It does not run the launcher: the stream handler's loop is re-implemented by
+/// <see cref="Rule"/>. The launcher's own loop (HandleUsageLine, WorkerProcess's kill, the run's status and exit 137) runs
+/// against 1.19.6 in <see cref="NoUsageLaunchCases"/> (#215), and against a stub worker in NoUsageLaunchTests; this case
+/// keeps what that one does not cover: 2.4.2's shape, the reset by a step with numbers, and the 1.19.6 <c>total</c> key.
 /// </summary>
 public sealed class NoUsageCases
 {
