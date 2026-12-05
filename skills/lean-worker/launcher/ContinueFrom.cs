@@ -466,14 +466,22 @@ internal static class ContinueFrom
     /// relative to it (<c>openat</c>, <c>O_NOFOLLOW</c>, <c>O_NONBLOCK</c>) and read as <see cref="ReadOpen"/> reads it:
     /// (bytes, null), (null, null) when it is not there, (null, reason) a refusal.
     /// </summary>
-    private static (byte[]? Bytes, string? Reason) ReadAt(int dirFd, string name)
+    private static (byte[]? Bytes, string? Reason) ReadAt(int dirFd, string name) =>
+        OpenAndRead(() => NativeMethods.OpenAtNoFollow(dirFd, name), notDirIsAbsent: false);
+
+    /// <summary>
+    /// Linux: opens a file through <paramref name="open"/> and reads it as <see cref="ReadOpen"/> reads it: (null, null)
+    /// when the open fails with <c>ENOENT</c> (or <c>ENOTDIR</c> when <paramref name="notDirIsAbsent"/>), "is a symbolic
+    /// link" on <c>ELOOP</c>, "cannot be read" on any other I/O or argument failure.
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) OpenAndRead(Func<int> open, bool notDirIsAbsent)
     {
         int fd;
         try
         {
-            fd = NativeMethods.OpenAtNoFollow(dirFd, name);
+            fd = open();
         }
-        catch (NativeCallException ex) when (ex.Errno is Enoent)
+        catch (NativeCallException ex) when (ex.Errno is Enoent || (notDirIsAbsent && ex.Errno is Enotdir))
         {
             return (null, null);
         }
@@ -512,28 +520,8 @@ internal static class ContinueFrom
         }
     }
 
-    private static (byte[]? Bytes, string? Reason) ReadHandle(string path)
-    {
-        int fd;
-        try
-        {
-            fd = NativeMethods.OpenNonBlocking(path, noFollow: true);
-        }
-        catch (NativeCallException ex) when (ex.Errno is Enoent or Enotdir)
-        {
-            return (null, null);
-        }
-        catch (NativeCallException ex) when (ex.Errno is Eloop)
-        {
-            return (null, "is a symbolic link");
-        }
-        catch (Exception ex) when (ex is IOException or ArgumentException)
-        {
-            return (null, "cannot be read");
-        }
-
-        return ReadOpen(fd);
-    }
+    private static (byte[]? Bytes, string? Reason) ReadHandle(string path) =>
+        OpenAndRead(() => NativeMethods.OpenNonBlocking(path, noFollow: true), notDirIsAbsent: true);
 
     /// <summary>
     /// Linux: the file open on <paramref name="fd"/> (closed here) checked on that descriptor to be a regular file and

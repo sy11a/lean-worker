@@ -145,23 +145,21 @@ internal static partial class NativeMethods
         return fd >= 0 ? fd : throw Failed("openat");
     }
 
-    private static int NoFollowFlag()
-    {
-        return RuntimeInformation.ProcessArchitecture switch
-        {
-            Architecture.X64 or Architecture.X86 => ONoFollowGeneric,
-            Architecture.Arm64 or Architecture.Arm => ONoFollowArm,
-            Architecture other => throw new IOException($"O_NOFOLLOW is not known for the {other} architecture"),
-        };
-    }
+    private static int NoFollowFlag() => ArchitectureFlag(ONoFollowGeneric, ONoFollowArm, "O_NOFOLLOW");
 
-    private static int DirectoryFlag()
+    private static int DirectoryFlag() => ArchitectureFlag(ODirectoryGeneric, ODirectoryArm, "O_DIRECTORY");
+
+    /// <summary>
+    /// The value of the open flag <paramref name="flagName"/> on this process's architecture: <paramref name="generic"/>
+    /// on x86/x64, <paramref name="arm"/> on Arm/Arm64; throws <see cref="IOException"/> on any other.
+    /// </summary>
+    private static int ArchitectureFlag(int generic, int arm, string flagName)
     {
         return RuntimeInformation.ProcessArchitecture switch
         {
-            Architecture.X64 or Architecture.X86 => ODirectoryGeneric,
-            Architecture.Arm64 or Architecture.Arm => ODirectoryArm,
-            Architecture other => throw new IOException($"O_DIRECTORY is not known for the {other} architecture"),
+            Architecture.X64 or Architecture.X86 => generic,
+            Architecture.Arm64 or Architecture.Arm => arm,
+            Architecture other => throw new IOException($"{flagName} is not known for the {other} architecture"),
         };
     }
 
