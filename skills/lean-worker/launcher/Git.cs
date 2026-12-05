@@ -130,6 +130,20 @@ internal static class Git
     }
 
     /// <summary>
+    /// <see cref="RunResultAsync"/> with git's messages untranslated (<c>LC_ALL=C</c>, <c>LANGUAGE</c> cleared), for a
+    /// caller that reads the standard error (<see cref="GitPlaces"/>: "not a git repository"). Nothing else changes: the
+    /// same safe options, the same config.
+    /// </summary>
+    internal static async Task<Result?> RunUntranslatedResultAsync(string dir, params string[] args)
+    {
+        ProcessStartInfo psi = Unpinned(dir, args);
+        psi.Environment["LC_ALL"] = "C";
+        psi.Environment["LANGUAGE"] = string.Empty;
+        using Process? p = Start(psi);
+        return p is null ? null : await FinishAsync(p).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// The start info of a call in <paramref name="dir"/>, with the safe options before the arguments.
     /// </summary>
     private static ProcessStartInfo Unpinned(string dir, string[] args)

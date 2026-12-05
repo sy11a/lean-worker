@@ -694,7 +694,7 @@ there after the SIGKILL are reported too (`note: process-group: N processes surv
 - quota before and after the run, and the percentage it used, on a subscription with a quota adapter;
 - the next model the run offered (`escalate_to`), if any;
 - the write scope, the files the run changed in the git working tree, and those outside the scope;
-- the verdict over the repository's own git metadata (`git_metadata_verified`: true when the launcher knows the run left the config and the hooks alone, false when it knows it changed them or could not tell), in a git working tree; a workspace that is not one has no metadata to watch, and the field is left out there;
+- the verdict over the repository's own git metadata (`git_metadata_verified`: true when the launcher knows the run left the config and the hooks alone, false when it knows it changed them or could not tell), in a git working tree; a workspace really outside git (git ran and found no repository, or no `.git` entry exists along its path, and none appeared during the run) has no metadata to watch, and the field is left out there; when git could not tell (not started, a timeout, a refusal, a broken repository) the field is false (#358);
 - the worktree the run owned (`worktree`: its path, its branch, whether it was removed or kept and why), when it had one;
 - the evidence lines (`evidence_lines`): the same facts the report's evidence block carries, one string per line.
 
