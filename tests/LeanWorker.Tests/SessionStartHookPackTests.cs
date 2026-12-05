@@ -44,7 +44,7 @@ public sealed class SessionStartHookPackTests : IDisposable
     /// Makes <paramref name="link"/> a second hard link to <paramref name="existing"/> (<c>ln</c> from a fixed path, an
     /// argument list, no shell).
     /// </summary>
-    private static void HardLink(string existing, string link)
+    internal static void HardLink(string existing, string link)
     {
         string ln = ((string[])["/usr/bin/ln", "/bin/ln"]).FirstOrDefault(p => File.Exists(p))
             ?? throw new InvalidOperationException("no ln at /usr/bin or /bin");
@@ -224,8 +224,13 @@ public sealed class SessionStartHookPackTests : IDisposable
         SessionStartRig.Result result = await _rig.RunAsync(SessionStartRig.Input(source: "resume"));
 
         Assert.True(how is "a directory" ? Directory.Exists(record) : File.Exists(record));
-        Assert.Equal(RefusalOf("opencode session " + Holder), result.Context);
-        Assert.Equal(Holder, _rig.ReadRecord(_rig.TakenFile(SessionStartRig.Session))["takenBy"]!.GetValue<string>());
+        // #354 (round 2): a folder at the record path is a read that failed (its content unknown): it refuses the session
+        // before the opencode holder is looked at, and names the file; the holder it names is unknown.
+        (string refusal, string takenBy) = how is "a directory"
+            ? ($"track repo has an orchestrator record file that cannot be read ({record}: the record is not a regular file); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track", "unknown")
+            : (RefusalOf("opencode session " + Holder), Holder);
+        Assert.Equal(refusal, result.Context);
+        Assert.Equal(takenBy, _rig.ReadRecord(_rig.TakenFile(SessionStartRig.Session))["takenBy"]!.GetValue<string>());
         Assert.DoesNotContain(result.ErrorLines, l => l.Contains("no record written", StringComparison.Ordinal));
         // RemoveRegular skips what is not a regular file with one link (no throw), so the #272 line is not written either.
         Assert.DoesNotContain(result.ErrorLines, l => l.Contains("could not be removed", StringComparison.Ordinal));

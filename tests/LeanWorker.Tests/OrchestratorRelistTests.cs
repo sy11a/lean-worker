@@ -129,8 +129,10 @@ public sealed class OrchestratorRelistTests : IDisposable
         string[] tail = archiveAnswers ? [ListTrack, "PATCH /api/session/" + id, "GET /api/session/" + id] : [ListTrack, "PATCH /api/session/" + id];
         Assert.Equal(tail, _rig.Calls()[^tail.Length..], StringComparer.Ordinal);
         Assert.Equal(archiveAnswers, _rig.Server.Find(id)!["time"]!["archived"] is not null);
-        Assert.Contains($"track {RepoName} could not be listed again after the create (I3): ", stderr, StringComparison.Ordinal);
-        Assert.Contains($"the new orchestrator session {id} " + (archiveAnswers ? "is archived" : "could not be archived ("), stderr, StringComparison.Ordinal);
+        // m6: the list's failure, then "; track … (I3); the new orchestrator session …" (one helper for every archive-then-refuse).
+        Assert.StartsWith("lean-worker opencode2 orchestrator: the opencode 2 ", stderr, StringComparison.Ordinal);
+        Assert.Contains("HTTP 500", stderr, StringComparison.Ordinal);
+        Assert.Contains($"; track {RepoName} could not be listed again after the create (I3); the new orchestrator session {id} " + (archiveAnswers ? "is archived" : "could not be archived ("), stderr, StringComparison.Ordinal);
         Assert.Contains((archiveAnswers ? "is archived" : "archive it by hand") + ", and no orchestrator was started", stderr, StringComparison.Ordinal);
     }
 
@@ -179,7 +181,8 @@ public sealed class OrchestratorRelistTests : IDisposable
         string[] tail = archiveThrows ? [ListTrack, "PATCH /api/session/" + id] : [ListTrack, "PATCH /api/session/" + id, "GET /api/session/" + id];
         Assert.Equal(tail, _rig.Calls()[^tail.Length..], StringComparer.Ordinal);
         Assert.Equal(!archiveThrows, _rig.Server.Find(id)!["time"]!["archived"] is not null);
-        Assert.Contains($"track {RepoName} could not be listed again after the create (I3): {Thrown(kind, RelistFails).Message}; the new orchestrator session {id} ", stderr, StringComparison.Ordinal);
+        // m6: the re-list's reason first, then "; track … (I3); the new orchestrator session …".
+        Assert.Contains($"{Thrown(kind, RelistFails).Message}; track {RepoName} could not be listed again after the create (I3); the new orchestrator session {id} ", stderr, StringComparison.Ordinal);
         if (archiveThrows)
         {
             Assert.Contains($"could not be archived ({Thrown(kind, ArchiveFails).Message}); archive it by hand, and no orchestrator was started", stderr, StringComparison.Ordinal);

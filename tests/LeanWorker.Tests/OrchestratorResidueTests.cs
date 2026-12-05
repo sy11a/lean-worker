@@ -227,8 +227,12 @@ public sealed class OrchestratorResidueTests : IDisposable
         Assert.Contains("); archive it by hand, and no orchestrator was started", stderr, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// m3: the create answered with another session's id (<see cref="LaunchException.NotAskedFor"/>): that session may be
+    /// a live one, so it is not archived (no PATCH, no read-back) and the start is refused.
+    /// </summary>
     [Fact]
-    public async Task A_create_answered_with_another_session_archives_that_session_and_is_exit_2Async()
+    public async Task A_create_answered_with_another_session_archives_nothing_and_is_exit_2Async()
     {
         string main = await _rig.NewRepoAsync();
         string other = SessionMeta.SessionIdPrefix + new string('a', 24);
@@ -253,9 +257,51 @@ public sealed class OrchestratorResidueTests : IDisposable
         Assert.Empty(stdout);
         string id = _rig.CreatedId();
         Assert.NotEqual(other, id, StringComparer.Ordinal);
-        Assert.Equal(["POST /api/session", "PATCH /api/session/" + other, "GET /api/session/" + other], _rig.Calls()[^3..], StringComparer.Ordinal);
-        Assert.NotNull(server.Find(other)!["time"]!["archived"]);
-        Assert.Contains($"the opencode 2 server created session {other} instead of {id}; the orchestrator session {other} the server answered the create with is archived, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        // The create is the last call: no confirm GET, no PATCH of either session, no read-back.
+        Assert.Equal("POST /api/session", _rig.Calls()[^1]);
+        Assert.DoesNotContain(_rig.Server.Requests, r => r.Method is "PATCH");
+        Assert.DoesNotContain(_rig.Calls(), c => c.EndsWith("/api/session/" + other, StringComparison.Ordinal));
+        Assert.Null(server.Find(other)!["time"]!["archived"]);
+        Assert.Contains($"the opencode 2 server created session {other} instead of {id}; the orchestrator session {other} the server answered the create with is not archived: not this start's session, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("is archived", stderr, StringComparison.Ordinal);
+        await _rig.AssertLockFreeAsync();
+    }
+
+    /// <summary>
+    /// m3: the create answered with the id asked for, but the confirm GET finds an existing session with that id that is
+    /// not this start's (another directory: answered unchanged, <see cref="LaunchException.NotAskedFor"/>): it is not
+    /// archived, and the start is refused with exit 2.
+    /// </summary>
+    [Fact]
+    public async Task A_confirm_that_finds_an_existing_session_answered_unchanged_archives_nothing_and_is_exit_2Async()
+    {
+        string main = await _rig.NewRepoAsync();
+        FakeV2Server server = _rig.Server;
+        server.Before = (request, _) =>
+        {
+            if (!IsSessionGet(request))
+            {
+                return Task.FromResult<HttpResponseMessage?>(null);
+            }
+
+            // The session of that id as another start left it: in another directory.
+            string asked = request.RequestUri!.AbsolutePath["/api/session/".Length..];
+            SessionMeta meta = SessionMeta.ForOrchestrator(RepoName, "20261130-115959-orchestrator-0badc0de", 1, "/x/handoff.md");
+            JsonObject existing = FakeV2Server.Session(asked, "/elsewhere", meta.ToJson());
+            return Task.FromResult<HttpResponseMessage?>(FakeV2Server.Answer(HttpStatusCode.OK, new JsonObject { ["data"] = existing }.ToJsonString()));
+        };
+        server.AnswersPatch = true;
+
+        (int code, string stdout, string stderr) = await OrchestratorStartRig.RunAsync(_rig.Host(main));
+
+        Assert.Equal(2, code);
+        Assert.Empty(stdout);
+        string id = _rig.CreatedId();
+        Assert.Equal(["POST /api/session", "GET /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
+        Assert.DoesNotContain(_rig.Server.Requests, r => r.Method is "PATCH");
+        Assert.Contains($"the opencode 2 session {id} is not the one the launcher asked for (", stderr, StringComparison.Ordinal);
+        Assert.Contains($"; an existing session with this id is answered unchanged; the orchestrator session {id} the server answered the create with is not archived: not this start's session, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        await _rig.AssertLockFreeAsync();
     }
 
     // ---- #285: exit 8 and 9 kept after the create, and the archive read back

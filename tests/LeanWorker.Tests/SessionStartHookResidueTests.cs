@@ -8,7 +8,9 @@ namespace LeanWorker.Tests;
 
 /// <summary>
 /// The session-start hook (<see cref="SessionStartRig"/>): #354, a whole record of another session whose pid cannot be
-/// checked (stale) refuses the session, while a file that holds no usable record is replaced; #353, a refused session's
+/// checked (stale) refuses the session, as does a record file whose read failed or that is no regular file with one link,
+/// while a regular single-link file whose content is no record is replaced (<c>ReadFailed</c> and <c>Unparseable</c>
+/// never both set); #353, a refused session's
 /// env file ends with <c>unset LEAN_WORKER_TRACK</c>, a session that is not refused gets no unset; #352, a refused
 /// session's file is <c>&lt;track@&gt;+taken.&lt;8 hex&gt;.json</c>, a name no valid track has, so the record of a track
 /// named <c>&lt;t&gt;.taken.&lt;8 hex&gt;</c> stays when track <c>&lt;t&gt;</c>'s hook refuses a session; files of the old
@@ -82,14 +84,18 @@ public sealed class SessionStartHookResidueTests : IDisposable
         Assert.Equal("unset LEAN_WORKER_TRACK\n", await File.ReadAllTextAsync(EnvFile, Token));
     }
 
+    /// <summary>
+    /// A regular file with one link whose content was read and is no record (#271: it names no holder), or the same
+    /// session's record, is replaced. #354 round 2: "a FIFO" and "unreadable" moved to
+    /// <see cref="A_record_file_whose_read_failed_or_that_is_no_regular_single_link_file_refuses_the_sessionAsync"/>.
+    /// </summary>
     [Theory]
     [InlineData("empty")]
     [InlineData("a JSON array")]
+    [InlineData("not JSON")]
     [InlineData("no pid")]
     [InlineData("no track")]
     [InlineData("no schema")]
-    [InlineData("a FIFO")]
-    [InlineData("unreadable")]
     [InlineData("the same session, its pid not checkable")]
     public async Task A_file_with_no_usable_record_or_the_same_sessions_is_replacedAsync(string how)
     {
@@ -97,17 +103,7 @@ public sealed class SessionStartHookResidueTests : IDisposable
         _ = Directory.CreateDirectory(_rig.Folder);
         JsonObject whole = new() { ["schema"] = 1, ["track"] = SessionStartRig.Track, ["sessionId"] = Other, ["pid"] = OtherPid, ["startTicks"] = OtherTicks, ["bootId"] = FakeProcRoot.DefaultBoot };
         _rig.Proc.Add(OtherPid, OtherTicks, comm: "claude");
-        if (how is "a FIFO")
-        {
-            await Fifo.MakeAsync(file);
-        }
-        else if (how is "unreadable")
-        {
-            Assert.SkipWhen(Environment.UserName is "root", "root reads a file of mode 0000");
-            await File.WriteAllTextAsync(file, whole.ToJsonString(), Token);
-            File.SetUnixFileMode(file, UnixFileMode.None);
-        }
-        else if (how is "the same session, its pid not checkable")
+        if (how is "the same session, its pid not checkable")
         {
             _rig.Proc.Remove(OtherPid);
             _rig.Proc.AddUnreadable(OtherPid);
@@ -124,9 +120,11 @@ public sealed class SessionStartHookResidueTests : IDisposable
             {
                 "empty" => string.Empty,
                 "a JSON array" => "[1,2]",
+                "not JSON" => "{ not json",
                 _ => whole.ToJsonString(),
             };
             await File.WriteAllTextAsync(file, content, Token);
+            Assert.Equal<(EntryType, uint)?>((EntryType.Regular, 1u), PluginPins.Entry(file));
         }
 
         SessionStartRig.Result result = await _rig.RunAsync();
@@ -134,6 +132,165 @@ public sealed class SessionStartHookResidueTests : IDisposable
         AssertOwnRecord();
         Assert.Empty(result.Output);
         Assert.Empty(TakenNames());
+    }
+
+    /// <summary>
+    /// #354 round 2: a record file whose content could not be read (no access, a folder: <c>ReadFailed</c>), or whose
+    /// content reads as no record but that is no regular file with one link (a FIFO, a second hard link:
+    /// <c>Unparseable</c>), may be a live holder's record: the session is refused, the refusal names the file, and the
+    /// entry is left as it was (nothing written to it; only the session's own refused file is written).
+    /// </summary>
+    [Theory]
+    [InlineData("unreadable", "the record cannot be read")]
+    [InlineData("a folder", "the record is not a regular file")]
+    [InlineData("a FIFO", "it is not a regular file with one link")]
+    [InlineData("two links, no record", "it is not a regular file with one link")]
+    public async Task A_record_file_whose_read_failed_or_that_is_no_regular_single_link_file_refuses_the_sessionAsync(string how, string problem)
+    {
+        string file = _rig.RecordFile();
+        _ = Directory.CreateDirectory(_rig.Folder);
+        string elsewhere = Path.Combine(_rig.Base, "elsewhere.json");
+        string? content = null;
+        if (how is "unreadable")
+        {
+            Assert.SkipWhen(Environment.UserName is "root", "root reads a file of mode 0000");
+            _rig.Proc.Add(OtherPid, OtherTicks, comm: "claude");
+            _rig.WriteRecord(file, Other, OtherPid, OtherTicks);
+            File.SetUnixFileMode(file, UnixFileMode.None);
+        }
+        else if (how is "a folder")
+        {
+            _ = Directory.CreateDirectory(file);
+        }
+        else if (how is "a FIFO")
+        {
+            await Fifo.MakeAsync(file);
+        }
+        else
+        {
+            content = "{ not json";
+            await File.WriteAllTextAsync(file, content, Token);
+            SessionStartHookPackTests.HardLink(file, elsewhere);
+        }
+
+        (EntryType Type, uint Links)? entry = PluginPins.Entry(file);
+        long? length = how is "unreadable" ? new FileInfo(file).Length : null;
+        _rig.Env[SessionStartHook.EnvFileVariable] = EnvFile;
+
+        SessionStartRig.Result result = await _rig.RunAsync();
+
+        string refusal = $"track repo has an orchestrator record file that cannot be read ({file}: {problem}); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track";
+        Assert.Equal(refusal, result.Context);
+        Assert.Equal(SessionStartRig.Prefix + refusal, Assert.Single(result.ErrorLines));
+        // The entry is as it was.
+        Assert.Equal(entry, PluginPins.Entry(file));
+        if (how is "unreadable")
+        {
+            Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(file));
+            Assert.Equal(length, new FileInfo(file).Length);
+        }
+        else if (content is not null)
+        {
+            Assert.Equal(content, await File.ReadAllTextAsync(file, Token));
+            Assert.Equal(content, await File.ReadAllTextAsync(elsewhere, Token));
+        }
+        else if (how is "a folder")
+        {
+            Assert.Empty(Directory.EnumerateFileSystemEntries(file));
+        }
+
+        // Only the session's own refused file is written; the holder it names is unknown.
+        Assert.Equal([Path.GetFileName(_rig.TakenFile(SessionStartRig.Session))], TakenNames(), StringComparer.Ordinal);
+        JsonObject taken = _rig.ReadRecord(_rig.TakenFile(SessionStartRig.Session));
+        Assert.Equal((SessionStartRig.Session, "unknown"), (taken["sessionId"]!.GetValue<string>(), taken["takenBy"]!.GetValue<string>()));
+        Assert.Equal("unset LEAN_WORKER_TRACK\n", await File.ReadAllTextAsync(EnvFile, Token));
+    }
+
+    // ---- #354 round 2: ReadFailed and Unparseable are never both set
+
+    /// <summary>
+    /// The record entry at <paramref name="file"/> as <paramref name="how"/> says.
+    /// </summary>
+    private async Task EntryAsync(string how, string file)
+    {
+        _ = Directory.CreateDirectory(_rig.Folder);
+        if (how is "unreadable")
+        {
+            Assert.SkipWhen(Environment.UserName is "root", "root reads a file of mode 0000");
+            _rig.WriteRecord(file, Other, OtherPid, OtherTicks);
+            File.SetUnixFileMode(file, UnixFileMode.None);
+        }
+        else if (how is "a FIFO")
+        {
+            await Fifo.MakeAsync(file);
+        }
+        else if (how is "a folder")
+        {
+            _ = Directory.CreateDirectory(file);
+        }
+        else if (how is "a link")
+        {
+            string target = Path.Combine(_rig.Base, "target.json");
+            _rig.WriteRecord(target, Other, OtherPid, OtherTicks);
+            _ = File.CreateSymbolicLink(file, target);
+        }
+        else if (how is "valid content")
+        {
+            _rig.Proc.Add(OtherPid, OtherTicks, comm: "claude");
+            _rig.WriteRecord(file, Other, OtherPid, OtherTicks);
+        }
+        else if (how is not "missing")
+        {
+            string text = how switch
+            {
+                "not JSON" => "{ not json",
+                "empty" => string.Empty,
+                _ => new JsonObject { ["schema"] = 1, ["track"] = SessionStartRig.Track, ["sessionId"] = Other }.ToJsonString(),
+            };
+            await File.WriteAllTextAsync(file, text, Token);
+        }
+    }
+
+    [Theory]
+    [InlineData("unreadable", true, false)]
+    [InlineData("a folder", true, false)]
+    [InlineData("a link", true, false)]
+    [InlineData("a FIFO", false, true)]
+    [InlineData("valid content", false, false)]
+    [InlineData("not JSON", false, true)]
+    [InlineData("empty", false, true)]
+    [InlineData("no pid", false, true)]
+    [InlineData("missing", false, false)]
+    public async Task A_records_ReadFailed_and_Unparseable_are_never_both_setAsync(string how, bool readFailed, bool unparseable)
+    {
+        string file = _rig.RecordFile();
+        await EntryAsync(how, file);
+
+        ClaudeRecordSource.Record record = ClaudeRecordSource.ReadFile(file, _rig.Proc.Fs, FakeProcRoot.DefaultBoot, ReadBudget.Default());
+
+        Assert.Equal((readFailed, unparseable), (record.ReadFailed, record.Unparseable));
+        Assert.False(record.ReadFailed && record.Unparseable);
+        Assert.Equal(how is "valid content" ? StatusStates.Running : StatusStates.Stale, record.State);
+        Assert.Equal(how is "valid content" ? OtherPid : null, record.Pid);
+    }
+
+    /// <summary>
+    /// A file whose length changes between the reader's stat and its read ("changed while it was read"): a sysfs file
+    /// reports 4096 bytes and gives fewer. Its content is unknown, so it is <c>ReadFailed</c>, never <c>Unparseable</c>.
+    /// </summary>
+    [Fact]
+    public void A_record_file_that_changed_while_it_was_read_is_ReadFailed_not_Unparseable()
+    {
+        const string Sys = "/sys/devices/system/cpu/online";
+        // sysfs reports a page (4096) for a file of a few bytes (File.ReadAllBytes itself throws on that mismatch).
+        Assert.SkipUnless(File.Exists(Sys) && new FileInfo(Sys).Length is 4096, "needs a sysfs file that reports 4096 bytes");
+
+        ClaudeRecordSource.Record record = ClaudeRecordSource.ReadFile(Sys, _rig.Proc.Fs, FakeProcRoot.DefaultBoot, ReadBudget.Default());
+
+        Assert.Equal("the record changed while it was read", record.Problem);
+        Assert.True(record.ReadFailed);
+        Assert.False(record.Unparseable);
+        Assert.Null(record.Pid);
     }
 
     // ---- #353: a refused session unsets the track
