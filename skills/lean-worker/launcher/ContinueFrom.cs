@@ -361,7 +361,10 @@ internal static class ContinueFrom
         }
         catch (NativeCallException ex) when (ex.Errno is Enotdir)
         {
-            return RefusedDir($"its run dir {shown} is not a folder");
+            // On Linux O_DIRECTORY|O_NOFOLLOW on a symlink fails with ENOTDIR, not ELOOP: an lstat tells the two apart.
+            return RefusedDir(IsSymlink(dir)
+                ? $"its run dir {shown} is a symbolic link"
+                : $"its run dir {shown} is not a folder");
         }
         catch (NativeCallException ex) when (ex.Errno is Enoent)
         {
@@ -370,6 +373,22 @@ internal static class ContinueFrom
         catch (Exception ex) when (ex is IOException or ArgumentException)
         {
             return RefusedDir($"its run dir {shown} cannot be opened");
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="dir"/> itself is a symbolic link (an lstat, as in <see cref="CheckPinned"/>); false when
+    /// that cannot be told (the refusal then says "not a folder").
+    /// </summary>
+    private static bool IsSymlink(string dir)
+    {
+        try
+        {
+            return NativeMethods.IdentityOf(dir) is { Type: EntryType.Symlink };
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            return false;
         }
     }
 

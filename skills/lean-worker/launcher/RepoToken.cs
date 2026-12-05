@@ -27,7 +27,8 @@ internal static class RepoToken
     /// #243, #358: the workspace's place towards git, taken before the worker. <c>Root</c>: the working tree's root
     /// (null unless inside one, as <see cref="RootAsync"/>). <c>Outside</c>: true only when the workspace is really
     /// outside git (<see cref="GitPlaces.Classify"/>); a null root with <c>Outside</c> false is an unknown verdict (git
-    /// failed). <c>Entries</c>: the <c>.git</c> entries along the path at that moment, for <see cref="Appeared"/>.
+    /// failed). <c>Entries</c>: the git markers (<c>.git</c>, <c>HEAD</c>, <c>commondir</c>; <see cref="GitPlaces"/>) along
+    /// the path at that moment, for <see cref="Appeared"/>.
     /// </summary>
     public static async Task<(string? Root, bool Outside, IReadOnlyList<string>? Entries)> ProbeAsync(string workspace)
     {
@@ -39,7 +40,7 @@ internal static class RepoToken
     }
 
     /// <summary>
-    /// #243: whether a <c>.git</c> entry appeared along <paramref name="workspace"/>'s path since
+    /// #243: whether a git marker (a <c>.git</c>, <c>HEAD</c> or <c>commondir</c>) appeared along <paramref name="workspace"/>'s path since
     /// <paramref name="before"/> (from <see cref="ProbeAsync"/>), checked after the worker without running git; true
     /// when that cannot be told (<see cref="GitPlaces.Appeared"/>).
     /// </summary>

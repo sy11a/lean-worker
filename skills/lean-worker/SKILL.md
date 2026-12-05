@@ -333,11 +333,18 @@ The launcher checks the end states in this order (the first that applies wins): 
   inbox as `previous-report.md`, and the new run records `continuesFrom` (the previous run id) and its
   `generation` (the previous one's + 1) in `summary.json` and `status.json`. A run without a
   `report.md` cannot be continued (exit 2). The `continue:` line is offered in a folder that is really
-  outside git too: git ran and found no repository, or no `.git` entry exists in the folder or any
-  folder above it. When git could not tell (not installed, a timeout, a "dubious ownership" refusal,
-  a broken repository), or a `.git` entry appeared during the run, the launcher could not check the
-  git metadata: no `continue:` line, `git_metadata_verified: false`, and `--continue-from` refuses
-  that run. Never resume the old session; it would re-read the whole context.
+  outside git too: git ran and found no repository and the folder itself has no git marker, or no
+  marker exists in the folder or any folder above it. A marker is an entry named `.git` (an empty
+  `.git` folder, which the v2 sandbox leaves behind, does not count), `HEAD` or `commondir` (git
+  takes a folder that is itself a git dir). When git could not tell (not installed, a timeout, a
+  "dubious ownership" refusal, a broken repository, a bare repository, a `HEAD` in the folder), a
+  name on the path cannot be checked, or a marker appeared during the run (an empty `.git` filled
+  counts), the launcher could not check the git metadata: no `continue:` line,
+  `git_metadata_verified: false`, and `--continue-from` refuses that run. Limits: a marker above
+  the folder that git ignored and that is repaired in place is not seen; `GIT_CEILING_DIRECTORIES`
+  or a filesystem boundary hides a repository past it from git and from this check alike; the
+  check runs once, right after the worker exits. Never resume the old session; it would re-read the
+  whole context.
 - An `escalate:` line means the run failed on a model that has a next one in the profile's chain.
   Offer it to the user in one sentence; run it only on their go.
 - `status: budget-exceeded`: the spend reached the budget. The worker's tools were blocked and it got

@@ -1482,8 +1482,9 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// #243: in a workspace that was outside git before the worker, whether the worker created a <c>.git</c> entry in
-    /// it or in a folder above it (<see cref="RepoToken.Appeared"/>, no git run). One that did leaves a repository the
+    /// #243: in a workspace that was outside git before the worker, whether the worker created a git marker (a
+    /// <c>.git</c> that is not an empty folder, a <c>HEAD</c>, a <c>commondir</c>) in it or in a folder above it
+    /// (<see cref="RepoToken.Appeared"/>, no git run). One that did leaves a repository the
     /// launcher never watched: the run is then reported as unverified (no <c>continue:</c> line,
     /// <c>git_metadata_verified: false</c>), with a note.
     /// </summary>
