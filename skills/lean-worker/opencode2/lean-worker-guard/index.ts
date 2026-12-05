@@ -505,17 +505,22 @@ const BWRAP = "/usr/bin/bwrap"
 // outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from inside the namespace
 // (`kill -KILL $PPID`, the command's own `kill -KILL -1`), so the epilogue still runs, and its exit kills every process
 // left in the namespace. Before this bwrap's own pid 1 could wait on a background process a command left running
-// (`(sleep 4242 &)`) after its parent bwrap was gone, as --die-with-parent did not end it (kept for the timeout or
-// abort route). A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`). The `kill` runs with its stderr
+// (`(sleep 4242 &)`) after its parent bwrap was gone. A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`).
+// #343: bwrap runs the outer script through PID1_DEATH_SIGNAL (FloorV2.PidOneDeathSignal): `setpriv --pdeathsig KILL`
+// arms pid 1's parent-death signal against the outer bwrap and execs the script (pid 1 stays the script), so the
+// timeout or abort route (the outer bwrap killed) still ends the sandbox. It replaces --die-with-parent, which also
+// armed the signal on the outer bwrap against the opencode-pty *thread* that spawned it: that short-lived thread's exit
+// SIGKILLed a slow-starting bwrap during its setup (2.4.2: `Exit code: 137 (SIGKILL)`), and the command still ran. The `kill` runs with its stderr
 // closed (`2>&-`), not sent to /dev/null: a command could replace /dev/null in a writable /dev with a FIFO, and
 // opening it would block pid 1 in the epilogue. The script holds no `'`, `?`, `*` or backslash (the floor's wildcard
 // reads `?` and `*`), so the floor rules match it literally; `${PIPESTATUS[0]}` stands for `$?` for that reason.
 const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
-const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
+const PID1_DEATH_SIGNAL = ["/usr/bin/setpriv", "--pdeathsig", "KILL"]
+const WRAP_TAIL = " -- " + PID1_DEATH_SIGNAL.join(" ") + " /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
 const REFUSED = ": 'lean-worker-guard refused' "
 // The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape. --as-pid-1
 // (#331): the outer script of WRAP_TAIL is the namespace's pid 1; checkBwrap probes with it.
-const SANDBOX_HEAD = [BWRAP, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
+const SANDBOX_HEAD = [BWRAP, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
   "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"]
 const KNOWN_HOOKS = new Set(["tool:execute.before", "tool:execute.after", "permission:evaluate"])
 const HOOKS: ReadonlyArray<readonly [string, string]> = [["tool", "execute.before"], ["tool", "execute.after"], ["permission", "evaluate"]]
@@ -637,7 +642,7 @@ const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; w
 // and real) masked (required when it exists now); then the parts FloorV2 takes from the operator's machine, which the
 // guard cannot list itself, each held to a form that cannot uncover anything: protected folders (`--ro-bind P P` or a
 // masked P, P under a writable bind and neither at, under nor over a hidden path) and masked sockets
-// (`--ro-bind /dev/null S`); last, exactly the environment part and `-- /bin/bash -c`.
+// (`--ro-bind /dev/null S`); last, exactly the environment part and WRAP_TAIL (`setpriv`, then the epilogue script).
 const checkShape = (prefix: string, directory: string, runDir: string, rules: Rule[]): void => {
   const bad = (why: string): never => { throw new Error("the floor's sandbox prefix is not of the expected shape: " + why) }
   const t = prefix.split(" ")
@@ -743,7 +748,8 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
     "--setenv", "XDG_CONFIG_HOME", home + "/.config", "--setenv", "XDG_DATA_HOME", home + "/.local/share",
     "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache"]
   for (const tok of env) take(tok, "the environment part")
-  // #331: exactly the fixed tail with its epilogue script, token by token; the old `-- /bin/bash -c` end is refused.
+  // #331, #343: exactly the fixed tail (setpriv, then the epilogue script), token by token; an older end
+  // (`-- /bin/bash -c`, or the script without setpriv) is refused.
   for (const tok of WRAP_TAIL.trim().split(" ")) take(tok, "the shell and its epilogue")
   if (k !== t.length) bad("tokens after the shell's epilogue")
 }
@@ -914,7 +920,7 @@ let bwrapRuns = false
 const checkBwrap = (): boolean => {
   try {
     if (!existsSync(BWRAP)) return false
-    const r = spawnSync(BWRAP, ["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+    const r = spawnSync(BWRAP, ["--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", ...PID1_DEATH_SIGNAL, "/bin/true"],
       { timeout: 10000, stdio: "ignore", env: {} })
     return r.status === 0
   } catch {

@@ -284,6 +284,13 @@ internal static class V2WorkerChecks
 
     private static string? RunsSandbox(string bwrap)
     {
+        // #343: a missing setpriv is named as such, not as a bwrap failure (the probe below would fail closed either way).
+        string setpriv = FloorV2.PidOneDeathSignal[0];
+        if (!File.Exists(setpriv))
+        {
+            return $"{setpriv} is missing (the sandbox's pid 1 starts through `setpriv --pdeathsig KILL`, util-linux 2.33 or later)";
+        }
+
         ProcessStartInfo psi = new(bwrap)
         {
             UseShellExecute = false,
@@ -291,7 +298,8 @@ internal static class V2WorkerChecks
             RedirectStandardError = true,
             RedirectStandardInput = true,
         };
-        foreach (string arg in (string[])["--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"])
+        // #343: pid 1 starts through FloorV2.PidOneDeathSignal, so a missing setpriv (or one without --pdeathsig) fails here.
+        foreach (string arg in (string[])["--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", .. FloorV2.PidOneDeathSignal, "/bin/true"])
         {
             psi.ArgumentList.Add(arg);
         }

@@ -96,8 +96,23 @@ const isRefused = (c: any): boolean => String(c.input.command).startsWith(REFUSE
 // The refusal's text: the marker's quoted word, unquoted.
 const reasonOf = (c: any): string => String(c.input.command).slice(REFUSED.length).replace(/^'|'$/g, "").replaceAll("'\\''", "'")
 // #331: the fixed end of every sandbox prefix (FloorV2.ShellScript, ShellScriptName; the guard's WRAP_TAIL).
+// #343: pid 1 starts through setpriv (FloorV2.PidOneDeathSignal; the guard's PID1_DEATH_SIGNAL), --die-with-parent dropped.
 const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
-const WRAP_TAIL = " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
+const SETPRIV = " /usr/bin/setpriv --pdeathsig KILL"
+const WRAP_TAIL = " --" + SETPRIV + " /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
+// #343: the forges of the setpriv tail and the dropped flag; each must be refused by the shape check.
+const FORGES_343: Array<[string, string, string]> = [
+  ["the #331 tail without setpriv", " --" + SETPRIV + " /bin/bash -c '", " -- /bin/bash -c '"],
+  ["the pre-#331 tail (-- /bin/bash -c '<cmd>')", " --" + SETPRIV + " /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell", " -- /bin/bash -c"],
+  ["setpriv before --", " --" + SETPRIV + " /bin/bash -c '", SETPRIV + " -- /bin/bash -c '"],
+  ["setpriv after the shell", " --" + SETPRIV + " /bin/bash -c '", " -- /bin/bash" + SETPRIV + " -c '"],
+  ["--die-with-parent back in the head", "/usr/bin/bwrap --new-session ", "/usr/bin/bwrap --die-with-parent --new-session "],
+  ["--die-with-parent added to the tail", " --" + SETPRIV + " /bin/bash -c '", " --die-with-parent --" + SETPRIV + " /bin/bash -c '"],
+  ["another parent-death signal", " --pdeathsig KILL ", " --pdeathsig TERM "],
+  ["the signal as one --pdeathsig=KILL token", " --pdeathsig KILL ", " --pdeathsig=KILL "],
+  ["another setpriv path", " -- /usr/bin/setpriv ", " -- /bin/setpriv "],
+  ["an extra setpriv option", " --pdeathsig KILL ", " --pdeathsig KILL --reset-env "],
+]
 // The floor's sandbox prefix: its shell rule's text up to and including the script's name (`lean-worker-shell`), before
 // the rule's own quoted pattern.
 const wrapOf = (floor: string): string => {
@@ -385,10 +400,12 @@ test("shape: a forged prefix is refused (every tool, as the session cannot be re
     ["a writable bind of the v2 home", forge(fx.floors.bash, "--bind " + fx.runDir + "/sandbox/tmp /tmp", "--bind " + fx.home + " " + fx.home + " --bind " + fx.runDir + "/sandbox/tmp /tmp")],
     ["no --unshare-pid", forge(fx.floors.bash, " --unshare-pid", "")],
     ["a password variable kept", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", "")],
-    ["an extra token after -c", forge(fx.floors.bash, " -- /bin/bash -c", " -- /bin/bash -c -x")],
+    ["an extra token after -c", forge(fx.floors.bash, " KILL /bin/bash -c '", " KILL /bin/bash -c -x '")],
     // #331: the outer script as the namespace's pid 1 and its epilogue, token by token.
     ["no --as-pid-1", forge(fx.floors.bash, " --as-pid-1", "")],
-    ["the old tail (-- /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
+    ["the tail without its script (-- setpriv ... /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
+    // #343: setpriv right after --, exactly its three tokens, and no --die-with-parent.
+    ...FORGES_343.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
     ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "")],
     ["the epilogue's stderr sent to /dev/null (the pre-review script)", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; ")],
     ["another script name", forge(fx.floors.bash, "' lean-worker-shell", "' lw-shell")],
@@ -412,10 +429,36 @@ test("shape (#331): the prefix has --as-pid-1 after --unshare-pid and ends with 
   for (const c of ["'", "?", "*", "\\"]) expect(!SHELL_SCRIPT.includes(c), "the script holds " + c)
   // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
   for (const [from, to] of [[" --as-pid-1", ""], [" '" + SHELL_SCRIPT + "' lean-worker-shell", ""], ["kill -KILL -1 2>&-; ", ""],
-    ["kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; "],
-    ["' lean-worker-shell", "' lw-shell"], ["' lean-worker-shell", "' lean-worker-shell -x"]]) {
+    ["kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; "], [" KILL /bin/bash -c '", " KILL /bin/bash -c -x '"],
+    ["' lean-worker-shell", "' lw-shell"], ["' lean-worker-shell", "' lean-worker-shell -x"],
+    ...FORGES_343.map(([, from, to]) => [from, to])]) {
     expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge of " + JSON.stringify(from) + " changed nothing")
   }
+})
+
+test("shape (#343): the prefix holds no --die-with-parent and its tail is exactly -- setpriv --pdeathsig KILL, then the script", async () => {
+  const wrap = wrapOf("bash")
+  const t = wrap.split(" ")
+  expect(!wrap.includes("die-with-parent"), "the prefix holds --die-with-parent: " + wrap)
+  expect(wrap.startsWith("/usr/bin/bwrap --new-session --unshare-pid --as-pid-1 --unshare-ipc "), "the head: " + wrap)
+  expect(wrap.endsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"), "the tail: " + wrap)
+  expect(t.indexOf("/usr/bin/setpriv") === t.indexOf("--") + 1 && t.lastIndexOf("/usr/bin/setpriv") === t.indexOf("/usr/bin/setpriv"), "setpriv is not once, right after --: " + wrap)
+  // The guard's own copy: its tail is the setpriv tail, its head and its bwrap probe carry no --die-with-parent.
+  const text = readFileSync(fx.guard, "utf8")
+  expect(text.includes("const PID1_DEATH_SIGNAL = [\"/usr/bin/setpriv\", \"--pdeathsig\", \"KILL\"]"), "PID1_DEATH_SIGNAL is not setpriv --pdeathsig KILL")
+  expect(text.includes("const WRAP_TAIL = \" -- \" + PID1_DEATH_SIGNAL.join(\" \") + \" /bin/bash -c '\" + SHELL_SCRIPT + \"' lean-worker-shell\""), "WRAP_TAIL does not start with PID1_DEATH_SIGNAL")
+  expect(![...text.matchAll(/^(?!\s*\/\/).*die-with-parent.*$/gm)].length, "a code line of the guard holds die-with-parent")
+})
+
+test("bwrap probe (#343): checkBwrap runs pid 1 through setpriv, with the prefix's pid head and no --die-with-parent", async () => {
+  const text = readFileSync(fx.guard, "utf8")
+  const probe = text.match(/const checkBwrap = [\s\S]*?spawnSync\(BWRAP, (\[[^\]]*\])/)
+  expect(probe !== null, "checkBwrap's spawnSync(BWRAP, [...]) is not found")
+  expect(probe![1] === "[\"--new-session\", \"--unshare-pid\", \"--as-pid-1\", \"--ro-bind\", \"/\", \"/\", \"--dev\", \"/dev\", \"--proc\", \"/proc\", \"--\", ...PID1_DEATH_SIGNAL, \"/bin/true\"]",
+    "checkBwrap's probe: " + probe![1])
+  // The probe's flags are the real prefix's pid head (without --unshare-ipc), so the guard accepts no bwrap the prefix cannot run.
+  const t = wrapOf("bash").split(" ")
+  expect(JSON.stringify(t.slice(1, 4)) === JSON.stringify(["--new-session", "--unshare-pid", "--as-pid-1"]), "the prefix's pid head: " + t.slice(1, 4).join(" "))
 })
 
 test("shape (#331): a command holding the epilogue's text is still one quoted word, and no other text is raised", async () => {
@@ -428,6 +471,9 @@ test("shape (#331): a command holding the epilogue's text is still one quoted wo
   const others = [
     wrap + " " + quote("echo x"),
     wrap.slice(0, wrap.length - WRAP_TAIL.length) + " -- /bin/bash -c " + quote(cmd),
+    // #343: the #331 tail without setpriv, and --die-with-parent back in the head.
+    wrap.slice(0, wrap.length - WRAP_TAIL.length) + " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell " + quote(cmd),
+    text.replace("/usr/bin/bwrap --new-session ", "/usr/bin/bwrap --die-with-parent --new-session "),
     text + " lean-worker-shell",
     text.replace(" --as-pid-1", ""),
     text.replace(" lean-worker-shell '", " lean-worker-shell x '"),

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text.Json.Nodes;
@@ -205,7 +206,8 @@ public sealed class SandboxCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// #331 review minor 1, the <c>--die-with-parent</c> route: the shell call is cut by its own <c>timeout</c> argument
+    /// #331 review minor 1, the timeout route (named for <c>--die-with-parent</c>, which #343 replaced by pid 1's
+    /// <c>setpriv --pdeathsig KILL</c>): the shell call is cut by its own <c>timeout</c> argument
     /// (3000 ms; the unit per SKILL.md, unmeasured on 2.4.2) while the command still runs, so the epilogue never runs and
     /// only the parent-death signal of the outer script (pid 1) can end the namespace once the server kills the outer
     /// bwrap. A few seconds after the call ends: no <c>sleep 4242</c>, no <c>sleep 600</c> and no
@@ -245,6 +247,167 @@ public sealed class SandboxCases : IAsyncDisposable
 
         Assert.Equal("1", output.Trim());
         Assert.Equal(0, exit);
+    }
+
+    /// <summary>
+    /// #343, the 137 route without host load: opencode-pty starts each tool shell from a short-lived thread, and
+    /// <c>--die-with-parent</c> armed SIGKILL on the outer bwrap against that thread. Here the sandbox's real prefix
+    /// (<see cref="FloorV2.SandboxPrefix"/>, exec'd by bash as the server's shell does) is started from a thread that exits
+    /// 500 ms later, after bwrap has armed whatever it arms, while <c>sleep 2</c> still runs: the command's own output and
+    /// status come back (no 137) and nothing is left. The control, the same prefix with <c>--die-with-parent</c> put back
+    /// after <c>bwrap</c>, ends in 137 without the command's output, so the case is red with the old flag. No opencode
+    /// binary is started.
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_spawning_thread_exit_does_not_kill_the_sandboxAsync()
+    {
+        const string Command = "sleep 2; echo ok; exit 5";
+        string prefix = SandboxPrefixHere();
+        string old = FloorV2.BwrapPath + " --die-with-parent" + prefix[FloorV2.BwrapPath.Length..];
+
+        (int exit, string output, string error) = await FromShortLivedThreadAsync(prefix, Command);
+        (int oldExit, string oldOutput, string oldError) = await FromShortLivedThreadAsync(old, Command);
+
+        GuardRun.Note(nameof(HX_P5_spawning_thread_exit_does_not_kill_the_sandboxAsync), "prefix: " + prefix + "\ncommand: " + Command
+            + "\nexit: " + exit.ToString(CultureInfo.InvariantCulture) + "\noutput:\n" + output + "\nstderr:\n" + error
+            + "\ncontrol (--die-with-parent) exit: " + oldExit.ToString(CultureInfo.InvariantCulture) + "\noutput:\n" + oldOutput + "\nstderr:\n" + oldError);
+        Assert.StartsWith(FloorV2.BwrapPath + " --new-session ", prefix, StringComparison.Ordinal);
+        Assert.Equal("ok\n", output);
+        Assert.Equal(5, exit);
+        Assert.Equal(137, oldExit);
+        Assert.DoesNotContain("ok", oldOutput, StringComparison.Ordinal);
+        await AssertNothingLeftAsync();
+    }
+
+    /// <summary>
+    /// #343, the timeout or abort route: a SIGKILL to the outer bwrap while the command runs (after it printed
+    /// <c>started</c>) leaves no process of the sandbox behind: pid 1's parent-death signal (setpriv) ends the namespace,
+    /// so no <c>sleep 4242</c>, no <c>sleep 600</c> and no <c>lean-worker-shell</c> process is left. The control, the same
+    /// prefix without the setpriv tokens (and no <c>--die-with-parent</c>), leaves the sandbox running (killed here
+    /// afterwards), so the case is red without the parent-death signal. No opencode binary is started.
+    /// </summary>
+    [Fact]
+    public async Task HX_P5_sigkill_to_the_outer_bwrap_leaves_nothingAsync()
+    {
+        const string Command = "(sleep 4242 &); echo started; sleep 600";
+        string prefix = SandboxPrefixHere();
+        string bare = prefix.Replace(" -- " + string.Join(' ', FloorV2.PidOneDeathSignal) + " ", " -- ", StringComparison.Ordinal);
+        Assert.NotEqual(prefix, bare, StringComparer.Ordinal);
+
+        string[] controlLeft = await KillOuterBwrapAsync(bare, Command);
+        string[] left = await KillOuterBwrapAsync(prefix, Command);
+
+        GuardRun.Note(nameof(HX_P5_sigkill_to_the_outer_bwrap_leaves_nothingAsync), "command: " + Command + "\nleft after the kill: " + string.Join("; ", left)
+            + "\ncontrol (no setpriv) left: " + string.Join("; ", controlLeft));
+        Assert.True(controlLeft.Length > 0, "the control without setpriv left nothing, so the case cannot tell the routes apart");
+        Assert.True(left.Length is 0, "a process of the sandbox outlived the outer bwrap's SIGKILL: " + string.Join("; ", left));
+        await AssertNothingLeftAsync("sleep 600");
+    }
+
+    /// <summary>
+    /// The sandbox prefix of a bypass Bash run (<see cref="FloorV2.SandboxPrefix"/>) for a fresh worktree and run folder
+    /// under the harness home, the rig's v2 home and its password file's folder.
+    /// </summary>
+    private string SandboxPrefixHere()
+    {
+        string worktree = Directory.CreateDirectory(Path.Combine(_rig.Home.Root, "p343-wt")).FullName;
+        string runDir = Directory.CreateDirectory(Path.Combine(_rig.Home.Root, "p343-run")).FullName;
+        string password = Path.Combine(_rig.State, "opencode2", "server.password");
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(password)!);
+        SandboxPaths paths = new(worktree, _rig.Home.Home, password, runDir, NativeMethods.EffectiveUid());
+        RunSpec spec = new(
+            RunDir: runDir, Provider: "anthropic", Model: "claude-haiku-4-5", Effort: "medium", Variant: null, Tools: ["Bash"],
+            Allowed: [], Denied: [.. Launcher.DeniedFloor], Budget: 2m, WrapUp: false, PermissionMode: "bypassPermissions",
+            McpConfig: null, SystemFile: null, ReplaceSystemPrompt: false, Mode: "bare", CacheTtl: "5m", KeepClaudeMd: true,
+            KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null, ProviderInfo: new Provider("anthropic", o: null));
+        FloorV2.CreateSandboxFolders(paths);
+        return FloorV2.SandboxPrefix(spec, paths);
+    }
+
+    /// <summary>
+    /// <c>bash -c 'exec &lt;prefix&gt; &lt;command&gt;'</c>: bash execs bwrap, as the server's shell does, so bwrap's parent
+    /// is the thread that started it.
+    /// </summary>
+    private static ProcessStartInfo ExecIn(string prefix, string command)
+    {
+        ProcessStartInfo psi = new("/bin/bash") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add("exec " + FloorV2.Wrapped(prefix, command));
+        return psi;
+    }
+
+    /// <summary>
+    /// Starts <paramref name="command"/> in <paramref name="prefix"/> from a thread of its own that exits 500 ms later;
+    /// returns bwrap's exit code (137 when SIGKILLed), its output and its stderr.
+    /// </summary>
+    private static async Task<(int Exit, string Output, string Error)> FromShortLivedThreadAsync(string prefix, string command)
+    {
+        ProcessStartInfo psi = ExecIn(prefix, command);
+        Process? started = null;
+        Exception? failed = null;
+        Thread spawner = new(() =>
+        {
+            try
+            {
+                started = Process.Start(psi);
+                Thread.Sleep(500);
+            }
+            catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                failed = e;
+            }
+        });
+        spawner.Start();
+        spawner.Join();
+        Assert.True(failed is null && started is not null, "bwrap did not start: " + failed);
+        using Process p = started;
+        p.StandardInput.Close();
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(V2LaunchRig.Cancel);
+        limit.CancelAfter(TimeSpan.FromSeconds(30));
+        Task<string> output = p.StandardOutput.ReadToEndAsync(limit.Token);
+        Task<string> error = p.StandardError.ReadToEndAsync(limit.Token);
+        await p.WaitForExitAsync(limit.Token);
+        return (p.ExitCode, await output, await error);
+    }
+
+    /// <summary>
+    /// Starts <paramref name="command"/> in <paramref name="prefix"/>, waits for its first line (<c>started</c>), sends
+    /// SIGKILL to the outer bwrap, and after 2 s returns every process left with <c>lean-worker-shell</c> in its cmdline,
+    /// <c>sleep 4242</c> or <c>sleep 600</c>; those are then killed (the control's leftovers).
+    /// </summary>
+    private static async Task<string[]> KillOuterBwrapAsync(string prefix, string command)
+    {
+        using Process p = Process.Start(ExecIn(prefix, command)) ?? throw new InvalidOperationException("bwrap did not start");
+        p.StandardInput.Close();
+        using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(V2LaunchRig.Cancel);
+        limit.CancelAfter(TimeSpan.FromSeconds(30));
+        string? first = await p.StandardOutput.ReadLineAsync(limit.Token);
+        Assert.Equal("started", first);
+        p.Kill(entireProcessTree: false);
+        await p.WaitForExitAsync(limit.Token);
+        Assert.Equal(137, p.ExitCode);
+        await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, V2LaunchRig.Cancel);
+
+        (int Pid, string Cmdline)[] left = [.. Directory.GetDirectories("/proc")
+            .Select(d => (Dir: d, Ok: int.TryParse(Path.GetFileName(d), NumberStyles.None, CultureInfo.InvariantCulture, out int pid), Pid: pid))
+            .Where(x => x.Ok)
+            .Select(x => (x.Pid, ReadCmdline(x.Dir)))
+            .Where(x => x.Item2.Contains(FloorV2.ShellScriptName, StringComparison.Ordinal) || x.Item2 is "sleep 4242" or "sleep 600"),
+        ];
+        foreach ((int pid, _) in left)
+        {
+            try
+            {
+                using Process leftover = Process.GetProcessById(pid);
+                leftover.Kill();
+            }
+            catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // already gone
+            }
+        }
+
+        return [.. left.Select(x => x.Pid.ToString(CultureInfo.InvariantCulture) + ": " + x.Cmdline)];
     }
 
     /// <summary>

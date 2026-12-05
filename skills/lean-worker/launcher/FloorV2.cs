@@ -44,9 +44,22 @@ internal static class FloorV2
     public const string BwrapPath = "/usr/bin/bwrap";
 
     /// <summary>
-    /// The shell bwrap runs (<c>-- /bin/bash -c '&lt;ShellScript&gt;' &lt;ShellScriptName&gt; '&lt;command&gt;'</c>).
+    /// The shell bwrap runs, after <see cref="PidOneDeathSignal"/>
+    /// (<c>/bin/bash -c '&lt;ShellScript&gt;' &lt;ShellScriptName&gt; '&lt;command&gt;'</c>).
     /// </summary>
     public const string InnerShell = "/bin/bash";
+
+    /// <summary>
+    /// #343: what bwrap runs as the sandbox's pid 1 before the outer script: <c>setpriv --pdeathsig KILL</c> arms pid 1's
+    /// parent-death signal against the outer bwrap (one thread for its whole life) and execs the outer script, so pid 1
+    /// is still the outer script. It replaces bwrap's <c>--die-with-parent</c>, which also armed the signal on the outer
+    /// bwrap against the <em>thread</em> of <c>opencode-pty</c> that spawned it: when that short-lived thread exited
+    /// after bwrap had armed it (a slow start under host load), the outer bwrap was SIGKILLed during the sandbox's setup,
+    /// 2.4.2 reported <c>Exit code: 137 (SIGKILL)</c> for a command that went on to run, orphaned, with nothing above it.
+    /// Residual: an outer bwrap killed before setpriv arms the signal (bwrap's setup, setpriv's exec) still leaves pid 1
+    /// unarmed; the window existed before and is slightly longer by setpriv's exec, and nothing here can close it.
+    /// </summary>
+    public static readonly string[] PidOneDeathSignal = ["/usr/bin/setpriv", "--pdeathsig", "KILL"];
 
     /// <summary>
     /// #331: the fixed outer script every tool shell runs, the model's command its <c>$1</c> (still one single-quoted
@@ -56,8 +69,8 @@ internal static class FloorV2
     /// <c>--as-pid-1</c> the outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from
     /// inside the namespace (<c>kill -KILL $PPID</c> or the command's own <c>kill -KILL -1</c> leave it running, the
     /// epilogue still runs), and its exit kills every process left in the namespace. So a background process a command
-    /// left running no longer outlives the call (<c>--die-with-parent</c> alone did not end bwrap's pid 1; it is kept for
-    /// the timeout or abort route). A tool shell's <c>$$</c> is 2 and its <c>$PPID</c> 1. The <c>kill</c> runs with its
+    /// left running no longer outlives the call. The timeout or abort route (the outer bwrap killed) rests on pid 1's
+    /// parent-death signal (<see cref="PidOneDeathSignal"/>, #343). A tool shell's <c>$$</c> is 2 and its <c>$PPID</c> 1. The <c>kill</c> runs with its
     /// stderr closed (<c>2&gt;&amp;-</c>), not sent to <c>/dev/null</c>: a command could replace <c>/dev/null</c> in a
     /// writable <c>/dev</c> with a FIFO, and opening it would block pid 1 in the epilogue. The script holds no <c>'</c>,
     /// <c>?</c>, <c>*</c> or backslash, so the floor's wildcard reads it literally (<c>${PIPESTATUS[0]}</c> stands for
@@ -257,10 +270,11 @@ internal static class FloorV2
 
     /// <summary>
     /// The bwrap invocation every tool shell of the session runs in, up to and including
-    /// <c>-- /bin/bash -c '&lt;ShellScript&gt;' lean-worker-shell</c> (<see cref="ShellScript"/>, #331)
-    /// (spec section 8a), in this order: a new pid namespace with its own /proc (no other process's environ, cmdline or
-    /// mem, nothing outside to ptrace or pidfd_getfd) whose pid 1 is the outer script (<c>--as-pid-1</c>, #331),
-    /// die-with-parent, a new session and a new IPC namespace; a
+    /// <c>-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '&lt;ShellScript&gt;' lean-worker-shell</c> (<see cref="ShellScript"/>,
+    /// #331; <see cref="PidOneDeathSignal"/>, #343) (spec section 8a), in this order: a new session, a new pid namespace
+    /// with its own /proc (no other process's environ, cmdline or mem, nothing outside to ptrace or pidfd_getfd) whose
+    /// pid 1 is the outer script (<c>--as-pid-1</c>, #331) and dies with the outer bwrap (no <c>--die-with-parent</c>,
+    /// #343), and a new IPC namespace; a
     /// read-only root and /sys; then the writable binds: the worktree (its <c>.git</c> read-only, or an empty read-only
     /// folder when absent; its git dir and common dir read-only but for the allow-list when <see cref="GitWritable"/>;
     /// its <c>.opencode</c> an empty read-only tmpfs), the per-run /tmp and the per-run HOME; then, after every writable
@@ -283,7 +297,7 @@ internal static class FloorV2
         string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
         List<string> a =
         [
-            BwrapPath, "--die-with-parent", "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
+            BwrapPath, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
         ];
 
@@ -303,7 +317,9 @@ internal static class FloorV2
         a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
         a.AddRange(["--setenv", "XDG_CONFIG_HOME", shellHome + "/.config", "--setenv", "XDG_DATA_HOME", shellHome + "/.local/share"]);
         a.AddRange(["--setenv", "XDG_STATE_HOME", shellHome + "/.local/state", "--setenv", "XDG_CACHE_HOME", shellHome + "/.cache"]);
-        a.AddRange(["--", InnerShell, "-c", Quote(ShellScript), ShellScriptName]);
+        a.Add("--");
+        a.AddRange(PidOneDeathSignal);
+        a.AddRange([InnerShell, "-c", Quote(ShellScript), ShellScriptName]);
         return string.Join(' ', a);
     }
 
