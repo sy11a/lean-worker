@@ -5,11 +5,11 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// Spec W4 (P3-07, fix round 3): <see cref="ContinueFrom.ReadByPath"/>, the report read by path used where the
 /// one-descriptor read is not available, called directly so it is covered on Linux too. A missing report, or one
-/// whose parent is a regular file, is <c>(null, null)</c>; an empty regular file is <c>([], null)</c>; a link is
-/// "is a symbolic link" whatever it leads to; a folder is "is not a regular file"; a report of exactly
-/// <see cref="ContinueFrom.ReportLimit"/> bytes is read byte for byte and one byte more is "is larger than 1 MiB".
-/// A FIFO or a device reports a length of 0 and no device flag on Unix, so the fallback takes it for an empty
-/// report, <c>([], null)</c>, without opening it (no hang).
+/// whose parent is a regular file, is <c>(null, null)</c>; a link is "is a symbolic link" whatever it leads to; a
+/// folder is "is not a regular file"; a report of exactly <see cref="ContinueFrom.ReportLimit"/> bytes is read byte for
+/// byte and one byte more is "is larger than 1 MiB". #246: every zero-length entry is refused as
+/// "is empty or not a regular file" — an empty regular file, and a FIFO or a device (which report a length of 0 and no
+/// device flag on Unix), the latter without being opened (no hang).
 /// </summary>
 public sealed class ContinueFromReadByPathTests : IDisposable
 {
@@ -43,16 +43,17 @@ public sealed class ContinueFromReadByPathTests : IDisposable
     }
 
     [Fact]
-    public void An_empty_regular_file_is_an_empty_report()
+    public void An_empty_regular_file_is_refused_as_empty_or_not_a_regular_file()
     {
         string path = Report();
         File.WriteAllBytes(path, []);
 
         (byte[]? bytes, string? reason) = ContinueFrom.ReadByPath(path);
 
-        Assert.NotNull(bytes);
-        Assert.Empty(bytes);
-        Assert.Null(reason);
+        // #246: the fallback cannot tell an empty regular file from a FIFO or a device, so it refuses every one.
+        Assert.Null(bytes);
+        Assert.Equal(StatusFile.EmptyProblem, reason);
+        Assert.Equal("is empty or not a regular file", reason);
     }
 
     [Fact]
@@ -136,7 +137,7 @@ public sealed class ContinueFromReadByPathTests : IDisposable
     }
 
     [Fact]
-    public async Task A_fifo_is_taken_for_an_empty_report_without_hangingAsync()
+    public async Task A_fifo_is_refused_as_empty_or_not_a_regular_file_without_hangingAsync()
     {
         Assert.SkipUnless(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS(), "a FIFO is made with mkfifo");
         string path = Report();
@@ -145,21 +146,19 @@ public sealed class ContinueFromReadByPathTests : IDisposable
         (byte[]? bytes, string? reason) = await Task.Run(() => ContinueFrom.ReadByPath(path), TestContext.Current.CancellationToken)
             .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken);
 
-        Assert.NotNull(bytes);
-        Assert.Empty(bytes);
-        Assert.Null(reason);
+        Assert.Null(bytes);
+        Assert.Equal("is empty or not a regular file", reason);
     }
 
     [Fact]
-    public async Task A_device_is_taken_for_an_empty_report_without_hangingAsync()
+    public async Task A_device_is_refused_as_empty_or_not_a_regular_file_without_hangingAsync()
     {
         Assert.SkipUnless(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS(), "/dev/null is a Unix device");
 
         (byte[]? bytes, string? reason) = await Task.Run(() => ContinueFrom.ReadByPath("/dev/null"), TestContext.Current.CancellationToken)
             .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken);
 
-        Assert.NotNull(bytes);
-        Assert.Empty(bytes);
-        Assert.Null(reason);
+        Assert.Null(bytes);
+        Assert.Equal("is empty or not a regular file", reason);
     }
 }

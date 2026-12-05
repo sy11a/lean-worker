@@ -183,8 +183,12 @@ public sealed class WrapUpLaunchTests : IDisposable
         Assert.True(s["wrapped_up"]!.GetValue<bool>());
         Assert.Null(s["wrap_up_usd"]);
         Assert.True(s["total_cost_usd"]!.GetValue<decimal>() < s["budget_usd"]!.GetValue<decimal>() / 10, s.ToJsonString());
-        // No continue: line here: outside a git working tree there is no metadata verdict (issue #114); the git case is
-        // GitMetadataHardeningTests.A_clean_wrap_up_is_wrapped_up_exits_3_and_invites_the_continuationAsync.
+        // #243: this run is really outside git (a temp folder with no .git on its path), so there is no git metadata to
+        // vouch for and the continue: line is offered (the field is left out); the git case is
+        // GitMetadataHardeningTests.A_clean_wrap_up_is_wrapped_up_exits_3_and_invites_the_continuationAsync, the cases
+        // where git fails or a .git appears are GitPlaceLaunchTests.
+        Assert.False(s.ContainsKey("git_metadata_verified"), s.ToJsonString());
+        Assert.Contains("\ncontinue: --continue-from \"" + Path.GetFullPath(RunAsyncGolden.RunDirFrom(stdout)) + "\" (fresh worker", stdout, StringComparison.Ordinal);
         Assert.Contains("wrap-up at fill 40%", stdout, StringComparison.Ordinal);
         string wrapup = Path.Combine(RunAsyncGolden.RunDirFrom(stdout), "wrapup.json");
         Assert.True(File.Exists(wrapup), "no wrapup.json");
