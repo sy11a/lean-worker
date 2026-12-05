@@ -248,7 +248,15 @@ internal static class SessionStartHook
             // that same file.
             if (existing is not null && string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
             {
-                _ = RemoveRegular(plan.RecordFile);
+                try
+                {
+                    _ = RemoveRegular(plan.RecordFile);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The .taken. file is already written: the line says so, and what was not removed.
+                    throw new LaunchException($"{own} was written, but this session's earlier record {plan.RecordFile} could not be removed: {ex.Message}");
+                }
             }
 
             return;
@@ -317,7 +325,7 @@ internal static class SessionStartHook
 
     /// <summary>
     /// Removes <paramref name="file"/> when it is a regular file with one link (<see cref="RegularFile"/>); whether it
-    /// did. A removal that fails throws (the hook's one stderr line, no record).
+    /// did. A removal that fails throws (the caller's stderr line).
     /// </summary>
     private static bool RemoveRegular(string file)
     {

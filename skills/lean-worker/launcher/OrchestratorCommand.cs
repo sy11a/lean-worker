@@ -205,7 +205,7 @@ internal static class OrchestratorCommand
         {
             await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (StepFailure(ex))
         {
             string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
             throw new LaunchException($"{ex.Message}; the new orchestrator session {ContextLine.Escape(sessionId)} {archived}, and no orchestrator was started");
@@ -222,7 +222,7 @@ internal static class OrchestratorCommand
             await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
             return "is archived";
         }
-        catch (Exception archive) when (archive is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+        catch (Exception archive) when (StepFailure(archive))
         {
             return $"could not be archived ({archive.Message}); archive it by hand";
         }
@@ -251,10 +251,40 @@ internal static class OrchestratorCommand
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            if (RefusedPath(path))
+            {
+                // Refused at once (not waited for, held by nobody): a link or another entry at the lock's path.
+                throw new LaunchException($"the lock path of track {track} ({ContextLine.Escape(path)}) is refused ({ContextLine.Escape(ex.Message)}): "
+                                          + "a link or an entry other than a regular file with one link is there; remove it and try again (I3)");
+            }
+
             throw new LaunchException(string.Create(CultureInfo.InvariantCulture,
                 $"the lock of track {track} ({ContextLine.Escape(path)}) could not be had within {host.LockWait.TotalSeconds:0} s ({ContextLine.Escape(ex.Message)}): another orchestrator start or a Claude session's start holds it (I3); try again"));
         }
     }
+
+    /// <summary>
+    /// Whether the lock's <paramref name="path"/> holds what <see cref="HeldFile.RefuseOther"/> refuses; false when that
+    /// cannot be told.
+    /// </summary>
+    private static bool RefusedPath(string path)
+    {
+        try
+        {
+            return HeldFile.IsOther(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The failures of a server step after the create (#228) that archive the new session and refuse; the same set for
+    /// the archive itself, so a failed archive never replaces the step's reason.
+    /// </summary>
+    private static bool StepFailure(Exception ex) =>
+        ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException;
 
     /// <summary>
     /// #228, after the create and under the lock: the track listed again; another live orchestrator session created
@@ -270,7 +300,7 @@ internal static class OrchestratorCommand
         {
             after = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+        catch (Exception ex) when (StepFailure(ex))
         {
             string archived = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
             throw new LaunchException($"track {track} could not be listed again after the create (I3): {ex.Message}; the new orchestrator session {ContextLine.Escape(own.Id)} {archived}, and no orchestrator was started");

@@ -161,12 +161,24 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   the create, the plugin check after the create and a second list. The session-start hook holds it across its opencode
   check (bounded to 3 s, now under the lock), its record reads, removals and writes; it waits for it up to 5 s
   (`OrchestratorFiles.LockWait`) and past that writes nothing and says so in the session's context. So a start and a
-  hook, or two starts, of one machine and one state directory cannot both pass I3. Worst case: a hook waits 5 s for the
-  lock plus 3 s for the server; a start waits 30 s. It is the only lock either takes (no order to keep); the kernel
-  drops a dead holder's `flock`, the lock file is never removed, and a hung live holder only makes the waiters refuse.
+  hook, or two starts, of one machine and one state directory cannot both pass I3. Worst case for a hook: up to 5 s for
+  the lock, then under it up to 3 s for the server, 2 s for the record read (its read budget) and 2 s for each
+  `.taken.` file it reads (a FIFO swapped in after the regular-file check), plus the fsyncs of its writes: about
+  5 + 3 + 2 + 2n s with n `.taken.` files. A start waits 30 s. It is the only lock either takes (no order to keep);
+  the kernel drops a dead holder's `flock`, the lock file is never removed, and a hung live holder only makes the
+  waiters refuse. Under it the start runs no child process (the plugin check and every session call are HTTP, `git`
+  runs before the lock). The hook's server check can: with a unit configured, `ServerProbe` runs `systemctl --user
+  show` (`UnitCgroup`). The lock's descriptors are opened close-on-exec, so that child never holds the lock, and it is
+  killed when the 3 s check is cancelled.
   After the create the start lists the track again (#228's second belt): another live orchestrator session created
   earlier (an older `time.created`; the same, and a lower id) archives the new session and refuses (exit 2), as does a
-  list that fails there. It covers what the lock cannot: no state directory known (no lock), a track that names no
+  list that fails there. Of two racing starts, both stay only when the server's list lags behind a confirmed create
+  (the later lister does not see the other yet); with a list that shows every confirmed session the later lister sees
+  the other and exactly one yields. Both can refuse: when one racer's check after the create or its second list fails
+  and it archives its session, the other may have listed before that archive, seen it as older and archived its own
+  too, so zero orchestrators and two exit 2 (fails closed; start again). An archive that fails leaves the newer
+  session live beside the older one; the refusal names it and says to archive it by hand. It covers what the lock
+  cannot: no state directory known (no lock), a track that names no
   record file (I1 allows a part starting with `.`), two state directories, another host on the same server. Not
   closed: a hook whose server check gets no answer in 3 s still writes its record (A3, a context line), and a Claude
   session and an opencode start with different state directories do not see each other's lock or record.
@@ -247,10 +259,15 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   - *Lock (#273):* the hook takes the track's lock first and asks the opencode server under it (I3 as built); the lock
     is shared with `opencode2 orchestrator`. Not had within 5 s (or a link or other entry at its path): no record, a
     stderr line, and the context line `lean-worker: the lock of track <t> could not be had, so the track was not
-    checked for another orchestrator and this session is not recorded as its orchestrator`.
+    checked for another orchestrator and this session is not recorded as its orchestrator`. When the holder was an
+    `opencode2 orchestrator` start that then fails (a plugin list that stays empty, its session archived, exit 2), the
+    session runs with no record and no `.taken.` file: the track is free, `status` does not show the session and
+    `LEAN_WORKER_TRACK` is not exported, until its next resume, clear or compact fires the hook again (fails closed:
+    zero holders, never two).
   - *Own record on an opencode refusal (#272):* when a live opencode orchestrator refuses the session and the
     track's `<track@>.json` is this same session's (an earlier start of it), that record is removed under the lock
-    (a regular file with one link only), so the track never shows two orchestrators.
+    (a regular file with one link only), so the track never shows two orchestrators. The `.taken.` file is written
+    first; a removal that fails is a stderr line naming the `.taken.` file written and the record not removed.
   - *`.taken.` files (#271):* each run removes, besides the track's `.taken.` files that are not `running`, those that
     are unparseable: read, but no JSON object, no schema 1, track or pid, no `takenBy`, empty or over 1 MiB. Only
     regular files with one link whose names have the track's `.taken.` shape; never one whose content names another
@@ -260,7 +277,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     or its exe (`/proc/<pid>/exe`, not followed further) is named `claude` or lies in `.../claude/versions/<version>`
     (the native installer's layout). Only when none is, the first ancestor not on the skip list is taken (the rule
     above). A wrapper (`timeout`, `nice`, `flock`, a Node shim) between the hook and Claude Code is passed over that
-    way; a Claude Code whose command and exe are both `node`, under such a wrapper, still records the wrapper.
+    way; a Claude Code whose command and exe are both `node`, under such a wrapper, still records the wrapper. Nested:
+    such a `node` Claude Code within 8 hops under an outer `claude` (started from the outer one's Bash tool, say)
+    records the outer pid, so its record reads `running` for as long as the outer process runs, after the inner
+    session has ended: it blocks the track and never frees it (fails closed).
 - **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `LEAN_WORKER_STATE_DIR`, else
   `$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<run>` is the run id of the index). Phase 3
   applies it to **v2 runs only** (plan G10): their worktree keeps `.lean-worker/inbox/` only (no `runs/<run>/`, no
