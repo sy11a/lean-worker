@@ -143,7 +143,8 @@ internal static class GitPlaces
             IgnoreInaccessible = false,
             RecurseSubdirectories = false,
             MatchType = MatchType.Simple,
-            MatchCasing = MatchCasing.CaseSensitive,
+            // MatchCasing left at PlatformDefault (case-insensitive on macOS and Windows): git on a case-insensitive
+            // volume finds `.GIT` or `head`, so this listing must too; over-reporting on a case-sensitive volume fails closed.
             ReturnSpecialDirectories = false,
         };
         FileSystemInfo? found = new DirectoryInfo(dir).EnumerateFileSystemInfos(name, options).FirstOrDefault();
