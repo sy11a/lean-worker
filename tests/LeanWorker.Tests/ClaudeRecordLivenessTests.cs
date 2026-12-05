@@ -359,6 +359,15 @@ public sealed class ClaudeRecordLivenessTests : IDisposable
 
         StatusMerge.Inputs inputs = StatusMergeTests.Inputs(server: null, wakes: null, read);
         StatusScope.Listing merged = StatusMerge.Merge(StatusMergeTests.Listing(since: null), inputs, new StatusMerge.Scope(ExtraRows: true, Track: null));
+        if (!live)
+        {
+            // #271: a lost .taken. file is no row; it is counted in the header instead (the hook removes the file).
+            Assert.Empty(merged.Rows);
+            Assert.Equal("1 lost track-taken records not shown", merged.Note);
+            Assert.True(StatusMerge.DeadTaken(read));
+            return;
+        }
+
         StatusRow row = Assert.Single(merged.Rows);
         Assert.Equal("claude sess-refused", row.Name);
         Assert.Equal([StatusMerge.TakenMark + " (held by sess-holder)"], row.Marks, StringComparer.Ordinal);

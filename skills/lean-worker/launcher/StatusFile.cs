@@ -57,6 +57,16 @@ internal static class StatusFile
     }
 
     /// <summary>
+    /// The problem of an empty file, or of one that is not a regular file (a FIFO, a device: the caller tells them apart).
+    /// </summary>
+    internal const string EmptyProblem = "is empty or not a regular file";
+
+    /// <summary>
+    /// The problem of a file over <see cref="ReadLimit"/>.
+    /// </summary>
+    internal const string LargeProblem = "is larger than 1 MiB";
+
+    /// <summary>
     /// Whether the entry at <paramref name="path"/> is itself a symbolic link (not followed).
     /// </summary>
     public static bool IsLink(string path) => new FileInfo(Path.TrimEndingDirectorySeparator(path)).LinkTarget is not null;
@@ -144,12 +154,12 @@ internal static class StatusFile
         if (attributes.HasFlag(FileAttributes.Directory) || attributes.HasFlag(FileAttributes.Device)
             || attributes.HasFlag(FileAttributes.ReparsePoint) || info.Length is 0)
         {
-            return Refused("is empty or not a regular file");
+            return Refused(EmptyProblem);
         }
 
         if (info.Length > ReadLimit)
         {
-            return Refused("is larger than 1 MiB");
+            return Refused(LargeProblem);
         }
 
         using FileStream fs = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
@@ -160,18 +170,18 @@ internal static class StatusFile
     {
         if (!fs.CanSeek)
         {
-            return Refused("is empty or not a regular file");
+            return Refused(EmptyProblem);
         }
 
         long length = fs.Length;
         if (length is 0)
         {
-            return Refused("is empty or not a regular file");
+            return Refused(EmptyProblem);
         }
 
         if (length > ReadLimit)
         {
-            return Refused("is larger than 1 MiB");
+            return Refused(LargeProblem);
         }
 
         if (IsLink(path))

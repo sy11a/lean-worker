@@ -80,6 +80,14 @@ internal static class ClaudeRecordSource
         public string? TakenBy { get; init; }
 
         /// <summary>
+        /// #271: the file was read but holds no usable record (not a JSON object; no schema 1, track or pid; empty or over
+        /// 1 MiB as the reader saw it). Never set for a file that could not be read at all (missing, a link, no answer in
+        /// time, no access, changed while read): that one may be fine on the next read. An empty file and a FIFO read
+        /// alike, so a caller that acts on this checks the entry's type itself.
+        /// </summary>
+        public bool Unparseable { get; init; }
+
+        /// <summary>
         /// The fill cell of a running record ("23%", "41%!" at or above the line); null when there is none.
         /// </summary>
         public string? Fill { get; init; }
@@ -213,13 +221,16 @@ internal static class ClaudeRecordSource
         if (content.Bytes is not { } bytes || StatusFile.ParseObject(bytes, out _) is not { } o)
         {
             return new Record(file, Track: null, SessionId: null, Pid: null, StartedAt: null, StatusStates.Stale,
-                "the record " + (content.Problem ?? (content.Missing ? "is not there" : "is not a JSON object")));
+                "the record " + (content.Problem ?? (content.Missing ? "is not there" : "is not a JSON object")))
+            {
+                Unparseable = content.Bytes is not null || content.Problem is StatusFile.EmptyProblem or StatusFile.LargeProblem,
+            };
         }
 
         Record fields = Fields(file, o);
         if (fields.Pid is null || fields.Track is null || !Schema(o))
         {
-            return fields with { Problem = "the record has no schema 1, track or pid" };
+            return fields with { Problem = "the record has no schema 1, track or pid", Unparseable = true };
         }
 
         return Check(fields, proc, currentBoot);
