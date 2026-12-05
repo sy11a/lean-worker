@@ -179,6 +179,13 @@ internal sealed class Options
     internal string? ContinuesFrom;
 
     /// <summary>
+    /// #245: the run dir <see cref="ResolveContinueFromRunAsync"/> accepted from the run index, pinned to the folder that
+    /// was validated (Linux); null for a run dir given as a path, or off Linux. Every read of the continued run's
+    /// report checks it (<see cref="Continuation.MissingReport(string, Continuation.ValidatedRun?)"/>).
+    /// </summary>
+    internal Continuation.ValidatedRun? ContinueFromRun;
+
+    /// <summary>
     /// W4: the run's generation: the continued run's + 1, else 1 (<see cref="ResolveContinuation"/>).
     /// </summary>
     internal int Generation = Continuation.FirstGeneration;
@@ -191,21 +198,24 @@ internal sealed class Options
     /// </summary>
     internal async Task ResolveContinueFromRunAsync(string cwd)
     {
+        ContinueFromRun = null;
         if (ContinueFrom is null)
         {
             return;
         }
 
         IReadOnlyCollection<string> runsRoots = await Continuation.KnownRunsRootsAsync(RunsRoot, cwd).ConfigureAwait(false);
-        ContinueFrom = Continuation.Resolve(ContinueFrom, name => Environment.GetEnvironmentVariable(name), runsRoots);
+        Continuation.ValidatedRun resolved = Continuation.ResolveRun(ContinueFrom, name => Environment.GetEnvironmentVariable(name), runsRoots);
+        ContinueFrom = resolved.Path;
+        ContinueFromRun = resolved.Folder is null ? null : resolved;
     }
 
     /// <summary>
-    /// W4: the text of the continued run's report.md, read under <see cref="Continuation.MissingReport"/>'s rules (a
-    /// report they refuse is a <see cref="LaunchException"/>, exit 2), a leading byte order mark dropped.
+    /// W4: the text of the continued run's report.md, read under <see cref="Continuation.MissingReport(string, Continuation.ValidatedRun?)"/>'s
+    /// rules (a report they refuse is a <see cref="LaunchException"/>, exit 2), a leading byte order mark dropped.
     /// </summary>
     internal string PreviousReportText() =>
-        Continuation.ReportText(ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from"));
+        Continuation.ReportText(ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from"), ContinueFromRun);
 
     /// <summary>
     /// W4: the continuation of the run in <see cref="ContinueFrom"/>, whose summary is <paramref name="previous"/>: a
@@ -215,7 +225,7 @@ internal sealed class Options
     internal void ResolveContinuation(JsonObject previous, bool firstRound)
     {
         string run = ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from");
-        if (Continuation.MissingReport(run) is { } missing)
+        if (Continuation.MissingReport(run, ContinueFromRun) is { } missing)
         {
             throw new LaunchException(missing);
         }
@@ -235,7 +245,7 @@ internal sealed class Options
             return null;
         }
 
-        string copy = Path.GetFullPath(Continuation.CopyReport(ContinueFrom, inbox));
+        string copy = Path.GetFullPath(Continuation.CopyReport(ContinueFrom, inbox, ContinueFromRun));
         return string.Create(CultureInfo.InvariantCulture, $"continues {ContinuesFrom} (generation {Generation}); its report is in {copy}");
     }
 

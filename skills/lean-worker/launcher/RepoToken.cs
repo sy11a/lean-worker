@@ -24,6 +24,29 @@ internal static class RepoToken
     }
 
     /// <summary>
+    /// #243, #358: the workspace's place towards git, taken before the worker. <c>Root</c>: the working tree's root
+    /// (null unless inside one, as <see cref="RootAsync"/>). <c>Outside</c>: true only when the workspace is really
+    /// outside git (<see cref="GitPlaces.Classify"/>); a null root with <c>Outside</c> false is an unknown verdict (git
+    /// failed). <c>Entries</c>: the git markers (<c>.git</c>, <c>HEAD</c>, <c>commondir</c>; <see cref="GitPlaces"/>) along
+    /// the path at that moment, for <see cref="Appeared"/>.
+    /// </summary>
+    public static async Task<(string? Root, bool Outside, IReadOnlyList<string>? Entries)> ProbeAsync(string workspace)
+    {
+        Git.Result? result = await Git.RunUntranslatedResultAsync(workspace, "rev-parse", "--show-toplevel").ConfigureAwait(false);
+        IReadOnlyList<string>? entries = GitPlaces.Entries(workspace);
+        GitPlace place = GitPlaces.Classify(result, entries, workspace);
+        string? root = place is GitPlace.Inside && result is not null ? result.Stdout.Trim() : null;
+        return (root, place is GitPlace.Outside, entries);
+    }
+
+    /// <summary>
+    /// #243: whether a git marker (a <c>.git</c>, <c>HEAD</c> or <c>commondir</c>) appeared along <paramref name="workspace"/>'s path since
+    /// <paramref name="before"/> (from <see cref="ProbeAsync"/>), checked after the worker without running git; true
+    /// when that cannot be told (<see cref="GitPlaces.Appeared"/>).
+    /// </summary>
+    public static bool Appeared(IReadOnlyList<string>? before, string workspace) => GitPlaces.Appeared(before, workspace);
+
+    /// <summary>
     /// Replaces every <see cref="Token"/> in each entry with <paramref name="root"/>. An entry containing
     /// <see cref="Token"/> is dropped when <paramref name="root"/> is not usable (never emit the literal token
     /// or a path that carries a shell or glob character). Order is kept; an entry equal to an earlier one after
