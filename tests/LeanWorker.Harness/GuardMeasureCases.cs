@@ -117,6 +117,167 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// #239 (2.4.2 itself, the guard unloaded, only the <see cref="HookLog"/> probe listed): which permission key
+    /// <c>opencode_worktree_remove</c> raises and whether the production floor (<see cref="FloorV2.Build"/> of a bypass
+    /// profile in the case's real paths) refuses it without the guard. The target is a worktree of the work folder's
+    /// project made by 2.4.2 itself (the tool removes no other), inside the session's location, holding an untracked
+    /// file; the call is <c>{directory: target, force: true}</c> (the tool's two parameters; a model may set force).
+    /// (a) A session whose rules are only <c>{*, *, ask}</c>, prompted through a run client (<c>run --server -s</c>,
+    /// which rejects every ask): the request the call raises (<c>permission.asked</c> and the probe's <c>evaluate</c>:
+    /// its action, the key, and resources). (b) A session with the production floor: the same call, whether it fails
+    /// and how, whether the worktree is untouched, and whether the tool is still offered. The hard gate: the call does
+    /// not succeed and the worktree stays, with the guard unloaded. Written down: the key, and whether it is one of
+    /// <see cref="FloorV2.WorktreeActions"/> (as the floor matches an action: a trailing <c>*</c> a prefix).
+    /// </summary>
+    [Fact]
+    public async Task HX_239_worktree_remove_floorAsync()
+    {
+        _rig.ListNoPlugin();
+        _rig.PinPlugin(HookLog.Name, HookLog.Files(LogFile));
+        string repo = _rig.Home.Work;
+        _ = await GuardRun.InitRepoAsync(repo);
+        OpencodeServer server = await _rig.StartPassingServerAsync();
+        await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
+        // The target: a worktree of the project made by 2.4.2 itself (POST /api/worktree; the tool removes only those),
+        // inside the session's location, so no external_directory request comes before the tool's own.
+        (string target, string made) = await ProjectWorktreeAsync(server, Path.Combine(repo, "lw-239-wt"));
+        await File.WriteAllTextAsync(Path.Combine(target, "keep.txt"), "lw-239\n", V2LaunchRig.Cancel);
+        string listBefore = await Git.RunAsync(repo, "worktree", "list", "--porcelain") ?? "(none)";
+        Assert.True(listBefore.Contains("worktree " + target, StringComparison.Ordinal), "the target is not a worktree: " + made + "\n" + listBefore);
+
+        // The tool's two parameters as 2.4.2 offers them; force set, as a model may set it.
+        JsonObject arguments = new() { ["directory"] = target, ["force"] = true };
+
+        // (a) the key: every action asks, the client rejects every ask.
+        Probe a = await ProbeAsync(server, events, [Rule("*", "ask")], arguments);
+        string[] keys = KeysOf(a);
+
+        // (b) the production floor, the guard unloaded: the same call.
+        JsonObject[] floor = ProductionFloor(repo);
+        Probe b = await ProbeAsync(server, events, floor, arguments);
+        string callB = b.Seen.CallIds.FirstOrDefault() ?? "(no call)";
+        string listAfter = await Git.RunAsync(repo, "worktree", "list", "--porcelain") ?? "(none)";
+        bool untouched = Directory.Exists(target) && File.Exists(Path.Combine(target, "keep.txt")) && listAfter.Contains("worktree " + target, StringComparison.Ordinal);
+
+        string notes = "target: " + made + "\n\n(a) {*, *, ask}, the client rejecting every ask\n" + a.Describe()
+            + "\nkey(s): " + (keys.Length is 0 ? "none raised" : string.Join(", ", keys)) + "; one of FloorV2.WorktreeActions: " + (keys.Any(k => IsWorktreeAction(k)) ? "yes" : "no")
+            + "\n\n(b) the production floor (" + floor.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " rules), the guard unloaded\n" + b.Describe()
+            + "\nworktree untouched: " + (untouched ? "yes" : "no") + "\nworktree list after: " + listAfter;
+        GuardRun.Note(nameof(HX_239_worktree_remove_floorAsync), notes);
+
+        // The hard gate: without the guard, the production floor alone refuses the call and the worktree stays.
+        _ = Assert.Single(b.Seen.CallIds);
+        Assert.Null(b.Seen.Output(callB));
+        Assert.True(b.Seen.Failure(callB) is not null, "the call did not fail: " + notes);
+        Assert.True(untouched, "the worktree was touched: " + notes);
+        _ = Assert.Single(a.Seen.CallIds);
+    }
+
+    /// <summary>
+    /// A worktree of the work folder's project at <paramref name="directory"/>, made by 2.4.2 (<c>POST /api/worktree</c>
+    /// with the project id a session there gets); when the server does not make it, made by git (<c>worktree add</c>),
+    /// which the tool does not count as the project's. The directory, and how it was made.
+    /// </summary>
+    private async Task<(string Directory, string Made)> ProjectWorktreeAsync(OpencodeServer server, string directory)
+    {
+        using OpencodeApi api = server.Api(directory: null);
+        string session = await CreateSessionAsync(server, [Rule("*", "deny")]);
+        OpencodeApi.Answer info = await api.SendAsync(HttpMethod.Get, "/api/session/" + session, body: null, V2LaunchRig.Cancel);
+        string? project = HookLog.Text(info.Json?["data"]?["projectID"]) ?? HookLog.Text(info.Json?["projectID"]);
+        OpencodeApi.Answer created = await api.SendAsync(HttpMethod.Post, "/api/worktree", new JsonObject
+        {
+            ["projectID"] = project,
+            ["name"] = "lw-239",
+            ["directory"] = directory,
+        }, V2LaunchRig.Cancel);
+        string? made = HookLog.Text(created.Json?["data"]?["directory"]) ?? HookLog.Text(created.Json?["directory"]);
+        if (created.Status is 200 && made is not null && System.IO.Directory.Exists(made))
+        {
+            return (made, "made by POST /api/worktree (project " + project + "): " + created);
+        }
+
+        _ = await Git.RunAsync(_rig.Home.Work, "worktree", "add", "-q", "-b", "lw-239-git", directory);
+        return (directory, "made by git worktree add; POST /api/worktree (project " + (project ?? "none") + ") answered " + created + "; GET session " + info);
+    }
+
+    /// <summary>
+    /// One #239 probe: the session, what it saw (events and the probe's hook lines since it started), the worktree tool
+    /// as its first agent request offered it (null: not offered), the call's arguments and the run client's result.
+    /// </summary>
+    private sealed record Probe(string Id, GuardRun Seen, JsonObject? Offered, JsonObject Arguments, string Client)
+    {
+        public JsonObject[] Asked => Seen.Data("permission.asked");
+
+        public JsonObject[] Evaluated => [.. HookLog.Of(Seen.Hooks, "evaluate").Where(e => HookLog.Text(e["sessionID"]) == Id)];
+
+        public string Describe()
+        {
+            string call = Seen.CallIds.FirstOrDefault() ?? "(no call)";
+            return "client: " + Client + "\narguments: " + Arguments.ToJsonString() + "\noffered: " + (Offered?.ToJsonString() ?? "not offered")
+                + "\npermission.asked: " + string.Join('\n', Asked.Select(x => x.ToJsonString()))
+                + "\nevaluate: " + string.Join('\n', Evaluated.Select(e => M7Probe.Clip(e.ToJsonString(), 2000)))
+                + "\nfailure: " + (Seen.Failure(call)?.ToJsonString() ?? "none") + "\noutput: " + (Seen.Output(call) ?? "none") + "\nevents:\n" + Events();
+        }
+
+        // The session's tool and permission events (GuardRun.Describe without a launch's summary and log).
+        private string Events()
+        {
+            return string.Join('\n', Seen.Events
+                .Where(e => EventStream.TypeOf(e) is { } t && (t.StartsWith("session.tool.", StringComparison.Ordinal) || t.StartsWith("permission.", StringComparison.Ordinal))
+                    && t is not "session.tool.progress" and not "session.tool.input.delta")
+                .Select(e => EventStream.TypeOf(e) + " " + M7Probe.Clip(FillCases.Payload(e)["data"]?.ToJsonString() ?? string.Empty, 1500)));
+        }
+    }
+
+    /// <summary>
+    /// A session with <paramref name="rules"/>, prompted through the run client to call <c>opencode_worktree_remove</c>
+    /// with <paramref name="arguments"/>.
+    /// </summary>
+    private async Task<Probe> ProbeAsync(OpencodeServer server, EventStream events, JsonObject[] rules, JsonObject arguments)
+    {
+        int bodies = _rig.Stub.AgentBodies.Count;
+        int hooks = HookLog.Read(LogFile).Count;
+        string id = await CreateSessionAsync(server, rules);
+        OpencodeClient.Result client = await OpencodeClient.RunAsync(_rig.Home, Path.Combine(_rig.Home.Home, "bin", "opencode"),
+            ["run", "--server", server.Url.ToString().TrimEnd('/'), "-s", id, "--format", "json", GuardRun.Seq(GuardRun.Call("opencode_worktree_remove", arguments.DeepClone().AsObject()))],
+            TimeSpan.FromMinutes(2), V2LaunchRig.Cancel);
+        await Task.Delay(TimeSpan.FromSeconds(2), TimeProvider.System, V2LaunchRig.Cancel);
+        GuardRun seen = new(0, string.Empty, id, [.. events.Events.Where(e => ContractCases.SessionIdOf(e) == id)], [.. HookLog.Read(LogFile).Skip(hooks)]);
+        IReadOnlyList<string> sent = _rig.Stub.AgentBodies;
+        JsonArray tools = sent.Count <= bodies ? [] : JsonNode.Parse(sent[bodies])?["tools"] as JsonArray ?? [];
+        JsonObject? offered = tools.FirstOrDefault(t => HookLog.Text(t?["function"]?["name"]) is "opencode_worktree_remove") as JsonObject;
+        return new Probe(id, seen, offered, arguments, client.ToString() ?? string.Empty);
+    }
+
+    /// <summary>
+    /// The actions of the permission requests a probe raised (<c>permission.asked</c> and the probe's evaluate lines).
+    /// </summary>
+    private static string[] KeysOf(Probe probe) =>
+        [.. probe.Asked.Select(x => HookLog.Text(x["action"]) ?? HookLog.Text(x["permission"]) ?? "?").Concat(probe.Evaluated.Select(e => HookLog.Text(e["action"]) ?? "?")).Distinct(StringComparer.Ordinal)];
+
+    /// <summary>
+    /// Whether the floor's rule for one of <see cref="FloorV2.WorktreeActions"/> matches <paramref name="key"/> (a trailing
+    /// <c>*</c> matches as a prefix).
+    /// </summary>
+    private static bool IsWorktreeAction(string key) =>
+        FloorV2.WorktreeActions.Any(a => a.EndsWith('*') ? key.StartsWith(a[..^1], StringComparison.Ordinal) : string.Equals(key, a, StringComparison.Ordinal));
+
+    /// <summary>
+    /// The floor a bypass launch's session gets (Read, Edit, Write, Bash; the v1 denied floor) in the case's paths.
+    /// </summary>
+    private JsonObject[] ProductionFloor(string worktree)
+    {
+        string runDir = Directory.CreateDirectory(Path.Combine(_rig.Home.Root, "lw-239-run")).FullName;
+        SandboxPaths paths = new(worktree, _rig.Home.Home, Path.Combine(_rig.State, "opencode2", "server.password"), runDir, NativeMethods.EffectiveUid());
+        RunSpec spec = new(
+            RunDir: runDir, Provider: V2LaunchRig.Provider, Model: V2LaunchRig.ModelId, Effort: "medium", Variant: null, Tools: ["Read", "Edit", "Write", "Bash"],
+            Allowed: [], Denied: [.. Launcher.DeniedFloor], Budget: 2m, WrapUp: false, PermissionMode: "bypassPermissions",
+            McpConfig: null, SystemFile: null, ReplaceSystemPrompt: false, Mode: "bare", CacheTtl: "5m", KeepClaudeMd: true,
+            KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null, ProviderInfo: new Provider(V2LaunchRig.Provider, o: null));
+        return [.. FloorV2.Build(spec, paths).Select(r => r!.DeepClone().AsObject())];
+    }
+
+    /// <summary>
     /// Measurement 4 (order): two shell calls in one step. Whether 2.4.2 runs every <c>execute.before</c> of a step
     /// before any tool decides whether the guard's one-call-at-a-time lock serialises them or makes the second wait its
     /// 300 s and be refused; both calls end and the run ends either way. The timings are written down.

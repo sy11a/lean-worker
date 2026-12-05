@@ -384,7 +384,19 @@ test("shell env: a SHELL that is not an absolute bash or sh refuses every shell 
 
 // ---- the shape check (m9) ----
 
-const forge = (floor: any[], from: string, to: string): any[] =>
+// #335: the forges of the two new --unsetenv pairs (BASH_ENV and ENV, right after DBUS_SESSION_BUS_ADDRESS, right before
+// HOME); each must be refused by the shape check.
+const BUS = " --unsetenv DBUS_SESSION_BUS_ADDRESS"
+const FORGES_335: Array<[string, string | RegExp, string]> = [
+  ["BASH_ENV kept (its --unsetenv pair removed)", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv ENV "],
+  ["ENV kept (its --unsetenv pair removed)", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv BASH_ENV "],
+  ["both kept (the pre-#335 prefix)", " --unsetenv BASH_ENV --unsetenv ENV ", " "],
+  ["the two pairs swapped", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv ENV --unsetenv BASH_ENV "],
+  ["the two pairs before the user bus address", BUS + " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv BASH_ENV --unsetenv ENV" + BUS + " "],
+  ["the two pairs after HOME", / --unsetenv BASH_ENV --unsetenv ENV( --setenv HOME \S+)/, "$1 --unsetenv BASH_ENV --unsetenv ENV"],
+]
+
+const forge = (floor: any[], from: string | RegExp, to: string): any[] =>
   floor.map((r: any) => ({ ...r, resource: r.resource.startsWith("/usr/bin/bwrap ") ? r.resource.replace(from, to) : r.resource }))
 
 test("shape: the real prefix passes the token-by-token match", async () => {
@@ -406,6 +418,8 @@ test("shape: a forged prefix is refused (every tool, as the session cannot be re
     ["the tail without its script (-- setpriv ... /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
     // #343: setpriv right after --, exactly its three tokens, and no --die-with-parent.
     ...FORGES_343.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
+    // #335: BASH_ENV and ENV unset, exactly these two pairs in this place.
+    ...FORGES_335.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
     ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "")],
     ["the epilogue's stderr sent to /dev/null (the pre-review script)", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; ")],
     ["another script name", forge(fx.floors.bash, "' lean-worker-shell", "' lw-shell")],
@@ -488,6 +502,51 @@ test("shape (#331): a command holding the epilogue's text is still one quoted wo
     expect(effect === (o === text ? "allow" : "deny"), "evaluate of " + o + " was " + effect)
     await g.after(c)
   }
+})
+
+test("shape (#335): the prefix unsets BASH_ENV and ENV right after the user bus address and before HOME, every forge changes it", async () => {
+  const wrap = wrapOf("bash")
+  expect(wrap.includes(BUS + " --unsetenv BASH_ENV --unsetenv ENV --setenv HOME "), "the prefix does not unset BASH_ENV and ENV in place: " + wrap)
+  // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
+  for (const [why, from, to] of FORGES_335) {
+    expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge " + why + " changed nothing")
+  }
+})
+
+test("shape (#335): a prefix with either --unsetenv pair removed, or the pairs reordered, refuses every shell call", async () => {
+  const wrap = wrapOf("bash")
+  let n = 0
+  for (const [why, from, to] of FORGES_335) {
+    const g = await makeGuard(forge(fx.floors.bash, from, to))
+    try {
+      await throws(() => g.call("shell", { command: "echo a" }, "b" + n++), "cannot be read")
+    } catch (e) {
+      fail(why + ": " + String((e as any)?.message ?? e))
+    }
+    const r = await g.ev({ action: "shell", resources: [wrap + " 'echo a'"], source: { id: "x" } })
+    expect(r.effect === "deny", why + ": evaluate " + r.effect)
+  }
+})
+
+// ---- #236: a shell command naming a project plugin folder, by text ----
+
+test("plugin (#236): mkdir -p sub/.opencode/plugins is refused, even where the profile asks every command", async () => {
+  const g = await makeGuard("bypass")
+  // The control: the same command elsewhere is asked by the profile, so the refusal below is the floor's plugin deny.
+  await allowed(g, "mkdir -p sub/x", "pl0")
+  await refused(g, "mkdir -p sub/.opencode/plugins", "pl1", "mkdir -p sub/.opencode/plugins")
+  await refused(g, "mkdir -p sub/.opencode/plugin", "pl2", "mkdir -p sub/.opencode/plugin")
+  await refused(g, "echo a && mkdir -p a/b/.opencode/plugins/x", "pl3", "mkdir -p a/b/.opencode/plugins/x")
+  const c = await g.call("shell", { command: "mkdir -p sub/.opencode/plugins" }, "pl4")
+  expect(isRefused(c), "not refused on a second call")
+  expect((await g.ev({ action: "shell", resources: [c.input.command], source: { id: "pl4" } })).effect === "deny", "the refusal's marker was not denied")
+})
+
+test("plugin (#236): a profile's ls of .opencode/plugins is refused, its ls of .opencode is not", async () => {
+  const g = await makeGuard("bash")
+  await allowed(g, "ls .opencode", "pk0")
+  await refused(g, "ls .opencode/plugins", "pk1", "ls .opencode/plugins")
+  await refused(g, "ls sub/.opencode/plugin", "pk2", "ls sub/.opencode/plugin")
 })
 
 test("shape: a floor built for another worktree is refused", async () => {

@@ -206,8 +206,9 @@ public sealed class FloorV2Tests : IDisposable
             try
             {
                 JsonObject bash = JsonNode.Parse(p.Env["OPENCODE_CONFIG_CONTENT"]!)!["permission"]!["bash"]!.AsObject();
-                // The project plugin deny is v1's own (m8); v2 masks .opencode in the sandbox and denies its edits instead.
-                v1 = [.. bash.Where(kv => kv.Key is not "*" and not OpencodeRuntime.ProjectPluginDeny && kv.Value!.GetValue<string>() is "deny").Select(kv => kv.Key)];
+                // Every v1 deny but the "*" catch-all, v1's project plugin deny (m8) included: since #236 the v2 floor
+                // keeps it too, raw and wrapped (besides masking .opencode in the sandbox and denying its edits).
+                v1 = [.. bash.Where(kv => kv.Key is not "*" && kv.Value!.GetValue<string>() is "deny").Select(kv => kv.Key)];
             }
             finally
             {
@@ -218,12 +219,53 @@ public sealed class FloorV2Tests : IDisposable
         string prefix = FloorV2.SandboxPrefix(spec, Paths());
         List<(string Action, string Resource, string Effect)> rules = Rules(FloorV2.Build(spec, Paths()));
 
-        Assert.Equal(denied.Count, v1.Length);
+        Assert.Equal(denied.Count + 1, v1.Length);
+        Assert.Contains(OpencodeRuntime.ProjectPluginDeny, v1, StringComparer.Ordinal);
         Assert.All(v1, key =>
         {
             Assert.Contains((FloorV2.ShellAction, key, "deny"), rules);
             Assert.Contains((FloorV2.ShellAction, FloorV2.Wrapped(prefix, key), "deny"), rules);
         });
+    }
+
+    // ---- #236: the project plugin deny, raw and wrapped ----
+
+    [Fact]
+    public void The_project_plugin_deny_is_v1s_own_pattern()
+    {
+        Assert.Equal("*.opencode/plugin*", FloorV2.ProjectPluginDeny);
+        Assert.Equal(OpencodeRuntime.ProjectPluginDeny, FloorV2.ProjectPluginDeny);
+    }
+
+    /// <summary>
+    /// #236: every floor with a shell denies <c>*.opencode/plugin*</c> raw and wrapped after its last ask, whatever the
+    /// profile's own denied list (an empty one included); a floor without a shell keeps it raw.
+    /// </summary>
+    [Theory]
+    [InlineData("acceptEdits", "Bash(ls:*)|Bash(mkdir:*)", true)]
+    [InlineData("bypassPermissions", "", true)]
+    [InlineData("default", "Bash(*)", true)]
+    [InlineData("acceptEdits", "Bash(ls:*)", false)]
+    public void The_project_plugin_deny_is_in_every_shell_floor_raw_and_wrapped_after_every_ask(string mode, string allowed, bool emptyDenied)
+    {
+        List<string>? denied = emptyDenied ? [] : null;
+        RunSpec spec = Spec(["Read", "Bash", "Glob"], [.. allowed.Split('|', StringSplitOptions.RemoveEmptyEntries)], denied, mode);
+        string prefix = FloorV2.SandboxPrefix(spec, Paths());
+
+        List<(string Action, string Resource, string Effect)> rules = Rules(FloorV2.Build(spec, Paths()));
+
+        int lastGrant = rules.FindLastIndex(r => r.Effect is not "deny");
+        Assert.True(rules.IndexOf((FloorV2.ShellAction, "*.opencode/plugin*", "deny")) > lastGrant);
+        Assert.True(rules.IndexOf((FloorV2.ShellAction, FloorV2.Wrapped(prefix, "*.opencode/plugin*"), "deny")) > lastGrant);
+        Assert.DoesNotContain(rules, r => r.Resource.Contains(".opencode/plugin", StringComparison.Ordinal) && r.Action is FloorV2.ShellAction && r.Effect is not "deny");
+    }
+
+    [Fact]
+    public void A_floor_without_a_shell_keeps_the_project_plugin_deny_raw()
+    {
+        List<(string Action, string Resource, string Effect)> rules = Rules(FloorV2.Build(Spec(["Read", "Edit"], denied: []), Paths()));
+
+        Assert.Equal([(FloorV2.ShellAction, "*.opencode/plugin*", "deny")], rules.Where(r => r.Action is FloorV2.ShellAction && r.Resource.Contains(".opencode/plugin", StringComparison.Ordinal)));
     }
 
     // ---- file denies ----
@@ -292,6 +334,50 @@ public sealed class FloorV2Tests : IDisposable
             Assert.DoesNotContain(rules, r => r.Action == a && r.Effect is not "deny");
         });
         Assert.Equal(["read"], rules.Where(r => r.Effect is "allow").Select(r => r.Action), StringComparer.Ordinal);
+    }
+
+    // ---- #239: the worktree tools ----
+
+    [Fact]
+    public void The_worktree_actions_name_the_tool_offered_under_the_star_deny()
+    {
+        Assert.Contains("opencode_worktree_remove", FloorV2.WorktreeActions, StringComparer.Ordinal);
+        Assert.Equal(FloorV2.WorktreeActions.Length, FloorV2.WorktreeActions.Distinct(StringComparer.Ordinal).Count());
+        Assert.DoesNotContain("*", FloorV2.WorktreeActions, StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Every profile shape (ShellProfiles' modes and grants, every mapped tool, no shell): every worktree action is
+    /// denied for every resource after the last allow or ask, and no rule of that action is anything but a deny.
+    /// </summary>
+    public static TheoryData<string, string, string> WorktreeProfiles()
+    {
+        return new()
+        {
+            { "Read|Edit|Write|Bash|Glob|Grep|WebFetch", "acceptEdits", "Bash(ls:*)|Bash(git status:*)|Bash(echo*)" },
+            { "Read|Edit|Write|Bash|Glob|Grep", "bypassPermissions", string.Empty },
+            { "Read|Bash", "default", "Bash(*)" },
+            { "Read|Edit", "acceptEdits", string.Empty },
+            { "Read", "default", string.Empty },
+        };
+    }
+
+    [Theory]
+    [MemberData(nameof(WorktreeProfiles))]
+    public void Every_worktree_action_is_denied_after_the_last_grant_and_allowed_by_no_profile(string tools, string mode, string allowed)
+    {
+        RunSpec spec = Spec([.. tools.Split('|')], [.. allowed.Split('|', StringSplitOptions.RemoveEmptyEntries)], mode: mode);
+
+        List<(string Action, string Resource, string Effect)> rules = Rules(FloorV2.Build(spec, Paths()));
+
+        int lastGrant = rules.FindLastIndex(r => r.Effect is not "deny");
+        Assert.True(rules.IndexOf(("opencode_worktree_remove", "*", "deny")) > lastGrant, "opencode_worktree_remove");
+        Assert.All(FloorV2.WorktreeActions, a =>
+        {
+            Assert.True(rules.IndexOf((a, "*", "deny")) > lastGrant, a);
+            Assert.DoesNotContain(rules, r => r.Action == a && r.Effect is not "deny");
+        });
+        Assert.DoesNotContain(rules, r => r.Action.Contains("worktree", StringComparison.Ordinal) && r.Effect is not "deny");
     }
 
     [Theory]
@@ -477,6 +563,9 @@ public sealed class FloorV2Tests : IDisposable
         { "no System V IPC with the server", "--unshare-ipc" },
         { "no password variable", "--unsetenv OPENCODE_PASSWORD --unsetenv OPENCODE_SERVER_PASSWORD" },
         { "no user bus address", "--unsetenv XDG_RUNTIME_DIR --unsetenv DBUS_SESSION_BUS_ADDRESS" },
+        // #335: a non-interactive bash sources the file BASH_ENV (ENV in sh mode) names; both unset, right after the
+        // user bus address and right before HOME (the guard's checkShape takes exactly this order).
+        { "no startup file for a non-interactive shell (#335)", "--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv BASH_ENV --unsetenv ENV --setenv HOME <sh>" },
         { "the worktree writable", "--bind <wt> <wt>" },
         { "its .opencode an empty read-only folder", "--tmpfs <wt>/.opencode --remount-ro <wt>/.opencode" },
         { "a per-run /tmp", "--bind <tmp> /tmp" },

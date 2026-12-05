@@ -756,6 +756,31 @@ the namespace's pid 1 (`--as-pid-1`), and its epilogue kills every leftover befo
   the run ended (45.5 s). So `HX_P5_die_with_parent_on_shell_timeout_kills_leftovers` measures the run's end, not the
   `--die-with-parent` route its name gives. The abort route of a running call is still unmeasured.
 
+## HX-239-worktree-remove (#239)
+
+`GuardMeasureCases.HX_239_worktree_remove_floorAsync`, run on `24f82c5` (2026-12-05). The guard is unloaded; only the hook-log
+probe is listed. The target is a worktree that 2.4.2 itself made (`POST /api/worktree {projectID, name, directory}`,
+200; a `git worktree add` worktree is refused by the tool as "not a worktree of this project"). It sits inside the
+session's location and holds an untracked file. The call is `opencode_worktree_remove {directory, force: true}`,
+which is the tool's whole parameter list as offered (`directory` required, `force` optional).
+- **The key is `edit`.** The resources are `[<the worktree's path relative to the location>]` (`lw-239-wt/lw-239`).
+  Under `{*, *, ask}` the call raises `permission.asked {action: "edit", resources: ["lw-239-wt/lw-239"], save:
+  ["*"]}`, the probe's `evaluate` sees the same with `effect: "ask"`, and the run client rejects it
+  (`permission.rejected`). No other request is raised. `edit` is **not** one of `FloorV2.WorktreeActions`
+  (`worktree`, `worktree*`, `opencode_worktree_remove`, `opencode_worktree*`), so those four denies match nothing.
+- **The production floor allows the call.** A bypass profile's floor (Read, Edit, Write, Bash; 124 rules) gives
+  `evaluate ... action: "edit" ... effect: "allow"` from its `edit *` allow. No later deny matches a worktree
+  inside the location (the file denies cover `.git`, `.opencode`, the v2 home and the secrets). The call ends
+  `session.tool.success` "Removed worktree <dir>.", and the worktree and its untracked file are gone (`git worktree
+  list` no longer has it). Without `force`, the same call fails only in the tool itself (`tool.execution`, "it
+  has modified or untracked files"), not by permission.
+- The tool is still offered under the production floor. Under `{*, *, ask}` the first agent request read after the
+  prompt did not list it, but the call still ran to its ask (unexplained; not asserted).
+
+Consequence: with the guard unloaded, the floor alone does not refuse `opencode_worktree_remove` for any profile that
+allows `edit`. The guard's `execute.before` refusal (HX_P5_denied_call_hooks) is its only refusal. The case's hard
+gate (the call does not succeed, the worktree stays) is red until production closes it. Production is not changed here.
+
 ## Measuring on a live machine
 
 A v1 opencode in use on the same machine checkpoints its database every few seconds, so the database's mtime moves
