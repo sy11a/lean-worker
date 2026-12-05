@@ -1,6 +1,7 @@
 // The Claude Code orchestrator records as a `status` source (spec T1, T5; D8): <state>/orchestrators/<track@>.json =
 // {schema: 1, track, sessionId, pid, transcriptPath, startedAt, startTicks, bootId}, written by the session-start hook
-// (SessionStartHook), and the refused sessions' <track@>.taken.<8 hex>.json (the same fields plus takenBy, plan G8). This
+// (SessionStartHook), and the refused sessions' <track@>+taken.<8 hex>.json (the same fields plus takenBy, plan G8; #352:
+// <track@>.taken.<8 hex>.json before, still read). This
 // reader never writes or removes one. Each file is read like a run's file (StatusFile: no link, a regular file of at most
 // 1 MiB, strict JSON) under the scan's budget, every field checked on its own; a file that cannot be used is one row that
 // says so.
@@ -31,9 +32,17 @@ internal static class ClaudeRecordSource
     public const string FolderName = "orchestrators";
 
     /// <summary>
-    /// The part of a refused session's file name between its track and its id hash (plan G8).
+    /// The part of a refused session's file name between its track and its id hash (plan G8). #352: the <c>+</c> is no
+    /// track character (I1), so <c>&lt;track@&gt;+taken.&lt;8 hex&gt;.json</c> is never the record name of a track.
     /// </summary>
-    public const string TakenInfix = ".taken.";
+    public const string TakenInfix = "+taken.";
+
+    /// <summary>
+    /// #352: the infix of the files written before <see cref="TakenInfix"/> (<c>&lt;track@&gt;.taken.&lt;8 hex&gt;.json</c>,
+    /// also the record name of the track <c>&lt;track&gt;.taken.&lt;8 hex&gt;</c>); still read, hidden when lost and
+    /// removed by the hook as before (with the <c>&lt;name&gt;.lock</c> guard of #271), never written.
+    /// </summary>
+    public const string LegacyTakenInfix = ".taken.";
 
     /// <summary>
     /// The most record files read.
@@ -188,18 +197,45 @@ internal static class ClaudeRecordSource
     internal static Record ReadFile(string file, ProcFs proc, string? currentBoot, ReadBudget budget) => One(file, proc, currentBoot, budget);
 
     /// <summary>
-    /// I3 (the opencode side, plan G8): the running Claude record of <paramref name="track"/> under
-    /// <paramref name="stateRoot"/>, or null when there is none (no file, or one that is not running by <see cref="Check"/>).
+    /// I3 (the opencode side, plan G8): the Claude record of <paramref name="track"/> under <paramref name="stateRoot"/>
+    /// as a holder. <c>Live</c>: the record is running by <see cref="Check"/>, of this track and no <c>.taken.</c> file.
+    /// <c>Unjudged</c> (#354, fails closed): a record is there but cannot be judged: it cannot be read (no access, a FIFO,
+    /// no answer in time), is no usable record, its pid cannot be checked (stale), or it is running but names another
+    /// track or a holder (<c>takenBy</c>); its <see cref="Record.Problem"/> says why when the reader knows. Both null: no
+    /// record file (none there, or gone by the time it was read), no record path for the track, or a record whose pid
+    /// is provably not live (lost).
     /// </summary>
-    public static Record? LiveHolder(string stateRoot, string track, ProcFs proc, string? currentBoot)
+    public static (Record? Live, Record? Unjudged) TrackHolder(string stateRoot, string track, ProcFs proc, string? currentBoot)
     {
         if (RecordPath(stateRoot, track) is not { } file || StatusFile.Exists(file) is false)
         {
-            return null;
+            return (null, null);
         }
 
         Record rec = One(file, proc, currentBoot, ReadBudget.Default());
-        return rec.State is StatusStates.Running && rec.TakenBy is null && string.Equals(rec.Track, track, StringComparison.Ordinal) ? rec : null;
+        if (rec.State is StatusStates.Lost)
+        {
+            return (null, null);
+        }
+
+        if (rec.State is StatusStates.Running && rec.TakenBy is null && string.Equals(rec.Track, track, StringComparison.Ordinal))
+        {
+            return (rec, null);
+        }
+
+        // Removed between the check and the read: nothing holds the track there (provably no entry now).
+        if (rec.State is not StatusStates.Running && StatusFile.Exists(file) is false)
+        {
+            return (null, null);
+        }
+
+        string? problem = rec.Problem;
+        if (rec.State is StatusStates.Running)
+        {
+            problem = rec.TakenBy is not null ? "it is a refused session's file (takenBy), not a record" : "it names another track";
+        }
+
+        return (null, rec with { Problem = problem ?? "its state cannot be told" });
     }
 
     private static void Collect(string folder, Action<string> add)

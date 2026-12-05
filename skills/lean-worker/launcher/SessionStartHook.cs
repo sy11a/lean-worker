@@ -15,17 +15,20 @@
 //   - I3 (G8), under an exclusive lock on <state>/orchestrators/<track@>.lock (OrchestratorFiles), the lock
 //     `opencode2 orchestrator` takes around its own I3 check and session create (#273): an existing record of the same
 //     session (a resume, clear or compact fires the hook again), or one whose pid is not live by the reader's rule
-//     (ClaudeRecordSource.Check: lost or stale), is replaced; a running record of another session, or a live opencode
+//     (ClaudeRecordSource.Check: lost, or a file that holds no usable record), is replaced; a running record of another
+//     session, a whole record of the track whose pid cannot be checked (stale, #354: it may be live), or a live opencode
 //     orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to OpencodeWait and
 //     asked under the lock; a server that does not answer is a note in the session's context, not a refusal), takes the
 //     track. The lock is waited for up to OrchestratorFiles.LockWait; not had, the session is told in its context that
 //     it is not recorded, and nothing is written. The lock covers the server check, the reads, the removals and the
 //     writes; it is one flock, released by the kernel when its holder dies.
 //     A refused session gets no record: the refusal goes into its context (hookSpecificOutput.additionalContext) and to
-//     stderr, and <track@>.taken.<8 hex of SHA-256 of its session id>.json (the record's fields plus takenBy) makes it a
-//     marked row; a refusal by opencode also removes the session's own earlier record (#272). Every run removes the
-//     track's .taken. files (regular files with one link) whose pid is not live or that are unparseable (#271); the new
-//     holder's own goes too.
+//     stderr, <track@>+taken.<8 hex of SHA-256 of its session id>.json (the record's fields plus takenBy; #352: the "+"
+//     is no track character, so the name is no track's record) makes it a marked row, and `unset LEAN_WORKER_TRACK` is
+//     appended to CLAUDE_ENV_FILE (#353: an earlier start of it may have exported the track); a refusal by opencode also
+//     removes the session's own earlier record (#272). Every run removes the track's +taken. files and those of the old
+//     name <track@>.taken.<8 hex>.json (regular files with one link) whose pid is not live or that are unparseable
+//     (#271), and this session's own old-name file; the new holder's own goes too.
 //   - Files (OrchestratorFiles): the folder 0700, every file 0600, written atomically, never through a link.
 //   - I5: with the record written and CLAUDE_ENV_FILE set, `export LEAN_WORKER_TRACK=<track>` is appended to that file
 //     (the track is I1-valid, so it needs no quoting; never through a link), so the session's worker launches carry it.
@@ -222,26 +225,17 @@ internal static class SessionStartHook
         ClaudeRecordSource.Record? existing = StatusFile.Exists(plan.RecordFile) is false
             ? null
             : ClaudeRecordSource.ReadFile(plan.RecordFile, host.Proc, plan.Boot, NewBudget());
-        string? holder = null;
-        if (existing is { State: StatusStates.Running, TakenBy: null } && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
-        {
-            holder = string.Create(CultureInfo.InvariantCulture, $"Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}");
-            plan.Record["takenBy"] = existing.SessionId ?? "unknown";
-        }
-        else if (opencodeHolder is not null)
-        {
-            holder = "opencode session " + opencodeHolder;
-            plan.Record["takenBy"] = opencodeHolder;
-        }
-
+        string? refusal = RefusalOf(plan, existing, opencodeHolder);
         string own = OrchestratorFiles.TakenPath(plan.Folder, plan.Track, plan.Input.SessionId);
-        RemoveDeadTaken(host, plan, holder is null ? own : null);
-        if (holder is not null)
+        RemoveDeadTaken(host, plan, refusal is null ? own : null);
+        if (refusal is not null)
         {
-            string refusal = $"track {plan.Track} already has a live orchestrator ({holder}); this session is not that track's orchestrator: end it or start it with another track";
             context.Add(refusal);
             Note(host, refusal);
             OrchestratorFiles.WriteAtomic(plan.Folder, own, plan.Record);
+            // #353: an earlier start of this session may have held the track and exported it; a later line of the env
+            // file wins, so the session's worker launches no longer carry the track.
+            AppendEnvFile(host, $"unset {OwnerKeys.TrackVariable}\n", "unset not added");
             // #272: the session's own earlier record (an earlier start of it held the track; a resume, clear or compact
             // fires the hook again after an opencode orchestrator took it) goes, so the track never shows two
             // orchestrators. Only a refusal by opencode can meet it: a Claude holder is another session's record, in
@@ -265,8 +259,52 @@ internal static class SessionStartHook
         OrchestratorFiles.WriteAtomic(plan.Folder, plan.RecordFile, plan.Record);
         Note(host, string.Create(CultureInfo.InvariantCulture,
             $"track {plan.Track}: this session ({plan.Input.SessionId}, pid {plan.Record["pid"]?.GetValue<int>()}, {plan.Input.Source ?? "start"}) is its orchestrator"));
-        AppendEnvFile(host, plan.Track);
+        AppendEnvFile(host, $"export {OwnerKeys.TrackVariable}={plan.Track}\n", "not added");
     }
+
+    /// <summary>
+    /// I3: the refusal of this session (its <c>takenBy</c> set in the plan's record), or null when it takes the track: a
+    /// running record of another session, a whole record of the track of another session that cannot be judged (#354),
+    /// or a live opencode orchestrator session.
+    /// </summary>
+    private static string? RefusalOf(Plan plan, ClaudeRecordSource.Record? existing, string? opencodeHolder)
+    {
+        if (existing is not null && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
+        {
+            if (existing is { State: StatusStates.Running, TakenBy: null })
+            {
+                plan.Record["takenBy"] = existing.SessionId ?? "unknown";
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"track {plan.Track} already has a live orchestrator (Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}); this session is not that track's orchestrator: end it or start it with another track");
+            }
+
+            // #354: a whole record of this track whose pid cannot be checked (stale) may be a live holder: it takes the
+            // track (fails closed), as it refuses `opencode2 orchestrator`. A file that holds no usable record (cannot be
+            // read, a FIFO, no schema 1, track or pid) names no holder and is replaced, as before.
+            if (Unjudged(existing, plan.Track))
+            {
+                plan.Record["takenBy"] = existing.SessionId ?? "unknown";
+                return string.Create(CultureInfo.InvariantCulture,
+                    $"track {plan.Track} has an orchestrator record that cannot be judged ({plan.RecordFile}: {existing.Problem ?? "its state cannot be told"}; Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid}); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track");
+            }
+        }
+
+        if (opencodeHolder is null)
+        {
+            return null;
+        }
+
+        plan.Record["takenBy"] = opencodeHolder;
+        return $"track {plan.Track} already has a live orchestrator (opencode session {opencodeHolder}); this session is not that track's orchestrator: end it or start it with another track";
+    }
+
+    /// <summary>
+    /// #354: whether <paramref name="existing"/> is a whole record of <paramref name="track"/> (schema 1, track, pid, no
+    /// <c>takenBy</c>) that is neither running nor provably not live: its pid cannot be checked, the start of an old
+    /// record's process cannot be read, or an old record has no <c>startedAt</c>.
+    /// </summary>
+    private static bool Unjudged(ClaudeRecordSource.Record existing, string track) =>
+        existing is { State: StatusStates.Stale, Unparseable: false, Pid: not null, TakenBy: null } && string.Equals(existing.Track, track, StringComparison.Ordinal);
 
     /// <summary>
     /// The track's <c>.taken.</c> files (their names of this track's shape, <see cref="OrchestratorFiles.TakenFiles"/>)
@@ -275,10 +313,14 @@ internal static class SessionStartHook
     /// read, but no JSON object, no schema 1, track or pid, no <c>takenBy</c>, empty or over 1 MiB; a file that names
     /// another track in its content stays (never another track's), as does one whose name has a <c>.lock</c> beside it
     /// (it may be the record of the track named like it), and one that could not be read now (no answer in time, no
-    /// access, changed while read: it may read fine next time).
+    /// access, changed while read: it may read fine next time). #352: this session's own file of the old name
+    /// (<see cref="OrchestratorFiles.LegacyTakenPath"/>) goes on every run, held or refused (a new-name one replaces it),
+    /// but only when it names this track and a holder (<c>takenBy</c>): under that name a record of the track
+    /// <c>&lt;track&gt;.taken.&lt;8 hex&gt;</c> names its own track and stays.
     /// </summary>
     private static void RemoveDeadTaken(Host host, Plan plan, string? alsoRemove)
     {
+        string legacyOwn = OrchestratorFiles.LegacyTakenPath(plan.Folder, plan.Track, plan.Input.SessionId);
         foreach (string file in OrchestratorFiles.TakenFiles(plan.Folder, plan.Track).ToList())
         {
             if (!RegularFile(file))
@@ -287,19 +329,30 @@ internal static class SessionStartHook
             }
 
             ClaudeRecordSource.Record taken = ClaudeRecordSource.ReadFile(file, host.Proc, plan.Boot, NewBudget());
-            bool shaped = !taken.Unparseable && taken.Track is not null;
-            bool ours = taken.Track is null || string.Equals(taken.Track, plan.Track, StringComparison.Ordinal);
-            // A name <track@>.taken.<8 hex>.json is also the record name of the track "<track>.taken.<8 hex>" (I1 allows
-            // it): an unparseable file whose name has a lock beside it (<name>.lock, made by that track's hook, never
-            // removed) may be that track's record, and stays.
-            bool unparseable = (taken.Unparseable || (shaped && taken.TakenBy is null))
-                               && StatusFile.Exists(Path.ChangeExtension(file, ".lock")) is false;
-            bool dead = shaped && taken.TakenBy is not null && taken.State is not StatusStates.Running;
-            if ((ours && (unparseable || dead)) || string.Equals(file, alsoRemove, StringComparison.Ordinal))
+            if (Removable(taken, plan.Track, legacyOwn) || string.Equals(file, alsoRemove, StringComparison.Ordinal))
             {
                 _ = RemoveRegular(file);
             }
         }
+    }
+
+    /// <summary>
+    /// Whether the <c>.taken.</c> file <paramref name="taken"/> goes by <see cref="RemoveDeadTaken"/>'s rules (its own
+    /// file aside): of this track (or naming none) and unparseable or not live, or this session's own old-name file.
+    /// </summary>
+    private static bool Removable(ClaudeRecordSource.Record taken, string track, string legacyOwn)
+    {
+        bool shaped = !taken.Unparseable && taken.Track is not null;
+        bool ours = taken.Track is null || string.Equals(taken.Track, track, StringComparison.Ordinal);
+        // An old name <track@>.taken.<8 hex>.json (#352) is also the record name of the track "<track>.taken.<8 hex>"
+        // (I1 allows it): an unparseable file whose name has a lock beside it (<name>.lock, made by that track's hook,
+        // never removed) may be that track's record, and stays. A new name (+taken.) is no track's: the check is a belt.
+        bool unparseable = (taken.Unparseable || (shaped && taken.TakenBy is null))
+                           && StatusFile.Exists(Path.ChangeExtension(taken.File, ".lock")) is false;
+        bool dead = shaped && taken.TakenBy is not null && taken.State is not StatusStates.Running;
+        bool oldOwn = string.Equals(taken.File, legacyOwn, StringComparison.Ordinal) && shaped && taken.TakenBy is not null
+                      && string.Equals(taken.Track, track, StringComparison.Ordinal);
+        return (ours && (unparseable || dead)) || oldOwn;
     }
 
     /// <summary>
@@ -419,10 +472,12 @@ internal static class SessionStartHook
     }
 
     /// <summary>
-    /// I5: <c>export LEAN_WORKER_TRACK=&lt;track&gt;</c> appended to <see cref="EnvFileVariable"/>'s file when it is set
-    /// (an absolute path; never through a link, only a regular file with one link). A failure is a note.
+    /// I5: <paramref name="line"/> appended to <see cref="EnvFileVariable"/>'s file when it is set (an absolute path; never
+    /// through a link, only a regular file with one link): <c>export LEAN_WORKER_TRACK=&lt;track&gt;</c> for the recorded
+    /// session, <c>unset LEAN_WORKER_TRACK</c> for a refused one (#353). A failure is a note,
+    /// "LEAN_WORKER_TRACK <paramref name="failed"/> ...".
     /// </summary>
-    private static void AppendEnvFile(Host host, string track)
+    private static void AppendEnvFile(Host host, string line, string failed)
     {
         if (host.Env(EnvFileVariable) is not { Length: > 0 } file)
         {
@@ -431,17 +486,17 @@ internal static class SessionStartHook
 
         if (!SessionStartInput.PlainPath(file))
         {
-            Note(host, $"{OwnerKeys.TrackVariable} not added: {EnvFileVariable} is not an absolute path");
+            Note(host, $"{OwnerKeys.TrackVariable} {failed}: {EnvFileVariable} is not an absolute path");
             return;
         }
 
         try
         {
-            OrchestratorFiles.Append(file, $"export {OwnerKeys.TrackVariable}={track}\n");
+            OrchestratorFiles.Append(file, line);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            Note(host, $"{OwnerKeys.TrackVariable} not added to {EnvFileVariable}: {ex.Message}");
+            Note(host, $"{OwnerKeys.TrackVariable} {failed} to {EnvFileVariable}: {ex.Message}");
         }
     }
 }

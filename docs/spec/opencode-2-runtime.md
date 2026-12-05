@@ -182,6 +182,22 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   record file (I1 allows a part starting with `.`), two state directories, another host on the same server. Not
   closed: a hook whose server check gets no answer in 3 s still writes its record (A3, a context line), and a Claude
   session and an opencode start with different state directories do not see each other's lock or record.
+  As built (orchestrator residue pack, #354, #355, #285): a Claude record of the track that cannot be judged refuses
+  the start (exit 2; fails closed), both before the server is reached and under the lock: one that cannot be read (no
+  access, a FIFO, no answer within its read budget), holds no usable record (no JSON object, no schema 1, track or
+  pid), is `stale` by the reader's pid rule (a pid that cannot be checked, an old record without `startedAt`), or is
+  `running` but names another track or carries `takenBy` (`ClaudeRecordSource.TrackHolder`). The message names the
+  file and the reason and says to remove the file if no Claude session holds the track. Only a `lost` record (pid
+  provably not live) or no file at all lets the start go on. After the create every failure archives the session the
+  create answered with, before refusing: the confirming `GET /api/session/<id>` (fails, finds nothing, or another
+  session; #355), the plugin check after the create and the second list. The archive (`PATCH {archived: true}`) is
+  confirmed by reading the session back; a PATCH that fails, a read back that fails or finds nothing, or a session that
+  reads back not archived is reported as not archived, "archive it by hand". A server check refused there (exit 8,
+  `LaunchRefusedException`, e.g. the server stops answering) keeps its exit code, its fixed message and its detail,
+  with what became of the session added to the detail; any other failure is exit 2 as before. Not closed: a create
+  whose own answer fails (no answer in time, a malformed answer) may have made a session the start cannot name; it is
+  not archived, and the refusal does not name it (its id would be the one the start asked for, `ses_lw` + the hash of
+  `<track>/<run>`); if it exists it holds the track (fails closed) until archived by hand.
 - **I4** The launcher creates every worker session itself with metadata `{track, role, run, owner, generation,
   runDir}`, where `role` is `worker`, `owner` the launching orchestrator's track, `track` the same owner track (the
   role tells a worker from its orchestrator), `runDir` the run directory's absolute path (plan G6) and `generation`
@@ -281,6 +297,32 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     such a `node` Claude Code within 8 hops under an outer `claude` (started from the outer one's Bash tool, say)
     records the outer pid, so its record reads `running` for as long as the outer process runs, after the inner
     session has ended: it blocks the track and never frees it (fails closed).
+
+  As built (orchestrator residue pack, #352, #353, #354; these replace the rules above where they differ):
+  - *`.taken.` name (#352):* a refused session's file is now `<track@>+taken.<8 hex of SHA-256 of its session
+    id>.json`. `+` is no track character (I1), so the name is never a track's record name, and the hook of one track
+    can no longer overwrite the record of the track `<t>.taken.<8 hex>`. Chosen over refusing track names that contain
+    `.taken.` in I1: that would change `OwnerKeys.ValidTrack` everywhere it is used (launch, `status --owner`, session
+    metadata, the reload plugin's port of it, #293), turn existing runs, sessions and records of such a track invalid
+    (a session whose metadata fails the check would drop out of I3, failing open), and need a migration; the rename
+    touches only the hook's own files. Files of the old name `<track@>.taken.<8 hex>.json` are still read by `status`
+    (a `lost` one hidden and counted as before) and still removed by the hook under the #271 rules, the `<name>.lock`
+    guard kept as a belt; the session's own old-name file (naming this track and a holder) is removed on every run of
+    its hook, so a session never shows two marked rows. No track name is refused for this.
+  - *Unset on a refusal (#353):* a refused session also gets `unset LEAN_WORKER_TRACK` appended to `CLAUDE_ENV_FILE`
+    (the same checks as the export: an absolute path, a regular file with one link, never through a link; a failure is
+    a stderr line). Claude Code sources that file, in order, before each Bash command, so the later unset wins over
+    an `export` an earlier start of the same session appended when it held the track; its worker launches no longer
+    carry the track (I5 falls back to `--owner-track` or the repository rule). It is appended on every refusal, also
+    when the session never held the track, and also when the variable came from the user's own environment.
+  - *A record that cannot be judged (#354):* a whole record of the track of another session (schema 1, track, pid,
+    no `takenBy`) that is `stale` (its pid cannot be checked, an old record's start cannot be read or it has no
+    `startedAt`) now takes the track like a `running` one: the hook writes no record and refuses with `track <t> has an
+    orchestrator record that cannot be judged (<file>: <reason>; Claude session <id>, pid <pid>); this session is not
+    that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with
+    another track`, plus the `.taken.` file and the unset above. A file at the record path that holds no usable record
+    (cannot be read, a FIFO, empty, not JSON, no schema 1, track or pid) names no holder and is still replaced by the
+    new record, as before: the hook cleans it up rather than refusing every later session over it.
 - **T6** Run records are written to `<state>/runs/<track@>/<run>/` (`<state>` = `LEAN_WORKER_STATE_DIR`, else
   `$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; `<run>` is the run id of the index). Phase 3
   applies it to **v2 runs only** (plan G10): their worktree keeps `.lean-worker/inbox/` only (no `runs/<run>/`, no
@@ -343,7 +385,8 @@ As built (P3-10):
   idle session of another tool is, and counted in the header (`<n> lost track-taken records not shown`); a `stale`
   one or one that cannot be read is still a row. `status` still only reads; the hook removes the file.
   `opencode2 orchestrator` refuses (exit 2) a track whose `<track@>.json` is `running` by this rule, before it
-  reaches the server (and again under the track's lock, I3 as built). The wake log `<state>/wakes/undelivered.jsonl` (K4) is read without a lock (the writers
+  reaches the server (and again under the track's lock, I3 as built); #354: also one whose `<track@>.json` is there but
+  not `lost` (it cannot be judged, I3 as built). The wake log `<state>/wakes/undelivered.jsonl` (K4) is read without a lock (the writers
   hold it only for one append), its last 1 MiB at most; a torn last line is skipped.
 - **Scope** (T1): with a configured server and no `--here`, `--run` or `--owner`, `status` (one-shot, `--json` and
   `--watch`, not `--wait`) reads the index as `--all` and the header names it `whole machine (...)`. `--here` and

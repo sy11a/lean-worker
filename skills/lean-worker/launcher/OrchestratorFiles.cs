@@ -1,6 +1,6 @@
 // The files the session-start hook (SessionStartHook, spec T5, plan G8) writes under <state>/orchestrators/: the folder
 // (mode 0700), the track's lock (<track@>.lock, held exclusively as UndeliveredLog holds its log: FileShare.None, which
-// .NET on Unix takes as an exclusive flock, polled), the records and the .taken. files (mode 0600, written atomically: a
+// .NET on Unix takes as an exclusive flock, polled), the records and the +taken. files (mode 0600, written atomically: a
 // temporary dot file in the same folder, flushed to disk, renamed over the target) and the line appended to
 // CLAUDE_ENV_FILE. Never through a link: a link at the folder or at a file is refused, before and after; on Linux a file
 // written in place (the lock, the env file) must be a regular file with one link.
@@ -34,29 +34,42 @@ internal static class OrchestratorFiles
     public static string LockPath(string folder, string track) => Path.Combine(folder, RunRecords.TrackFolder(track) + ".lock");
 
     /// <summary>
-    /// <c>&lt;folder&gt;/&lt;track@&gt;.taken.&lt;8 hex of SHA-256 of the session id&gt;.json</c>.
+    /// <c>&lt;folder&gt;/&lt;track@&gt;+taken.&lt;8 hex of SHA-256 of the session id&gt;.json</c> (#352: no track's
+    /// record name, the <c>+</c> being no track character).
     /// </summary>
-    public static string TakenPath(string folder, string track, string sessionId)
+    public static string TakenPath(string folder, string track, string sessionId) => Taken(folder, track, sessionId, ClaudeRecordSource.TakenInfix);
+
+    /// <summary>
+    /// #352: the name <see cref="TakenPath"/> had before, <c>&lt;folder&gt;/&lt;track@&gt;.taken.&lt;8 hex&gt;.json</c>
+    /// (also the record name of the track <c>&lt;track&gt;.taken.&lt;8 hex&gt;</c>); only ever removed, never written.
+    /// </summary>
+    public static string LegacyTakenPath(string folder, string track, string sessionId) => Taken(folder, track, sessionId, ClaudeRecordSource.LegacyTakenInfix);
+
+    private static string Taken(string folder, string track, string sessionId, string infix)
     {
         ArgumentNullException.ThrowIfNull(sessionId);
         string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sessionId)))[..8].ToLowerInvariant();
-        return Path.Combine(folder, RunRecords.TrackFolder(track) + ClaudeRecordSource.TakenInfix + hash + ".json");
+        return Path.Combine(folder, RunRecords.TrackFolder(track) + infix + hash + ".json");
     }
 
     /// <summary>
-    /// The <c>.taken.</c> files of <paramref name="track"/> in <paramref name="folder"/> (names of exactly that shape;
-    /// links left out).
+    /// The <c>.taken.</c> files of <paramref name="track"/> in <paramref name="folder"/>: names of exactly the shape of
+    /// <see cref="TakenPath"/> or of <see cref="LegacyTakenPath"/> (#352: files written before the rename are still
+    /// cleaned up); links left out.
     /// </summary>
     public static IEnumerable<string> TakenFiles(string folder, string track)
     {
-        string prefix = RunRecords.TrackFolder(track) + ClaudeRecordSource.TakenInfix;
-        foreach (string file in Directory.EnumerateFiles(folder, prefix + "*.json"))
+        foreach (string infix in (string[])[ClaudeRecordSource.TakenInfix, ClaudeRecordSource.LegacyTakenInfix])
         {
-            string rest = Path.GetFileName(file)[prefix.Length..];
-            if (rest.Length is 13 && rest.EndsWith(".json", StringComparison.Ordinal) && rest[..8].All(c => char.IsAsciiHexDigitLower(c))
-                && !StatusFile.IsLink(file))
+            string prefix = RunRecords.TrackFolder(track) + infix;
+            foreach (string file in Directory.EnumerateFiles(folder, prefix + "*.json"))
             {
-                yield return file;
+                string rest = Path.GetFileName(file)[prefix.Length..];
+                if (rest.Length is 13 && rest.EndsWith(".json", StringComparison.Ordinal) && rest[..8].All(c => char.IsAsciiHexDigitLower(c))
+                    && !StatusFile.IsLink(file))
+                {
+                    yield return file;
+                }
             }
         }
     }

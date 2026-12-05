@@ -192,11 +192,16 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <summary>
     /// The confirmation of a create (L1): the session created under <paramref name="id"/>, found by a get, and the
     /// one asked for. With <paramref name="floor"/> (a worker's permission floor, spec P1), the session's
-    /// <c>permissions</c> must equal it exactly: an existing session with this id and another floor is refused.
+    /// <c>permissions</c> must equal it exactly: an existing session with this id and another floor is refused. #355:
+    /// also called on its own after <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/>, so
+    /// the caller knows the create answer's id when the confirmation fails.
     /// </summary>
-    private async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken,
-                                                 JsonArray? floor = null)
+    internal async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken,
+                                                  JsonArray? floor = null)
     {
+        ArgumentNullException.ThrowIfNull(created);
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(meta);
         ArgumentNullException.ThrowIfNull(directory);
         if (!string.Equals(created.Id, id, StringComparison.Ordinal))
         {
