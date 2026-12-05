@@ -1200,6 +1200,31 @@ As built (wakes pack, #255-#262):
   stderr line after an undelivered end is best effort too, so a closed stderr never adds a `route: none` line over
   the sender's own final line.
 
+As built (wakes pack 3, #318, #319; these replace the rules above where they differ):
+- A relay whose own exit is first seen at the time limit or on a stop (seen before any signal: m1) is ended as an exit
+  the wait saw: when the group read right after the start missed it, the moment is read at once and the group its
+  started pid leads is finished under the same proof as #313 (live members left, every one started not later than
+  that moment, no process holding the id); a relay still running there is killed as before (#318 m5).
+- The /proc scans of a group's finish read one listing; a stat read that fails because the process exited mid-scan
+  (its `/proc/<pid>` gone) counts as absent; any other failed read still finishes nothing. A process holding the
+  group's id blocks a left-behind finish whatever its group, a zombie too (#318 m3).
+- `FinishAsync` reads the moment of the SIGTERM (`/proc/uptime` in clock ticks) before it sends it, and sends the
+  SIGKILL only while the group is still that one: live members left, every one started not later than that moment,
+  and no process holding the id started after it. A pid reused within the five seconds never gets the SIGKILL; neither
+  does a group with a member started after the SIGTERM (it cannot be told from a new group's), nor any group when the
+  moment or an entry cannot be read: the SIGTERM is all they get (the safe side). This holds for the worker's group
+  too (#318 m2).
+- A runner throws only before the relay started (a plain failure, retried); once started, a failure of the real
+  runner kills what is left of the relay (its tree) and ends `Faulted` (`RelayRun`): `unknown: true`, final, never run
+  again, with the error `unknown: msg-relay (<cmd>) started and its end could not be followed (the runner failed); it
+  may have delivered, so it is not run again` (#319 m4). On a 409 that ends archived after the post, the attempt's
+  `Posted` is about the session the post went to while its target is the archived earlier holder; the attempt is final
+  and never read again (#319 m6).
+- Seams: `ProcessGroup`'s finish, left-behind check and member count take a `GroupHost` (the process table: listing,
+  stat probe, gone check; the uptime in ticks; the group signal; the clock of the waits; the launcher's own group);
+  `WakeRelay` has an internal constructor taking a `GroupHost`, the group read after the start and the wait for the
+  exit.
+
 ## 8. Permissions (P)
 
 - **P1** The launcher writes the floor as the ordered v2 `permissions` array of `{action, resource, effect}` (later

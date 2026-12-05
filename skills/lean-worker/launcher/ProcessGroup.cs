@@ -121,36 +121,47 @@ internal static class ProcessGroup
     /// A SIGKILL is final, but a killed process is still there until the kernel has taken it: the
     /// launcher waits for the killed members to die before it returns, so the members that are
     /// still there afterwards (read with <see cref="Alive"/>) are the ones the kill could not end.
+    ///
+    /// #318 m2: the SIGKILL goes only to a group still provably the one the SIGTERM went to (<see cref="Kept"/>): the
+    /// moment of the SIGTERM is read before it is sent, and before the SIGKILL every live member must have started not
+    /// later than that moment, and no process holding the group's id may have started after it. A pid reused within the
+    /// wait (the members gone, the id taken by a new process that called setsid) never gets the SIGKILL; neither does a
+    /// member the group's own processes started after the SIGTERM (it cannot be told from one in a new group), nor any
+    /// group when the moment or a /proc entry cannot be read: the safe side, the SIGTERM stays all they get.
+    /// <paramref name="host"/>: the process table, clock and signals (null: <see cref="GroupHost.System"/>; a test's own).
     /// </summary>
-    public static async Task<int> FinishAsync(int pgid)
+    public static async Task<int> FinishAsync(int pgid, GroupHost? host = null)
     {
+        host ??= GroupHost.System;
         // A group that cannot be told apart from the launcher's own is never signalled: a wrong id
         // would kill the launcher itself.
-        if (pgid <= 1 || pgid == OwnGroup())
+        if (pgid <= 1 || pgid == host.OwnGroup())
         {
             return -1;
         }
 
-        int alive = Alive(pgid);
+        int alive = Alive(pgid, host);
         if (alive is 0)
         {
             return alive;
         }
 
-        await SignalAsync(pgid, Sigterm).ConfigureAwait(false);
-        for (int step = 0; step < WaitSteps && Alive(pgid) > 0; step++)
+        // #318 m2: read before the SIGTERM, so a process started after it cannot be counted as started before it.
+        long? termed = host.UptimeTicks();
+        await host.Signal(pgid, Sigterm).ConfigureAwait(false);
+        for (int step = 0; step < WaitSteps && Alive(pgid, host) > 0; step++)
         {
-            await Task.Delay(_waitStep, TimeProvider.System, CancellationToken.None).ConfigureAwait(false);
+            await Task.Delay(_waitStep, host.Clock, CancellationToken.None).ConfigureAwait(false);
         }
 
-        if (Alive(pgid) > 0)
+        if (termed is { } moment && Kept(host, pgid, moment))
         {
-            await SignalAsync(pgid, Sigkill).ConfigureAwait(false);
+            await host.Signal(pgid, Sigkill).ConfigureAwait(false);
             // The killed members need a moment to die. The wait is short (a second): a process
             // that cannot die must not hold the launcher.
-            for (int step = 0; step < SurvivorSteps && Alive(pgid) > 0; step++)
+            for (int step = 0; step < SurvivorSteps && Alive(pgid, host) > 0; step++)
             {
-                await Task.Delay(_waitStep, TimeProvider.System, CancellationToken.None).ConfigureAwait(false);
+                await Task.Delay(_waitStep, host.Clock, CancellationToken.None).ConfigureAwait(false);
             }
         }
 
@@ -160,28 +171,36 @@ internal static class ProcessGroup
     /// <summary>
     /// The processes of a group that are still alive: every process whose stat line names the
     /// group, except the zombies (they are gone; only their entry waits for the parent to reap
-    /// them).
+    /// them). 0 when the listing cannot be read. <paramref name="host"/>: the process table (null:
+    /// <see cref="GroupHost.System"/>; a test's own).
     /// </summary>
-    public static int Alive(int pgid)
+    public static int Alive(int pgid, GroupHost? host = null)
     {
+        host ??= GroupHost.System;
         int n = 0;
-        foreach (string dir in ProcDirs())
+        foreach (int pid in host.Pids() ?? [])
         {
-            if (!TryPid(dir, out int pid))
+            ProcProbe probe = host.Stat(pid);
+            if (probe.Kind is ProbeKind.Present && probe.Stat.Pgrp == pgid && !probe.Stat.Exited)
             {
-                continue;
+                n++;
             }
-
-            ProcStat? stat = Stat(pid);
-            if (stat is null || stat.Value.Pgrp != pgid || stat.Value.State is 'Z')
-            {
-                continue;
-            }
-
-            n++;
         }
 
         return n;
+    }
+
+    /// <summary>
+    /// #318 m2: whether group <paramref name="pgid"/>, signalled at <paramref name="termedTicks"/> (clock ticks since boot),
+    /// is still that group: live members are left, every one started not later than that moment, and no process (a zombie
+    /// too) holding the id started after it. A new group with the id needs a new process holding it (pid reuse), started
+    /// after the old members were gone, so after the moment; its members are its own, started after it too. False when
+    /// it cannot be told (<see cref="Count"/>).
+    /// </summary>
+    private static bool Kept(GroupHost host, int pgid, long termedTicks)
+    {
+        Census census = Count(host, pgid, termedTicks);
+        return census is { Known: true, Members: > 0, LateMember: false, HolderLate: false };
     }
 
     /// <summary>
@@ -192,53 +211,63 @@ internal static class ProcessGroup
     /// leader's. False (finish nothing) when no member is left; when a live process has the id itself (the leader was
     /// reaped, so the number was reused); when any member started later (it may be in a group a process that reused the
     /// id made after the end, and a group signal cannot leave it out); and when a /proc entry or the listing cannot be
-    /// read (it cannot be told).
+    /// read (it cannot be told). #318 m3: an entry whose read failed because the process exited mid-scan (its
+    /// <c>/proc/&lt;pid&gt;</c> gone) is absent, not a failure; any other failed read still finishes nothing. A process
+    /// holding the id blocks the finish whatever its group, a zombie too. <paramref name="host"/>: the process table
+    /// (null: <see cref="GroupHost.System"/>; a test's own).
     /// </summary>
-    public static bool LeftBehind(int pgid, long endTicks)
+    public static bool LeftBehind(int pgid, long endTicks, GroupHost? host = null)
     {
         if (pgid <= 1)
         {
             return false;
         }
 
-        List<string> dirs;
-        try
+        Census census = Count(host ?? GroupHost.System, pgid, endTicks);
+        return census is { Known: true, Members: > 0, LateMember: false, Holder: false };
+    }
+
+    /// <summary>
+    /// One scan of the process table for group <paramref name="pgid"/> against the moment <paramref name="ticks"/> (clock
+    /// ticks since boot): its live members, whether any of them started after the moment, whether a process (a zombie
+    /// too) holds the id itself and whether that one started after the moment. Not <see cref="Census.Known"/> when the
+    /// listing cannot be read, or a stat read failed while the process's entry is still there (#318 m3: one whose entry
+    /// is gone exited mid-scan and is absent).
+    /// </summary>
+    private static Census Count(GroupHost host, int pgid, long ticks)
+    {
+        if (host.Pids() is not { } pids)
         {
-            dirs = [.. Directory.EnumerateDirectories("/proc")];
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
+            return default;
         }
 
-        int members = 0;
-        foreach (string dir in dirs)
+        Census census = new() { Known = true };
+        foreach (int pid in pids)
         {
-            if (!TryPid(dir, out int pid))
+            ProcProbe probe = host.Stat(pid);
+            if (probe.Kind is ProbeKind.Failed && !host.Gone(pid))
+            {
+                return default;
+            }
+
+            if (probe.Kind is not ProbeKind.Present)
             {
                 continue;
             }
 
-            ProcProbe probe = ProcFs.Host.Stat(pid);
-            if (probe.Kind is ProbeKind.Failed)
+            bool late = probe.Stat.StartTicks > ticks;
+            if (pid == pgid)
             {
-                return false;
+                census = census with { Holder = true, HolderLate = census.HolderLate || late };
             }
 
-            if (probe.Kind is not ProbeKind.Present || probe.Stat.Pgrp != pgid || probe.Stat.State is 'Z')
+            if (probe.Stat.Pgrp == pgid && !probe.Stat.Exited)
             {
-                continue;
+                census = census with { Members = census.Members + 1, LateMember = census.LateMember || late };
             }
-
-            if (pid == pgid || probe.Stat.StartTicks > endTicks)
-            {
-                return false;
-            }
-
-            members++;
         }
 
-        return members > 0;
+        return census;
     }
 
     /// <summary>
@@ -246,7 +275,7 @@ internal static class ProcessGroup
     /// program sends the signal — by its full path, with the group as its argument and without a
     /// shell around it.
     /// </summary>
-    private static async Task SignalAsync(int pgid, string signal)
+    internal static async Task SignalAsync(int pgid, string signal)
     {
         string? kill = KillPath();
         if (kill is null)
@@ -311,12 +340,6 @@ internal static class ProcessGroup
     }
 
     /// <summary>
-    /// The launcher's own process group: the one that is never signalled, whatever the worker
-    /// claims. -1 when it cannot be read.
-    /// </summary>
-    private static int OwnGroup() => GroupOf(Environment.ProcessId);
-
-    /// <summary>
     /// The group a process is in: the pgrp of its stat line in /proc — the fifth field of the
     /// line, counted after the closing parenthesis of the command name (the name may hold spaces
     /// and parentheses of its own). -1 when it cannot be told: the process is gone or its line
@@ -340,26 +363,9 @@ internal static class ProcessGroup
     }
 
     /// <summary>
-    /// The directories of /proc: one per process.
+    /// What one scan of the process table found for a group (<see cref="Count"/>): whether it could be told at all, its
+    /// live members, whether one started after the moment, whether a process holds the group's id, and whether that one
+    /// started after the moment.
     /// </summary>
-    private static IEnumerable<string> ProcDirs()
-    {
-        try
-        {
-            return Directory.EnumerateDirectories("/proc").ToList();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-    }
-
-    /// <summary>
-    /// The process id a /proc directory names, or false when it names no process.
-    /// </summary>
-    private static bool TryPid(string dir, out int pid)
-    {
-        string name = Path.GetFileName(dir);
-        return int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out pid);
-    }
+    private readonly record struct Census(bool Known, int Members, bool LateMember, bool Holder, bool HolderLate);
 }

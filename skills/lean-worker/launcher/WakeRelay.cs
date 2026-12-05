@@ -4,7 +4,8 @@
 // outlives its time limit or the wake is cancelled. Its environment is the launcher's, as a command line run today has.
 // Its process group (#256) is told once, right after the start (m2), and finished after a kill and after a normal exit;
 // a relay that exited before its group was told has its group (its own pid, setsid in place) finished only while members
-// started before its exit are left in it (#313).
+// started before its exit are left in it (#313), also when that exit is first seen at the time limit or on a stop
+// (#318 m5). Once it started it never throws: a failure after the start is an unknown ending (#319 m4).
 
 using System.ComponentModel;
 using System.Diagnostics;
@@ -13,6 +14,33 @@ namespace LeanWorker;
 
 internal sealed class WakeRelay : IWakeRelay
 {
+    private readonly GroupHost _host;
+    private readonly Func<Process, Task<int>> _group;
+    private readonly Func<Process, CancellationToken, Task> _wait;
+
+    /// <summary>
+    /// The real runner: the host's process table and signals, the group read from /proc, the relay's real exit.
+    /// </summary>
+    public WakeRelay()
+        : this(GroupHost.System, group: null, wait: null)
+    {
+    }
+
+    /// <summary>
+    /// A test's runner (#318, #319): <paramref name="host"/> for the group's finish and the moment of the exit;
+    /// <paramref name="group"/> in place of the read of the group right after the start (0: the read missed it; a throw:
+    /// a failure after the start); <paramref name="wait"/> in place of the wait for the exit (one that throws
+    /// <see cref="OperationCanceledException"/> after the exit is an exit first seen at the time limit or on a stop).
+    /// Null keeps the real one.
+    /// </summary>
+    internal WakeRelay(GroupHost host, Func<Process, Task<int>>? group, Func<Process, CancellationToken, Task>? wait)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        _host = host;
+        _group = group ?? GroupAsync;
+        _wait = wait ?? (async (process, token) => await process.WaitForExitAsync(token).ConfigureAwait(false));
+    }
+
     /// <inheritdoc/>
     public async Task<RelayRun> RunAsync(string command, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
     {
@@ -55,14 +83,25 @@ internal sealed class WakeRelay : IWakeRelay
             return RelayRun.NotStarted;
         }
 
-        return await EndAsync(process, grouped, timeout, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await EndAsync(process, grouped, timeout, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // #319 m4: started, then the end failed: whether it delivered is unknown (a retry could post the wake twice),
+            // so it is never a throw the sender would retry. What is left of it is killed (its tree; its group may not be
+            // known here). A stop asked meanwhile ends it as one.
+            Kill(process);
+            return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.Faulted;
+        }
     }
 
     /// <summary>
     /// The started relay's end: its output drained, its group told (m2), waited for up to <paramref name="timeout"/>,
-    /// killed (its group, then its tree) on the time limit or a stop, its group finished after a normal exit too.
+    /// killed (its group, then its tree) on the time limit or a stop, its group finished after its own exit too.
     /// </summary>
-    private static async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, CancellationToken cancellationToken)
     {
         process.StandardInput.Close();
         _ = DrainAsync(process.StandardOutput.BaseStream);
@@ -71,32 +110,28 @@ internal sealed class WakeRelay : IWakeRelay
         limit.CancelAfter(timeout);
         // m2: the group is told once, now, from the live child (never again after it may have exited and been reaped);
         // members left in it keep its id reserved, so it is still this relay's group when it is finished below.
-        int group = grouped ? await GroupAsync(process).ConfigureAwait(false) : 0;
-        long? ended;
+        int group = grouped ? await _group(process).ConfigureAwait(false) : 0;
         try
         {
-            await process.WaitForExitAsync(limit.Token).ConfigureAwait(false);
-            // #313: the moment the exit was seen, read at once, for a group the read above missed (the relay was gone).
-            bool missed = grouped && group is 0;
-            ended = missed ? ProcFs.Host.UptimeTicks() : null;
+            await _wait(process, limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             // m1: an exit seen before any signal is the relay's own end (a killed relay reports 128 + the signal; a
-            // relay that traps the SIGTERM and exits 0 is never taken for a delivery, as it is not looked at here).
-            bool exitedFirst = Exited(process);
-            await KillAsync(process, group).ConfigureAwait(false);
-            if (exitedFirst)
+            // relay that traps the SIGTERM and exits 0 is never taken for a delivery, as it is not looked at here). It
+            // is ended below as an exit seen by the wait (#318 m5: its group finished also when the read above missed).
+            if (!Exited(process))
             {
-                return RelayRun.Exited(process.ExitCode);
+                await KillAsync(process, group).ConfigureAwait(false);
+                // #256, m3: started, then killed: whether it delivered is unknown, on the time limit and on a stop alike.
+                return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.KilledOnTimeLimit;
             }
-
-            // #256, m3: started, then killed: whether it delivered is unknown, on the time limit and on a stop alike.
-            return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.KilledOnTimeLimit;
         }
 
-        // m2: what the relay left in its group after a normal exit is finished too (bounded, as on a kill). #313: also
-        // after a fast exit the read above missed.
+        // #313, #318 m5: the moment the exit was seen, read at once, for a group the read above missed (the relay was
+        // gone); then what the relay left in its group is finished (bounded, as on a kill): the group told at the start,
+        // else its started pid's group while only members started before that moment are left in it (LeftGroup).
+        long? ended = grouped && group is 0 ? _host.UptimeTicks() : null;
         await FinishGroupAsync(group > 1 ? group : LeftGroup(process, ended)).ConfigureAwait(false);
         return RelayRun.Exited(process.ExitCode);
     }
@@ -108,9 +143,10 @@ internal sealed class WakeRelay : IWakeRelay
     /// members, all started not later than <paramref name="ended"/> (the moment the exit was seen), and no live process
     /// has the id itself (<see cref="ProcessGroup.LeftBehind"/>): a process that reused the pid and called setsid after
     /// the relay's end is never signalled. 0 (nothing finished) when not grouped, when the moment or the pid cannot be
-    /// told, or when that cannot be checked.
+    /// told, or when that cannot be checked. #318 m5: the same proof holds for an exit first seen at the time limit or
+    /// on a stop: it was seen (the process reaped) before any signal, and the moment is read right after that.
     /// </summary>
-    private static int LeftGroup(Process process, long? ended)
+    private int LeftGroup(Process process, long? ended)
     {
         if (ended is not { } end)
         {
@@ -120,7 +156,7 @@ internal sealed class WakeRelay : IWakeRelay
         try
         {
             int pid = process.Id;
-            return ProcessGroup.LeftBehind(pid, end) ? pid : 0;
+            return ProcessGroup.LeftBehind(pid, end, _host) ? pid : 0;
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
@@ -167,24 +203,24 @@ internal sealed class WakeRelay : IWakeRelay
     /// Kills the relay: its process group when one was told at the start (SIGTERM, then SIGKILL after at most five
     /// seconds: <see cref="ProcessGroup.FinishAsync"/>, bounded), then its tree (what is left of it).
     /// </summary>
-    private static async Task KillAsync(Process process, int group)
+    private async Task KillAsync(Process process, int group)
     {
         await FinishGroupAsync(group).ConfigureAwait(false);
         Kill(process);
     }
 
     /// <summary>
-    /// Finishes the relay's group <paramref name="group"/> told at the start (none: nothing).
+    /// Finishes the relay's group <paramref name="group"/> (told at the start, or <see cref="LeftGroup"/>; none: nothing).
     /// <see cref="ProcessGroup.FinishAsync"/> never signals 0, 1 or the launcher's own group.
     /// </summary>
-    private static async Task FinishGroupAsync(int group)
+    private async Task FinishGroupAsync(int group)
     {
         if (group <= 1)
         {
             return;
         }
 
-        _ = await ProcessGroup.FinishAsync(group).ConfigureAwait(false);
+        _ = await ProcessGroup.FinishAsync(group, _host).ConfigureAwait(false);
     }
 
     /// <summary>
