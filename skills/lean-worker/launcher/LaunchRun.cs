@@ -125,10 +125,20 @@ internal sealed class LaunchRun
     // touched the metadata, and no decision over the repository may be made (issue #114).
     private bool _gitTamperKnown;
 
-    // Whether the workspace is a git working tree: the run's own git metadata (the config, the
-    // hooks) is watched then, and the summary carries the verdict over it. Outside a working tree
-    // there is no metadata to watch, and the summary leaves the verdict out (issue #114).
-    private bool _gitWatched;
+    // Where the workspace stands towards git, taken once before the worker (#243, #358, RepoToken.ProbeAsync):
+    // inside a working tree the run's own git metadata (the config, the hooks) is watched and the
+    // summary carries the verdict over it; really outside one there is no metadata and the summary
+    // leaves the verdict out (issue #114); unknown (git failed) counts as a repository not checked.
+    // Inside: a root resolved; outside: _gitOutside; unknown: neither (also before the probe).
+    private bool _gitInside;
+    private bool _gitOutside;
+
+    // The .git entries along the workspace's path when the probe ran (RepoToken.Appeared compares).
+    private IReadOnlyList<string>? _gitEntries;
+
+    // Whether a .git entry appeared along the workspace's path while the worker ran, in a workspace
+    // that was outside git before it (#243): the run is then no longer "outside git".
+    private bool _gitAppeared;
 
     // Why the run the caller wanted to continue was refused: its summary records git tamper, so a
     // fresh worker would run on a repository whose config carries what that run planted. Null when
@@ -533,16 +543,29 @@ internal sealed class LaunchRun
     private bool TamperAllowsDecision() => _gitTamperKnown && _gitTamper.Count is 0;
 
     /// <summary>
-    /// #243: whether a wrapped-up run may offer the <c>continue:</c> line. In a git working tree the rule of the
-    /// worktree decision holds (<see cref="TamperAllowsDecision"/>, issue #114). Outside one (no git root resolved
-    /// before the worker, no worktree, no git snapshot taken) there is no metadata to vouch for, the summary carries no
-    /// <c>git_metadata_verified</c>, and <c>--continue-from</c> of the run refuses nothing for git: the line is offered.
-    /// Any sign of a git tree falls back to the git rule (fail closed).
+    /// #243: whether a wrapped-up run may offer the <c>continue:</c> line: exactly when the summary's
+    /// <c>git_metadata_verified</c> is not false (<see cref="GitMetadataVerified"/>), so the line never invites a
+    /// continuation that <c>--continue-from</c> then refuses, and never one it would accept only by mistake.
     /// </summary>
-    private bool ContinuationAllowed()
+    private bool ContinuationAllowed() => GitMetadataVerified() is not false;
+
+    /// <summary>
+    /// #243, #358: the one verdict over the repository's own git metadata, for the summary and the <c>continue:</c>
+    /// line alike. Null (the field left out) only when the workspace is really outside git: the probe before the
+    /// worker said so (<see cref="RepoToken.ProbeAsync"/>), no other sign of git was seen (no worktree, no git snapshot,
+    /// no finding), and no <c>.git</c> entry appeared along the path while the worker ran. False when git's verdict is
+    /// unknown (git failed: not started, a timeout, a refusal, a broken repository) or a <c>.git</c> entry appeared.
+    /// Inside a working tree, the rule of the worktree decision (<see cref="TamperAllowsDecision"/>, issue #114).
+    /// </summary>
+    private bool? GitMetadataVerified()
     {
-        return TamperAllowsDecision()
-            || (!_gitWatched && _worktree is null && _gitBefore is null && _treeBefore is null && _invokingBefore is null && _gitTamper.Count is 0);
+        if (_gitOutside)
+        {
+            bool quiet = !_gitAppeared && _worktree is null && _gitBefore is null && _treeBefore is null && _invokingBefore is null && _gitTamper.Count is 0;
+            return quiet ? null : false;
+        }
+
+        return _gitInside && TamperAllowsDecision();
     }
 
     /// <summary>
@@ -1111,11 +1134,10 @@ internal sealed class LaunchRun
 
     private async Task ResolveRepoTokenAsync()
     {
-        string? root = await RepoToken.RootAsync(_workspaceRoot).ConfigureAwait(false);
-        // The workspace is a git working tree: the run's own git metadata (the config, the hooks)
-        // is watched then, and the summary carries the verdict over it. Outside a working tree
-        // there is no metadata to watch, and the summary leaves the verdict out (issue #114).
-        _gitWatched = root is not null;
+        // The workspace's place towards git, decided here, before the worker (#243, #358): the
+        // summary's git_metadata_verified and the continue: line both follow it (GitMetadataVerified).
+        (string? root, _gitOutside, _gitEntries) = await RepoToken.ProbeAsync(_workspaceRoot).ConfigureAwait(false);
+        _gitInside = root is not null;
         _allowed = RepoToken.Expand(_allowed, root);
         _denied = RepoToken.ExpandDenied(_denied, root);
     }
@@ -1388,6 +1410,7 @@ internal sealed class LaunchRun
         // repository's own git metadata planted a clean filter, and `git status` (the changed-files
         // pass) would run it. The metadata pass runs no git, so it sees the tampering as it is.
         await SnapshotGitMetadataAsync().ConfigureAwait(false);
+        CheckGitAppeared();
         await SnapshotChangedAsync().ConfigureAwait(false);
         _notes.AddRange(NonNull(_meter).Notes);
 
@@ -1457,6 +1480,28 @@ internal sealed class LaunchRun
             return null;
         }
     }
+
+    /// <summary>
+    /// #243: in a workspace that was outside git before the worker, whether the worker created a <c>.git</c> entry in
+    /// it or in a folder above it (<see cref="RepoToken.Appeared"/>, no git run). One that did leaves a repository the
+    /// launcher never watched: the run is then reported as unverified (no <c>continue:</c> line,
+    /// <c>git_metadata_verified: false</c>), with a note.
+    /// </summary>
+    private void CheckGitAppeared()
+    {
+        if (!_gitOutside || !RepoToken.Appeared(_gitEntries, _workspaceRoot))
+        {
+            return;
+        }
+
+        _gitAppeared = true;
+        _notes.Add(GitEntryAppeared);
+    }
+
+    /// <summary>
+    /// The note when a <c>.git</c> entry appeared along the workspace's path while the worker ran (#243).
+    /// </summary>
+    private const string GitEntryAppeared = "git: a .git entry appeared in the workspace (or a folder above it) during the run; its git metadata is not verified";
 
     /// <summary>
     /// The note when the changed-files pass is skipped: the run changed the repository's own git
@@ -2787,19 +2832,19 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// The verdict over the repository's own git metadata: true when the launcher knows the run
-    /// did not touch it, false when it knows it did or when it could not tell (the watch over the
-    /// metadata never started). A workspace that is not a git working tree has no metadata to
-    /// watch: the field is left out there, and such a run is not held back by it (issue #114).
+    /// The verdict over the repository's own git metadata (<see cref="GitMetadataVerified"/>): true when the launcher
+    /// knows the run did not touch it, false when it knows it did, when it could not tell (the watch over the metadata
+    /// never started) and when git's verdict over the workspace is unknown (#358). A workspace really outside git has
+    /// no metadata to watch: the field is left out there, and such a run is not held back by it (issue #114).
     /// </summary>
     private void AddGitMetadataVerified()
     {
-        if (!_gitWatched)
+        if (GitMetadataVerified() is not { } verified)
         {
             return;
         }
 
-        _summary["git_metadata_verified"] = TamperAllowsDecision();
+        _summary["git_metadata_verified"] = verified;
     }
 
     /// <summary>
@@ -3037,7 +3082,8 @@ internal sealed class LaunchRun
             // fresh worker would run on a repository whose config may carry what this one planted
             // (issue #114). The rule is the one of the worktree decision: a known verdict and no
             // findings — an unknown verdict (the watch never started) is no invitation either.
-            // Outside a git working tree there is no metadata, and the line is offered (#243).
+            // Really outside git there is no metadata, and the line is offered; git failing is not
+            // "outside git" (#243, GitMetadataVerified).
             await Console.Out.WriteLineAsync($"continue: --continue-from \"{Path.GetFullPath(RunDir)}\" (fresh worker, original task + this handoff; ask the operator first)").ConfigureAwait(false);
         }
         else if (_next is not null)

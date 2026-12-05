@@ -15,7 +15,10 @@
 // and records its device and inode; every later read of the report opens the run dir again the same way, refuses it
 // unless it is that same folder, re-reads status.json relative to it and reads report.md relative to it. A parent
 // folder or the run dir renamed after the check (a real folder moved into its place) cannot redirect a read: it is
-// refused, naming the path. What remains: off Linux nothing is pinned (the fallback reads by path, ReadByPath, and a
+// refused, naming the path. The location check (the real path under a runs root) runs before the validating open; a
+// parent folder swapped between the two is caught after the open: the kernel's path of the open folder
+// (/proc/self/fd/<fd>) must be the path that was checked, else the run dir is refused (and when /proc cannot be read,
+// too). What remains: off Linux nothing is pinned (the fallback reads by path, ReadByPath, and a
 // folder renamed between the check and the read is followed); a run dir given as a path, not a run id, is not pinned
 // either (no validation precedes it; only report.md's last part is not followed); summary.json and task.md of the
 // continued run are read by path (LaunchRun).
@@ -396,6 +399,14 @@ internal static class ContinueFrom
             return (null, $"its run dir {shown} changed while it was opened");
         }
 
+        // The location check (the real path under a runs root) ran before this open: a parent folder swapped between the
+        // two would pin a folder outside the runs roots. The kernel's own path of the open folder must be the path that
+        // was checked; a path that cannot be read (no /proc) refuses as well.
+        if (OpenedPath(dirFd) is not { } openedAt || !SamePath(openedAt, dir))
+        {
+            return (null, $"its run dir {shown} is not at the path that was checked (a parent folder changed since the check)");
+        }
+
         string status = ContextLine.Escape(Path.Combine(dir, RunStatus.FileName));
         (byte[]? bytes, string? problem) = ReadAt(dirFd, RunStatus.FileName);
         if (bytes is null)
@@ -404,6 +415,22 @@ internal static class ContinueFrom
         }
 
         return NamesRun(bytes, run) ? (folder, null) : (null, $"its run dir's {status} does not name the run {ContextLine.Escape(run)}");
+    }
+
+    /// <summary>
+    /// Linux (#245): the path the kernel gives the folder open on <paramref name="dirFd"/> (the link
+    /// <c>/proc/self/fd/&lt;fd&gt;</c>), null when it cannot be read.
+    /// </summary>
+    internal static string? OpenedPath(int dirFd)
+    {
+        try
+        {
+            return new FileInfo(string.Create(CultureInfo.InvariantCulture, $"/proc/self/fd/{dirFd}")).LinkTarget;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
