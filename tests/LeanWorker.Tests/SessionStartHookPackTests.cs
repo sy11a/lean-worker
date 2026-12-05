@@ -199,6 +199,38 @@ public sealed class SessionStartHookPackTests : IDisposable
         Assert.Equal(how is "two links" ? before : null, File.Exists(elsewhere) ? await File.ReadAllTextAsync(elsewhere, Token) : null);
     }
 
+    /// <summary>
+    /// #272, the stderr line: an earlier record that cannot be removed (a directory, or a second hard link) is kept, the
+    /// <c>.taken.</c> file is still written, and no line says "no record written".
+    /// </summary>
+    [Theory]
+    [InlineData("a directory")]
+    [InlineData("two links")]
+    public async Task An_opencode_refusal_whose_earlier_record_cannot_be_removed_never_says_no_record_writtenAsync(string how)
+    {
+        string record = _rig.RecordFile();
+        if (how is "a directory")
+        {
+            _ = Directory.CreateDirectory(record);
+        }
+        else
+        {
+            _rig.WriteRecord(record, SessionStartRig.Session, SessionStartRig.Claude, SessionStartRig.ClaudeTicks);
+            HardLink(record, Path.Combine(_rig.Base, "elsewhere.json"));
+        }
+
+        OpencodeHolds();
+
+        SessionStartRig.Result result = await _rig.RunAsync(SessionStartRig.Input(source: "resume"));
+
+        Assert.True(how is "a directory" ? Directory.Exists(record) : File.Exists(record));
+        Assert.Equal(RefusalOf("opencode session " + Holder), result.Context);
+        Assert.Equal(Holder, _rig.ReadRecord(_rig.TakenFile(SessionStartRig.Session))["takenBy"]!.GetValue<string>());
+        Assert.DoesNotContain(result.ErrorLines, l => l.Contains("no record written", StringComparison.Ordinal));
+        // RemoveRegular skips what is not a regular file with one link (no throw), so the #272 line is not written either.
+        Assert.DoesNotContain(result.ErrorLines, l => l.Contains("could not be removed", StringComparison.Ordinal));
+    }
+
     // ---- #271: unparseable .taken. files
 
     private const string Junk = "sess-junk";

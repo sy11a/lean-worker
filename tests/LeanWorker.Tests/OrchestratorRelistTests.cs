@@ -129,6 +129,61 @@ public sealed class OrchestratorRelistTests : IDisposable
         Assert.Contains((archiveAnswers ? "is archived" : "archive it by hand") + ", and no orchestrator was started", stderr, StringComparison.Ordinal);
     }
 
+    private const string RelistFails = "the re-list failed here";
+    private const string ArchiveFails = "the archive failed here";
+
+    private static Exception Thrown(string kind, string message) =>
+        kind is "UnauthorizedAccessException" ? new UnauthorizedAccessException(message) : new ArgumentException(message, nameof(message));
+
+    /// <summary>
+    /// m7: a re-list that throws <see cref="UnauthorizedAccessException"/> or <see cref="ArgumentException"/> (from the
+    /// transport, not mapped to a refusal) archives the own session and refuses; an archive that throws one of them too
+    /// keeps the re-list's reason in the message.
+    /// </summary>
+    [Theory]
+    [InlineData("UnauthorizedAccessException", false)]
+    [InlineData("ArgumentException", false)]
+    [InlineData("UnauthorizedAccessException", true)]
+    [InlineData("ArgumentException", true)]
+    public async Task A_list_after_the_create_that_throws_access_or_argument_archives_the_own_session_and_refusesAsync(string kind, bool archiveThrows)
+    {
+        string main = await _rig.NewRepoAsync();
+        int lists = 0;
+        _rig.Server.Before = (request, _) =>
+        {
+            if (request.Method == HttpMethod.Get && request.RequestUri!.PathAndQuery.StartsWith("/api/session?", StringComparison.Ordinal) && ++lists > 1)
+            {
+                throw Thrown(kind, RelistFails);
+            }
+
+            if (archiveThrows && request.Method == HttpMethod.Patch)
+            {
+                throw Thrown(kind, ArchiveFails);
+            }
+
+            return Task.FromResult<HttpResponseMessage?>(null);
+        };
+        _rig.Server.AnswersPatch = true;
+
+        (int code, string stdout, string stderr) = await OrchestratorStartRig.RunAsync(_rig.Host(main));
+
+        Assert.Equal(2, code);
+        Assert.Empty(stdout);
+        string id = _rig.CreatedId();
+        Assert.Equal([ListTrack, "PATCH /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
+        Assert.Contains($"track {RepoName} could not be listed again after the create (I3): {Thrown(kind, RelistFails).Message}; the new orchestrator session {id} ", stderr, StringComparison.Ordinal);
+        if (archiveThrows)
+        {
+            Assert.Contains($"could not be archived ({Thrown(kind, ArchiveFails).Message}); archive it by hand, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Contains($"the new orchestrator session {id} is archived, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        }
+
+        await _rig.AssertLockFreeAsync();
+    }
+
     [Fact]
     public async Task Without_a_state_directory_no_lock_is_taken_and_the_list_after_the_create_still_runsAsync()
     {

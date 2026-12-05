@@ -111,4 +111,82 @@ public sealed class OrchestratorTrackLockTests : IDisposable
         Assert.Empty(_rig.Server.Lists);
         await _rig.AssertLockFreeAsync();
     }
+
+    // ---- m2: a link or a directory at the lock's path is refused at once, as such
+
+    /// <summary>
+    /// Puts <paramref name="how"/> at the lock's path: a symbolic link to a regular file beside it (returned), or a
+    /// directory (null).
+    /// </summary>
+    private string? PutAtLockPath(string how)
+    {
+        string folder = Path.GetDirectoryName(_rig.LockFile)!;
+        _ = Directory.CreateDirectory(folder);
+        if (how is "a directory")
+        {
+            _ = Directory.CreateDirectory(_rig.LockFile);
+            return null;
+        }
+
+        string target = Path.Combine(folder, "lock-target");
+        File.WriteAllText(target, "kept\n");
+        _ = File.CreateSymbolicLink(_rig.LockFile, target);
+        return target;
+    }
+
+    [Theory]
+    [InlineData("a symbolic link")]
+    [InlineData("a directory")]
+    public async Task A_link_or_a_directory_at_the_lock_path_refuses_the_start_at_once_naming_the_refused_pathAsync(string how)
+    {
+        string main = await _rig.NewRepoAsync();
+        string? target = PutAtLockPath(how);
+        TimerClock clock = new();
+        (int Code, string Stdout, string Stderr) result = (-1, string.Empty, string.Empty);
+
+        // A long wait on a clock that moves only when the start waits: a refusal at once leaves it at zero.
+        await clock.RunAsync(async () => result = await OrchestratorStartRig.RunAsync(_rig.Host(main) with { Clock = clock, LockWait = TimeSpan.FromSeconds(30) }));
+
+        Assert.Equal(2, result.Code);
+        Assert.Empty(result.Stdout);
+        Assert.Equal(TimeSpan.Zero, clock.Now);
+        Assert.Contains($"the lock path of track {RepoName} ({_rig.LockFile}) is refused (", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("a link or an entry other than a regular file with one link is there; remove it and try again (I3)", result.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("another orchestrator start", result.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("could not be had within", result.Stderr, StringComparison.Ordinal);
+        Assert.Empty(_rig.Server.Creates);
+        Assert.Empty(_rig.Server.Lists);
+        if (target is null)
+        {
+            Assert.True(Directory.Exists(_rig.LockFile));
+        }
+        else
+        {
+            Assert.Equal(EntryType.Symlink, PluginPins.Entry(_rig.LockFile)!.Value.Type);
+            Assert.Equal("kept\n", await File.ReadAllTextAsync(target, TestContext.Current.CancellationToken));
+        }
+    }
+
+    [Theory]
+    [InlineData("a symbolic link", true)]
+    [InlineData("a directory", true)]
+    [InlineData("a regular file", false)]
+    [InlineData("nothing", false)]
+    public void HeldFile_IsOther_is_true_for_a_link_or_a_directory_and_false_for_a_regular_file_or_nothing(string how, bool other)
+    {
+        if (how is "a symbolic link" or "a directory")
+        {
+            _ = PutAtLockPath(how);
+        }
+        else
+        {
+            _ = Directory.CreateDirectory(Path.GetDirectoryName(_rig.LockFile)!);
+            if (how is "a regular file")
+            {
+                File.WriteAllText(_rig.LockFile, string.Empty);
+            }
+        }
+
+        Assert.Equal(other, HeldFile.IsOther(_rig.LockFile));
+    }
 }
