@@ -192,7 +192,9 @@ public sealed class OrchestratorCommandTests : IDisposable
         Assert.Equal(root, body["location"]!["directory"]!.GetValue<string>());
         Assert.False(_server.Creates[0].DirectoryHeader);
         string atRoot = "GET " + PluginsAt(root);
-        Assert.Equal(["GET /api/info", "GET /api/plugin", atRoot, "GET /api/session?parentID=null&archived=false&limit=50", "POST /api/session", "GET /api/session/" + id, atRoot],
+        // #228: the track listed again after the create and the check after it (the last request).
+        const string list = "GET /api/session?parentID=null&archived=false&limit=50";
+        Assert.Equal(["GET /api/info", "GET /api/plugin", atRoot, list, "POST /api/session", "GET /api/session/" + id, atRoot, list],
             _server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
         string[] lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, lines.Length);
