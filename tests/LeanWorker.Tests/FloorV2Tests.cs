@@ -336,10 +336,19 @@ public sealed class FloorV2Tests : IDisposable
         Assert.Equal(["read"], rules.Where(r => r.Effect is "allow").Select(r => r.Action), StringComparer.Ordinal);
     }
 
-    // ---- #239: the worktree tools ----
+    // ---- #239: the worktree tools (a redundant belt) ----
+    //
+    // These check that FloorV2.WorktreeActions is emitted as the floor says, not that it protects anything. HX-239
+    // (tests/LeanWorker.Harness/MEASURED.md) measured that 2.4.2's opencode_worktree_remove asks `edit` on the
+    // worktree's relative path, which none of these actions match: the denies are inert. A floor cannot refuse the
+    // removal without refusing file edits; the guard's execute.before refusal of a tool it does not know is the only
+    // refusal (the guard runner's #239 case, GuardMeasureCases.HX_239_worktree_remove_guardedAsync).
 
+    /// <summary>
+    /// The redundant belt (#239): the worktree actions name the tool and are distinct, and none is the star.
+    /// </summary>
     [Fact]
-    public void The_worktree_actions_name_the_tool_offered_under_the_star_deny()
+    public void The_redundant_worktree_belt_names_the_tool_offered_under_the_star_deny()
     {
         Assert.Contains("opencode_worktree_remove", FloorV2.WorktreeActions, StringComparer.Ordinal);
         Assert.Equal(FloorV2.WorktreeActions.Length, FloorV2.WorktreeActions.Distinct(StringComparer.Ordinal).Count());
@@ -348,7 +357,8 @@ public sealed class FloorV2Tests : IDisposable
 
     /// <summary>
     /// Every profile shape (ShellProfiles' modes and grants, every mapped tool, no shell): every worktree action is
-    /// denied for every resource after the last allow or ask, and no rule of that action is anything but a deny.
+    /// denied for every resource after the last allow or ask, and no rule of that action is anything but a deny. A
+    /// check of the redundant belt's shape only: 2.4.2's removal asks <c>edit</c>, which these denies do not match.
     /// </summary>
     public static TheoryData<string, string, string> WorktreeProfiles()
     {
@@ -364,7 +374,7 @@ public sealed class FloorV2Tests : IDisposable
 
     [Theory]
     [MemberData(nameof(WorktreeProfiles))]
-    public void Every_worktree_action_is_denied_after_the_last_grant_and_allowed_by_no_profile(string tools, string mode, string allowed)
+    public void The_redundant_worktree_belt_denies_every_worktree_action_after_the_last_grant_in_every_profile(string tools, string mode, string allowed)
     {
         RunSpec spec = Spec([.. tools.Split('|')], [.. allowed.Split('|', StringSplitOptions.RemoveEmptyEntries)], mode: mode);
 

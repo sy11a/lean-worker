@@ -771,7 +771,7 @@ the namespace's pid 1 (`--as-pid-1`), and its epilogue kills every leftover befo
 
 ## HX-239-worktree-remove (#239)
 
-`GuardMeasureCases.HX_239_worktree_remove_floorAsync`, run on `24f82c5` (2026-12-05). The guard is unloaded; only the hook-log
+`GuardMeasureCases.HX_239_worktree_remove_floorAsync`, first run on `24f82c5` (2026-12-05). The guard is unloaded; only the hook-log
 probe is listed. The target is a worktree that 2.4.2 itself made (`POST /api/worktree {projectID, name, directory}`,
 200; a `git worktree add` worktree is refused by the tool as "not a worktree of this project"). It sits inside the
 session's location and holds an untracked file. The call is `opencode_worktree_remove {directory, force: true}`,
@@ -791,8 +791,25 @@ which is the tool's whole parameter list as offered (`directory` required, `forc
   prompt did not list it, but the call still ran to its ask (unexplained; not asserted).
 
 Consequence: with the guard unloaded, the floor alone does not refuse `opencode_worktree_remove` for any profile that
-allows `edit`. The guard's `execute.before` refusal (HX_P5_denied_call_hooks) is its only refusal. The case's hard
-gate (the call does not succeed, the worktree stays) is red until production closes it. Production is not changed here.
+allows `edit`, and cannot without refusing file edits (same action, a path resource). This is the stated limit of the
+spec's "As built (floor pack)" #239 text (`ae79b6e`); `FloorV2.WorktreeActions` is a redundant belt.
+
+**The case pins that limit (round 2).** `HX_239_worktree_remove_floorAsync` is a hard gate on 2.4.2's behaviour, red
+when it changes: (a) under `{*, *, ask}` exactly one request, `edit` on the worktree's relative path, rejected, worktree
+kept; (c) under the production floor of a bypass profile without Edit or Write (121 rules; `edit` denied for every
+path) 2.4.2 withholds the tool itself: no request is evaluated or asked, the call fails `tool.execution` "No tool
+named \"opencode_worktree_remove\" is currently available", and the worktree stays (measured in round 2; so for a
+profile without Edit the floor does keep the tool away, through 2.4.2's tool filter, not a deny it matches); (b) under the production
+floor of a bypass profile (Read, Edit, Write, Bash) `edit` is evaluated `allow`, nothing is asked, the call succeeds
+("Removed worktree <dir>.") and the worktree is gone. (c) runs before (b) on the same target.
+
+**The real protection.** `HX_239_worktree_remove_guardedAsync`: the same target (a 2.4.2-made worktree inside the
+location, holding `keep.txt`) and call `{directory, force: true}`, through a full bypass launch with the guard loaded.
+The guard refuses it in `execute.before` ("lean-worker-guard: the tool \"opencode_worktree_remove\" is not one the
+guard knows, so it is refused"), no `edit` request is evaluated, `refused` counts 1, and the worktree and its untracked
+file stay. `HX_P5_denied_call_hooks` and `HX_P5_tool_names` also call the tool, but on the work folder (not a worktree
+of the project), so neither showed a real worktree kept. The guard runner's `#239` case checks the same refusal under
+every profile floor of its fixture (bash, bypass, search, noshell).
 
 ## Measuring on a live machine
 

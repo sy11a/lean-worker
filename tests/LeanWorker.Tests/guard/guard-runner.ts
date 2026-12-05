@@ -292,6 +292,21 @@ test("tools: unknown tool names and the walking tools are refused in before and 
   await g.run("webfetch", { url: "https://example.com" }, "t-web")
 })
 
+// #239: 2.4.2's opencode_worktree_remove asks `edit` on the worktree's relative path (HX-239), which every profile floor
+// that grants Edit allows; the floor cannot refuse it, so the guard's execute.before refusal is the protection. Every
+// profile floor of the fixture, the tool's two parameters as 2.4.2 offers them, with and without force.
+test("#239: opencode_worktree_remove is refused in before under every profile floor", async () => {
+  const floors = Object.keys(fx.floors)
+  expect(floors.length >= 4 && ["bash", "bypass", "search", "noshell"].every((f) => floors.includes(f)), "the profile floors: " + floors.join(", "))
+  const inputs = [{ directory: fx.worktree + "/lw-239-wt/lw-239", force: true }, { directory: fx.worktree + "/lw-239-wt/lw-239" }, { directory: fx.worktree, force: true }]
+  for (const f of floors) {
+    const g = await makeGuard(f)
+    for (const [i, input] of inputs.entries()) {
+      await throws(() => g.call("opencode_worktree_remove", input, "wt-" + f + "-" + i), "the tool \"opencode_worktree_remove\" is not one the guard knows, so it is refused")
+    }
+  }
+})
+
 test("calls: a call without an id is refused", async () => {
   const g = await makeGuard()
   await throws(() => g.before({ tool: "shell", sessionID: "s1", input: { command: "echo a" } }), "carries no id")
