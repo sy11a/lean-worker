@@ -369,7 +369,7 @@ internal sealed class LaunchRun
     private void RecordFailure(Exception ex)
     {
         ArmWake();
-        _live?.Fail(ex.Message, _summaryWritten ? _status : null);
+        _live?.Fail(LaunchException.ShownOf(ex), _summaryWritten ? _status : null);
     }
 
     /// <summary>

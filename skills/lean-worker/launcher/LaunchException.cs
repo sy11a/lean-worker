@@ -25,4 +25,19 @@ internal class LaunchException(string message) : Exception(message)
     /// `opencode2 orchestrator` then archives nothing (it may be a live session) and refuses.
     /// </summary>
     public bool NotAskedFor { get; init; }
+
+    /// <summary>
+    /// What a note, a status line or a log shows of this failure: the message (a refusal adds its detail when the
+    /// message does not hold it, <see cref="LaunchRefusedException.Shown"/>; #332).
+    /// </summary>
+    public virtual string Shown => Message;
+
+    /// <summary>
+    /// <see cref="Shown"/> for a <see cref="LaunchException"/>; the message for any other exception.
+    /// </summary>
+    public static string ShownOf(Exception ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        return ex is LaunchException launch ? launch.Shown : ex.Message;
+    }
 }

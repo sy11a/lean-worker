@@ -85,8 +85,9 @@ internal static class ListenerCheck
     /// Returns when the connection from <paramref name="client"/> (our socket's local endpoint) to
     /// <paramref name="server"/> is accepted by a socket of this user held by <paramref name="expected"/>, and the one
     /// socket listening for <paramref name="server"/> is this user's; otherwise throws
-    /// <see cref="LaunchRefusedException"/> (exit 8, "cannot verify the process listening on &lt;url&gt;", the reason in
-    /// its detail). <paramref name="proc"/> is the /proc seam (null: the real one). A cancellation of
+    /// <see cref="LaunchRefusedException"/> (exit 8, "cannot verify the process listening on &lt;url&gt;: &lt;reason&gt;",
+    /// the reason also its detail, <see cref="LaunchRefusedException.Transient"/> from the finding's
+    /// <see cref="ServerSocketFinding.Transient"/>). <paramref name="proc"/> is the /proc seam (null: the real one). A cancellation of
     /// <paramref name="cancellationToken"/> ends the check with <see cref="OperationCanceledException"/>: a
     /// <see cref="ListenerCheckCanceledException"/> naming the last finding when one was pending.
     /// </summary>
@@ -108,7 +109,7 @@ internal static class ListenerCheck
         ArgumentNullException.ThrowIfNull(url);
         if (proc is null && !OperatingSystem.IsLinux())
         {
-            throw Refused(url, "the listening process can be checked on Linux only");
+            throw LaunchRefusedException.Unverified(url, "the listening process can be checked on Linux only");
         }
 
         proc ??= RealListenerProc.Instance;
@@ -130,7 +131,7 @@ internal static class ListenerCheck
                 TimeSpan left = RetryWindow - Stopwatch.GetElapsedTime(start);
                 if (!finding.Retryable || left <= TimeSpan.Zero)
                 {
-                    throw Refused(url, finding.Refusal);
+                    throw LaunchRefusedException.Unverified(url, finding.Refusal, finding.Transient);
                 }
 
                 // The pause never runs past the window: the last read comes at its end, not after it.
@@ -166,7 +167,7 @@ internal static class ListenerCheck
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            throw Refused(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
+            throw LaunchRefusedException.Unverified(url, "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + ContextLine.Escape(ex.Message));
         }
 
         ServerSocketFinding finding = Examine(tcp, tcp6, connection.Server, connection.Client, connection.Euid);
@@ -183,10 +184,12 @@ internal static class ListenerCheck
         }
 
         // accept() names the socket's inode just before it installs the descriptor: two more reads cover that gap; a
-        // holder that is still not seen is not the expected one.
+        // holder that is still not seen is not the expected one on this connection. It stays transient (#332): a server
+        // thread pre-empted inside accept() under load can take longer than the two reads, and the check cannot tell
+        // that from another holder, so a new connection is checked once more (which refuses such a holder again).
         notHeld++;
         return ServerSocketFinding.Refuse("the server side of this connection (inode " + finding.Inode.ToString(CultureInfo.InvariantCulture)
-                                          + ") is not an open socket of " + expected, retryable: notHeld <= 2);
+                                          + ") is not an open socket of " + expected, retryable: notHeld <= 2, transient: true);
     }
 
     /// <summary>
@@ -199,7 +202,10 @@ internal static class ListenerCheck
     /// with a non-zero inode: that inode. A missing ESTABLISHED entry (with a reason of its own when exactly one
     /// SYN_RECV entry for the same 4-tuple is there: deferred accept, the handshake not complete on the server) or
     /// inode 0 (not accepted yet) is retryable; garbled input and everything else is not. A SYN_RECV entry is never
-    /// accepted in place of the ESTABLISHED one.
+    /// accepted in place of the ESTABLISHED one. A wrong count of listeners or of established entries is transient
+    /// (#332): a listing larger than one read is read in pieces while the kernel's tables change (seq_file resumes at a
+    /// bucket and an offset in it), so an entry can be left out or listed twice; never accepted, but checked once more
+    /// on a new connection. A uid is read with its own line: definitive.
     /// </summary>
     public static ServerSocketFinding Examine(string tcp, string tcp6, IPEndPoint server, IPEndPoint client, uint euid)
     {
@@ -222,13 +228,13 @@ internal static class ListenerCheck
         List<ProcTcpEntry> listeners = [.. entries.Where(e => e.State is ProcNetTcp.Listen && e.LocalPort == server.Port && listenAddresses.Contains(e.LocalAddress))];
         if (listeners.Count is 0)
         {
-            return ServerSocketFinding.Refuse("no listening socket for port " + port + " is in /proc/net/tcp or /proc/net/tcp6");
+            return ServerSocketFinding.Refuse("no listening socket for port " + port + " is in /proc/net/tcp or /proc/net/tcp6", transient: true);
         }
 
         if (listeners.Count > 1)
         {
             return ServerSocketFinding.Refuse(listeners.Count.ToString(CultureInfo.InvariantCulture) + " sockets listen for port " + port
-                                              + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known");
+                                              + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known", transient: true);
         }
 
         if (listeners[0].Uid != euid)
@@ -249,7 +255,7 @@ internal static class ListenerCheck
 
         if (accepted.Count > 1)
         {
-            return ServerSocketFinding.Refuse(accepted.Count.ToString(CultureInfo.InvariantCulture) + " established sockets claim the server side of " + connection);
+            return ServerSocketFinding.Refuse(accepted.Count.ToString(CultureInfo.InvariantCulture) + " established sockets claim the server side of " + connection, transient: true);
         }
 
         if (accepted[0].Uid != euid)
@@ -344,9 +350,6 @@ internal static class ListenerCheck
             ? ServerSocketFinding.Refuse("the server side of " + connection + " is still in SYN_RECV (deferred accept): the handshake is not complete on the server", retryable: true)
             : ServerSocketFinding.Refuse("no established socket for the server side of " + connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
     }
-
-    private static LaunchRefusedException Refused(Uri url, string why) =>
-        new(LaunchRefused.ServerDown, "cannot verify the process listening on " + ServerProbe.Shown(url), why);
 
     private static HashSet<IPAddress> ListenAddresses(IPAddress address)
     {
