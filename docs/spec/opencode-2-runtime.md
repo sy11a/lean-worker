@@ -1061,9 +1061,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     hides the heading.
 - **W4** A `--continue-from` run copies the predecessor's `report.md` into its inbox as `previous-report.md`, and
   its run record gains `continuesFrom` and `generation` (previous + 1). (D9; replaces #71) `unit`
-  As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id that is not a directory
-  is looked up in the run index (its pointers name either record layout, T6; two run dirs under one id are refused,
-  exit 2). The previous run's `report.md` is copied to `<runs-root>/inbox/<name>/previous-report.md` (the task text
+  As built (P3-07, `ContinueFrom`): `--continue-from` takes a run dir or a run id; a run id (since #372: a value
+  spelled as one, whether or not a folder of that name exists; see the #372 note below) is looked up in the run
+  index (its pointers name either record layout, T6; two run dirs under one id are refused, exit 2). The previous run's `report.md` is copied to `<runs-root>/inbox/<name>/previous-report.md` (the task text
   still carries the report as before); a previous run without `report.md` is refused (exit 2), after the git
   metadata refusals (exit 1). `continuesFrom` (the previous run id; null on a run that continues nothing and on a
   later gate round) and `generation` (the previous summary's `generation` + 1, a summary without one counting as
@@ -1075,7 +1075,7 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   `.lean-worker`, from the launcher's cwd and its git root; without `--runs-root` also every worktree's
   `.lean-worker`, as `status --here` reads them) or in a track folder of the real `<state>/runs/`, and whose own
   `status.json` (read as the status reader reads run files) names that run id as `run.id`. Any other pointer is
-  skipped as if absent; when none is left the value is used as given (its not-found error then names it). The
+  skipped as if absent; when none is left the launch is refused (exit 2; before #372 the value was used as given). The
   resolved run dir is the validated real path, never the pointer's own path (a folder above it swapped for a link
   after the check cannot lead the read elsewhere); pointers whose real paths are one run dir count as one. The
   report, whether the run dir came from the index or was given, is handed on (the inbox copy and the task text) only
@@ -1095,8 +1095,55 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     `summary.json` or `task.md` keeps its meaning (exit 2, "needs a finished run dir"). The `task.md` text so read is
     what goes into the new worker's task; it is not read again by path. New limits: either file over 1 MiB, or a link,
     refuses the continuation; off Linux an empty `task.md` refuses it (the fallback cannot tell an empty file from a
-    device). Not pinned on this route: the run dir's path itself, from which the workspace is anchored (git's root
-    of that path) and which `continued_from` records.
+    device). Not pinned on this route: the run dir's path itself, which `continued_from` records (the workspace is
+    no longer anchored on it, #373 below).
+  - *#372, as built (`ContinueFrom.RunIdForm`, `ResolveGivenAsync`, `ResolveRun`):* the value's spelling alone says
+    what it is. A value with no directory separator (`/`; on Windows `\` too) that is a run id (1 to 196 letters,
+    digits, `.`, `_`, `-`, not `.` or `..`: `OwnerKeys.RunId`, a run dir's name) is a run id: it is looked up in the
+    run index only, under the checks above, and a run id the index does not resolve (no state directory, no accepted
+    pointer) is refused, exit 2, with a message that a folder of that name is never taken for it and that a path
+    (`./<run-id>`, or the absolute path) continues a run dir by its path. A folder `./<run-id>/` or
+    `<repo>/<run-id>/` is never read for it: the relative retry against the git root (`Workspace.ResolveRelativeAsync`)
+    runs for paths only, and a bare run id with nothing pinned is refused before any read of `report.md`,
+    `summary.json` or `task.md` (`ContinueFrom.UnpinnedRunId`, in `ReadReport` and `RunFileText`). Every other value
+    is a path, as before: a `/` anywhere (`./<run-id>`, `<run-id>/` with its trailing slash, an absolute path), `.`,
+    `..`, or a name that is no run id (a space, a `:`); a relative path that misses under the cwd is retried against
+    the cwd's git root. Before, a folder of the run id's name was taken first and read unpinned, so a worker could
+    leave a `<repo>/<run-id>/` with a clean `summary.json` that passed the #114 refusal.
+  - *#373, as built (`ContinueRoot.PlaceAsync`, `ContinueRoot.Check`, `ContinueFrom.RootRefusal`;
+    `LaunchRun.ResolveWorkspaceAsync` through `Options.ContinueFromWorkspaceAsync`):* the workspace root of a
+    continued run is never git's root of a run dir that lies in a known runs root or the state directory (a `.git`
+    a worker leaves in its run dir, in `.lean-worker/` or in `.lean-worker/runs/` would make that folder the root).
+    It is derived from where the run dir's real path lies, and nothing an index pointer or a summary recorded is
+    used. First the launcher's own workspace: git's root of the cwd under #243's verdict (`RepoToken.ProbeAsync`):
+    inside a working tree its root, really outside git the cwd, an unknown verdict refused (exit 2: git failing is
+    not outside git). Then:
+
+    | the run dir lies directly in | the root is | markers refused in (each folder: `.git` folder or file, `HEAD`, `commondir`, as `GitPlaces.Entries`; an empty `.git` folder is none) |
+    |---|---|---|
+    | `runs/` of the given runs root (`--runs-root`, else `.lean-worker`, from the cwd or, relative, from its git root) | the launcher's workspace | every folder from just below the root down to the run dir; when the runs root does not lie under the root (an absolute `--runs-root` elsewhere), from the runs root down |
+    | `runs/` of another worktree's `.lean-worker` (no `--runs-root`) | that worktree | every folder from just below the worktree down to the run dir |
+    | a track folder of `<state>/runs/` (v2) | the launcher's workspace | from `<state>/runs` down to the run dir (from just below the root when the state directory lies under it) |
+    | anywhere else: only a run dir given as a path (one the index resolved is refused) | git's root of the run dir under #243's verdict (unknown refused), outside git the launcher's workspace | none (git takes the nearest marker itself): the rule before #373 plus the verdict |
+
+    A marker found refuses the launch (exit 2, naming it). Then, for a run dir the index resolved, the run dir still
+    resolves to the real path it was placed at, the root (when it holds the run dir) still holds it, resolved again,
+    and on Linux the run dir opened again is still the folder that was validated (device and inode, the path naming
+    it, the kernel's path the checked one, its `status.json` naming the run); else exit 2. The root and marker rules
+    need no pin and run off Linux too; only the pin check is Linux's. A run dir given as a path gets the same rules
+    for its location (a path into a known runs root or the state directory is placed as above, its markers refused),
+    with no pin check. Gate rounds: the chain resolves `--continue-from` once (round 1) and keeps the validated run
+    dir (`Options.ContinueFromRun`) and its placing; every later round keeps round 1's root and checks again that the
+    run dir resolves to the same real path, the markers and the pin, and reads `summary.json` and `report.md`
+    through the pin as round 1 did. Behaviour change: a run under an absolute `--runs-root` outside the launcher's
+    workspace continues in the launcher's workspace, not in the repository holding the runs root (launch from that
+    repository). Left open: every use of the root after the check (`profiles.json`, the runs root, the worktree, the
+    worker's cwd) is by path, as for any workspace; the launcher's workspace is git's root of the cwd, which a
+    marker planted between the repository and the cwd (a cwd below the repository's root) still moves, as it moves
+    a `--task` launch.
+  - *#374 n1, as built (`ContinueFrom.ContinueValueAsync`):* the `continue:` and `escalate:` lines name the run by its
+    run id when the run index, from the launcher's cwd, resolves that run id to this very run dir (so the next
+    launch takes the pinned route), else by its absolute path (any failure of the lookup gives the path).
   - *#357, as built (`LaunchRun.ContinuationAllowed`):* the `escalate:` line of a failed run (and the summary's
     `escalate_to`) follows the rule of the `continue:` line (#243): offered when `git_metadata_verified` is not false —
     really outside git (the field left out), or inside git with a known verdict and no findings; not offered when

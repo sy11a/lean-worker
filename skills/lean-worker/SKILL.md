@@ -328,8 +328,16 @@ The launcher checks the end states in this order (the first that applies wins): 
   `HANDOFF` (Done / Remaining / Files touched / State / Next step). Tell the user the spend so far and
   the Remaining list, and **continue only on the user's go**. Then run the launcher with the
   `continue:` line's arguments (`--continue-from "<run-dir>"`, no `--task`; the run id alone works too,
-  the run index finds its directory): a fresh worker gets the original task plus the handoff, with the
-  same profile and the full budget again. The previous run's `report.md` is copied into the new run's
+  and the line gives the run id when the run index knows the run): a fresh worker gets the original task plus the handoff, with the
+  same profile and the full budget again. A value without a `/` that is a run id (letters, digits,
+  `.`, `_`, `-`; not `.` or `..`) is looked up in the run index only: a folder of that name in the
+  current directory or the repository is never taken for it, and a run id the index does not know is
+  refused (exit 2). To continue a run dir by its path, give a path (`./<run-id>`, `<run-id>/` or the
+  absolute path). The continued run works in the workspace that owns the runs root its run dir lies in
+  (the repository you launch from, or the worktree whose `.lean-worker` it is; for a v2 run, the
+  repository you launch from), never in a repository git finds on the run dir's own path; a git
+  marker (`.git`, `HEAD`, `commondir`) between that root and the run dir, or a git verdict the
+  launcher cannot read, refuses the launch (exit 2). Launch from the run's repository. The previous run's `report.md` is copied into the new run's
   inbox as `previous-report.md`, and the new run records `continuesFrom` (the previous run id) and its
   `generation` (the previous one's + 1) in `summary.json` and `status.json`. A run without a
   `report.md` cannot be continued (exit 2). The `continue:` line is offered in a folder that is really

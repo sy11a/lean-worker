@@ -64,7 +64,11 @@ public sealed class GitPlaceLaunchTests : IDisposable
         };
     }
 
-    private static string ContinueLine(string runDir) => "\ncontinue: --continue-from \"" + Path.GetFullPath(runDir) + "\" (fresh worker";
+    /// <summary>
+    /// #374 n1: the run is in the run index of the launch (its own state folder) under its runs root, so the line names
+    /// its run id, not its path.
+    /// </summary>
+    private static string ContinueLine(string runDir) => "\ncontinue: --continue-from \"" + Path.GetFileName(Path.GetFullPath(runDir)) + "\" (fresh worker";
 
     private static async Task<(int Code, string Stdout, JsonObject Summary)> WrapUpAsync(string root, string workspace, string worker = "true")
     {
@@ -128,13 +132,20 @@ public sealed class GitPlaceLaunchTests : IDisposable
         Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
 
         string marker = Path.Combine(_dirs.Create("lw-gpl-marker"), "worker-ran");
-        (int code, string again) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(repo, runDir));
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(repo, runDir)));
 
-        Assert.Equal(1, code);
-        Assert.Contains("continue: refused:", again, StringComparison.Ordinal);
-        Assert.Contains("git metadata not verified", again, StringComparison.Ordinal);
+        // #373 fix round 1 (Minor 2): the launcher's working directory is the repository git cannot read, so the continued
+        // run's workspace root is unknown: exit 2 before the #114 check (which refused it with exit 1 before).
+        Assert.Equal(UnknownCwd(repo), ex.Message);
         Assert.False(File.Exists(marker), "the worker ran although the continuation was refused");
+        Assert.Equal([runDir], Directory.GetDirectories(Path.Combine(root, "runs")));
     }
+
+    /// <summary>
+    /// #373 fix round 1: the refusal of a continuation launched from a working directory whose git verdict is unknown.
+    /// </summary>
+    private static string UnknownCwd(string cwd) => ContinueRootTests.UnknownVerdict("the launcher's working directory", ResolvedPath.Of(cwd));
 
     [Fact]
     public async Task A_non_git_workspace_where_the_worker_creates_dot_git_withholds_the_line_with_a_note_and_records_falseAsync()
@@ -178,12 +189,14 @@ public sealed class GitPlaceLaunchTests : IDisposable
         Assert.False(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
 
         string marker = Path.Combine(_dirs.Create("lw-gpl-marker"), "worker-ran");
-        (int code, string again) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(workspace, runDir));
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), ContinuingIn(workspace, runDir)));
 
-        Assert.Equal(1, code);
-        Assert.Contains("continue: refused:", again, StringComparison.Ordinal);
-        Assert.Contains("git metadata not verified", again, StringComparison.Ordinal);
+        // #373 fix round 1 (Minor 2): the working directory is now a bare-style repository, git's verdict on it unknown:
+        // exit 2 before the #114 check (which refused it with exit 1 before).
+        Assert.Equal(UnknownCwd(workspace), ex.Message);
         Assert.False(File.Exists(marker), "the worker ran although the continuation was refused");
+        Assert.Equal([runDir], Directory.GetDirectories(Path.Combine(root, "runs")));
     }
 
     /// <summary>
@@ -269,7 +282,7 @@ public sealed class GitPlaceLaunchTests : IDisposable
     }
 
     private static string EscalateLine(string runDir, string next) =>
-        "\nescalate: --continue-from \"" + Path.GetFullPath(runDir) + "\" --model " + next + " (next in the profile's chain";
+        "\nescalate: --continue-from \"" + Path.GetFileName(Path.GetFullPath(runDir)) + "\" --model " + next + " (next in the profile's chain";
 
     private static JsonObject LastLedgerRow(string root) =>
         JsonNode.Parse(File.ReadAllLines(Path.Combine(root, "runs.jsonl"))[^1])!.AsObject();

@@ -188,7 +188,8 @@ public sealed class WrapUpLaunchTests : IDisposable
         // GitMetadataHardeningTests.A_clean_wrap_up_is_wrapped_up_exits_3_and_invites_the_continuationAsync, the cases
         // where git fails or a .git appears are GitPlaceLaunchTests.
         Assert.False(s.ContainsKey("git_metadata_verified"), s.ToJsonString());
-        Assert.Contains("\ncontinue: --continue-from \"" + Path.GetFullPath(RunAsyncGolden.RunDirFrom(stdout)) + "\" (fresh worker", stdout, StringComparison.Ordinal);
+        // #374 n1: the run is in the launch's run index, so the line names its run id.
+        Assert.Contains("\ncontinue: --continue-from \"" + Path.GetFileName(RunAsyncGolden.RunDirFrom(stdout)) + "\" (fresh worker", stdout, StringComparison.Ordinal);
         Assert.Contains("wrap-up at fill 40%", stdout, StringComparison.Ordinal);
         string wrapup = Path.Combine(RunAsyncGolden.RunDirFrom(stdout), "wrapup.json");
         Assert.True(File.Exists(wrapup), "no wrapup.json");
