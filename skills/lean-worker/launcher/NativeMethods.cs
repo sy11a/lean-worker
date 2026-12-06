@@ -3,7 +3,7 @@
 // an open-or-create that never follows a final link (the state directory's held files), a folder opened once without
 // following a final link and a file opened relative to it (openat, #245: a continued run's run dir),
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
-// link count), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
+// link count) and following one (the type of what a link leads to, #376), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
 
 using System.Globalization;
@@ -54,6 +54,8 @@ internal static partial class NativeMethods
     private const int DirectoryFile = 0x4000;
     private const int SymlinkFile = 0xA000;
     private const int Enoent = 2;
+    private const int Enotdir = 20;
+    private const int Eloop = 40;
 
     // <unistd.h>: _SC_CLK_TCK (glibc, every Linux architecture).
     private const int ScClkTck = 2;
@@ -197,6 +199,26 @@ internal static partial class NativeMethods
         return Statx(AtFdCwd, path, AtSymlinkNoFollow, StatxType | StatxNlink, "the entry's type and link count") is { } buffer
             ? (KindOf(buffer), BitConverter.ToUInt32(buffer, StatxNlinkOffset))
             : null;
+    }
+
+    /// <summary>
+    /// #376 fix round 3: the type of what <paramref name="path"/> leads to, symbolic links followed (statx without
+    /// <c>AT_SYMLINK_NOFOLLOW</c>); null when it leads nowhere (<c>ENOENT</c>, <c>ENOTDIR</c>: a path through a non-folder,
+    /// <c>ELOOP</c>: a loop). Throws <see cref="IOException"/> naming the errno when statx fails otherwise or does not
+    /// return the type.
+    /// </summary>
+    public static EntryType? TargetOf(string path)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        byte[] buffer = new byte[StatxBufferSize];
+        if (statx(AtFdCwd, path, 0, StatxType, buffer) is not 0)
+        {
+            return Marshal.GetLastPInvokeError() is Enoent or Enotdir or Eloop ? null : throw Failed("statx");
+        }
+
+        return (BitConverter.ToUInt32(buffer, StatxMaskOffset) & StatxType) == StatxType
+            ? KindOf(buffer)
+            : throw new IOException("statx did not report the target's type");
     }
 
     /// <summary>

@@ -28,8 +28,8 @@ namespace LeanWorker;
 // symbolic link followed below the runs root (or the .lean-worker anchor) refuses, naming it; the runs root (anchor) itself
 // may be a link only while it stays inside the folder that owns (holds) it: the real path must lie under that folder's
 // real path, and the markers are scanned along the real path. Row 2's root, when git found it strictly inside the
-// launcher's own workspace, is refused when that workspace or a working tree between them has a .lean-worker (NestedRepo;
-// its own marker is the floor, so the floor cannot judge it). (M2, fix round 2: no worktree or gitlink is proof, a worker can
+// launcher's own workspace, is refused when that workspace or any folder between them has a .lean-worker entry (NestedRepo,
+// fix round 3: every folder on the file system; its own marker is the floor, so the floor cannot judge it). (M2, fix round 2: no worktree or gitlink is proof, a worker can
 // forge either) A relative path is refused when the cwd's repository lies inside an enclosing working tree with a
 // .lean-worker, and when it names a file under the cwd and another under the cwd's git root. (n1) In the first two rows
 // the task file itself must not be a symbolic link: the task text comes from the folder that was placed.
@@ -155,8 +155,9 @@ internal static class Workspace
     /// followed below that anchor refuses, and so does a real path outside the folder holding the anchor (the anchor a link
     /// that leads out of it). The root is git's root of that folder (#243's verdict; the cwd really outside git); markers
     /// are refused from just below the root when it holds the task, else from just below that folder. A root git found
-    /// strictly inside the launcher's own <paramref name="workspace"/> is refused when that workspace or a working tree
-    /// between them has a <c>.lean-worker</c> (<see cref="NestedRepo.CheckEnclosingAsync"/>). Null when no such anchor lies
+    /// strictly inside the launcher's own <paramref name="workspace"/> is refused when that workspace or any folder
+    /// between them has a <c>.lean-worker</c> entry and lies in a working tree (<see cref="NestedRepo.CheckEnclosingAsync"/>,
+    /// every folder on the file system, fix round 3). Null when no such anchor lies
     /// on the path.
     /// </summary>
     private static async Task<TaskPlace?> UnderStateAsync(string path, string real, IReadOnlyList<(string Root, string Owner)> owners, string cwd, string workspace)
@@ -242,7 +243,8 @@ internal static class Workspace
     /// exactly what was given.
     /// #376: in a working tree, a relative path is refused (exit 2) when that tree lies inside an enclosing working tree
     /// with a .lean-worker, whatever links it (M2, <see cref="NestedRepo.CheckEnclosingAsync"/>; an absolute path is never
-    /// checked), and when it names a file or folder both under the cwd and under the git root
+    /// checked), when git's root of the cwd is not the nearest folder with a .git at or above it (fix round 3, a planted
+    /// core.worktree: <see cref="NestedRepo.RefuseMovedRoot"/>), and when it names a file or folder both under the cwd and under the git root
     /// that are not the same (outside finding 1: a planted copy under a subfolder would replace the task text).
     /// </summary>
     public static async Task<string> ResolveRelativeAsync(string path, string cwd)
@@ -262,6 +264,7 @@ internal static class Workspace
         }
 
         string shown = ContextLine.Escape(path);
+        NestedRepo.RefuseMovedRoot($"the relative path {shown}", cwd, root);
         await NestedRepo.CheckEnclosingAsync(root, stopAt: null, $"the relative path {shown}",
             "give the path absolute if the nested checkout is meant; else look at it and launch from the enclosing working tree").ConfigureAwait(false);
         string candidate = Path.Combine(root, path);

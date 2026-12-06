@@ -1179,12 +1179,23 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     (`NestedRepo.CheckEnclosingAsync`), whether that tree lists W as a worktree, holds it as a gitlink in its `HEAD`
     tree, or neither: fix round 2 no longer takes either for proof, because a worker can make either during its own run
     (`git worktree add` under v1; objects and the branch file under v2; or a `sub/.git` with a commit left for the
-    orchestrator's own `git add -A && git commit` to store as a gitlink). The probe goes up one enclosing working tree
-    at a time (git's root of the folder above the last one, each strictly above it, so it ends at the file system root
-    at the latest) until git says "outside"; the first enclosing tree with a `.lean-worker` refuses (an enclosing tree
-    without one, such as a dotfiles repository in the home folder, refuses nothing by itself); an unknown verdict of a
-    folder on the way refuses. The message names W and the enclosing tree and says to give the path absolute if the
-    nested checkout is meant: an absolute `--task` is never probed. Limit: an absolute task into a nested repository's
+    orchestrator's own `git add -A && git commit` to store as a gitlink). Fix round 3: no answer of git decides which
+    folders are looked at (round 2 went from one git root to the next, and a planted `R/a/.git` with
+    `core.worktree=/`, or any ancestor of R, made that step jump past R). The walk goes over every ancestor folder of
+    W's real path on the file system, up to the file system root (row 2: up to and including the launcher's W). An
+    ancestor is probed only when it has an entry named `.lean-worker` (an lstat: a folder, or a symbolic link, dangling
+    or not, a file or anything else of that name, all taken as launcher state, fail closed; a name that cannot be
+    examined refuses); #243's verdict on it Inside, whatever root git gives, or Unknown refuses; Outside refuses
+    nothing and the walk goes on. An ancestor without one is not probed (a dotfiles repository in the home folder
+    refuses nothing; neither does a stray `HEAD` above W). A `.git` planted in an ancestor below R can only add a
+    refusal: the walk reaches R whatever git says there, and R's verdict is steered only by R's own `.git` (#114's
+    watch). Before the walk, git's root of the cwd must be the nearest folder at or above the cwd's real path that
+    has a `.git` entry (`NestedRepo.RefuseMovedRoot`; an empty `.git` folder is none, as git skips it), else the path
+    is refused: a planted `.git` whose config (or the git dir its `gitdir:` file names) sets `core.worktree` would
+    otherwise move W itself, and the walk would start from a folder the worker chose; `GIT_DIR`/`GIT_WORK_TREE` set by
+    the operator are refused the same way for a relative path. The message names W and the ancestor ("the working tree
+    A" when git's root of A is A, else "the folder A (git's root of it: …)", and what its `.lean-worker` is) and says
+    to give the path absolute if the nested checkout is meant: an absolute `--task` is never probed. Limit: an absolute task into a nested repository's
     own `.lean-worker`, launched from inside that repository, is accepted (row 1 with W the nested repository): the
     operator named it. A relative path that names a file or folder
     both under the cwd and under W, and they are not the same (by real path), is refused naming both (a copy planted
@@ -1209,11 +1220,23 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     `runs/` itself a link stays #373's); a run id is unchanged (pinned). Left open: a run dir given as a path deeper
     than `runs/<run>` in a runs root, without a link, is still placed by git's root of its real folder; a marker
     planted between the repository and a cwd below its root still moves W for an absolute `--task` (the relative one
-    is now refused when that repository lies in a tree with a `.lean-worker`). Run end: the launcher scans its state folders (the workspace's `.lean-worker`,
+    is now refused when that repository lies in a tree with a `.lean-worker`). Roots still taken from git without the
+    file system check (fix round 3; none reachable by a relative path, which `RefuseMovedRoot` checks first): W for an
+    absolute `--task` or `--continue-from` from a planted subfolder (it chooses the runs roots of row 1 and row 2's
+    bound; a task in R's own `.lean-worker` is still placed at git's root of R); row 2's root, which a planted
+    `core.worktree` can move to a folder that does not hold the task (the root is then that folder, the floor the
+    folder holding the anchor; it needs an operator naming the plant's path absolutely); row 3 and #373's last row
+    (git's root of a path the operator named); a `--continue-from` run id from a planted subfolder (the runs roots
+    known from git's root of the cwd, not walked); and a planted implicit git dir (`HEAD`, `objects/`, `refs/`, a
+    config) in the cwd whose `core.worktree` names the true nearest `.git` folder (the root is right; git commands
+    run from that cwd read the plant's config). Run end: the launcher scans its state folders (the workspace's `.lean-worker`,
     the invoking repository's with `--worktree`, the runs root; each at its real path, then two levels down: the inbox
     and the runs folder, a task's folder and a run dir; no link followed, but every symbolic link to a folder, or a
     dangling one, in a folder it lists is recorded; at most `GitPlaces.BelowFolders` folders) before the worker and
-    after it (`GitPlaces.BelowWithLinks`, `RepoToken.BelowVerdict`), inside git or out; a marker or such a link that
+    after it (`GitPlaces.BelowWithLinks`, `RepoToken.BelowVerdict`; a link is judged by a stat that follows it and
+    reports "missing" — on Linux statx, elsewhere its final target — so a dangling one, a loop or a path through a
+    non-folder is kept and a link to a file or to another kind of entry is left out; fix round 3: `File.Exists` is true
+    for a dangling link on Linux and had left it out), inside git or out; a marker or such a link that
     appeared, or a scan that could not judge, sets `git_metadata_verified: false` with a note (a new link is named in
     its own note), so neither `continue:` nor `escalate:` is offered and `--continue-from` refuses the run (#114's
     unverified refusal). A marker or link that was already there before the run is named in a note (m3; it says a

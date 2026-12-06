@@ -208,10 +208,16 @@ nested clone — whatever git data links them, since a worker can forge that) is
 path absolute if that nested checkout is meant. A task under a nested repository's `.lean-worker/`
 launched from the outer repository is refused too: start the launcher inside the nested checkout
 with the task's absolute path. Limit: an absolute task into a nested repository's own
-`.lean-worker/`, launched from inside that repository, is accepted — the operator named it. An
-enclosing tree without `.lean-worker` (a dotfiles repository in the home folder) refuses nothing.
+`.lean-worker/`, launched from inside that repository, is accepted — the operator named it. The
+check walks every folder above the repository on disk (not the roots git reports) and asks git
+only about one that has a `.lean-worker` entry (a folder, link or file of that name): inside a
+working tree, or git unsure, refuses. A folder above without `.lean-worker` (a dotfiles repository
+in the home folder) refuses nothing. A relative path is also refused when git's root of the cwd is
+not the nearest folder with a `.git` (a `core.worktree`, or `GIT_DIR`/`GIT_WORK_TREE`, moved it):
+launch from the git root or give the path absolute.
 A relative `--task` that names a file under the cwd and a different one under the git root is
-refused naming both. A link that appears in `.lean-worker/` during a run marks it unverified too.
+refused naming both. A link to a folder, or a dangling one, that appears in `.lean-worker/` during
+a run marks it unverified too.
 Launcher state on another disk is given by an absolute `--runs-root`, not by a link: a
 `.lean-worker` that is a link leading out of its repository is refused.
 

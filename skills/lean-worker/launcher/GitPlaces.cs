@@ -329,9 +329,40 @@ internal static class GitPlaces
     private static List<string> FolderLinks(string dir)
     {
         IEnumerable<FileSystemInfo> links = new DirectoryInfo(dir).EnumerateFileSystemInfos("*", _listing)
-            .Where(e => e.LinkTarget is not null && !_markers.Contains(e.Name, StringComparer.Ordinal) && (Directory.Exists(e.FullName) || !File.Exists(e.FullName)));
+            .Where(e => e.LinkTarget is not null && !_markers.Contains(e.Name, StringComparer.Ordinal) && LeadsToFolderOrNowhere(e));
         return [.. links.Select(e => e.FullName)];
     }
+
+    /// <summary>
+    /// #376 fix round 3: whether the symbolic link <paramref name="link"/> leads to a folder or nowhere (dangling, a loop, a
+    /// path through a non-folder): judged by a stat that follows it and reports "missing", never by <see cref="File.Exists"/>
+    /// (true for a dangling link on Linux). Linux: statx following the link (<see cref="NativeMethods.TargetOf"/>); a link
+    /// to a regular file or to another kind of entry (a FIFO, a device) is left out; a stat that fails otherwise throws
+    /// (the scan cannot judge). Elsewhere: the final target (<see cref="FileSystemInfo.ResolveLinkTarget"/>) is a folder or
+    /// does not exist; a target that cannot be resolved counts as nowhere.
+    /// </summary>
+    private static bool LeadsToFolderOrNowhere(FileSystemInfo link)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return NativeMethods.TargetOf(link.FullName) is null or EntryType.Directory;
+        }
+
+        try
+        {
+            return link.ResolveLinkTarget(returnFinalTarget: true) is not { } target || Directory.Exists(target.FullName) || !Path.Exists(target.FullName);
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// #376 fix round 3: the type of the entry <paramref name="path"/> itself (an lstat, never followed); null when it does
+    /// not exist. Throws when it cannot be examined.
+    /// </summary>
+    internal static EntryType? EntryKind(string path) => NativeKind(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
 
     /// <summary>
     /// #376: the launcher state folders a run watches below its workspace: <paramref name="workspace"/>'s
