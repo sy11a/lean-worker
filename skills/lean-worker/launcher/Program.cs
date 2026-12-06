@@ -37,6 +37,9 @@ internal static class Program
                 "context-line" => Commands.ContextLineCommand(args[1..]),
                 "status" => await StatusCommand.RunAsync(args[1..], Console.Out, StatusReader.Host(), Directory.GetCurrentDirectory(), StatusEnvironment.Host(),
                     StatusHost.For(TimeProvider.System)).ConfigureAwait(false),
+                // `lw run` and `lw wait` (docs/spec/lw-runs-waits.md, U1, A1) join the verb switch beside `status`
+                // through Commands, which carries the rest of the non-launch verbs.
+                "run" or "wait" => await Commands.SessionVerbAsync(args[0], args[1..]).ConfigureAwait(false),
                 "sweep-worktrees" => await WorktreeSweep.RunAsync(args[1..]).ConfigureAwait(false),
                 "sweep-runs" => SweepRunsCommand.Run(args[1..], Console.Out, Console.Error),
                 "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),

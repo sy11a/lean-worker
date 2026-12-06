@@ -70,6 +70,16 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
         /// Which rows of the other sources the scope adds (<see cref="StatusMerge.ScopeOf"/>).
         /// </summary>
         public StatusMerge.Scope Scope { get; init; } = new(ExtraRows: false, Track: null);
+
+        /// <summary>
+        /// The WAITS section rides the frame (N1: the default machine scope of the watch, or --waits).
+        /// </summary>
+        public bool Waits { get; init; }
+
+        /// <summary>
+        /// --waits: only the WAITS section, no run rows (N5).
+        /// </summary>
+        public bool WaitsOnly { get; init; }
     }
 
     private enum Pause
@@ -234,7 +244,8 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
     }
 
     /// <summary>
-    /// The next frame of the v1 table, with the number of rows that ended since the last one.
+    /// The next frame of the v1 table, with the number of rows that ended since the last one. With
+    /// --waits the run rows are not shown (N5); the WAITS section (N1) rides either way.
     /// </summary>
     private (StatusTable.FrameData Data, DateTimeOffset Now, int Rings) NextFrame(StatusScope.Listing listing, bool firstFrame)
     {
@@ -244,24 +255,33 @@ internal sealed partial class StatusWatch(StatusReader reader, StatusHost host, 
         HashSet<StatusRow> unacknowledged = new(ReferenceEqualityComparer.Instance);
         int rings = 0;
         List<StatusRow> rows = [];
-        foreach ((StatusRow head, int depth) in nested)
+        if (!settings.WaitsOnly)
         {
-            string key = StatusListing.UnitKey(head, shown.View);
-            rings += Track(key, head, firstFrame) ? 1 : 0;
-            StatusRow row = head with { Depth = depth };
-            rows.Add(row);
-            if (_unacknowledged.Contains(key))
+            foreach ((StatusRow head, int depth) in nested)
             {
-                _ = unacknowledged.Add(row);
+                string key = StatusListing.UnitKey(head, shown.View);
+                rings += Track(key, head, firstFrame) ? 1 : 0;
+                StatusRow row = head with { Depth = depth };
+                rows.Add(row);
+                if (_unacknowledged.Contains(key))
+                {
+                    _ = unacknowledged.Add(row);
+                }
             }
         }
 
         StatusTable.FrameData data = new(listing.Scope, rows, unacknowledged, settings.Color, listing.OwnerColumn)
         {
             HeaderError = settings.ContextLineError,
+            WaitsSection = settings.Waits || settings.WaitsOnly ? WaitsSection(now) : null,
         };
         return (data, now, rings);
     }
+
+    /// <summary>
+    /// The WAITS section of this frame (N1): sessionctl's snapshot read again, never written.
+    /// </summary>
+    private WaitsView.Section? WaitsSection(DateTimeOffset now) => WaitsView.Read(settings.Sources.StateRoot, now);
 
     /// <summary>
     /// Writes one frame in place of the last, with a bell per newly ended row when asked for.

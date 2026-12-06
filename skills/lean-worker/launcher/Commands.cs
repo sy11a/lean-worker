@@ -1,15 +1,15 @@
-// Subcommands besides launching a worker: the worker's pre-tool hook, subscription quota, pricing a manual
-// session, run statistics, the profiles mapping, the merged price book, the context line and the worktree sweep.
+// Subcommands besides launching a worker: the worker's pre-tool hook, subscription quota, run
+// statistics, the profiles mapping, the merged price book, the context line and the worktree sweep.
+// (The pricing of a manual session is CostCommand; the run and wait verbs are RunCommand and
+// WaitCommand, dispatched by SessionVerbAsync below.)
 
-using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using QuotaApi = LeanWorker.Quota;
 
 namespace LeanWorker;
 
-internal static partial class Commands
+internal static class Commands
 {
     private static readonly CultureInfo _ic = CultureInfo.InvariantCulture;
 
@@ -35,6 +35,8 @@ internal static partial class Commands
         return d;
     }
 
+    internal static Dictionary<string, string?> ParsedFlags(string[] args, params string[] booleans) => Flags(args, booleans);
+
     /// <summary>
     /// The runs root the read-only commands read: --runs-root, or ".lean-worker" beside the caller.
     /// </summary>
@@ -59,6 +61,28 @@ internal static partial class Commands
     /// (or --prices), merged in that order.
     /// </summary>
     internal static PriceBook LoadPrices(Dictionary<string, string?> f) => PriceBook.Load(RunsRoot(f), f.GetValueOrDefault("--prices"));
+
+    /// <summary>
+    /// <c>lw run</c> and <c>lw wait</c> (docs/spec/lw-runs-waits.md, U1, A1): the door of background work and the wait
+    /// beside it. Both print one line on stdout and exit 0, or refuse with exit 2 and the reason on stderr; neither
+    /// blocks, polls or sleeps. The verb's work is built first — its host with it — so a missing clock or contact
+    /// point refuses outside this discipline.
+    /// </summary>
+    public static async Task<int> SessionVerbAsync(string verb, string[] args)
+    {
+        Func<Task<string>> work = verb is "run" ? RunCommand.Work(args) : WaitCommand.Work(args);
+        try
+        {
+            string line = await work().ConfigureAwait(false);
+            await Console.Out.WriteLineAsync(line).ConfigureAwait(false);
+            return 0;
+        }
+        catch (Exception ex) when (VerbExit.Refusable(ex))
+        {
+            await Console.Error.WriteLineAsync(VerbExit.Refusal(verb, ex)).ConfigureAwait(false);
+            return 2;
+        }
+    }
 
     /// <summary>
     /// <c>hook --run-dir &lt;dir&gt;</c>: the worker's PreToolUse hook: once the launcher has written wrapup.json, deny
@@ -146,135 +170,11 @@ internal static partial class Commands
         return 0;
     }
 
-    public static int Cost(string[] args)
-    {
-        Dictionary<string, string?> f = Flags(args);
-        PriceBook prices = LoadPrices(f);
-        List<(string Provider, Usage Usage)> calls;
-        string label;
-        if (f.GetValueOrDefault("--claude") is { } claude)
-        {
-            (calls, label) = ClaudeCalls(claude, f.GetValueOrDefault("--provider") ?? "anthropic");
-        }
-        else if (f.GetValueOrDefault("--opencode") is { } session)
-        {
-            calls = OpencodeCalls(session);
-            label = $"opencode session {session}";
-        }
-        else
-        {
-            throw new LaunchException("cost needs --claude <session-id|file> or --opencode <session-id>");
-        }
-
-        decimal total = 0;
-        HashSet<string> notes = new(StringComparer.Ordinal);
-        Dictionary<string, (int Calls, decimal Cost, long Tokens)> perModel = new(StringComparer.Ordinal);
-        foreach ((string? prov, Usage? u) in calls)
-        {
-            decimal c = prices.Resolve(prov, u.Model, out string? note).Cost(u);
-            if (note is not null)
-            {
-                _ = notes.Add(note);
-            }
-
-            total += c;
-            string key = $"{prov}/{u.Model}";
-            (int Calls, decimal Cost, long Tokens) cur = perModel.GetValueOrDefault(key);
-            perModel[key] = (cur.Calls + 1, cur.Cost + c, cur.Tokens + u.Context + u.Output + u.Reasoning);
-        }
-        Console.Out.WriteLine($"{label}: {calls.Count} API calls, ${total.ToString("0.0000", _ic)} at list price");
-        foreach ((string? key, (int Calls, decimal Cost, long Tokens) v) in perModel.OrderByDescending(kv => kv.Value.Cost))
-        {
-            string billing = Launcher.Billing(prices.Provider(PriceBook.Split(key).Provider), "claude", hasKey: false);
-            Console.Out.WriteLine(string.Create(CultureInfo.InvariantCulture, $"  {key}: {v.Calls} calls, {v.Tokens.ToString("N0", _ic)} tokens, ${v.Cost.ToString("0.0000", _ic)} ({billing})"));
-        }
-        foreach (string n in notes)
-        {
-            Console.Out.WriteLine($"  note: {n}");
-        }
-
-        return 0;
-    }
-
-    private static string FindClaudeTranscript(string sessionId)
-    {
-        string dir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR") is { Length: > 0 } d ? d
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
-        string projects = Path.Combine(dir, "projects");
-        string? hit = Directory.Exists(projects) ? Directory.EnumerateFiles(projects, sessionId + ".jsonl", SearchOption.AllDirectories).FirstOrDefault() : null;
-        return hit ?? throw new LaunchException($"no transcript {sessionId}.jsonl under {projects}");
-    }
-
-    private static (List<(string Provider, Usage Usage)> Calls, string Label) ClaudeCalls(string claude, string provider)
-    {
-        string path = File.Exists(claude) ? claude : FindClaudeTranscript(claude);
-        ClaudeRuntime rt = new();
-        Dictionary<string, Usage> byId = new(StringComparer.Ordinal);
-        foreach (string line in File.ReadLines(path))
-        {
-            if (!line.Contains("\"usage\"", StringComparison.Ordinal) || Json.TryParseObject(line) is not { } obj)
-            {
-                continue;
-            }
-
-            if (rt.Parse(obj, new Outcome()) is { } u)
-            {
-                byId[u.Id] = u; // the last record of a message wins
-            }
-        }
-
-        return ([.. byId.Values.Select(u => (provider, u))], path);
-    }
-
-    private static List<(string, Usage)> OpencodeCalls(string session)
-    {
-        if (!MyRegex().IsMatch(session))
-        {
-            throw new LaunchException($"not an opencode session id: {session}");
-        }
-
-        string opencode = Launcher.FindOnPath("opencode") ?? throw new LaunchException("'opencode' is not on PATH.");
-        string sql = "select id, json_extract(data,'$.providerID') as provider, json_extract(data,'$.modelID') as model, " +
-                  $"json_extract(data,'$.tokens') as tokens from message where session_id='{session}' " +
-                  "and json_extract(data,'$.role')='assistant' order by time_created";
-        ProcessStartInfo psi = new(opencode) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (string? a in new[] { "db", sql, "--format", "json" })
-        {
-            psi.ArgumentList.Add(a);
-        }
-        // opencode reads its project dir from the inherited PWD env var, so pin it to the launcher's cwd
-        psi.Environment["PWD"] = Directory.GetCurrentDirectory();
-        _ = psi.Environment.Remove("OLDPWD");
-
-        using Process p = Process.Start(psi) ?? throw new LaunchException("could not start opencode");
-        string output = p.StandardOutput.ReadToEnd();
-        p.WaitForExit();
-        if (p.ExitCode is not 0)
-        {
-            throw new LaunchException($"opencode db failed: {p.StandardError.ReadToEnd().Trim()}");
-        }
-
-        JsonArray rows = Json.ParseLenient(output) as JsonArray ?? [];
-        List<(string, Usage)> calls = [];
-        foreach (JsonObject row in rows.OfType<JsonObject>())
-        {
-            if (Json.Str(row, "tokens") is not { } t || Json.ParseLenient(t) is not JsonObject tok)
-            {
-                continue;
-            }
-
-            JsonObject? cache = tok["cache"] as JsonObject;
-            calls.Add((Json.Str(row, "provider") ?? string.Empty, new Usage(Json.Str(row, "id") ?? string.Empty, Json.Str(row, "model") ?? string.Empty,
-                Json.Num(tok["input"]), Json.Num(tok["output"]), Json.Num(tok["reasoning"]),
-                Json.Num(cache?["read"]), Json.Num(cache?["write"]), 0)));
-        }
-        if (calls.Count is 0)
-        {
-            throw new LaunchException($"no assistant messages with usage in opencode session {session}");
-        }
-
-        return calls;
-    }
+    /// <summary>
+    /// <c>cost --claude &lt;session-id|file&gt; [--provider &lt;name&gt;] | --opencode &lt;session-id&gt;</c> (CostCommand,
+    /// split out of this class for the architecture gate): the price of a manual session with prices.json.
+    /// </summary>
+    public static int Cost(string[] args) => CostCommand.Run(args);
 
     internal static List<StatsRow> StatsRows(IEnumerable<JsonObject> runs)
     {
@@ -588,7 +488,4 @@ internal static partial class Commands
     }
 
     private static string WindowText(long? window, string? source) => window is { } w ? $"{w.ToString("N0", _ic)} tokens ({source})" : "none";
-
-    [GeneratedRegex("^ses_[A-Za-z0-9]+$", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
-    private static partial Regex MyRegex();
 }

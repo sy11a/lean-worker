@@ -84,10 +84,12 @@ internal static class StatusListing
 
     /// <summary>
     /// The listing: the header (with <paramref name="headerError"/> on a line of its own after it, when
-    /// there is one) and one line per shown row (plain), or the --json document.
+    /// there is one) and one line per shown row (plain), or the --json document. When the waits
+    /// section is given (N1: the default machine scope), the plain output appends it after the run
+    /// lines and the --json document carries it as its <c>waits</c> array (N5).
     /// </summary>
     public static async Task PrintAsync(TextWriter output, bool json, StatusScope.Listing listing, Shown shown, DateTimeOffset now, string sinceText,
-        string? headerError = null)
+        string? headerError = null, WaitsView.Section? waits = null)
     {
         List<(StatusRow Row, int Depth)> nested = StatusLayout.Nest(StatusText.Order(shown.Rows), shown.View.ByRunId);
         StatusMerge.Inputs? unified = listing.Unified;
@@ -98,6 +100,11 @@ internal static class StatusListing
             if (listing.Note is { } jsonNote && unified is not null)
             {
                 doc["note"] = jsonNote;
+            }
+
+            if (waits is not null)
+            {
+                doc["waits"] = WaitsView.JsonRows(waits);
             }
 
             await output.WriteLineAsync(doc.ToJsonString(Json.Indented)).ConfigureAwait(false);
@@ -119,10 +126,29 @@ internal static class StatusListing
                 await output.WriteLineAsync(line).ConfigureAwait(false);
             }
 
+            await PrintWaitsAsync(output, waits).ConfigureAwait(false);
             return;
         }
 
         await PrintLinesAsync(output, rows, now, listing.OwnerColumn).ConfigureAwait(false);
+        await PrintWaitsAsync(output, waits).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The waits section (N1): its header line, then the column titles and the rows.
+    /// </summary>
+    private static async Task PrintWaitsAsync(TextWriter output, WaitsView.Section? waits)
+    {
+        if (waits is null)
+        {
+            return;
+        }
+
+        await output.WriteLineAsync(waits.Header).ConfigureAwait(false);
+        foreach (string line in WaitsView.PlainLines(waits))
+        {
+            await output.WriteLineAsync(line).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

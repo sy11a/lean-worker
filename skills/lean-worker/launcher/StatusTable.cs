@@ -52,6 +52,12 @@ internal static class StatusTable
         /// The lines under the rows (the watch's prompt, its last action's answer, the keys). One table only.
         /// </summary>
         public IReadOnlyList<string> Footer { get; init; } = [];
+
+        /// <summary>
+        /// The WAITS section of sessionctl's snapshot (N1: the default machine scope of the watch,
+        /// or --waits), or null when none is shown. A marked row is never cut by the window (N3).
+        /// </summary>
+        public WaitsView.Section? WaitsSection { get; init; }
     }
 
     /// <summary>
@@ -111,6 +117,7 @@ internal static class StatusTable
             lines.Add(Fit(string.Create(_ic, $"... {data.Rows.Count - shown} more (status --all for the full list)"), width, right: false));
         }
 
+        WaitsView.AppendToFrame(lines, data.WaitsSection, width, height, footerCount: 0);
         return [.. lines.Take(Math.Max(1, height))];
     }
 

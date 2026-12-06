@@ -23,7 +23,7 @@ internal static class WakeRelayPath
             return null;
         }
 
-        List<string> roots = [.. excluded.Where(e => e.Length > 0 && Path.IsPathFullyQualified(e)).SelectMany(e => Spellings(e))];
+        List<string> roots = [.. excluded.Where(e => e.Length > 0 && Path.IsPathFullyQualified(e)).SelectMany(e => ResolvedPath.Spellings(e))];
         foreach (string entry in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             if (Candidate(entry, roots) is { } found)
@@ -95,35 +95,4 @@ internal static class WakeRelayPath
     }
 
     private static bool Inside(string path, List<string> roots) => roots.Exists(root => ResolvedPath.IsAtOrUnder(path, root));
-
-    /// <summary>
-    /// A folder as it is spelled (made full) and as its real path, so a check holds for both.
-    /// </summary>
-    private static IEnumerable<string> Spellings(string folder)
-    {
-        string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
-        yield return full;
-        string real = RealOrSelf(full);
-        if (string.Equals(real, full, StringComparison.Ordinal))
-        {
-            yield break;
-        }
-
-        yield return real;
-    }
-
-    /// <summary>
-    /// The real path of <paramref name="full"/>, or <paramref name="full"/> itself when it cannot be resolved.
-    /// </summary>
-    private static string RealOrSelf(string full)
-    {
-        try
-        {
-            return ResolvedPath.Of(full);
-        }
-        catch (LaunchException)
-        {
-            return full;
-        }
-    }
 }

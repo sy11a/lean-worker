@@ -20,9 +20,6 @@ rules:
     principle: assembly-attributes
 metric_debt:
   - project: "LeanWorker"
-    symbol: "M:LeanWorker.Commands.OpencodeCalls(System.String)"
-    cyclomatic_complexity: 16
-  - project: "LeanWorker"
     symbol: "M:LeanWorker.LaunchRun.ResolveOptions"
     cyclomatic_complexity: 16
   - project: "LeanWorker"

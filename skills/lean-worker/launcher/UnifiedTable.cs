@@ -81,12 +81,8 @@ internal static class UnifiedTable
     /// The plain lines: the column titles, then one line per row, the columns padded to the widest value (numbers
     /// right-aligned), the note last and not padded.
     /// </summary>
-    public static List<string> Lines(IReadOnlyList<StatusRow> rows, DateTimeOffset now)
-    {
-        List<string[]> cells = [_titles, .. rows.Select(r => Cells(r, now))];
-        int[] widths = [.. Enumerable.Range(0, _titles.Length).Select(c => cells.Max(row => row[c].Length))];
-        return [.. cells.Select(row => string.Join("  ", row.Select((cell, c) => Pad(cell, widths[c], c))).TrimEnd())];
-    }
+    public static List<string> Lines(IReadOnlyList<StatusRow> rows, DateTimeOffset now) =>
+        TableLayout.PlainLines(_titles.Length, [_titles, .. rows.Select(r => Cells(r, now))], (cell, width, column) => Pad(cell, width, column));
 
     // Numbers right-aligned (time, fill, cost); the note last and not padded; text left-aligned.
     private static string Pad(string cell, int width, int column)
@@ -172,6 +168,7 @@ internal static class UnifiedTable
             lines.Add(StatusTable.Fit(string.Create(_ic, $"... {data.Rows.Count - shown} more"), width, right: false));
         }
 
+        WaitsView.AppendToFrame(lines, data.WaitsSection, width, height, footerCount: footer.Count);
         lines.AddRange(footer);
         return [.. lines.Take(Math.Max(1, height))];
     }
