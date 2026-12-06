@@ -11,8 +11,8 @@ namespace LeanWorker.Tests;
 /// <c>git</c> wrapper put first on PATH: its first call with <c>-C &lt;the run dir&gt;</c> (the workspace anchor, right
 /// after the run dir was validated and before summary.json is read) runs one action, the next git call (after
 /// summary.json and task.md were read, before the new run's task.md is written) another; then it runs the real git.
-/// A swapped folder is refused, exit 2, naming the file and "not the folder that was validated", whichever of the two
-/// summaries would allow; a link, a FIFO (bounded wait) or a file over 1 MiB at summary.json or task.md is exit 2 with
+/// A folder swapped at that git call is refused, exit 2, by the #373 check after git ("not the folder that was
+/// validated"), whichever of the two summaries would allow; a link, a FIFO (bounded wait) or a file over 1 MiB at summary.json or task.md is exit 2 with
 /// the reason; a missing one keeps its message; a tampered summary read through the pin still refuses (exit 1); the new
 /// task carries the bytes of task.md as it was read, not a later rewrite.
 /// </summary>
@@ -37,7 +37,7 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
     /// <summary>
     /// The real git, the first one on PATH.
     /// </summary>
-    private static string RealGit()
+    internal static string RealGit()
     {
         foreach (string dir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
@@ -51,7 +51,7 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
         throw new InvalidOperationException("no git on PATH");
     }
 
-    private static string Q(string s) => "'" + s.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+    internal static string Q(string s) => "'" + s.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     /// <summary>
     /// A folder with a <c>git</c> wrapper (see the class summary) for <paramref name="runDir"/>: <paramref name="atAnchor"/>
@@ -126,16 +126,26 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
     // ---- the folder swapped between the validation and the summary.json read ----
 
     /// <summary>
+    /// The #373 refusal of a pinned run dir that is no longer the validated folder after git found the workspace root,
+    /// whole but for the reason in the middle (<c>ReadPinned</c>'s).
+    /// </summary>
+    internal const string AfterGit = "--continue-from: after git found the workspace root, the run dir ";
+
+    internal const string RootEnding = " (#373: the workspace root must be proven to hold the run dir that was validated); look at that run dir and launch again";
+
+    /// <summary>
     /// The validated run dir is moved away and a look-alike (a copy: status.json naming the run, report.md, task.md) put
-    /// at its path, after the validation and before summary.json is read. One row: the look-alike's summary would allow
-    /// and the real one refuses (git tamper); the other: the look-alike's refuses and the real one allows. Either way the
-    /// launch is refused, exit 2, naming summary.json and "not the folder that was validated": the look-alike's summary
-    /// decides nothing, and its task never reaches a new run.
+    /// at its path, after the validation, during the git call that finds the workspace root (before summary.json is
+    /// read). One row: the look-alike's summary would allow and the real one refuses (git tamper); the other: the
+    /// look-alike's refuses and the real one allows. Either way the launch is refused, exit 2, by the #373 check after
+    /// git (before any run file is read), naming the run dir and "not the folder that was validated": the look-alike's
+    /// summary decides nothing, and its task never reaches a new run. (No git call is left between that check and the
+    /// summary.json read: the read's own pin check is ContinueFromPinnedTests.RunFileText_of_a_run_dir_swapped_for_a_look_alike_….)
     /// </summary>
     [Theory]
     [InlineData("the look-alike allows, the real one refuses")]
     [InlineData("the look-alike refuses, the real one allows")]
-    public async Task A_folder_swapped_before_the_summary_read_is_refused_naming_summary_json_and_the_swapped_in_summary_never_decidesAsync(string row)
+    public async Task A_folder_swapped_while_git_finds_the_workspace_root_is_refused_after_git_and_the_swapped_in_summary_never_decidesAsync(string row)
     {
         SkipUnlessLinux();
         string root = _dirs.NewRoot();
@@ -166,9 +176,11 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
 
         Assert.True(File.Exists(Path.Combine(git, "anchored")), "the swap did not run");
         Assert.True(Directory.Exists(away), "the validated folder was not moved away");
-        Assert.StartsWith("--continue-from: the previous run's " + summaryPath + " ", ex.Message, StringComparison.Ordinal);
+        Assert.StartsWith(AfterGit + firstDir + " ", ex.Message, StringComparison.Ordinal);
         Assert.Contains(NotValidated, ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith(RootEnding, ex.Message, StringComparison.Ordinal);
         Assert.DoesNotContain("report.md", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(ContinueFrom.SummaryFile, ex.Message, StringComparison.Ordinal);
         AssertNothingOfTheNewRun(root, marker);
     }
 

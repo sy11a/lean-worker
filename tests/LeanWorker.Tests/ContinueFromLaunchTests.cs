@@ -112,15 +112,14 @@ public sealed class ContinueFromLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_run_id_no_pointer_names_is_the_not_found_errorAsync()
+    public async Task A_run_id_no_pointer_names_is_the_372_refusalAsync()
     {
         string root = _dirs.NewRoot();
 
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
             await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, Continuing("20261201-000000-nobody"), stateDir: _dirs.Create("lw-cfl-state")));
 
-        Assert.StartsWith("--continue-from needs a finished run dir (summary.json + task.md): ", ex.Message, StringComparison.Ordinal);
-        Assert.Contains("20261201-000000-nobody", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(ContinueFromTests.NotIndexed("20261201-000000-nobody"), ex.Message);
         Assert.False(Directory.Exists(Path.Combine(root, "runs")), "a run dir was made");
     }
 }

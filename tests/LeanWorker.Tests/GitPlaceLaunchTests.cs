@@ -64,7 +64,11 @@ public sealed class GitPlaceLaunchTests : IDisposable
         };
     }
 
-    private static string ContinueLine(string runDir) => "\ncontinue: --continue-from \"" + Path.GetFullPath(runDir) + "\" (fresh worker";
+    /// <summary>
+    /// #374 n1: the run is in the run index of the launch (its own state folder) under its runs root, so the line names
+    /// its run id, not its path.
+    /// </summary>
+    private static string ContinueLine(string runDir) => "\ncontinue: --continue-from \"" + Path.GetFileName(Path.GetFullPath(runDir)) + "\" (fresh worker";
 
     private static async Task<(int Code, string Stdout, JsonObject Summary)> WrapUpAsync(string root, string workspace, string worker = "true")
     {
@@ -269,7 +273,7 @@ public sealed class GitPlaceLaunchTests : IDisposable
     }
 
     private static string EscalateLine(string runDir, string next) =>
-        "\nescalate: --continue-from \"" + Path.GetFullPath(runDir) + "\" --model " + next + " (next in the profile's chain";
+        "\nescalate: --continue-from \"" + Path.GetFileName(Path.GetFullPath(runDir)) + "\" --model " + next + " (next in the profile's chain";
 
     private static JsonObject LastLedgerRow(string root) =>
         JsonNode.Parse(File.ReadAllLines(Path.Combine(root, "runs.jsonl"))[^1])!.AsObject();

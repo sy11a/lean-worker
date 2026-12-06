@@ -11,6 +11,7 @@ namespace LeanWorker.Tests;
 /// generation is the previous one's + 1; a v2 worker session's metadata carries the generation. A pointer is untrusted:
 /// the run dir it names is used only when it is a real folder named for the run id, directly in a known runs root's
 /// runs/ or a track folder of &lt;state&gt;/runs/, whose own status.json names the run id; any other pointer is skipped.
+/// #372: a run id no accepted pointer names, or with no state directory, is refused (exit 2) with the whole message.
 /// The report is handed on only as a regular file, not a link, of at most 1 MiB; else exit 2 with the reason.
 /// </summary>
 public sealed class ContinueFromTests : IDisposable
@@ -57,6 +58,33 @@ public sealed class ContinueFromTests : IDisposable
     }
 
     private const string OtherRunId = "20261201-120000-other";
+
+    /// <summary>
+    /// #372: the whole refusal of a run id <paramref name="run"/> the run index does not resolve to one run dir, for
+    /// <paramref name="why"/> (by default: no accepted pointer).
+    /// </summary>
+    internal static string NotIndexed(string run, string why = "the run index knows no run dir for that run id (a pointer that fails the checks is skipped)")
+    {
+        return "--continue-from " + run + ": " + why + ". A value without a '/' is a run id and is looked up in the run index only (#372: a folder named " + run +
+               " is never taken for it); to continue a run dir by its path, give the path (--continue-from ./" + run + ", or its absolute path)";
+    }
+
+    /// <summary>
+    /// #372: the refusal of <see cref="NotIndexed"/> when there is no state directory at all.
+    /// </summary>
+    internal static string NoStateDir(string run) => NotIndexed(run, "there is no run index to look it up in (no state directory)");
+
+    /// <summary>
+    /// #372: the whole refusal of a bare run id <paramref name="run"/> read with nothing pinned (RunFileText, MissingReport).
+    /// </summary>
+    internal static string UnpinnedRead(string run)
+    {
+        return "--continue-from " + run + ": a run id is read only through the run dir the run index resolved (#372), never as a folder of the current directory; " +
+               "give the run dir as a path (./" + run + ", or its absolute path) to read it there";
+    }
+
+    private static void AssertNotIndexed(Func<string> resolve, string run = RunId) =>
+        Assert.Equal(NotIndexed(run), Assert.Throws<LaunchException>(() => resolve()).Message);
 
     // ---- Resolve
 
@@ -122,20 +150,31 @@ public sealed class ContinueFromTests : IDisposable
         Assert.Equal(given, ContinueFrom.Resolve(given, EnvOf(state)));
     }
 
+    /// <summary>
+    /// #372: a path (a '/', "..") comes back unchanged; a run id no pointer names is refused with the whole message.
+    /// </summary>
     [Theory]
-    [InlineData("20261201-999999-nobody")]
-    [InlineData("not/a run id")]
-    [InlineData("..")]
-    public void A_value_no_pointer_names_comes_back_unchanged(string value)
+    [InlineData("20261201-999999-nobody", true)]
+    [InlineData("not/a run id", false)]
+    [InlineData("..", false)]
+    public void A_path_comes_back_unchanged_and_a_run_id_no_pointer_names_is_refused(string value, bool runId)
     {
         string state = _dirs.Create("lw-cf-state");
         Point(state, MakeRun(_dirs.Create("lw-cf-root"), "runs", RunId));
 
-        Assert.Equal(value, ContinueFrom.Resolve(value, EnvOf(state)));
+        if (runId)
+        {
+            AssertNotIndexed(() => ContinueFrom.Resolve(value, EnvOf(state)), value);
+        }
+        else
+        {
+            Assert.Equal(value, ContinueFrom.Resolve(value, EnvOf(state)));
+        }
     }
 
     [Fact]
-    public void Without_a_state_directory_the_value_comes_back_unchanged() => Assert.Equal(RunId, ContinueFrom.Resolve(RunId, _ => null));
+    public void Without_a_state_directory_a_run_id_is_refused() =>
+        Assert.Equal(NoStateDir(RunId), Assert.Throws<LaunchException>(() => ContinueFrom.Resolve(RunId, _ => null)).Message);
 
     // ---- Resolve: a pointer is untrusted, so the run dir it names is checked; a pointer that fails is skipped
 
@@ -150,7 +189,7 @@ public sealed class ContinueFromTests : IDisposable
         _ = Directory.CreateSymbolicLink(link, Path.Combine(realRoot, "runs", RunId));
         Point(state, link);
 
-        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root, realRoot]));
+        AssertNotIndexed(() => ContinueFrom.Resolve(RunId, EnvOf(state), [root, realRoot]));
     }
 
     [Fact]
@@ -194,7 +233,7 @@ public sealed class ContinueFromTests : IDisposable
         };
         Point(state, pick.RunDir);
 
-        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), pick.Roots));
+        AssertNotIndexed(() => ContinueFrom.Resolve(RunId, EnvOf(state), pick.Roots));
     }
 
     [Theory]
@@ -219,7 +258,7 @@ public sealed class ContinueFromTests : IDisposable
         Point(state, v1, round: 1);
         Point(state, v2, round: 2);
 
-        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
+        AssertNotIndexed(() => ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
     }
 
     [Fact]
@@ -232,7 +271,7 @@ public sealed class ContinueFromTests : IDisposable
         _ = File.CreateSymbolicLink(Path.Combine(runDir, RunStatus.FileName), Path.Combine(elsewhere, RunStatus.FileName));
         Point(state, runDir);
 
-        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
+        AssertNotIndexed(() => ContinueFrom.Resolve(RunId, EnvOf(state), [root]));
     }
 
     [Theory]
@@ -256,7 +295,7 @@ public sealed class ContinueFromTests : IDisposable
         string state = _dirs.Create("lw-cf-state");
         Point(state, Recorded(RunId, _dirs.Create("lw-cf-root"), "runs", RunId));
 
-        Assert.Equal(RunId, ContinueFrom.Resolve(RunId, EnvOf(state)));
+        AssertNotIndexed(() => ContinueFrom.Resolve(RunId, EnvOf(state)));
     }
 
     // ---- the report, the run id, the generation
