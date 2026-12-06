@@ -42,7 +42,8 @@ internal sealed record Prepared(
 
     /// <summary>
     /// The note of a run whose worker had no process group of its own (or whose group could not
-    /// be read), or whose group still had members after the SIGKILL: null when the group worked.
+    /// be read), or whose group still had members after the SIGKILL (or after the SIGTERM, the SIGKILL withheld): null
+    /// when the group worked.
     /// </summary>
     public string? GroupNote()
     {
@@ -56,7 +57,13 @@ internal sealed record Prepared(
             return ProcessGroup.UnknownNote;
         }
 
-        return Group.Survivors > 0 ? ProcessGroup.SurvivedNote(Group.Survivors) : null;
+        if (Group.Survivors <= 0)
+        {
+            return null;
+        }
+
+        // #318 m-b: a withheld SIGKILL is said as such, never as processes the kill could not end.
+        return Group.KillWithheld ? ProcessGroup.WithheldNote(Group.Survivors) : ProcessGroup.SurvivedNote(Group.Survivors);
     }
 
     /// <summary>

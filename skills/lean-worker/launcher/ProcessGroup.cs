@@ -42,6 +42,20 @@ internal static class ProcessGroup
         "process-group: " + survivors.ToString(CultureInfo.InvariantCulture) + " processes survived SIGKILL";
 
     /// <summary>
+    /// #318 m-b: the note of a run whose group still had members after the SIGTERM while the SIGKILL was withheld (the
+    /// group could not be proven still the worker's, <see cref="FinishAsync"/>): they got the SIGTERM only and stay behind.
+    /// </summary>
+    public static string WithheldNote(int left) =>
+        "process-group: " + left.ToString(CultureInfo.InvariantCulture) + " processes left after SIGTERM, SIGKILL withheld (the group could not be proven the worker's)";
+
+    /// <summary>
+    /// What <see cref="FinishAsync"/> did to a group: <see cref="Leftovers"/> the live members when it began (-1: the
+    /// group not known, or the launcher's own: nothing signalled), <see cref="KillWithheld"/> whether members were left
+    /// after the SIGTERM and the SIGKILL was not sent because the group could not be proven still the same one.
+    /// </summary>
+    internal readonly record struct GroupEnd(int Leftovers, bool KillWithheld);
+
+    /// <summary>
     /// The signals the group gets: first the one that asks its members to stop, then the one that
     /// leaves nothing behind.
     /// </summary>
@@ -122,28 +136,36 @@ internal static class ProcessGroup
     /// launcher waits for the killed members to die before it returns, so the members that are
     /// still there afterwards (read with <see cref="Alive"/>) are the ones the kill could not end.
     ///
-    /// #318 m2: the SIGKILL goes only to a group still provably the one the SIGTERM went to (<see cref="Kept"/>): the
-    /// moment of the SIGTERM is read before it is sent, and before the SIGKILL every live member must have started not
-    /// later than that moment, and no process holding the group's id may have started after it. A pid reused within the
-    /// wait (the members gone, the id taken by a new process that called setsid) never gets the SIGKILL; neither does a
-    /// member the group's own processes started after the SIGTERM (it cannot be told from one in a new group), nor any
-    /// group when the moment or a /proc entry cannot be read: the safe side, the SIGTERM stays all they get.
+    /// #318 M1/M2: the SIGKILL goes only to a group still provably the one the SIGTERM went to (<see cref="Killable"/>):
+    /// the moment of the SIGTERM is read before it is sent, and the SIGKILL is sent when (1) at least one live member is
+    /// left, (2) the process holding the group's id (<c>/proc/&lt;pgid&gt;</c>) is absent or gone, or started not later
+    /// than that moment, and (3) every live member is in session <paramref name="pgid"/>. A member started after the
+    /// SIGTERM does not withhold the kill (a worker that forks on SIGTERM is killed all the same): the worker's group is
+    /// made by setsid in place (pgid == sid), a pid number is not handed out again while it is a live session's or group's
+    /// id, and a group can only be joined from its own session, so a member in session <paramref name="pgid"/> is this
+    /// group's. A /proc entry that cannot be read (another user's under <c>hidepid</c>) is no member and withholds
+    /// nothing, as the pre-#318 rule had it; the holder's entry unreadable withholds the kill unless a member started not
+    /// later than the moment is alive (it has kept the id reserved since then, so the holder is not a reuse). The moment
+    /// unreadable: the holder must be absent. The listing unreadable: no SIGKILL.
+    /// Remaining window (accepted, not provable from /proc): the whole session dies inside the five seconds, the pid
+    /// allocator wraps all the way round to the id, and a new process takes it, calls setsid, forks and exits, all before
+    /// the SIGKILL: that foreign group gets it. Only the worker could arrange that, and it can signal those itself.
     /// <paramref name="host"/>: the process table, clock and signals (null: <see cref="GroupHost.System"/>; a test's own).
     /// </summary>
-    public static async Task<int> FinishAsync(int pgid, GroupHost? host = null)
+    public static async Task<GroupEnd> FinishAsync(int pgid, GroupHost? host = null)
     {
         host ??= GroupHost.System;
         // A group that cannot be told apart from the launcher's own is never signalled: a wrong id
         // would kill the launcher itself.
         if (pgid <= 1 || pgid == host.OwnGroup())
         {
-            return -1;
+            return new GroupEnd(-1, KillWithheld: false);
         }
 
         int alive = Alive(pgid, host);
         if (alive is 0)
         {
-            return alive;
+            return new GroupEnd(alive, KillWithheld: false);
         }
 
         // #318 m2: read before the SIGTERM, so a process started after it cannot be counted as started before it.
@@ -154,7 +176,9 @@ internal static class ProcessGroup
             await Task.Delay(_waitStep, host.Clock, CancellationToken.None).ConfigureAwait(false);
         }
 
-        if (termed is { } moment && Kept(host, pgid, moment))
+        // No moment: no start can be proven not later than it, so only an absent holder passes (long.MinValue).
+        KillCall call = Killable(host, pgid, termed ?? long.MinValue);
+        if (call is KillCall.Kill)
         {
             await host.Signal(pgid, Sigkill).ConfigureAwait(false);
             // The killed members need a moment to die. The wait is short (a second): a process
@@ -165,7 +189,7 @@ internal static class ProcessGroup
             }
         }
 
-        return alive;
+        return new GroupEnd(alive, KillWithheld: call is KillCall.Withheld);
     }
 
     /// <summary>
@@ -191,16 +215,28 @@ internal static class ProcessGroup
     }
 
     /// <summary>
-    /// #318 m2: whether group <paramref name="pgid"/>, signalled at <paramref name="termedTicks"/> (clock ticks since boot),
-    /// is still that group: live members are left, every one started not later than that moment, and no process (a zombie
-    /// too) holding the id started after it. A new group with the id needs a new process holding it (pid reuse), started
-    /// after the old members were gone, so after the moment; its members are its own, started after it too. False when
-    /// it cannot be told (<see cref="Count"/>).
+    /// #318 M1/M2: whether group <paramref name="pgid"/>, signalled at <paramref name="termedTicks"/> (clock ticks since
+    /// boot), gets the SIGKILL (the rule: <see cref="FinishAsync"/>). <see cref="KillCall.Nothing"/> when no live member
+    /// is left; <see cref="KillCall.Withheld"/> when members are left but the listing cannot be read, a member is in
+    /// another session, the holder of the id started after the moment, or the holder's entry cannot be read while no
+    /// member started not later than the moment is alive.
     /// </summary>
-    private static bool Kept(GroupHost host, int pgid, long termedTicks)
+    private static KillCall Killable(GroupHost host, int pgid, long termedTicks)
     {
         Census census = Count(host, pgid, termedTicks);
-        return census is { Known: true, Members: > 0, LateMember: false, HolderLate: false };
+        if (!census.Known)
+        {
+            // The listing cannot be read: members may be left (there were some at the SIGTERM), none can be proven.
+            return KillCall.Withheld;
+        }
+
+        if (census.Members is 0)
+        {
+            return KillCall.Nothing;
+        }
+
+        bool holderOk = !census.HolderLate && (!census.HolderUnreadable || census.EarlyMember);
+        return holderOk && !census.ForeignMember ? KillCall.Kill : KillCall.Withheld;
     }
 
     /// <summary>
@@ -224,15 +260,17 @@ internal static class ProcessGroup
         }
 
         Census census = Count(host ?? GroupHost.System, pgid, endTicks);
-        return census is { Known: true, Members: > 0, LateMember: false, Holder: false };
+        return census is { Known: true, Unreadable: false, HolderUnreadable: false, Members: > 0, LateMember: false, Holder: false };
     }
 
     /// <summary>
     /// One scan of the process table for group <paramref name="pgid"/> against the moment <paramref name="ticks"/> (clock
-    /// ticks since boot): its live members, whether any of them started after the moment, whether a process (a zombie
-    /// too) holds the id itself and whether that one started after the moment. Not <see cref="Census.Known"/> when the
-    /// listing cannot be read, or a stat read failed while the process's entry is still there (#318 m3: one whose entry
-    /// is gone exited mid-scan and is absent).
+    /// ticks since boot): its live members, whether any of them started after the moment or not later than it, whether
+    /// one is in another session than <paramref name="pgid"/>, whether a process (a zombie too) holds the id itself and
+    /// whether that one started after the moment. Not <see cref="Census.Known"/> when the listing cannot be read. A stat
+    /// read that failed while the process's entry is still there is recorded (<see cref="Census.HolderUnreadable"/> for
+    /// the holder, else <see cref="Census.Unreadable"/>), not counted as a member; #318 m3: one whose entry is gone exited
+    /// mid-scan and is absent.
     /// </summary>
     private static Census Count(GroupHost host, int pgid, long ticks)
     {
@@ -247,7 +285,8 @@ internal static class ProcessGroup
             ProcProbe probe = host.Stat(pid);
             if (probe.Kind is ProbeKind.Failed && !host.Gone(pid))
             {
-                return default;
+                census = pid == pgid ? census with { HolderUnreadable = true } : census with { Unreadable = true };
+                continue;
             }
 
             if (probe.Kind is not ProbeKind.Present)
@@ -263,7 +302,13 @@ internal static class ProcessGroup
 
             if (probe.Stat.Pgrp == pgid && !probe.Stat.Exited)
             {
-                census = census with { Members = census.Members + 1, LateMember = census.LateMember || late };
+                census = census with
+                {
+                    Members = census.Members + 1,
+                    LateMember = census.LateMember || late,
+                    EarlyMember = census.EarlyMember || !late,
+                    ForeignMember = census.ForeignMember || probe.Stat.Session != pgid,
+                };
             }
         }
 
@@ -363,9 +408,29 @@ internal static class ProcessGroup
     }
 
     /// <summary>
-    /// What one scan of the process table found for a group (<see cref="Count"/>): whether it could be told at all, its
-    /// live members, whether one started after the moment, whether a process holds the group's id, and whether that one
-    /// started after the moment.
+    /// What one scan of the process table found for a group (<see cref="Count"/>): whether the listing could be read, its
+    /// live members, whether one started after the moment, whether one started not later than it, whether one is in
+    /// another session than the group's id, whether a process holds the group's id, whether that one started after the
+    /// moment, whether the holder's entry could not be read, and whether any other entry could not be read.
     /// </summary>
-    private readonly record struct Census(bool Known, int Members, bool LateMember, bool Holder, bool HolderLate);
+    private readonly record struct Census(
+        bool Known,
+        int Members,
+        bool LateMember,
+        bool EarlyMember,
+        bool ForeignMember,
+        bool Holder,
+        bool HolderLate,
+        bool HolderUnreadable,
+        bool Unreadable);
+
+    /// <summary>
+    /// The SIGKILL decision of <see cref="Killable"/>: no live member left, the kill, or members left but not proven.
+    /// </summary>
+    private enum KillCall
+    {
+        Nothing,
+        Kill,
+        Withheld,
+    }
 }

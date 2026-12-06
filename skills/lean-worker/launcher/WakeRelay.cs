@@ -83,25 +83,47 @@ internal sealed class WakeRelay : IWakeRelay
             return RelayRun.NotStarted;
         }
 
+        // #319 m-d: the group, once told (EndAsync), is known here too, so a failure after that finishes it.
+        int group = 0;
         try
         {
-            return await EndAsync(process, grouped, timeout, cancellationToken).ConfigureAwait(false);
+            return await EndAsync(process, grouped, timeout, told => group = told, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
             // #319 m4: started, then the end failed: whether it delivered is unknown (a retry could post the wake twice),
-            // so it is never a throw the sender would retry. What is left of it is killed (its tree; its group may not be
-            // known here). A stop asked meanwhile ends it as one.
-            Kill(process);
+            // so it is never a throw the sender would retry. What is left of it is killed: its group when it was told at
+            // the start (#319 m-d: FinishAsync, under the same SIGKILL rule as the other paths), then its tree; an
+            // unknown group, the tree only. A stop asked meanwhile ends it as one.
+            await FaultedKillAsync(process, group).ConfigureAwait(false);
             return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.Faulted;
         }
     }
 
     /// <summary>
-    /// The started relay's end: its output drained, its group told (m2), waited for up to <paramref name="timeout"/>,
-    /// killed (its group, then its tree) on the time limit or a stop, its group finished after its own exit too.
+    /// #319 m-d: the kill after a failure of the end: <see cref="KillAsync"/> (the group told at the start, if any, then
+    /// the tree). A failure of the group's finish itself leaves the tree kill, and never escapes: the run ends faulted.
     /// </summary>
-    private async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, CancellationToken cancellationToken)
+    private async Task FaultedKillAsync(Process process, int group)
+    {
+        try
+        {
+            await FinishGroupAsync(group).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            // The group could not be finished: the tree kill below is all there is.
+        }
+
+        Kill(process);
+    }
+
+    /// <summary>
+    /// The started relay's end: its output drained, its group told (m2; handed to <paramref name="told"/> as soon as it
+    /// is known), waited for up to <paramref name="timeout"/>, killed (its group, then its tree) on the time limit or a
+    /// stop, its group finished after its own exit too.
+    /// </summary>
+    private async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, Action<int> told, CancellationToken cancellationToken)
     {
         process.StandardInput.Close();
         _ = DrainAsync(process.StandardOutput.BaseStream);
@@ -111,6 +133,7 @@ internal sealed class WakeRelay : IWakeRelay
         // m2: the group is told once, now, from the live child (never again after it may have exited and been reaped);
         // members left in it keep its id reserved, so it is still this relay's group when it is finished below.
         int group = grouped ? await _group(process).ConfigureAwait(false) : 0;
+        told(group);
         try
         {
             await _wait(process, limit.Token).ConfigureAwait(false);
@@ -201,7 +224,9 @@ internal sealed class WakeRelay : IWakeRelay
 
     /// <summary>
     /// Kills the relay: its process group when one was told at the start (SIGTERM, then SIGKILL after at most five
-    /// seconds: <see cref="ProcessGroup.FinishAsync"/>, bounded), then its tree (what is left of it).
+    /// seconds: <see cref="ProcessGroup.FinishAsync"/>, bounded), then its tree (what is left of it). #318 m-c: the
+    /// SIGKILL follows the worker's rule, so a relay that forks on the SIGTERM (members started after it, all in the
+    /// relay's session) is still killed.
     /// </summary>
     private async Task KillAsync(Process process, int group)
     {
