@@ -497,10 +497,14 @@ public sealed class OrchestratorCommandTests : IDisposable
         Assert.Equal(2, code);
         Assert.Empty(stdout);
         string id = CreateBody()["id"]!.GetValue<string>();
-        Assert.Equal(["GET /api/info", "GET /api/plugin", "GET " + PluginsAt(root), "GET /api/session?parentID=null&archived=false&limit=50", "POST /api/session", "GET /api/session/" + id, "GET " + PluginsAt(root), "PATCH /api/session/" + id],
+        // #285: an answered archive is read back (GET of the session); a refused one (404) is not.
+        string[] expected = ["GET /api/info", "GET /api/plugin", "GET " + PluginsAt(root), "GET /api/session?parentID=null&archived=false&limit=50", "POST /api/session", "GET /api/session/" + id, "GET " + PluginsAt(root), "PATCH /api/session/" + id];
+        string[] calls = archiveAnswers ? [.. expected, "GET /api/session/" + id] : expected;
+        Assert.Equal(calls,
             _server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
         string patch = Assert.Single(_server.Requests, r => r.Method is "PATCH").Body!;
         Assert.True(JsonNode.DeepEquals(new JsonObject { ["archived"] = true }, JsonNode.Parse(patch)), patch);
+        Assert.Equal(archiveAnswers, _server.Find(id)!["time"]!["archived"] is not null);
         Assert.Contains("the opencode 2 server does not list lean-worker-reload as an active plugin", stderr, StringComparison.Ordinal);
         Assert.Contains($"the new orchestrator session {id} " + (archiveAnswers ? "is archived" : "could not be archived ("), stderr, StringComparison.Ordinal);
         Assert.Contains((archiveAnswers ? "is archived" : "archive it by hand") + ", and no orchestrator was started", stderr, StringComparison.Ordinal);

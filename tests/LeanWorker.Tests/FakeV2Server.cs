@@ -86,10 +86,49 @@ internal sealed class FakeV2Server : HttpMessageHandler
     }
 
     /// <summary>
-    /// <c>PATCH /api/session/&lt;id&gt;</c> answers 200 <c>{data: {}}</c> (the body is kept in <see cref="Requests"/>);
-    /// false: 404 like every other route the fake does not serve.
+    /// <c>PATCH /api/session/&lt;id&gt;</c> answers 200 <c>{data: {}}</c> (the body is kept in <see cref="Requests"/>); a
+    /// body <c>{archived: true}</c> does what <see cref="PatchArchive"/> says; false: 404 like every other route the fake
+    /// does not serve.
     /// </summary>
     public bool AnswersPatch { get; set; }
+
+    /// <summary>
+    /// What an answered <c>PATCH {archived: true}</c> does, as the read-back <c>GET /api/session/&lt;id&gt;</c> sees it.
+    /// </summary>
+    internal enum ArchiveEffect
+    {
+        /// <summary>
+        /// The session is marked archived (<c>time.archived</c> set), as 2.4.2 does.
+        /// </summary>
+        Archives,
+
+        /// <summary>
+        /// The session stays as it was (not archived).
+        /// </summary>
+        KeepsUnarchived,
+
+        /// <summary>
+        /// The GET of the session answers 404 from then on.
+        /// </summary>
+        ReadBackFindsNothing,
+
+        /// <summary>
+        /// The GET of the session answers 500 from then on.
+        /// </summary>
+        ReadBackFails,
+    }
+
+    /// <summary>
+    /// What an answered <c>PATCH {archived: true}</c> does (default: archives the session).
+    /// </summary>
+    public ArchiveEffect PatchArchive { get; set; } = ArchiveEffect.Archives;
+
+    /// <summary>
+    /// The time <c>time.archived</c> gets when a PATCH archives a session.
+    /// </summary>
+    public const long ArchivedAt = 1_700_000_009_000;
+
+    private readonly Dictionary<string, ArchiveEffect> _patched = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The list route ignores the archived filter (it lists archived sessions too).
@@ -176,7 +215,7 @@ internal sealed class FakeV2Server : HttpMessageHandler
             ("POST", "/api/session") => Create(body),
             ("GET", "/api/session") => List(Query(uri.Query)),
             ("GET", _) when path.StartsWith("/api/session/", StringComparison.Ordinal) => Get(Uri.UnescapeDataString(path["/api/session/".Length..])),
-            ("PATCH", _) when AnswersPatch && path.StartsWith("/api/session/", StringComparison.Ordinal) => Answer(HttpStatusCode.OK, "{\"data\":{}}"),
+            ("PATCH", _) when AnswersPatch && path.StartsWith("/api/session/", StringComparison.Ordinal) => Patch(Uri.UnescapeDataString(path["/api/session/".Length..]), body),
             _ => Answer(HttpStatusCode.NotFound, "{}"),
         };
     }
@@ -310,8 +349,50 @@ internal sealed class FakeV2Server : HttpMessageHandler
         return session;
     }
 
+    /// <summary>
+    /// An answered PATCH: <c>{archived: true}</c> applied as <see cref="PatchArchive"/> says.
+    /// </summary>
+    private HttpResponseMessage Patch(string id, string? body)
+    {
+        if (body is not null && JsonNode.Parse(body) is JsonObject asked && asked["archived"] is JsonValue archived && archived.GetValueKind() is System.Text.Json.JsonValueKind.True)
+        {
+            lock (Requests)
+            {
+                if (PatchArchive is ArchiveEffect.Archives)
+                {
+                    if (Find(id) is { } session)
+                    {
+                        session["time"]!["archived"] = ArchivedAt;
+                    }
+                }
+                else
+                {
+                    _patched[id] = PatchArchive;
+                }
+            }
+        }
+
+        return Answer(HttpStatusCode.OK, "{\"data\":{}}");
+    }
+
     private HttpResponseMessage Get(string id)
     {
+        ArchiveEffect? patched;
+        lock (Requests)
+        {
+            patched = _patched.TryGetValue(id, out ArchiveEffect effect) ? effect : null;
+        }
+
+        if (patched is ArchiveEffect.ReadBackFindsNothing)
+        {
+            return Answer(HttpStatusCode.NotFound, "{\"error\":\"not found\"}");
+        }
+
+        if (patched is ArchiveEffect.ReadBackFails)
+        {
+            return Answer(HttpStatusCode.InternalServerError, "{\"error\":\"read back down\"}");
+        }
+
         return Find(id) is { } session
             ? Answer(HttpStatusCode.OK, new JsonObject { ["data"] = session.DeepClone() }.ToJsonString())
             : Answer(HttpStatusCode.NotFound, "{\"error\":\"not found\"}");

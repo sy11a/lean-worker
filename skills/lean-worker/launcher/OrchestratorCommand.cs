@@ -5,11 +5,15 @@
 // lean-worker-reload and GET /api/plugin lists it active, for the default location and for the git root the session is
 // placed in (review M1; else exit 2); then I3: a live orchestrator session of the
 // track (TrackSessions: role orchestrator, not archived) refuses the start (exit 2), as does a running Claude
-// orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.LiveHolder: the reader's
-// pid rule), checked before the server is reached. Else the session is created with
-// metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's git root
-// (location.directory), confirmed with a get, the git root's plugin list checked again (a failure archives the new
-// session, exit 2), and its id and the TUI line are printed: 2.4.2 has no `attach`, the TUI
+// orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.TrackHolder: the reader's
+// pid rule), checked before the server is reached; so does a record of the track that cannot be judged (#354: cannot be
+// read, no usable record, a pid that cannot be checked; fails closed, the message names the file). Else the session is
+// created with metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's
+// git root (location.directory), confirmed with a get, the git root's plugin list checked again, and its id and the TUI
+// line are printed. A failure after the create (the confirm's GET failing or finding nothing, #355; the plugin check;
+// the second list) archives the start's own session, confirmed by reading it back (#285; else "archive it by hand"),
+// and refuses; a confirm that finds a session not this start's archives nothing ("not this start's session"): exit
+// 8 or 9 with the server check's detail when that is the failure (#285), else exit 2. 2.4.2 has no `attach`, the TUI
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
 //
@@ -150,7 +154,8 @@ internal static class OrchestratorCommand
             RefuseClaudeHolder(host, track);
             await RefuseOpencodeHolderAsync(api, track).ConfigureAwait(false);
             SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
-            SessionInfo session = await api.CreateConfirmedAsync(meta, at.Root, CancellationToken.None).ConfigureAwait(false);
+            SessionInfo created = await api.CreateSessionAsync(meta.SessionId(), meta, at.Root, CancellationToken.None).ConfigureAwait(false);
+            SessionInfo session = await ConfirmOrArchiveAsync(api, created, meta, at.Root).ConfigureAwait(false);
             await CheckAfterCreateAsync(api, at.Server, at.Home, at.Entry, at.Root, session.Id).ConfigureAwait(false);
             await RefuseOlderHolderAsync(api, track, session).ConfigureAwait(false);
             return session;
@@ -196,7 +201,8 @@ internal static class OrchestratorCommand
     /// <summary>
     /// M1, after the create (as a worker's step checks its session's location): lean-worker-reload still listed active
     /// at <paramref name="root"/>. A failure archives the new session (<c>PATCH {archived: true}</c>, HX-R3-succession)
-    /// and refuses with exit 2, naming the session and whether the archive went through. P3-13's watch repeats this
+    /// and refuses (<see cref="Refusal"/>: exit 2, or a server check's 8 or 9), naming the session and whether the archive
+    /// went through (<see cref="ArchiveAsync"/>, read back). P3-13's watch repeats this
     /// check for each live orchestrator (a plugin file added later loads while the server runs).
     /// </summary>
     private static async Task CheckAfterCreateAsync(Opencode2Api api, V2Connection server, V2Home home, OpencodeVersion entry, string root, string sessionId)
@@ -207,24 +213,88 @@ internal static class OrchestratorCommand
         }
         catch (Exception ex) when (StepFailure(ex))
         {
-            string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
-            throw new LaunchException($"{ex.Message}; the new orchestrator session {ContextLine.Escape(sessionId)} {archived}, and no orchestrator was started");
+            throw await ArchivedRefusalAsync(api, ex, sessionId, archived => $"the new orchestrator session {ContextLine.Escape(sessionId)} {archived}").ConfigureAwait(false);
         }
     }
 
     /// <summary>
-    /// <c>PATCH {archived: true}</c> of the new session: "is archived", or why not and that it is to be archived by hand.
+    /// #355: the confirmation of the create (L1, <see cref="Opencode2Api.ConfirmAsync"/>). The server answered the
+    /// create with <paramref name="created"/>; a confirmation whose GET fails or finds nothing archives that session (its
+    /// id is the one the start asked for) and refuses, as the steps after it do: no orphan orchestrator session is left
+    /// holding the track. A session that is not this start's (the create answered another id, or an existing session
+    /// with this id unchanged: <see cref="LaunchException.NotAskedFor"/>) is not archived (it may be a live one), and the start
+    /// is refused.
+    /// </summary>
+    private static async Task<SessionInfo> ConfirmOrArchiveAsync(Opencode2Api api, SessionInfo created, SessionMeta meta, string root)
+    {
+        string id = meta.SessionId();
+        try
+        {
+            return await api.ConfirmAsync(created, id, meta, root, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (StepFailure(ex))
+        {
+            string session = $"the orchestrator session {ContextLine.Escape(created.Id)} the server answered the create with";
+            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
+            {
+                throw Refusal(ex, $"{session} is not archived: not this start's session, and no orchestrator was started");
+            }
+
+            throw await ArchivedRefusalAsync(api, ex, created.Id, archived => $"{session} {archived}").ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The refusal of a step after the create that failed with <paramref name="ex"/> (<see cref="Refusal"/>): the
+    /// session <paramref name="sessionId"/> archived (<see cref="ArchiveAsync"/>), and the note
+    /// <paramref name="note"/> gives of the archive's outcome, then "and no orchestrator was started".
+    /// </summary>
+    private static async Task<LaunchException> ArchivedRefusalAsync(Opencode2Api api, Exception ex, string sessionId, Func<string, string> note)
+    {
+        string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
+        return Refusal(ex, $"{note(archived)}, and no orchestrator was started");
+    }
+
+    /// <summary>
+    /// #285: the refusal of a step after the create, with <paramref name="note"/> (what became of the new session). A
+    /// <see cref="LaunchRefusedException"/> keeps its exit code (8 or 9), its fixed message and its detail, the note added
+    /// to the detail; any other failure is exit 2 with the note after its message.
+    /// </summary>
+    private static LaunchException Refusal(Exception ex, string note)
+    {
+        return ex is LaunchRefusedException refused
+            ? new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail is { } detail ? $"{detail}; {note}" : note)
+            : new LaunchException($"{ex.Message}; {note}");
+    }
+
+    /// <summary>
+    /// <c>PATCH {archived: true}</c> of the new session, confirmed by reading it back (#285: <c>GET /api/session/&lt;id&gt;</c>
+    /// shows it archived): "is archived", or why not and that it is to be archived by hand (the PATCH failed, the read
+    /// back failed, found nothing, or shows it not archived).
     /// </summary>
     private static async Task<string> ArchiveAsync(Opencode2Api api, string sessionId)
     {
         try
         {
             await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
-            return "is archived";
         }
         catch (Exception archive) when (StepFailure(archive))
         {
             return $"could not be archived ({archive.Message}); archive it by hand";
+        }
+
+        try
+        {
+            return await api.GetSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false) switch
+            {
+                { Archived: true } => "is archived",
+                null => "is not confirmed archived (the server answered the archive, but GET finds no such session); check it and archive it by hand",
+                _ => "is not archived (the server answered the archive, but the session reads back not archived); archive it by hand",
+            };
+        }
+        catch (Exception read) when (StepFailure(read))
+        {
+            return $"is not confirmed archived (the server answered the archive, but reading it back failed: {read.Message}); archive it by hand";
         }
     }
 
@@ -302,8 +372,8 @@ internal static class OrchestratorCommand
         }
         catch (Exception ex) when (StepFailure(ex))
         {
-            string archived = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
-            throw new LaunchException($"track {track} could not be listed again after the create (I3): {ex.Message}; the new orchestrator session {ContextLine.Escape(own.Id)} {archived}, and no orchestrator was started");
+            throw await ArchivedRefusalAsync(api, ex, own.Id,
+                archived => $"track {track} could not be listed again after the create (I3); the new orchestrator session {ContextLine.Escape(own.Id)} {archived}").ConfigureAwait(false);
         }
 
         List<TrackSession> older = [.. after.Live(SessionMeta.Orchestrator).Where(s => Older(s.Info, own))];
@@ -319,17 +389,34 @@ internal static class OrchestratorCommand
 
     /// <summary>
     /// I3, the Claude side (plan G8): a running Claude orchestrator record of <paramref name="track"/> (the reader's pid
-    /// rule) refuses the start (exit 2). No state directory known: nothing to check.
+    /// rule) refuses the start (exit 2); so does (#354, fails closed) a record of the track that cannot be judged (cannot
+    /// be read, no usable record, a pid that cannot be checked), named with what to do. No state directory known:
+    /// nothing to check.
     /// </summary>
     private static void RefuseClaudeHolder(Host host, string track)
     {
-        if (host.StateRoot is not { } state || ClaudeRecordSource.LiveHolder(state, track, host.Proc, host.Proc.BootId()) is not { } claude)
+        if (host.StateRoot is not { } state)
         {
             return;
         }
 
-        throw new LaunchException($"track {track} already has a live orchestrator: Claude session {ContextLine.Escape(claude.SessionId ?? "(unknown)")}, pid {claude.Pid?.ToString(CultureInfo.InvariantCulture)} (I3, {ContextLine.Escape(claude.File)}); "
-                                  + "end that session first, or start under another track with --track <repo>/<name>");
+        (ClaudeRecordSource.Record? live, ClaudeRecordSource.Record? unjudged) = ClaudeRecordSource.TrackHolder(state, track, host.Proc, host.Proc.BootId());
+        if (live is { } claude)
+        {
+            throw new LaunchException($"track {track} already has a live orchestrator: Claude session {ContextLine.Escape(claude.SessionId ?? "(unknown)")}, pid {claude.Pid?.ToString(CultureInfo.InvariantCulture)} (I3, {ContextLine.Escape(claude.File)}); "
+                                      + "end that session first, or start under another track with --track <repo>/<name>");
+        }
+
+        if (unjudged is not { } record)
+        {
+            return;
+        }
+
+        string who = record.SessionId is null && record.Pid is null
+            ? string.Empty
+            : $" (Claude session {ContextLine.Escape(record.SessionId ?? "(unknown)")}, pid {record.Pid?.ToString(CultureInfo.InvariantCulture) ?? "(unknown)"})";
+        throw new LaunchException($"track {track} has a Claude orchestrator record that cannot be judged: {ContextLine.Escape(record.File)}{who}: {ContextLine.Escape(record.Problem ?? "its state cannot be told")} (I3); "
+                                  + "if no Claude session holds the track, remove that file and start again, or start under another track with --track <repo>/<name>");
     }
 
     /// <summary>
