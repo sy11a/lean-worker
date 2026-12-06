@@ -155,22 +155,25 @@ internal static class OwnerKeys
     }
 
     /// <summary>
-    /// <see cref="TrackAtLaunch"/> for this process: its environment, /proc, the name of the
-    /// repository <paramref name="root"/> is in (looked up only when the option and the variable
-    /// give no track) and the warnings written to <paramref name="warnings"/>. With <paramref name="required"/> (an
-    /// opencode 2 launch, spec I5) no track is a <see cref="LaunchException"/> with <see cref="NoTrackRefusal"/> instead
-    /// of <see cref="NoTrackWarning"/>; v1 keeps the warning.
+    /// <see cref="TrackAtLaunch"/> for a caller with its own seams (the verbs): <paramref name="env"/>,
+    /// the host's environment lookup backed by the process's own (<see cref="EnvOf"/>);
+    /// <paramref name="repositoryName"/>, the host's repository-name lookup, null when the host has
+    /// none (the chain then finds no repository); and the warnings written to <paramref name="warnings"/>.
+    /// With <paramref name="required"/> (an opencode 2 launch, spec I5) no track is a
+    /// <see cref="LaunchException"/> with <see cref="NoTrackRefusal"/> instead of
+    /// <see cref="NoTrackWarning"/>; v1 keeps the warning.
     /// </summary>
-    public static async Task<string?> TrackAtLaunchAsync(string? option, string? ownerOption, string root, TextWriter warnings, bool required = false)
+    public static async Task<string?> TrackAtLaunchAsync(string? option, string? ownerOption, string root, Func<string, string?> env,
+        Func<string, Task<string?>>? repositoryName, TextWriter warnings, bool required = false)
     {
         ArgumentNullException.ThrowIfNull(warnings);
-        static string? Env(string variable) => Environment.GetEnvironmentVariable(variable);
-        string? repoName = option is null && !ValidTrack(Env(TrackVariable)) && root.Length > 0
-            ? await Git.RepositoryNameAsync(root).ConfigureAwait(false)
+        Func<string, Task<string?>> repository = repositoryName ?? NoRepositoryNameAsync;
+        string? repoName = option is null && !ValidTrack(env(TrackVariable)) && root.Length > 0
+            ? await repository(root).ConfigureAwait(false)
             : null;
         List<string> found = [];
-        RunOwner owner = AtLaunch(ownerOption, variable => Env(variable), ProcFs.Host);
-        string? track = TrackAtLaunch(option, variable => Env(variable), owner, repoName, warning => found.Add(warning));
+        RunOwner owner = AtLaunch(ownerOption, env, ProcFs.Host);
+        string? track = TrackAtLaunch(option, env, owner, repoName, warning => found.Add(warning));
         foreach (string warning in found.Where(w => !required || w is not NoTrackWarning))
         {
             await warnings.WriteLineAsync(warning).ConfigureAwait(false);
@@ -178,6 +181,16 @@ internal static class OwnerKeys
 
         return track is null && required ? throw new LaunchException(NoTrackRefusal) : track;
     }
+
+    private static Task<string?> NoRepositoryNameAsync(string _) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// The environment the verbs hand the track chain: the host's lookup first (a test drives the
+    /// chain there, never touching the process's own), then the process's variable when the host
+    /// gives none — the process's own hosts read the process's environment alone.
+    /// </summary>
+    public static Func<string, string?> EnvOf(Func<string, string?> host) =>
+        name => host(name) ?? Environment.GetEnvironmentVariable(name);
 
     private static bool TrackPart(string part) =>
         part is { Length: > 0 and <= TrackPartLength } && part.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');

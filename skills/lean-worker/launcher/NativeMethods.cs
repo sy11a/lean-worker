@@ -61,6 +61,9 @@ internal static partial class NativeMethods
     private const int ScClkTck = 2;
     private const int Eintr = 4;
 
+    // <errno.h>: EEXIST (link(2)'s refusal when the new name is taken).
+    private const int Eexist = 17;
+
     /// <summary>
     /// The process's effective uid.
     /// </summary>
@@ -364,6 +367,24 @@ internal static partial class NativeMethods
     }
 
     /// <summary>
+    /// <c>link(2)</c>: gives the file at <paramref name="from"/> one more name, <paramref name="to"/>, in one atomic
+    /// step (the exclusive create of the sessionctl stamps, U2). True when the link was made; false when an entry is
+    /// at <paramref name="to"/> already (EEXIST — the caller loses the race for the name); an <see cref="IOException"/>
+    /// naming the errno on any other failure. A symlink at <paramref name="to"/> is never followed.
+    /// </summary>
+    public static bool LinkExclusive(string from, string to)
+    {
+        ArgumentNullException.ThrowIfNull(from);
+        ArgumentNullException.ThrowIfNull(to);
+        if (link(from, to) is 0)
+        {
+            return true;
+        }
+
+        return Marshal.GetLastPInvokeError() is Eexist ? false : throw Failed("link");
+    }
+
+    /// <summary>
     /// <c>kill(2)</c> of the one process <paramref name="pid"/> (never a group: a pid of 0 or below is refused) with
     /// <paramref name="signal"/>; false when it failed (the process is gone, or not this user's).
     /// </summary>
@@ -417,6 +438,10 @@ internal static partial class NativeMethods
     [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial int rename(string oldpath, string newpath);
+
+    [LibraryImport(LibC, SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int link(string oldpath, string newpath);
 
     [LibraryImport(LibC, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

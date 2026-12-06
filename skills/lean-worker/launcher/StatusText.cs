@@ -80,10 +80,8 @@ internal static class StatusText
     public static List<string> Lines(IReadOnlyList<StatusRow> rows, DateTimeOffset now, bool ownerColumn = false)
     {
         List<string[]> cells = [.. rows.Select(r => RowCells(r, now, ownerColumn))];
-        int columns = cells.Count > 0 ? cells[0].Length : 0;
-        int[] widths = [.. Enumerable.Range(0, columns).Select(c => cells.Max(row => row[c].Length))];
         int shift = ownerColumn ? 1 : 0;
-        return [.. cells.Select(row => string.Join("  ", row.Select((cell, c) => Pad(cell, widths[c], c - shift))).TrimEnd())];
+        return TableLayout.PlainLines(cells.Count > 0 ? cells[0].Length : 0, cells, (cell, width, c) => Pad(cell, width, c - shift));
     }
 
     private static string[] RowCells(StatusRow r, DateTimeOffset now, bool ownerColumn)
