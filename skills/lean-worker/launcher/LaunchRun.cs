@@ -12,6 +12,11 @@ internal sealed class LaunchRun
     // LoadProfileAsync
     private string _runsRoot = string.Empty;
     private JsonObject? _prevSummary;
+
+    /// <summary>
+    /// #359: the continued run's task.md, read once through the pinned run dir (<see cref="LoadPrevious"/>).
+    /// </summary>
+    private string? _prevTask;
     private string? _profileName;
     private JsonObject? _profile;
 
@@ -543,9 +548,11 @@ internal sealed class LaunchRun
     private bool TamperAllowsDecision() => _gitTamperKnown && _gitTamper.Count is 0;
 
     /// <summary>
-    /// #243: whether a wrapped-up run may offer the <c>continue:</c> line: exactly when the summary's
-    /// <c>git_metadata_verified</c> is not false (<see cref="GitMetadataVerified"/>), so the line never invites a
-    /// continuation that <c>--continue-from</c> then refuses, and never one it would accept only by mistake.
+    /// #243, #357: whether the run may offer a continuation, the <c>continue:</c> line of a wrap-up and the
+    /// <c>escalate:</c> line of a failed run alike (one rule for both, and for the summary's <c>escalate_to</c>):
+    /// exactly when the summary's <c>git_metadata_verified</c> is not false (<see cref="GitMetadataVerified"/>; outside
+    /// git offered, git's verdict unknown not offered, inside git a known verdict and no findings), so neither line
+    /// invites a continuation that <c>--continue-from</c> then refuses, nor one it would accept only by mistake.
     /// </summary>
     private bool ContinuationAllowed() => GitMetadataVerified() is not false;
 
@@ -592,7 +599,7 @@ internal sealed class LaunchRun
         JsonObject? prevSummary = null;
         if (_o.ContinueFrom is not null)
         {
-            prevSummary = await LoadPreviousAsync(_o.ContinueFrom).ConfigureAwait(false);
+            prevSummary = LoadPrevious(_o.ContinueFrom);
             if (_continueRefusal is not null)
             {
                 return;
@@ -626,16 +633,21 @@ internal sealed class LaunchRun
     /// (summary.json + task.md), else exit 2; a run that touched or could not verify the repository's own git
     /// metadata sets <see cref="_continueRefusal"/> (exit 1, issue #114); a run without its report.md is refused
     /// (exit 2, W4). Records <see cref="Options.ContinuesFrom"/> (round 1 only) and <see cref="Options.Generation"/> (W4).
+    /// #359: summary.json and task.md are read once each, as report.md is (<see cref="Options.PreviousSummaryText"/>:
+    /// through the run dir pinned at the validation, #245); a read the rules refuse is exit 2 before the verdict, and
+    /// task.md's text is kept for <see cref="PrepareTaskAsync"/> (<see cref="_prevTask"/>), never read again by path.
     /// </summary>
-    private async Task<JsonObject> LoadPreviousAsync(string previous)
+    private JsonObject LoadPrevious(string previous)
     {
-        string prevSummaryPath = Path.Combine(previous, "summary.json");
-        if (!File.Exists(prevSummaryPath) || !File.Exists(Path.Combine(previous, "task.md")))
+        string? summaryText = _o.PreviousSummaryText();
+        string? taskText = _o.PreviousTaskText();
+        if (summaryText is null || taskText is null)
         {
             throw new LaunchException($"--continue-from needs a finished run dir (summary.json + task.md): {previous}");
         }
 
-        JsonObject prevSummary = Json.ParseLenient(await File.ReadAllTextAsync(prevSummaryPath, CancellationToken.None).ConfigureAwait(false)).AsObject();
+        _prevTask = taskText;
+        JsonObject prevSummary = Json.ParseLenient(summaryText).AsObject();
         if (SummaryHasGitTamper(prevSummary))
         {
             // The run changed the repository's own git metadata: a fresh worker would run on a
@@ -1187,7 +1199,8 @@ internal sealed class LaunchRun
         else if (_o.ContinueFrom is not null)
         {
             // Fresh worker, not a resumed session: the original task plus the previous worker's report.
-            string prevTask = CutSections(await File.ReadAllTextAsync(Path.Combine(_o.ContinueFrom, "task.md"), Json.Utf8, CancellationToken.None).ConfigureAwait(false));
+            // #359: task.md as LoadPrevious read it, through the pinned run dir; never read again by path.
+            string prevTask = CutSections(_prevTask ?? throw new InvalidOperationException("a continuation whose task.md was not read"));
             string prevReport = ReadPreviousReport();
             string nl = Environment.NewLine;
             taskText = prevTask.TrimEnd() + nl + nl + Launcher.ContinuationHeading + nl + nl +
@@ -2725,10 +2738,11 @@ internal sealed class LaunchRun
         _hookChecks = File.Exists(Path.Combine(RunDir, "hook.log")) ? await Launcher.CountLinesAsync(Path.Combine(RunDir, "hook.log")).ConfigureAwait(false) : 0;
         // A run whose repository metadata the launcher cannot vouch for gets no invitation of its
         // own: the operator has to look at the metadata first, and a fresh worker would run on a
-        // repository whose config carries what this one planted (issue #114). The rule is the one
-        // of the worktree decision: a known verdict and no findings — an unknown verdict (the
-        // watch never started) is no invitation either.
-        _next = !TamperAllowsDecision() || _status is "wrapped-up" or "success"
+        // repository whose config carries what this one planted (issue #114). #357: the rule of the
+        // continue: line (ContinuationAllowed, #243): inside git a known verdict and no findings;
+        // really outside git there is no metadata, and the line is offered; git's verdict unknown
+        // is no invitation.
+        _next = !ContinuationAllowed() || _status is "wrapped-up" or "success"
             ? null
             : Launcher.NextInChain(_chain, _provider, _model);
     }

@@ -308,4 +308,192 @@ public sealed class ContinueFromPinnedTests : IDisposable
         Assert.True(after - before < rounds / 2,
             string.Create(CultureInfo.InvariantCulture, $"open descriptors went from {before} to {after} over {rounds} rounds of {refused.Count} refusals"));
     }
+
+    // ---- #359: summary.json and task.md through the pin ----
+
+    private const string Summary = """{"status":"error","name":"job"}""";
+    private const string TaskText = "the validated task";
+
+    /// <summary>
+    /// <see cref="ValidatedRun()"/> with a summary.json and a task.md in the run dir as well.
+    /// </summary>
+    private (string Root, ContinueFrom.ValidatedRun Run) ValidatedRunWithFiles()
+    {
+        (string root, ContinueFrom.ValidatedRun run) = ValidatedRun();
+        File.WriteAllText(Path.Combine(run.Path, ContinueFrom.SummaryFile), Summary);
+        File.WriteAllText(Path.Combine(run.Path, ContinueFrom.TaskFile), TaskText);
+        return (root, run);
+    }
+
+    private static string RunFileRefusal(ContinueFrom.ValidatedRun run, string file) =>
+        Assert.Throws<LaunchException>(() => ContinueFrom.RunFileText(run.Path, run, file)).Message;
+
+    [Fact]
+    public void RunFileText_reads_summary_json_and_task_md_of_the_pinned_run_dir_drops_a_byte_order_mark_and_is_null_for_a_missing_file()
+    {
+        SkipUnlessLinux();
+        (_, ContinueFrom.ValidatedRun run) = ValidatedRunWithFiles();
+        Options o = new() { ContinueFrom = run.Path, ContinueFromRun = run };
+
+        Assert.Equal(Summary, ContinueFrom.RunFileText(run.Path, run, ContinueFrom.SummaryFile));
+        Assert.Equal(TaskText, ContinueFrom.RunFileText(run.Path, run, ContinueFrom.TaskFile));
+        Assert.Equal(Summary, o.PreviousSummaryText());
+        Assert.Equal(TaskText, o.PreviousTaskText());
+
+        File.WriteAllBytes(Path.Combine(run.Path, ContinueFrom.TaskFile), [0xEF, 0xBB, 0xBF, .. "with a mark"u8]);
+        Assert.Equal("with a mark", o.PreviousTaskText());
+
+        File.Delete(Path.Combine(run.Path, ContinueFrom.SummaryFile));
+        File.Delete(Path.Combine(run.Path, ContinueFrom.TaskFile));
+        Assert.Null(o.PreviousSummaryText());
+        Assert.Null(o.PreviousTaskText());
+    }
+
+    /// <summary>
+    /// The validated run dir renamed away and a look-alike (status.json naming the run, a summary and a task of its own)
+    /// put at its path: both reads are refused, naming the file and "not the folder that was validated"; the look-alike's
+    /// text is never returned.
+    /// </summary>
+    [Theory]
+    [InlineData("summary.json")]
+    [InlineData("task.md")]
+    public void RunFileText_of_a_run_dir_swapped_for_a_look_alike_is_refused_naming_the_file_and_not_the_validated_folder(string file)
+    {
+        SkipUnlessLinux();
+        (_, ContinueFrom.ValidatedRun run) = ValidatedRunWithFiles();
+        Directory.Move(run.Path, run.Path + "-away");
+        _ = Recorded("a swapped-in report", RunId, run.Path);
+        File.WriteAllText(Path.Combine(run.Path, ContinueFrom.SummaryFile), """{"status":"error","name":"swapped"}""");
+        File.WriteAllText(Path.Combine(run.Path, ContinueFrom.TaskFile), "the swapped-in task");
+        Options o = new() { ContinueFrom = run.Path, ContinueFromRun = run };
+
+        string message = RunFileRefusal(run, file);
+
+        Assert.StartsWith("--continue-from: the previous run's " + Path.Combine(run.Path, file) + " ", message, StringComparison.Ordinal);
+        Assert.Contains("its run dir " + run.Path + " is not the folder that was validated", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("swapped", message, StringComparison.Ordinal);
+        LaunchException viaOptions = Assert.Throws<LaunchException>(() => file is "task.md" ? o.PreviousTaskText() : o.PreviousSummaryText());
+        Assert.Equal(message, viaOptions.Message);
+    }
+
+    [Theory]
+    [InlineData("summary.json")]
+    [InlineData("task.md")]
+    public void RunFileText_with_a_run_dir_other_than_the_validated_path_is_refused(string file)
+    {
+        SkipUnlessLinux();
+        (string root, ContinueFrom.ValidatedRun run) = ValidatedRunWithFiles();
+        string other = Recorded("another report", RunId, root, "runs-other", RunId);
+        File.WriteAllText(Path.Combine(other, file), "another file");
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => ContinueFrom.RunFileText(other, run, file));
+
+        Assert.Contains(other + " is not the run dir that was validated (" + run.Path + ")", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("another file", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Makes <paramref name="file"/> of <paramref name="runDir"/> a link to a file elsewhere, a FIFO or one byte over the
+    /// limit; returns the reason the refusal names.
+    /// </summary>
+    private async Task<string> SpoilAsync(string runDir, string file, string kind)
+    {
+        string path = Path.Combine(runDir, file);
+        File.Delete(path);
+        if (kind is "link")
+        {
+            string to = Path.Combine(_dirs.Create("lw-cfp-elsewhere"), file);
+            await File.WriteAllTextAsync(to, "from elsewhere", TestContext.Current.CancellationToken);
+            _ = File.CreateSymbolicLink(path, to);
+            return "is a symbolic link";
+        }
+
+        if (kind is "fifo")
+        {
+            await Fifo.MakeAsync(path);
+            return "is not a regular file";
+        }
+
+        await File.WriteAllBytesAsync(path, new byte[ContinueFrom.ReportLimit + 1], TestContext.Current.CancellationToken);
+        return "is larger than 1 MiB";
+    }
+
+    [Theory]
+    [InlineData("summary.json", "link")]
+    [InlineData("summary.json", "fifo")]
+    [InlineData("summary.json", "over the cap")]
+    [InlineData("task.md", "link")]
+    [InlineData("task.md", "fifo")]
+    [InlineData("task.md", "over the cap")]
+    public async Task RunFileText_of_a_link_a_fifo_or_a_file_over_the_cap_in_the_pinned_run_dir_is_refused_with_the_reason_without_hangingAsync(string file, string kind)
+    {
+        SkipUnlessLinux();
+        (_, ContinueFrom.ValidatedRun run) = ValidatedRunWithFiles();
+        string reason = await SpoilAsync(run.Path, file, kind);
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await Task.Run(() => ContinueFrom.RunFileText(run.Path, run, file), TestContext.Current.CancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(30), TimeProvider.System, TestContext.Current.CancellationToken));
+
+        Assert.StartsWith("--continue-from: the previous run's " + Path.Combine(run.Path, file) + " " + reason + " (#359: ", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// #359: the new reads (summary.json and task.md through the pin), accepted and refused (a swapped folder, a link, a
+    /// FIFO, over the cap), repeated: the process's open descriptors do not grow with them.
+    /// </summary>
+    [Fact]
+    public async Task The_summary_and_task_reads_close_every_descriptor_they_openAsync()
+    {
+        SkipUnlessLinux();
+        Assert.SkipUnless(Directory.Exists("/proc/self/fd"), "needs /proc");
+        List<(ContinueFrom.ValidatedRun Run, string File)> reads = [];
+
+        (_, ContinueFrom.ValidatedRun accepted) = ValidatedRunWithFiles();
+        reads.Add((accepted, ContinueFrom.SummaryFile));
+        reads.Add((accepted, ContinueFrom.TaskFile));
+
+        (_, ContinueFrom.ValidatedRun swapped) = ValidatedRunWithFiles();
+        Directory.Move(swapped.Path, swapped.Path + "-away");
+        _ = Recorded("swapped in", RunId, swapped.Path);
+        await File.WriteAllTextAsync(Path.Combine(swapped.Path, ContinueFrom.SummaryFile), Summary, TestContext.Current.CancellationToken);
+        reads.Add((swapped, ContinueFrom.SummaryFile));
+
+        foreach ((string file, string kind) in new[] { ("summary.json", "link"), ("task.md", "fifo"), ("summary.json", "over the cap"), ("task.md", "link") })
+        {
+            (_, ContinueFrom.ValidatedRun run) = ValidatedRunWithFiles();
+            _ = await SpoilAsync(run.Path, file, kind);
+            reads.Add((run, file));
+        }
+
+        void ReadAll()
+        {
+            foreach ((ContinueFrom.ValidatedRun run, string file) in reads)
+            {
+                try
+                {
+                    _ = ContinueFrom.RunFileText(run.Path, run, file);
+                }
+                catch (LaunchException)
+                {
+                    // A refusal: what counts is what it leaves open.
+                }
+            }
+        }
+
+        ReadAll(); // warm up: whatever the first call opens for good (a lazily loaded library) is not a leak
+
+        const int rounds = 100;
+        int before = OpenDescriptors();
+        for (int i = 0; i < rounds; i++)
+        {
+            ReadAll();
+        }
+
+        int after = OpenDescriptors();
+
+        // A leak of one descriptor on any of the reads would add at least 100.
+        Assert.True(after - before < rounds / 2,
+            string.Create(CultureInfo.InvariantCulture, $"open descriptors went from {before} to {after} over {rounds} rounds of {reads.Count} reads"));
+    }
 }

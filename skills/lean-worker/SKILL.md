@@ -377,10 +377,14 @@ The launcher checks the end states in this order (the first that applies wins): 
   list and ask what to do with it; do not accept the run as it is. Such a run gets no continuation
   invitation, and `--continue-from` on its run directory is refused (exit 1): look at the metadata
   before running anything else.
-- A wrap-up without a `continue:` line in a git working tree, or a failed run without an `escalate:`
-  line: the launcher could not verify the repository's own git metadata (its `summary.json` records
-  `git_metadata_verified: false`), so it invites nothing. Look at the metadata before running
-  anything else; `--continue-from` on that run directory is refused (exit 1) too.
+- A wrap-up without a `continue:` line, or a failed run without an `escalate:` line although its
+  model has a next one in the profile's chain: the launcher could not verify the repository's own git
+  metadata (its `summary.json` records `git_metadata_verified: false`: git's verdict was unknown, a
+  git marker appeared during the run, or the metadata pass did not run), so it invites nothing. Look
+  at the metadata before running anything else; `--continue-from` on that run directory is refused
+  (exit 1) too. Both lines follow one rule: outside a git working tree there is no metadata to
+  verify and both are offered; a failed run whose model is the last of its chain (or that has no
+  chain) never gets an `escalate:` line.
 - Otherwise the worker's session is not kept. Sharpen `task.md` (goal, start-here paths, scope) or
   split the task, and run again. Each run gets its own directory.
 - If the cause is general (a missing command, an unknown convention), fix `project.md` or the

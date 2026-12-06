@@ -1084,6 +1084,24 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   reason. On Linux the report is read once through one descriptor: opened with `O_NOFOLLOW`, checked on that
   descriptor to be a regular file and read from it, the cap checked on the bytes read (elsewhere the status reader's
   layered path and handle checks stay). The copy writes the bytes so read, never the file a link leads to.
+  - *#359, as built (`ContinueFrom.RunFileText`, `LaunchRun.LoadPrevious`):* `summary.json` (the #114 verdict: git
+    tamper, `git_metadata_verified: false`) and `task.md` (handed on to the new worker) of the previous run are read
+    as its `report.md` is, each once: for a run id the index resolved (Linux), through the run dir opened again
+    (`O_DIRECTORY|O_NOFOLLOW`) and refused unless it is the folder that was validated (device and inode), the path
+    still names it, the kernel's path of the open folder is the checked path and its `status.json` names the run;
+    the file is then read relative to that descriptor (`O_NOFOLLOW`, a regular file, at most 1 MiB). A run dir given
+    as a path is read without following a link on the file's last part (Linux); off Linux both are read by path
+    (the status reader's checks) and nothing is pinned. A read so refused is exit 2 before the git verdict; a missing
+    `summary.json` or `task.md` keeps its meaning (exit 2, "needs a finished run dir"). The `task.md` text so read is
+    what goes into the new worker's task; it is not read again by path. New limits: either file over 1 MiB, or a link,
+    refuses the continuation; off Linux an empty `task.md` refuses it (the fallback cannot tell an empty file from a
+    device). Not pinned on this route: the run dir's path itself, from which the workspace is anchored (git's root
+    of that path) and which `continued_from` records.
+  - *#357, as built (`LaunchRun.ContinuationAllowed`):* the `escalate:` line of a failed run (and the summary's
+    `escalate_to`) follows the rule of the `continue:` line (#243): offered when `git_metadata_verified` is not false —
+    really outside git (the field left out), or inside git with a known verdict and no findings; not offered when
+    git's verdict is unknown or a git marker appeared during the run. Before, it needed a known verdict inside git,
+    so a failed run outside git never offered it.
 - **W5** A launcher timeout interrupts the session through the API (L4), waits up to 30 s for `interrupted`, then
   SIGTERMs the `run` client. SIGKILL is used only after both. The run ends as `timed-out`. (D18; lab L10, L11)
   `HX-W5-timeout-interrupt` (a model call that never returns; replaces #60). As built (P3-04), the same stop serves
