@@ -241,6 +241,121 @@ public sealed class GitPlaceLaunchTests : IDisposable
         Assert.NotNull(RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(again))["continuesFrom"]);
     }
 
+    // ---- #357: the escalate: line of a failed run follows the continue: line's rule ----
+
+    private const string Haiku = "anthropic/claude-haiku-4-5";
+    private const string Next = "anthropic/claude-sonnet-9-9";
+    private const string NoLimit = "anthropic/claude-nolimit-0-0";
+
+    /// <summary>
+    /// A failed run (an error result) of the profile "chain" (<paramref name="chain"/>, written to
+    /// <paramref name="root"/>'s profiles.json) in <paramref name="workspace"/>, the worker running
+    /// <paramref name="worker"/> first.
+    /// </summary>
+    private static async Task<(string Stdout, string RunDir, JsonObject Summary)> FailedChainRunAsync(string root, string workspace, string[] chain, string worker = "true")
+    {
+        RunAsyncGolden.WriteProfile(root, "chain", new JsonObject { ["model"] = new JsonArray([.. chain.Select(m => (JsonNode)m)]) });
+        (_, string stdout) = await RunAsyncGolden.RunAsync(root, worker + "\n" + RunAsyncGolden.ErrorStream, o =>
+        {
+            Directory.SetCurrentDirectory(workspace);
+            o.Model = null;
+            o.Profile = "chain";
+        });
+        string runDir = RunAsyncGolden.RunDirFrom(stdout);
+        JsonObject s = RunAsyncGolden.Summary(runDir);
+        Assert.True(s["status"]!.GetValue<string>() is not ("success" or "wrapped-up"), s.ToJsonString());
+        Assert.False(s["wrapped_up"]!.GetValue<bool>(), s.ToJsonString());
+        return (stdout, runDir, s);
+    }
+
+    private static string EscalateLine(string runDir, string next) =>
+        "\nescalate: --continue-from \"" + Path.GetFullPath(runDir) + "\" --model " + next + " (next in the profile's chain";
+
+    private static JsonObject LastLedgerRow(string root) =>
+        JsonNode.Parse(File.ReadAllLines(Path.Combine(root, "runs.jsonl"))[^1])!.AsObject();
+
+    private static void AssertNoInvitation(string stdout, JsonObject s, string root)
+    {
+        Assert.DoesNotContain("escalate:", stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
+        Assert.Null(s["escalate_to"]);
+        Assert.Null(LastLedgerRow(root)["escalate_to"]);
+    }
+
+    [Fact]
+    public async Task A_failed_run_outside_git_offers_the_escalate_line_and_escalate_to_when_the_chain_has_a_next_modelAsync()
+    {
+        string workspace = _dirs.Create("lw-gpl-ws");
+        string root = _dirs.NewRoot();
+        Assert.Equal(GitPlace.Outside, GitPlaces.Classify(await Git.RunUntranslatedResultAsync(workspace, "rev-parse", "--show-toplevel"), GitPlaces.Entries(workspace), workspace));
+
+        (string stdout, string runDir, JsonObject s) = await FailedChainRunAsync(root, workspace, [Haiku, Next]);
+
+        Assert.False(s.ContainsKey("git_metadata_verified"), s.ToJsonString());
+        Assert.Contains(EscalateLine(runDir, Next), stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("continue:", stdout, StringComparison.Ordinal);
+        Assert.Equal(Next, s["escalate_to"]!.GetValue<string>());
+        Assert.Equal(Next, LastLedgerRow(root)["escalate_to"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("a broken gitdir: file")]
+    [InlineData("a corrupt config")]
+    public async Task A_failed_run_whose_git_verdict_is_unknown_offers_neither_continue_nor_escalateAsync(string how)
+    {
+        (string repo, string root) = await NewRepoAsync();
+        await BreakAsync(repo, how);
+
+        (string stdout, _, JsonObject s) = await FailedChainRunAsync(root, repo, [Haiku, Next]);
+
+        Assert.False(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
+        AssertNoInvitation(stdout, s, root);
+    }
+
+    [Fact]
+    public async Task A_failed_run_outside_git_where_a_git_marker_appears_during_the_run_withholds_both_linesAsync()
+    {
+        string workspace = _dirs.Create("lw-gpl-ws");
+        string root = _dirs.NewRoot();
+
+        (string stdout, _, JsonObject s) = await FailedChainRunAsync(root, workspace, [Haiku, Next], "mkdir -p '" + Path.Combine(workspace, ".git", "objects") + "'");
+
+        Assert.True(Directory.Exists(Path.Combine(workspace, ".git", "objects")), "the worker did not create .git");
+        Assert.Contains(GitEntryAppeared, RunAsyncGolden.Notes_(s), StringComparer.Ordinal);
+        Assert.False(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
+        AssertNoInvitation(stdout, s, root);
+    }
+
+    [Fact]
+    public async Task A_failed_run_in_a_clean_repository_offers_the_escalate_line_as_beforeAsync()
+    {
+        (string repo, string root) = await NewRepoAsync();
+
+        (string stdout, string runDir, JsonObject s) = await FailedChainRunAsync(root, repo, [Haiku, Next]);
+
+        Assert.True(s["git_metadata_verified"]!.GetValue<bool>(), s.ToJsonString());
+        Assert.Contains(EscalateLine(runDir, Next), stdout, StringComparison.Ordinal);
+        Assert.Equal(Next, s["escalate_to"]!.GetValue<string>());
+    }
+
+    /// <summary>
+    /// The run's model is the last of its chain (the first, without a context limit, is skipped): no next model, so no
+    /// <c>escalate:</c> line and no <c>escalate_to</c>, outside git (offered there otherwise) and inside a clean repository.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_last_model_of_the_chain_never_gets_the_escalate_lineAsync(bool insideGit)
+    {
+        (string workspace, string root) = insideGit ? await NewRepoAsync() : (_dirs.Create("lw-gpl-ws"), _dirs.NewRoot());
+
+        (string stdout, _, JsonObject s) = await FailedChainRunAsync(root, workspace, [NoLimit, Haiku]);
+
+        Assert.Equal("claude-haiku-4-5", s["model"]!.GetValue<string>());
+        Assert.Equal(insideGit ? true : null, s["git_metadata_verified"]?.GetValue<bool>());
+        AssertNoInvitation(stdout, s, root);
+    }
+
     [Fact]
     public async Task A_normal_repository_is_unchanged_verified_true_and_the_line_offeredAsync()
     {
