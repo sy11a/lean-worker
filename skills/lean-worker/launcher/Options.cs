@@ -16,8 +16,8 @@ internal sealed class Options
         password, or gives no version); 9 = the opencode 2 server's version is not accepted.
 
           --task <file>              task prompt (required unless --continue-from)
-          --continue-from <run>      fresh worker on a stopped run (its run dir, or its run id looked up in the run
-                                     index): its original task + its report as the handoff, report.md copied to
+          --continue-from <run>      fresh worker on a stopped run (its run dir as a path, or its run id, no '/',
+                                     looked up in the run index only): its original task + its report as the handoff, report.md copied to
                                      <runs-root>/inbox/<name>/previous-report.md; refused (exit 2) without a report
                                      (replaces --task; profile defaults to that run's; model/runtime can be overridden)
           --profile <name>           profile from <runs-root>/profiles.json (default: its defaultProfile)
@@ -191,10 +191,12 @@ internal sealed class Options
     internal int Generation = Continuation.FirstGeneration;
 
     /// <summary>
-    /// W4: a <see cref="ContinueFrom"/> that names no directory but a run id is the run dir the run index names for it
-    /// (either record layout, T6; <see cref="Continuation.Resolve(string, Func{string, string?}, IReadOnlyCollection{string})"/>),
-    /// accepted only in a runs root known from <paramref name="cwd"/> (<see cref="Continuation.KnownRunsRootsAsync"/>)
-    /// or a track folder of the state directory.
+    /// W4, #372: a <see cref="ContinueFrom"/> spelled as a run id (no <c>/</c>; <see cref="Continuation.RunIdForm"/>) is
+    /// the run dir the run index names for it (either record layout, T6), accepted only in a runs root known from
+    /// <paramref name="cwd"/> (<see cref="Continuation.KnownRunsRootsAsync"/>) or a track folder of the state directory,
+    /// and refused (exit 2) when the index resolves none: a folder of that name is never taken for it. Any other value is
+    /// a path, retried against <paramref name="cwd"/>'s git root when relative and missing
+    /// (<see cref="Continuation.ResolveGivenAsync"/>).
     /// </summary>
     internal async Task ResolveContinueFromRunAsync(string cwd)
     {
@@ -204,10 +206,33 @@ internal sealed class Options
             return;
         }
 
-        IReadOnlyCollection<string> runsRoots = await Continuation.KnownRunsRootsAsync(RunsRoot, cwd).ConfigureAwait(false);
-        Continuation.ValidatedRun resolved = Continuation.ResolveRun(ContinueFrom, name => Environment.GetEnvironmentVariable(name), runsRoots);
+        Continuation.ValidatedRun resolved = await Continuation.ResolveGivenAsync(ContinueFrom, RunsRoot, cwd, name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
         ContinueFrom = resolved.Path;
         ContinueFromRun = resolved.Folder is null ? null : resolved;
+    }
+
+    /// <summary>
+    /// #373: the workspace root of the continued run (<see cref="Continuation.WorkspaceRootAsync"/>): git's root of its run
+    /// dir, else <paramref name="cwd"/>; for a run dir the index resolved, refused (exit 2) unless that root holds the
+    /// validated real path and the pin still holds after git ran (<see cref="ContinueFromRun"/>; null off Linux, where
+    /// nothing is pinned and the root is not checked).
+    /// </summary>
+    internal async Task<string> ContinueFromWorkspaceAsync(string cwd)
+    {
+        string runDir = ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from");
+        string root = await Continuation.WorkspaceRootAsync(runDir, ContinueFromRun, cwd).ConfigureAwait(false);
+        return root;
+    }
+
+    /// <summary>
+    /// #374 n1: the <c>--continue-from</c> value of the printed <c>continue:</c> and <c>escalate:</c> lines for the run in
+    /// <paramref name="runDir"/>: its run id when the run index resolves it to that run dir, else its absolute path
+    /// (<see cref="Continuation.ContinueValueAsync"/>).
+    /// </summary>
+    internal async Task<string> ContinueValueAsync(string runDir)
+    {
+        string value = await Continuation.ContinueValueAsync(runDir, RunsRoot, Directory.GetCurrentDirectory(), name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
+        return value;
     }
 
     /// <summary>

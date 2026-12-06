@@ -607,15 +607,28 @@ the run is a finding as well
 (`- git-tamper: git-metadata: unreadable after the run`), never silence.
 
 The same rule holds when the launcher cannot tell at all: the invitations (the `continue:` line of
-a wrap-up, the `escalate:` line of a failed run) need a known verdict and no findings — the rule
-the worktree decision uses. A run whose metadata watch never started has no verdict, so it gets no
-invitation either, and its summary records `git_metadata_verified: false`. `--continue-from`
-refuses such a run directory as well (exit `1`, the same message style as the refusal of a
-tampered one): a fresh worker must not run on a repository whose config may carry what the first
-one planted. A summary written before the field existed says nothing about the verdict and is
-continued as before. A workspace that is not a git working tree has no metadata to watch at all: the
-field is left out there, `--continue-from` continues such a run as before — and no invitation is
-offered either, since the launcher cannot tell that there is no repository there.
+a wrap-up, the `escalate:` line of a failed run, and the summary's `escalate_to`) follow one rule
+(#243, #357): they are offered when the summary's `git_metadata_verified` is not false — inside git
+a known verdict and no findings. A run whose metadata watch never started has no verdict, so it gets
+no invitation, and its summary records `git_metadata_verified: false`. `--continue-from` refuses
+such a run directory as well (exit `1`, the same message style as the refusal of a tampered one): a
+fresh worker must not run on a repository whose config may carry what the first one planted. A
+summary written before the field existed says nothing about the verdict and is continued as before.
+A workspace that is really outside git (git found no repository and no git marker is on the path)
+has no metadata to watch: the field is left out there, both invitations are offered, and
+`--continue-from` continues such a run.
+
+The invitations name the run by its run id when the run index resolves that id to this run
+directory, else by its absolute path. A value without a `/` that is a run id is looked up in the run
+index only (#372): a folder of that name in the current directory or the repository is never taken
+for it, and a run id the index does not know is refused (exit `2`); a path (`./<run-id>`, the
+absolute path) continues a run directory by its path. For a run the index resolved, the launcher
+(Linux) reads its `report.md`, `summary.json` and `task.md` through the folder it validated (#245,
+#359: opened once without following links, checked to be the same folder, the files read relative
+to it), and refuses the launch (exit `2`) when git, which finds the workspace from the run
+directory's path, places it in a repository that does not hold the validated folder, or the folder
+changed while git ran (#373). A run directory given as a path is read without following a link on
+the file itself, and off Linux by path; neither is pinned.
 
 The launcher's own git calls carry `-c core.fsmonitor= -c core.hooksPath=/dev/null` before the
 subcommand: that stops the fsmonitor and the hooks, nothing else. A clean filter the worker

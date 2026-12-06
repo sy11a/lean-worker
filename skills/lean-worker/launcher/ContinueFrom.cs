@@ -23,6 +23,12 @@
 // (the fallback reads by path, ReadByPath, and a folder renamed between the check and the read is followed); a run dir
 // given as a path, not a run id, is not pinned either (no validation precedes it; only the last part of report.md,
 // summary.json and task.md is not followed, on Linux).
+// #372: which of the two a value is follows its spelling alone (RunIdForm): a value without a directory separator that
+// is a run id is looked up in the run index only, and a run id the index does not resolve is refused (exit 2); a folder
+// of that name (./<run-id>/, <repo>/<run-id>/) is never taken for it, and a bare run id is never read unpinned
+// (UnpinnedRunId). Everything else (a '/' anywhere, a trailing one too; ".", ".."; a name that is no run id) is a path.
+// #373: the workspace root of a pinned run (WorkspaceRootAsync) is git's root of the validated real path, accepted only
+// when that real path lies at or under it and the pin still holds after git ran (RootRefusal).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -59,14 +65,15 @@ internal static class ContinueFrom
     public static string Resolve(string value, Func<string, string?> env) => Resolve(value, env, []);
 
     /// <summary>
-    /// The run dir <paramref name="value"/> names: itself when it is a directory or no run id (the caller's own
-    /// not-found error then names what was given); else the run dir the index's pointers name for that run id
-    /// (<paramref name="env"/> gives the state directory, <see cref="StatusIndex.Folder"/>), or <paramref name="value"/>
-    /// unchanged when none does. A pointer is not authenticated (a worker of the same user can write one), so the run
+    /// The run dir <paramref name="value"/> names: itself, unchanged, when it is a path (<see cref="RunIdForm"/> null;
+    /// the caller's own not-found error then names what was given); else, a run id (#372), the run dir the index's
+    /// pointers name for it (<paramref name="env"/> gives the state directory, <see cref="StatusIndex.Folder"/>), never a
+    /// folder of that name. A pointer is not authenticated (a worker of the same user can write one), so the run
     /// dir it names is used only when <see cref="Accepted"/> (a real folder named for the run id, under one of
     /// <paramref name="runsRoots"/>' <c>runs</c> folders or a track folder of the index folder, whose own status.json
-    /// names the run id); any other pointer is skipped, as if absent. Two different accepted run dirs under one run id
-    /// are a <see cref="LaunchException"/> (exit 2): the caller names the run dir instead.
+    /// names the run id); any other pointer is skipped, as if absent. No state directory, no accepted run dir, or two
+    /// different accepted run dirs under one run id are a <see cref="LaunchException"/> (exit 2) that says how to give
+    /// the run dir as a path instead.
     /// </summary>
     public static string Resolve(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots) =>
         ResolveRun(value, env, runsRoots).Path;
@@ -82,9 +89,14 @@ internal static class ContinueFrom
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(env);
         ArgumentNullException.ThrowIfNull(runsRoots);
-        if (Directory.Exists(value) || OwnerKeys.RunId(value) is not { } run || StatusIndex.Folder(env) is not { } folder)
+        if (RunIdForm(value) is not { } run)
         {
             return new ValidatedRun(value, Folder: null);
+        }
+
+        if (StatusIndex.Folder(env) is not { } folder)
+        {
+            throw new LaunchException(UnknownRun(run, "there is no run index to look it up in (no state directory)"));
         }
 
         ReadBudget budget = ReadBudget.Default();
@@ -102,11 +114,174 @@ internal static class ContinueFrom
         List<ValidatedRun> dirs = [.. named];
         return dirs.Count switch
         {
-            0 => new ValidatedRun(value, Folder: null),
+            0 => throw new LaunchException(UnknownRun(run, "the run index knows no run dir for that run id (a pointer that fails the checks is skipped)")),
             1 => dirs[0],
             _ => throw new LaunchException($"--continue-from {ContextLine.Escape(run)}: the run index names {dirs.Count.ToString(CultureInfo.InvariantCulture)} run dirs for that run id " +
                                            $"({string.Join(", ", dirs.Select(d => ContextLine.Escape(d.Path)))}); pass the run dir instead"),
         };
+    }
+
+    /// <summary>
+    /// #372: the run id <paramref name="value"/> is when it is spelled as one and not as a path, else null (a path). A
+    /// path has a directory separator anywhere (<c>/</c>, a trailing one too, as in <c>&lt;run-id&gt;/</c> or
+    /// <c>./&lt;run-id&gt;</c>; on Windows <c>\</c> as well), or is <c>.</c> or <c>..</c>, or is no run id; a run id is
+    /// 1 to 196 letters, digits, dots, underscores and dashes (<see cref="OwnerKeys.RunId"/>), as a run dir's name. A
+    /// run id is looked up in the run index only (<see cref="ResolveRun"/>): a folder of that name is never taken for it.
+    /// </summary>
+    internal static string? RunIdForm(string value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return value.Contains(Path.DirectorySeparatorChar, StringComparison.Ordinal) || value.Contains(Path.AltDirectorySeparatorChar, StringComparison.Ordinal)
+            ? null
+            : OwnerKeys.RunId(value);
+    }
+
+    /// <summary>
+    /// W4, #372: the run dir a <c>--continue-from</c> <paramref name="value"/> names, from <paramref name="cwd"/>: a run
+    /// id (<see cref="RunIdForm"/>) through the run index only (<see cref="ResolveRun"/>, under the runs roots known
+    /// from <paramref name="cwd"/>, <see cref="KnownRunsRootsAsync"/>; pinned on Linux), never retried as a folder; a
+    /// path as given, or, when it is relative and misses under <paramref name="cwd"/>, against its git root
+    /// (<see cref="Workspace.ResolveRelativeAsync"/>), nothing pinned.
+    /// </summary>
+    internal static async Task<ValidatedRun> ResolveGivenAsync(string value, string? runsRoot, string cwd, Func<string, string?> env)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        if (RunIdForm(value) is null)
+        {
+            return new ValidatedRun(await Workspace.ResolveRelativeAsync(value, cwd).ConfigureAwait(false), Folder: null);
+        }
+
+        IReadOnlyCollection<string> runsRoots = await KnownRunsRootsAsync(runsRoot, cwd).ConfigureAwait(false);
+        return ResolveRun(value, env, runsRoots);
+    }
+
+    /// <summary>
+    /// #372: why the run id <paramref name="run"/> cannot be continued (<paramref name="why"/>), and how to give a path.
+    /// </summary>
+    private static string UnknownRun(string run, string why)
+    {
+        string shown = ContextLine.Escape(run);
+        return $"--continue-from {shown}: {why}. A value without a '/' is a run id and is looked up in the run index only " +
+               $"(#372: a folder named {shown} is never taken for it); to continue a run dir by its path, give the path " +
+               $"(--continue-from ./{shown}, or its absolute path)";
+    }
+
+    /// <summary>
+    /// #372: the refusal of a read of <paramref name="runDir"/> that is a bare run id (<see cref="RunIdForm"/>) with
+    /// nothing <paramref name="pinned"/>: a run id is read only through the run dir the index resolved, never as
+    /// <c>&lt;cwd&gt;/&lt;run-id&gt;/</c>; null for a path or a pinned read.
+    /// </summary>
+    private static string? UnpinnedRunId(string runDir, ValidatedRun? pinned)
+    {
+        if (pinned is not null || RunIdForm(runDir) is not { } run)
+        {
+            return null;
+        }
+
+        string shown = ContextLine.Escape(run);
+        return $"--continue-from {shown}: a run id is read only through the run dir the run index resolved (#372), never as a folder of the current directory; " +
+               $"give the run dir as a path (./{shown}, or its absolute path) to read it there";
+    }
+
+    /// <summary>
+    /// #373: the workspace root of the continued run in <paramref name="runDir"/>: git's root of its path, else
+    /// <paramref name="cwd"/> (outside git, as <see cref="Workspace.ResolveAsync"/>). For a run dir the index resolved
+    /// (<paramref name="pinned"/>), the root is accepted only when <see cref="RootRefusal"/> finds nothing (the
+    /// validated real path at or under git's root, the pin still holding after git ran); else a
+    /// <see cref="LaunchException"/> (exit 2) with the reason. A run dir given as a path is not checked (nothing pinned).
+    /// </summary>
+    internal static async Task<string> WorkspaceRootAsync(string runDir, ValidatedRun? pinned, string cwd)
+    {
+        ArgumentNullException.ThrowIfNull(runDir);
+        string? root = await RepoToken.RootAsync(Path.GetFullPath(runDir)).ConfigureAwait(false);
+        if (pinned is not null && RootRefusal(pinned, root) is { } refused)
+        {
+            throw new LaunchException(refused);
+        }
+
+        return root ?? cwd;
+    }
+
+    /// <summary>
+    /// #373: why <paramref name="root"/> (git's root of the run dir's path, null outside git) is not the workspace root
+    /// of the run dir <paramref name="pinned"/> validated, or null when it is: its real path must lie at or under the
+    /// real path of <paramref name="root"/> (git ran on the path, outside the pin: a parent folder swapped during that
+    /// call steers it to another repository), and, on Linux, the run dir opened again after git must still be the folder
+    /// that was validated (device and inode, the path naming it, the kernel's path the checked one, its status.json
+    /// naming the run; <see cref="ReadPinned"/>). Off Linux nothing is pinned: only the first check runs.
+    /// </summary>
+    internal static string? RootRefusal(ValidatedRun pinned, string? root)
+    {
+        ArgumentNullException.ThrowIfNull(pinned);
+        string shown = ContextLine.Escape(pinned.Path);
+        const string Ending = " (#373: the workspace root must be proven to hold the run dir that was validated); look at that run dir and launch again";
+        try
+        {
+            if (root is not null && !ResolvedPath.IsAtOrUnder(pinned.Path, ResolvedPath.Of(Path.GetFullPath(root))))
+            {
+                return $"--continue-from: git placed the run dir {shown} in {ContextLine.Escape(root)}, which does not hold it (a folder changed while git ran)" + Ending;
+            }
+        }
+        catch (LaunchException ex)
+        {
+            return $"--continue-from: the workspace root {ContextLine.Escape(root!)} of the run dir {shown} cannot be resolved ({ex.Message})" + Ending;
+        }
+
+        if (pinned.Folder is not { } folder || !OperatingSystem.IsLinux())
+        {
+            return null;
+        }
+
+        string? why = PinStillHolds(pinned.Path, folder);
+        return why is null ? null : $"--continue-from: after git found the workspace root, the run dir {shown} {why}" + Ending;
+    }
+
+    /// <summary>
+    /// #373 (Linux): null when the run dir at <paramref name="path"/>, opened again under a deadline, is still the
+    /// <paramref name="folder"/> that was validated (<see cref="ReadPinned"/>), else why not.
+    /// </summary>
+    private static string? PinStillHolds(string path, FolderId folder)
+    {
+        try
+        {
+            if (!ReadBudget.Default().Run(() => ReadPinned(path, RunOf(path), folder, file: null), out PinnedRead? read) || read is null)
+            {
+                return "did not answer in time";
+            }
+
+            return read.Folder is null ? read.Reason ?? "cannot be read" : null;
+        }
+        catch (IOException)
+        {
+            return "cannot be read";
+        }
+    }
+
+    /// <summary>
+    /// #374 n1: the <c>--continue-from</c> value that names the run in <paramref name="runDir"/> on the printed
+    /// <c>continue:</c> and <c>escalate:</c> lines: its run id when the run index resolves that run id, from
+    /// <paramref name="cwd"/>, to this very run dir (<see cref="ResolveRun"/>, so the next launch takes the pinned route),
+    /// else its absolute path (never pinned). Any failure of the lookup gives the path.
+    /// </summary>
+    internal static async Task<string> ContinueValueAsync(string runDir, string? runsRoot, string cwd, Func<string, string?> env)
+    {
+        ArgumentNullException.ThrowIfNull(runDir);
+        string full = Path.GetFullPath(runDir);
+        string run = RunOf(full);
+        if (RunIdForm(run) is null)
+        {
+            return full;
+        }
+
+        try
+        {
+            IReadOnlyCollection<string> runsRoots = await KnownRunsRootsAsync(runsRoot, cwd).ConfigureAwait(false);
+            return SamePath(ResolveRun(run, env, runsRoots).Path, ResolvedPath.Of(full)) ? run : full;
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return full;
+        }
     }
 
     /// <summary>
@@ -251,12 +426,18 @@ internal static class ContinueFrom
     /// without following a link on its last part (Linux) or by path (<see cref="ReadByPath"/>, elsewhere). Null when the
     /// file is not there (the caller keeps its own meaning of a missing file); a read the rules refuse (the run dir not
     /// the one validated, a link, not a regular file, over <see cref="ReportLimit"/>, no answer in time) is a
-    /// <see cref="LaunchException"/> (exit 2) naming the file and why.
+    /// <see cref="LaunchException"/> (exit 2) naming the file and why. #372: a bare run id with nothing pinned is
+    /// refused before any read (<see cref="UnpinnedRunId"/>), as in <see cref="MissingReport(string, ValidatedRun?)"/>.
     /// </summary>
     public static string? RunFileText(string runDir, ValidatedRun? pinned, string file)
     {
         ArgumentNullException.ThrowIfNull(runDir);
         ArgumentNullException.ThrowIfNull(file);
+        if (UnpinnedRunId(runDir, pinned) is { } unpinned)
+        {
+            throw new LaunchException(unpinned);
+        }
+
         (byte[]? bytes, string? reason) = pinned is null ? ReadRunFile(runDir, file) : ReadValidated(runDir, pinned, file);
         if (bytes is not null)
         {
@@ -292,6 +473,12 @@ internal static class ContinueFrom
 
     private static byte[]? ReadReport(string runDir, ValidatedRun? pinned, out string? problem)
     {
+        problem = UnpinnedRunId(runDir, pinned);
+        if (problem is not null)
+        {
+            return null;
+        }
+
         string path = Path.Combine(runDir, ReportFile);
         string shown = ContextLine.Escape(Path.GetFullPath(path));
         (byte[]? bytes, string? reason) = pinned is null ? ReadRunReport(runDir) : ReadValidated(runDir, pinned, ReportFile);

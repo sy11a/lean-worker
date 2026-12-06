@@ -422,16 +422,16 @@ internal sealed class LaunchRun
 
         if (_o.ContinueFrom is not null)
         {
-            _o.ContinueFrom = await Workspace.ResolveRelativeAsync(_o.ContinueFrom, cwd).ConfigureAwait(false);
-            // W4: a run dir, or a run id the run index resolves (either record layout, T6), accepted only under a
-            // runs root the launcher knows from here or a track folder of the state directory.
+            // W4, #372: a run id (no '/') only through the run index (either record layout, T6), accepted only under a
+            // runs root the launcher knows from here or a track folder of the state directory, never as a folder of
+            // that name; a path as given, retried against the git root when relative and missing.
             await _o.ResolveContinueFromRunAsync(cwd).ConfigureAwait(false);
         }
 
-        string anchor = _o.TaskFile is not null
-            ? Path.GetDirectoryName(Path.GetFullPath(_o.TaskFile))!
-            : Path.GetFullPath(_o.ContinueFrom!);
-        _workspaceRoot = await Workspace.ResolveAsync(anchor, cwd).ConfigureAwait(false);
+        // #373: a continued run's root is checked against the run dir that was validated (Options.ContinueFromWorkspaceAsync).
+        _workspaceRoot = _o.TaskFile is not null
+            ? await Workspace.ResolveAsync(Path.GetDirectoryName(Path.GetFullPath(_o.TaskFile))!, cwd).ConfigureAwait(false)
+            : await _o.ContinueFromWorkspaceAsync(cwd).ConfigureAwait(false);
         if (_workspaceRoot.Equals(cwd, StringComparison.Ordinal))
         {
             return;
@@ -3095,15 +3095,19 @@ internal sealed class LaunchRun
             // A run whose repository metadata the launcher cannot vouch for must not invite a
             // continuation, wrap-up or not: the operator has to look at the metadata first, and a
             // fresh worker would run on a repository whose config may carry what this one planted
-            // (issue #114). The rule is the one of the worktree decision: a known verdict and no
-            // findings — an unknown verdict (the watch never started) is no invitation either.
-            // Really outside git there is no metadata, and the line is offered; git failing is not
-            // "outside git" (#243, GitMetadataVerified).
-            await Console.Out.WriteLineAsync($"continue: --continue-from \"{Path.GetFullPath(RunDir)}\" (fresh worker, original task + this handoff; ask the operator first)").ConfigureAwait(false);
+            // (issue #114). The rule is ContinuationAllowed's (#243, #357), not the worktree decision's: the summary's
+            // git_metadata_verified is not false — inside git a known verdict and no findings; an unknown verdict (the
+            // watch never started) is no invitation. Really outside git there is no metadata, and the line is offered;
+            // git failing is not "outside git" (GitMetadataVerified).
+            // #374 n1: the run id when the run index resolves it to this run dir (the next launch takes the pinned
+            // route), else the absolute path.
+            string value = await _o.ContinueValueAsync(RunDir).ConfigureAwait(false);
+            await Console.Out.WriteLineAsync($"continue: --continue-from \"{value}\" (fresh worker, original task + this handoff; ask the operator first)").ConfigureAwait(false);
         }
         else if (_next is not null)
         {
-            await Console.Out.WriteLineAsync($"escalate: --continue-from \"{Path.GetFullPath(RunDir)}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
+            string value = await _o.ContinueValueAsync(RunDir).ConfigureAwait(false);
+            await Console.Out.WriteLineAsync($"escalate: --continue-from \"{value}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
         }
 
         foreach (string refusal in _outcome.RefusedLines())
