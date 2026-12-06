@@ -63,6 +63,7 @@ public sealed class ListenerCheckDeferredAcceptTests
     {
         Assert.Equal(why, finding.Refusal);
         Assert.True(finding.Retryable);
+        Assert.True(finding.Transient);
         Assert.Equal(0UL, finding.Inode);
     }
 
@@ -124,12 +125,19 @@ public sealed class ListenerCheckDeferredAcceptTests
 
     // ---- VerifyAsync over the fake /proc ----
 
-    private static async Task<LaunchRefusedException> CannotVerifyAsync(FakeProc proc)
+    /// <summary>
+    /// The check's exit-8 refusal "cannot verify the process listening on &lt;url&gt;: &lt;why&gt;" (#332), transient;
+    /// the wait for it is bounded by <paramref name="bound"/> (a check that never ends fails the test, not the run).
+    /// </summary>
+    private static async Task<LaunchRefusedException> CannotVerifyAsync(FakeProc proc, string why, TimeSpan bound)
     {
         LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () =>
-            await ListenerCheck.VerifyAsync(_server, _client, ListenerIdentity.Process(Holder), _url, proc, TestContext.Current.CancellationToken));
+            await ListenerCheck.VerifyAsync(_server, _client, ListenerIdentity.Process(Holder), _url, proc, TestContext.Current.CancellationToken)
+                .WaitAsync(bound, TimeProvider.System, TestContext.Current.CancellationToken));
         Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
-        Assert.Equal("cannot verify the process listening on http://127.0.0.1:8080", ex.Message);
+        Assert.Equal("cannot verify the process listening on http://127.0.0.1:8080: " + why, ex.Message);
+        Assert.Equal(why, ex.Detail);
+        Assert.True(ex.Transient);
         return ex;
     }
 
@@ -148,7 +156,11 @@ public sealed class ListenerCheckDeferredAcceptTests
     }
 
     /// <summary>
-    /// The pauses run on the system clock (no seam), so this takes the whole window: about 5 s.
+    /// The pauses run on the system clock (no seam), so this takes the whole window: about 5 s. That the check stops at
+    /// the window's end is read from the fake's own stamps, not from a bound on the run's duration (#237: a loaded host
+    /// once stretched the pauses past such a bound): the check refuses on the first read that ends past the window, so
+    /// at most one read starts at or after the window's end, counted from the first read (which comes after the check's
+    /// own start, so the count can only be lower than from that start). The wait itself is bounded generously.
     /// </summary>
     [Fact]
     public async Task Verify_refuses_SYN_RECV_that_lasts_the_whole_window_with_the_deferred_accept_reasonAsync()
@@ -156,15 +168,16 @@ public sealed class ListenerCheckDeferredAcceptTests
         FakeProc proc = new(_holds222) { Tables = [(Tcp(Listening(), SynRecv()), Tcp6())] };
         long start = Stopwatch.GetTimestamp();
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc);
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, Deferred, ListenerCheck.RetryWindow + TimeSpan.FromSeconds(60));
 
         TimeSpan took = Stopwatch.GetElapsedTime(start);
         Assert.Equal(Deferred, ex.Detail);
         Assert.Equal(TimeSpan.FromSeconds(5), ListenerCheck.RetryWindow);
-        string shown = "refused after " + took.ToString("c", CultureInfo.InvariantCulture);
+        string shown = "refused after " + took.ToString("c", CultureInfo.InvariantCulture) + "; reads at "
+                       + string.Join(", ", proc.ReadsFromFirst().Select(t => t.TotalMilliseconds.ToString("0", CultureInfo.InvariantCulture) + " ms"));
         Assert.True(took >= ListenerCheck.RetryWindow, shown);
-        Assert.True(took < ListenerCheck.RetryWindow + TimeSpan.FromSeconds(3), shown);
-        Assert.True(proc.TcpReads > 5);
+        Assert.False(proc.ReadsFromFirst().Where(t => t >= ListenerCheck.RetryWindow).Skip(1).Any(), shown);
+        Assert.True(proc.TcpReads > 5, shown);
         Assert.Equal(0, proc.FdReads);
     }
 
@@ -269,6 +282,8 @@ public sealed class ListenerCheckDeferredAcceptTests
     /// </summary>
     private sealed class FakeProc(string[] fds) : IListenerProc
     {
+        private readonly List<long> _stamps = [];
+
         public uint EffectiveUid => Euid;
 
         public (string Tcp, string Tcp6)[] Tables { get; init; } = [];
@@ -283,11 +298,17 @@ public sealed class ListenerCheckDeferredAcceptTests
 
         public int ReadsAfterCancel { get; private set; }
 
+        /// <summary>
+        /// When each round started (its tcp read), from the first round's start.
+        /// </summary>
+        public IReadOnlyList<TimeSpan> ReadsFromFirst() => [.. _stamps.Select(s => Stopwatch.GetElapsedTime(_stamps[0], s))];
+
         public string ReadNetTcp(bool ipv6)
         {
             (string tcp, string tcp6) = Tables[Math.Min(TcpReads, Tables.Length - 1)];
             if (!ipv6)
             {
+                _stamps.Add(Stopwatch.GetTimestamp());
                 ReadsAfterCancel += Watched.IsCancellationRequested ? 1 : 0;
                 return tcp;
             }
