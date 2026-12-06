@@ -153,7 +153,7 @@ internal static class V2Call
     {
         if (ex is HttpRequestException { InnerException: LaunchRefusedException refused })
         {
-            return new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail);
+            return refused.Again();
         }
 
         if (ex is not OperationCanceledException)

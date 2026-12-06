@@ -344,17 +344,18 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     private async Task<long> HolderPidAsync(HttpClient fresh, CancellationToken cancellationToken)
     {
-        string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
         (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
         long said = PidOf(answer);
+
+        // Both refusals are definitive (the message names the reason, #332): the connection's own check passed.
         if (holders is not { Count: > 0 })
         {
-            throw new LaunchRefusedException(LaunchRefused.ServerDown, down, $"{InfoWhat}: the connection it came on was not checked for it, so which process answered is not known");
+            throw LaunchRefusedException.Unverified(_server.Url, $"{InfoWhat}: the connection it came on was not checked for it, so which process answered is not known");
         }
 
         return holders.Any(h => h == said)
             ? said
-            : throw new LaunchRefusedException(LaunchRefused.ServerDown, down,
+            : throw LaunchRefusedException.Unverified(_server.Url,
                 $"{InfoWhat}: the server gives pid {said.ToString(CultureInfo.InvariantCulture)}, but the server side of the verified connection is held by "
                 + string.Join(", ", holders.Select(p => p.ToString(CultureInfo.InvariantCulture))));
     }

@@ -232,6 +232,40 @@ public sealed class RunStatusLaunchTests : IDisposable
         Assert.Empty(Directory.GetFileSystemEntries(runDir));
     }
 
+    /// <summary>
+    /// #332: a refusal that ends the launch is recorded in status.json's <c>error</c> with its reason, once: the listener
+    /// check's refusal holds it in its message; a refusal whose reason is only its detail shows the detail after it.
+    /// (<c>LaunchRun.RecordFailure</c>, by reflection, over a status file opened as a launch opens it.)
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_refusal_that_ends_the_launch_is_recorded_in_the_status_error_with_its_reason_once(bool listener)
+    {
+        Environment.SetEnvironmentVariable(RunStatus.KillSwitch, value: null);
+        string runDir = _dirs.Create("lw-refused");
+        using StateDirScope state = new();
+        const string Why = "no listening socket for port 4096 is in /proc/net/tcp or /proc/net/tcp6";
+        LaunchRefusedException refused = listener
+            ? LaunchRefusedException.Unverified(new Uri("http://127.0.0.1:4096"), Why, transient: true)
+            : new LaunchRefusedException(LaunchRefused.ServerDown, "opencode 2 server at http://127.0.0.1:4096 does not answer; start x.service", Why);
+        LaunchRun run = new(new Options());
+        const System.Reflection.BindingFlags Flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(LaunchRun).GetField("_live", Flags)!.SetValue(run, Open(runDir) ?? throw new InvalidOperationException("no status file opened"));
+
+        _ = typeof(LaunchRun).GetMethod("RecordFailure", Flags)!.Invoke(run, [refused]);
+
+        JsonObject status = StatusFileAssert.Read(runDir);
+        Assert.Equal("failed", status["phase"]!.GetValue<string>());
+        JsonObject end = status["end"]!.AsObject();
+        Assert.Equal("launch-failed", end["status"]!.GetValue<string>());
+        string error = end["error"]!.GetValue<string>();
+        Assert.Equal(listener
+            ? "cannot verify the process listening on http://127.0.0.1:4096: " + Why
+            : "opencode 2 server at http://127.0.0.1:4096 does not answer; start x.service (" + Why + ")", error);
+        Assert.Equal(error.IndexOf(Why, StringComparison.Ordinal), error.LastIndexOf(Why, StringComparison.Ordinal));
+    }
+
     private static RunStatus? Open(string runDir) =>
         RunStatus.Open(runDir, "job", "chain", 1, profile: null, "claude", "anthropic", "claude-haiku-4-5", 2m, wrapUpUsd: null, 60, DateTimeOffset.UtcNow, worktree: null);
 

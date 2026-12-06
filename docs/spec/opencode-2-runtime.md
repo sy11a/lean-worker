@@ -137,6 +137,24 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   15 s the run ends `crashed` with the note `server restarted`. Both notes are in the run's summary and in
   `status.json` (`session_notes`, with `session_state`: the session's outcome, `crashed`, or `still-running` when the
   session ran on past its stop, W5), and `status` shows them in the run's row detail, live and after the end.
+  - *Listener identity pack (#332), as built:* a refusal of the listener check (and of the identity read: a pid the
+    server gives that is not a holder, an answer on an unchecked connection) is exit 8 with the message
+    `cannot verify the process listening on <url>: <reason>`; the reason is also its detail, and the follower's drop
+    and reconnect notes and `status.json`'s `error` show a refusal's detail when the message does not hold it. A
+    refusal is *transient* (`LaunchRefusedException.Transient`) when a check of a new connection may not find it
+    again: `/proc/net/tcp{,6}` is read in pieces while the kernel's tables change, so no listener, more than one
+    listener, or more than one established socket for the connection can be a listing that left a socket out or
+    listed it twice; the server side still in SYN_RECV, not established (the probe connection closed by the peer
+    included) or not accepted (inode 0) when the 5 s window ends; its inode not among the expected holder's
+    descriptors after the two extra reads (a server thread pre-empted inside `accept()`; the check cannot tell that
+    from another holder). Definitive, never retried: not Linux, `/proc/net/tcp{,6}` unreadable or garbled, the
+    listener or the server side owned by another uid, a connected socket without a local endpoint, the identity
+    read's refusals, and `UnitCgroup`'s (launch only). On a transient refusal the connection is closed and the whole
+    check runs once more on a new connection, inside the same call deadline (the connect callback's token: no longer
+    wait) and only then is the connection used; a second refusal, of either kind, names both reasons
+    (`<first>; checked again on a new connection: <second>`), and a deadline that ends the second check names the
+    first reason in its "no answer". The retry is in `ServerProbe.ConnectVerifiedAsync`, so it covers every verified
+    connection: the launch probe (S4, under its 5 s), the follower's identity reads and every client call.
 
 ## 2. Identity (I)
 
