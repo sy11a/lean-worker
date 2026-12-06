@@ -47,6 +47,24 @@ internal static class RepoToken
     public static bool Appeared(IReadOnlyList<string>? before, string workspace) => GitPlaces.Appeared(before, workspace);
 
     /// <summary>
+    /// #376: the git markers in the launcher state folders <paramref name="tops"/> and the folders below them, taken before
+    /// the worker (<see cref="GitPlaces.Below"/>; null when that cannot be judged), for <see cref="AppearedBelow"/>.
+    /// </summary>
+    public static IReadOnlyList<string>? MarkersBelow(IEnumerable<string> tops) => GitPlaces.Below(tops);
+
+    /// <summary>
+    /// #376: the launcher state folders a run watches below its workspace (<see cref="GitPlaces.StateFolders"/>).
+    /// </summary>
+    public static List<string> StateFolders(string workspace, string? invoking, string runsRoot) => GitPlaces.StateFolders(workspace, invoking, runsRoot);
+
+    /// <summary>
+    /// #376: whether a git marker appeared in or below the launcher state folders <paramref name="tops"/> since
+    /// <paramref name="before"/> (from <see cref="MarkersBelow"/>), checked after the worker without running git; true
+    /// when that cannot be told (<see cref="GitPlaces.AppearedBelow"/>).
+    /// </summary>
+    public static bool AppearedBelow(IReadOnlyList<string>? before, IEnumerable<string> tops) => GitPlaces.AppearedBelow(before, tops);
+
+    /// <summary>
     /// Replaces every <see cref="Token"/> in each entry with <paramref name="root"/>. An entry containing
     /// <see cref="Token"/> is dropped when <paramref name="root"/> is not usable (never emit the literal token
     /// or a path that carries a shell or glob character). Order is kept; an entry equal to an earlier one after

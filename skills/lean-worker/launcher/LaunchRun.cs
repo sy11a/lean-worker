@@ -145,6 +145,11 @@ internal sealed class LaunchRun
     // that was outside git before it (#243): the run is then no longer "outside git".
     private bool _gitAppeared;
 
+    // #376: the launcher state folders watched below the workspace (its .lean-worker, the invoking repository's with
+    // --worktree, the runs root), and the git markers in and below them when the probe ran (RepoToken.AppearedBelow compares).
+    private List<string> _stateTops = [];
+    private IReadOnlyList<string>? _gitBelow;
+
     // Why the run the caller wanted to continue was refused: its summary records git tamper, so a
     // fresh worker would run on a repository whose config carries what that run planted. Null when
     // there is no refusal (issue #114).
@@ -428,10 +433,11 @@ internal sealed class LaunchRun
             await _o.ResolveContinueFromRunAsync(cwd).ConfigureAwait(false);
         }
 
-        // #373: a continued run's root is the workspace owning its runs root, never git's root of the run dir; a later
-        // gate round keeps round 1's root and validated run dir and checks them again (Options.ContinueFromWorkspaceAsync).
+        // #373, #376: the root is the workspace owning the runs root the task or the continued run lies in, never git's
+        // nearest root of a folder in launcher state, a git marker below it refused; a later gate round keeps round 1's root
+        // and checks again (Options.TaskWorkspaceAsync, Options.ContinueFromWorkspaceAsync).
         _workspaceRoot = _o.TaskFile is not null
-            ? await Workspace.ResolveAsync(Path.GetDirectoryName(Path.GetFullPath(_o.TaskFile))!, cwd).ConfigureAwait(false)
+            ? await _o.TaskWorkspaceAsync(cwd).ConfigureAwait(false)
             : await _o.ContinueFromWorkspaceAsync(cwd).ConfigureAwait(false);
         if (_workspaceRoot.Equals(cwd, StringComparison.Ordinal))
         {
@@ -573,7 +579,8 @@ internal sealed class LaunchRun
             return quiet ? null : false;
         }
 
-        return _gitInside && TamperAllowsDecision();
+        // #376: a marker that appeared below the workspace (CheckGitAppeared) is a repository the launcher never watched.
+        return _gitInside && !_gitAppeared && TamperAllowsDecision();
     }
 
     /// <summary>
@@ -1151,6 +1158,9 @@ internal sealed class LaunchRun
         // summary's git_metadata_verified and the continue: line both follow it (GitMetadataVerified).
         (string? root, _gitOutside, _gitEntries) = await RepoToken.ProbeAsync(_workspaceRoot).ConfigureAwait(false);
         _gitInside = root is not null;
+        // #376: and the git markers below it, in the launcher's state folders, for the after-worker check.
+        _stateTops = RepoToken.StateFolders(_workspaceRoot, _invokingRoot.Length is 0 ? null : _invokingRoot, _runsRoot);
+        _gitBelow = RepoToken.MarkersBelow(_stateTops);
         _allowed = RepoToken.Expand(_allowed, root);
         _denied = RepoToken.ExpandDenied(_denied, root);
     }
@@ -1504,6 +1514,14 @@ internal sealed class LaunchRun
     /// </summary>
     private void CheckGitAppeared()
     {
+        // #376: below the workspace too, inside git or out: a marker that appeared in the launcher's state folders (the
+        // inbox, the runs folder, a run dir) would place the next launch's root there.
+        if (RepoToken.AppearedBelow(_gitBelow, _stateTops))
+        {
+            _gitAppeared = true;
+            _notes.Add(GitEntryAppearedBelow);
+        }
+
         if (!_gitOutside || !RepoToken.Appeared(_gitEntries, _workspaceRoot))
         {
             return;
@@ -1517,6 +1535,13 @@ internal sealed class LaunchRun
     /// The note when a <c>.git</c> entry appeared along the workspace's path while the worker ran (#243).
     /// </summary>
     private const string GitEntryAppeared = "git: a .git entry appeared in the workspace (or a folder above it) during the run; its git metadata is not verified";
+
+    /// <summary>
+    /// #376: the note when a git marker appeared in the launcher's state folders below the workspace during the run (or
+    /// the scan could not tell).
+    /// </summary>
+    private const string GitEntryAppearedBelow = "git: a git marker (.git, HEAD, commondir) appeared in the launcher's state folders (.lean-worker, the runs root) during the run, " +
+                                                 "or they could not be scanned; its git metadata is not verified and the next launch from there is refused until it is removed";
 
     /// <summary>
     /// The note when the changed-files pass is skipped: the run changed the repository's own git

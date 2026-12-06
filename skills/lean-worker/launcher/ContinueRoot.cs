@@ -14,7 +14,8 @@
 // verdict is refused (exit 2), on the cwd and on a given run dir alike. Nothing an index pointer or a summary recorded
 // is used. No pin is needed for any of this: it runs off Linux too. On Linux a run dir the index resolved is then opened
 // again and must still be the folder that was validated (ContinueFrom.RootRefusal). A gate round after the first keeps
-// round 1's root and checks the markers and the pin again (Check).
+// round 1's root and checks the markers and the pin again (Check). #376: the verdict, the runs root owners, the floor and
+// the marker scan are RootRule's, shared with a --task launch (Workspace.PlaceTaskAsync).
 
 namespace LeanWorker;
 
@@ -41,11 +42,11 @@ internal static class ContinueRoot
         ArgumentNullException.ThrowIfNull(env);
         // #243: the launcher's own workspace: git's root of the cwd inside a working tree, the cwd really outside git,
         // an unknown verdict refused (git failing is not outside git).
-        string workspace = await GitRootAsync(cwd, cwd, "the launcher's working directory").ConfigureAwait(false);
+        string workspace = await RootRule.GitRootAsync(cwd, cwd, Unknown("the launcher's working directory", cwd)).ConfigureAwait(false);
         string real = pinned?.Path ?? ResolvedPath.Of(Path.GetFullPath(runDir));
         Placed placed = await InRunsRootAsync(real, runsRoot, cwd, workspace).ConfigureAwait(false) ?? InStateDir(real, workspace, env)
             ?? (pinned is null
-                ? new Placed(await GitRootAsync(real, workspace, "the run dir").ConfigureAwait(false), real, Floor: null)
+                ? new Placed(await RootRule.GitRootAsync(real, workspace, Unknown("the run dir", real)).ConfigureAwait(false), real, Floor: null)
                 : throw new LaunchException($"--continue-from: the run dir {ContextLine.Escape(real)} lies in no runs root known from {ContextLine.Escape(cwd)} " +
                                             "and in no track folder of the state directory any more" + Ending));
         return Check(runDir, pinned, placed);
@@ -69,13 +70,13 @@ internal static class ContinueRoot
             throw new LaunchException($"--continue-from: the run dir {shown} now resolves to {ContextLine.Escape(real)}" + Ending);
         }
 
-        if (placed.Floor is { } floor && MarkerBelow(real, floor) is { } marker)
+        if (placed.Floor is { } floor && RootRule.MarkerBelow(real, floor) is { } marker)
         {
             throw new LaunchException($"--continue-from: the run dir {shown} (workspace root {ContextLine.Escape(placed.Root)}) has a git marker on its path below " +
                                       $"{ContextLine.Escape(floor)}: {marker} (#373: git would take that folder for a repository); look at it, remove it, and launch again");
         }
 
-        bool under = ResolvedPath.IsAtOrUnder(real, Real(placed.Root) ?? placed.Root);
+        bool under = ResolvedPath.IsAtOrUnder(real, RootRule.Real(placed.Root) ?? placed.Root);
         string? refused = pinned is null ? null : ContinueFrom.RootRefusal(pinned, under ? placed.Root : null);
         return refused is null ? placed : throw new LaunchException(refused);
     }
@@ -91,15 +92,9 @@ internal static class ContinueRoot
             return null;
         }
 
-        foreach ((string root, string owner) in await ContinueFrom.RunsRootOwnersAsync(runsRoot, cwd, workspace).ConfigureAwait(false))
-        {
-            if (Real(Path.Combine(root, "runs")) is { } runs && ContinueFrom.SamePath(parent, runs))
-            {
-                return PlacedIn(real, owner, Path.GetDirectoryName(realRunsRoot) ?? realRunsRoot);
-            }
-        }
-
-        return null;
+        (string, string Owner)? found = await RootRule.OwnerAsync(runsRoot, cwd, workspace,
+            (root, _) => RootRule.Real(Path.Combine(root, "runs")) is { } runs && ContinueFrom.SamePath(parent, runs)).ConfigureAwait(false);
+        return found is { } owned ? PlacedIn(real, owned.Owner, Path.GetDirectoryName(realRunsRoot) ?? realRunsRoot) : null;
     }
 
     /// <summary>
@@ -108,7 +103,7 @@ internal static class ContinueRoot
     /// </summary>
     private static Placed? InStateDir(string real, string workspace, Func<string, string?> env)
     {
-        if (StatusIndex.Folder(env) is not { } index || Real(index) is not { } realIndex || Path.GetDirectoryName(real) is not { } track
+        if (StatusIndex.Folder(env) is not { } index || RootRule.Real(index) is not { } realIndex || Path.GetDirectoryName(real) is not { } track
             || Path.GetDirectoryName(track) is not { } trackParent || !ContinueFrom.SamePath(trackParent, realIndex)
             || !RunRecords.TryTrackOf(Path.GetFileName(track), out _))
         {
@@ -125,49 +120,14 @@ internal static class ContinueRoot
     /// </summary>
     private static Placed PlacedIn(string real, string root, string outside)
     {
-        string realRoot = Real(root) ?? throw new LaunchException($"--continue-from: the workspace root {ContextLine.Escape(root)} cannot be resolved" + Ending);
-        return new Placed(root, real, ResolvedPath.IsAtOrUnder(real, realRoot) ? realRoot : outside);
+        string floor = RootRule.Floor(real, root, outside)
+            ?? throw new LaunchException($"--continue-from: the workspace root {ContextLine.Escape(root)} cannot be resolved" + Ending);
+        return new Placed(root, real, floor);
     }
 
     /// <summary>
-    /// #243: git's root of <paramref name="path"/> (the cwd; a run dir given as a path outside every known runs root)
-    /// inside a working tree, <paramref name="outside"/> (the cwd; the launcher's workspace) really outside git, and a
-    /// <see cref="LaunchException"/> (exit 2) for an unknown verdict.
+    /// #243: the refusal of <see cref="RootRule.GitRootAsync"/> for an unknown verdict of git over <paramref name="what"/>
+    /// at <paramref name="path"/> (the cwd; a run dir given as a path outside every known runs root).
     /// </summary>
-    private static async Task<string> GitRootAsync(string path, string outside, string what)
-    {
-        (string? root, bool isOutside, _) = await RepoToken.ProbeAsync(path).ConfigureAwait(false);
-        return root ?? (isOutside
-            ? Path.GetFullPath(outside)
-            : throw new LaunchException($"--continue-from: git could not tell whether {what} {ContextLine.Escape(path)} lies in a repository " +
-                                        "(#243: git failing is not outside git), so the continued run's workspace root is unknown; look at its git markers and launch again"));
-    }
-
-    /// <summary>
-    /// The first git marker (<see cref="GitPlaces.Entries"/>) in a folder from just below <paramref name="floor"/> down to
-    /// and including <paramref name="real"/>, or a reason when the path cannot be judged; null when there is none.
-    /// </summary>
-    private static string? MarkerBelow(string real, string floor)
-    {
-        if (GitPlaces.Entries(real) is not { } entries)
-        {
-            return "a name on its path cannot be examined";
-        }
-
-        return entries.FirstOrDefault(e => Path.GetDirectoryName(e) is { } dir && !ContinueFrom.SamePath(dir, floor) && ResolvedPath.IsAtOrUnder(dir, floor)) is { } marker
-            ? ContextLine.Escape(marker)
-            : null;
-    }
-
-    private static string? Real(string path)
-    {
-        try
-        {
-            return ResolvedPath.Of(Path.GetFullPath(path));
-        }
-        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return null;
-        }
-    }
+    private static string Unknown(string what, string path) => RootRule.Unknown("--continue-from", what, path, "the continued run's");
 }

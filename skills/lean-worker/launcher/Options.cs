@@ -201,6 +201,12 @@ internal sealed class Options
     private ContinueRoot.Placed? _continuePlaced;
 
     /// <summary>
+    /// #376: where round 1 placed the task (<see cref="Workspace.PlaceTaskAsync"/>); a later gate round keeps its root and
+    /// checks the task's folder again (<see cref="Workspace.CheckTask"/>).
+    /// </summary>
+    private Workspace.TaskPlace? _taskPlaced;
+
+    /// <summary>
     /// W4: the run's generation: the continued run's + 1, else 1 (<see cref="ResolveContinuation"/>).
     /// </summary>
     internal int Generation = Continuation.FirstGeneration;
@@ -251,6 +257,24 @@ internal sealed class Options
 
         _continuePlaced = await ContinueRoot.PlaceAsync(runDir, ContinueFromRun, RunsRoot, cwd, name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
         return _continuePlaced.Root;
+    }
+
+    /// <summary>
+    /// #376: the workspace root of a <c>--task</c> launch, never git's nearest root of a task folder that lies in launcher
+    /// state (<see cref="Workspace.PlaceTaskAsync"/>: the workspace owning the runs root, a git marker below it refused,
+    /// #243's verdict). Round 1 places the task; a later gate round keeps that root and checks the task's folder again
+    /// (<see cref="Workspace.CheckTask"/>). A refusal is a <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    internal async Task<string> TaskWorkspaceAsync(string cwd)
+    {
+        string taskDir = Path.GetDirectoryName(Path.GetFullPath(TaskFile ?? throw new InvalidOperationException("a task launch without --task")))!;
+        if (_taskPlaced is { } kept)
+        {
+            return Workspace.CheckTask(taskDir, kept).Root;
+        }
+
+        _taskPlaced = await Workspace.PlaceTaskAsync(taskDir, RunsRoot, cwd).ConfigureAwait(false);
+        return _taskPlaced.Root;
     }
 
     /// <summary>

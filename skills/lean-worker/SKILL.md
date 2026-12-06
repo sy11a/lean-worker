@@ -190,6 +190,14 @@ inner repo, not on the outer one. When the shell's cwd and the task's repo disag
 the prices and the gate specs load from the task's repo — the workspace comes first — the gate
 runs in it, and the run is recorded under that repo's `.lean-worker`, not under the cwd's.
 
+A task in `.lean-worker/` (#376) is the exception to "git's root of the task file": a task in the
+launcher's own runs root works in the repository (or worktree) owning that runs root, a task under
+another repo's `.lean-worker/` in git's root of the folder holding it, and a `.git` (or `HEAD`,
+`commondir`) left anywhere between that root and the task's folder — `.lean-worker/`, `inbox/`, the
+task's folder — refuses the launch with exit 2 naming it: look at it, remove it, launch again. A
+git verdict the launcher cannot read (git failing in the cwd or the task's repo) refuses too. A
+marker a worker leaves in `.lean-worker/` during its run marks that run unverified (no `continue:`).
+
 ### Runs in flight
 
 Below, `lw` stands for `dotnet run --project "<skill-dir>/launcher" -c Release --`. Every launch

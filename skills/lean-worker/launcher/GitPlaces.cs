@@ -42,6 +42,17 @@ internal static class GitPlaces
     private const string DotGit = ".git";
 
     /// <summary>
+    /// A plain listing of one folder: dot entries included, an entry that cannot be read an error, nothing recursed.
+    /// </summary>
+    private static readonly EnumerationOptions _listing = new()
+    {
+        AttributesToSkip = FileAttributes.None,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false,
+        ReturnSpecialDirectories = false,
+    };
+
+    /// <summary>
     /// The start of git's message when its discovery walked up the whole path and found no repository ("not a git
     /// repository (or any of the parent directories)", "... (or any parent up to mount point ...)"). A broken
     /// <c>gitdir:</c> file gives "not a git repository: &lt;path&gt;" instead, which is not this.
@@ -100,21 +111,7 @@ internal static class GitPlaces
         {
             for (string? dir = Path.GetFullPath(workspace); dir is not null; dir = Path.GetDirectoryName(dir))
             {
-                foreach (string name in _markers)
-                {
-                    string path = Path.Combine(dir, name);
-                    if (KindOf(dir, name) is not { } kind)
-                    {
-                        continue;
-                    }
-
-                    if (name is DotGit && kind is EntryType.Directory && IsEmptyFolder(path))
-                    {
-                        continue;
-                    }
-
-                    found.Add(path);
-                }
+                AddMarkers(dir, found);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -123,6 +120,135 @@ internal static class GitPlaces
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// Adds the git markers (see the class) in <paramref name="dir"/> itself to <paramref name="found"/>; throws when a
+    /// name cannot be judged.
+    /// </summary>
+    private static void AddMarkers(string dir, List<string> found)
+    {
+        foreach (string name in _markers)
+        {
+            string path = Path.Combine(dir, name);
+            if (KindOf(dir, name) is not { } kind)
+            {
+                continue;
+            }
+
+            if (name is DotGit && kind is EntryType.Directory && IsEmptyFolder(path))
+            {
+                continue;
+            }
+
+            found.Add(path);
+        }
+    }
+
+    /// <summary>
+    /// #376: how many levels below a state folder <see cref="Below"/> looks: the folder itself, its children (the inbox,
+    /// the runs folder) and theirs (a task's folder, a run dir).
+    /// </summary>
+    internal const int BelowDepth = 2;
+
+    /// <summary>
+    /// #376: the most folders <see cref="Below"/> examines; more is a path it cannot judge.
+    /// </summary>
+    internal const int BelowFolders = 100_000;
+
+    /// <summary>
+    /// #376: the git markers (see the class) in each of <paramref name="tops"/> (launcher state folders: the workspace's
+    /// <c>.lean-worker</c>, the runs root) and in every real folder below one, <see cref="BelowDepth"/> levels down, as full
+    /// paths, sorted. A top is taken at its real path (as a later launch resolves it); below it no link is followed (a
+    /// symlinked folder is not entered; a <c>.git</c> link is a marker). A top that does not exist has none. Null when a
+    /// name cannot be judged, a folder cannot be listed, or more than <see cref="BelowFolders"/> folders lie there.
+    /// </summary>
+    internal static IReadOnlyList<string>? Below(IEnumerable<string> tops)
+    {
+        ArgumentNullException.ThrowIfNull(tops);
+        SortedSet<string> found = new(StringComparer.Ordinal);
+        int folders = 0;
+        try
+        {
+            foreach (string top in tops)
+            {
+                string real = ResolvedPath.Of(Path.GetFullPath(top));
+                if (NativeKind(real) is not EntryType.Directory)
+                {
+                    continue;
+                }
+
+                Queue<(string Dir, int Depth)> pending = new([(real, 0)]);
+                while (pending.TryDequeue(out (string Dir, int Depth) next))
+                {
+                    if (++folders > BelowFolders)
+                    {
+                        return null;
+                    }
+
+                    List<string> here = [];
+                    AddMarkers(next.Dir, here);
+                    found.UnionWith(here);
+                    if (next.Depth < BelowDepth)
+                    {
+                        foreach (string child in RealFolders(next.Dir))
+                        {
+                            pending.Enqueue((child, next.Depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or LaunchException)
+        {
+            return null;
+        }
+
+        return [.. found];
+    }
+
+    /// <summary>
+    /// #376: whether a git marker appeared below <paramref name="tops"/> (<see cref="Below"/>) since
+    /// <paramref name="before"/> was taken; true, too, when either scan could not judge.
+    /// </summary>
+    internal static bool AppearedBelow(IReadOnlyList<string>? before, IEnumerable<string> tops) => NewSince(before, Below(tops));
+
+    /// <summary>
+    /// Whether <paramref name="after"/> holds a marker <paramref name="before"/> did not; true when either is null (a
+    /// scan that could not judge).
+    /// </summary>
+    private static bool NewSince(IReadOnlyList<string>? before, IReadOnlyList<string>? after)
+    {
+        if (before is null || after is not { } now)
+        {
+            return true;
+        }
+
+        return now.Any(e => !before.Contains(e, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// The type of <paramref name="path"/> itself (not followed); null when it does not exist.
+    /// </summary>
+    private static EntryType? NativeKind(string path)
+        => Path.GetDirectoryName(path) is { } dir ? KindOf(dir, Path.GetFileName(path)) : EntryType.Directory;
+
+    /// <summary>
+    /// The real folders directly in <paramref name="dir"/> (a symlink, even to a folder, is left out: never followed).
+    /// Throws when <paramref name="dir"/> cannot be listed.
+    /// </summary>
+    private static IEnumerable<string> RealFolders(string dir)
+        => [.. new DirectoryInfo(dir).EnumerateDirectories("*", _listing).Where(d => d.LinkTarget is null && !d.Attributes.HasFlag(FileAttributes.ReparsePoint)).Select(d => d.FullName)];
+
+    /// <summary>
+    /// #376: the launcher state folders a run watches below its workspace: <paramref name="workspace"/>'s
+    /// <c>.lean-worker</c>, the invoking repository's with <c>--worktree</c> (<paramref name="invoking"/>, null without),
+    /// and the runs root (<paramref name="runsRoot"/>, from the cwd when relative), each once.
+    /// </summary>
+    internal static List<string> StateFolders(string workspace, string? invoking, string runsRoot)
+    {
+        string?[] tops = [Path.Combine(workspace, ".lean-worker"), invoking is null ? null : Path.Combine(invoking, ".lean-worker"), Path.GetFullPath(runsRoot)];
+        return [.. tops.OfType<string>().Distinct(StringComparer.Ordinal)];
     }
 
     /// <summary>
@@ -163,16 +289,9 @@ internal static class GitPlaces
     /// </summary>
     private static bool IsEmptyFolder(string path)
     {
-        EnumerationOptions options = new()
-        {
-            AttributesToSkip = FileAttributes.None,
-            IgnoreInaccessible = false,
-            RecurseSubdirectories = false,
-            ReturnSpecialDirectories = false,
-        };
         try
         {
-            return !Directory.EnumerateFileSystemEntries(path, "*", options).Any();
+            return !Directory.EnumerateFileSystemEntries(path, "*", _listing).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -186,13 +305,5 @@ internal static class GitPlaces
     /// that was empty and is filled now. True, too, when a name cannot be judged now or could not be before (the caller
     /// cannot tell).
     /// </summary>
-    internal static bool Appeared(IReadOnlyList<string>? before, string workspace)
-    {
-        if (before is null || Entries(workspace) is not { } after)
-        {
-            return true;
-        }
-
-        return after.Any(e => !before.Contains(e, StringComparer.Ordinal));
-    }
+    internal static bool Appeared(IReadOnlyList<string>? before, string workspace) => NewSince(before, before is null ? null : Entries(workspace));
 }
