@@ -184,6 +184,7 @@ public sealed class TaskRootLinkLaunchTests : IDisposable
     /// </summary>
     [Theory]
     [InlineData("a link")]
+    [InlineData("a dangling link")]
     [InlineData("a marker")]
     public async Task A_link_or_marker_there_before_the_run_is_named_and_not_blamedAsync(string kind)
     {
@@ -193,6 +194,11 @@ public sealed class TaskRootLinkLaunchTests : IDisposable
         {
             entry = Path.Combine(root, "inbox", "old");
             _ = Directory.CreateSymbolicLink(entry, ResolvedPath.Of(_dirs.Create("lw-trkl-out")));
+        }
+        else if (kind is "a dangling link")
+        {
+            entry = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "inbox")).FullName, "old");
+            _ = File.CreateSymbolicLink(entry, "/nonexistent-lw-trkl/old");
         }
         else
         {
@@ -220,6 +226,26 @@ public sealed class TaskRootLinkLaunchTests : IDisposable
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(taskDir, sub, TaskRootLinkTests.Relative, "touch " + Q(ran)));
 
         Assert.Equal(TaskRootLinkTests.NestedRefusal("the relative path " + TaskRootLinkTests.Relative, sub, repo, TaskRootLinkTests.RelativeWhy), ex.Message);
+        Assert.False(File.Exists(ran), "the worker ran");
+        AssertNoRun(Path.Combine(sub, ".lean-worker"));
+        AssertNoRun(Path.Combine(repo, ".lean-worker"));
+        Assert.Equal(EntryType.Other, NativeMethods.IdentityOf(fifo!)!.Value.Type);
+    }
+
+    /// <summary>
+    /// #376 fix round 3: the plant <c>R/sub/.git</c> with <c>core.worktree=/</c>, a relative task launched from R/sub: exit 2
+    /// as a moved root, no worker, no run, the FIFO never read.
+    /// </summary>
+    [Fact]
+    public async Task A_planted_core_worktree_of_the_file_system_root_is_exit_2_as_a_moved_root_with_no_workerAsync()
+    {
+        (string repo, string sub, string taskDir, string? fifo) = await TaskRootLinkTests.PlantAsync(_dirs);
+        await TaskRootTests.GitAsync(sub, "config", "core.worktree", "/");
+        string ran = MarkFile("worker-ran");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await LaunchAsync(taskDir, sub, TaskRootLinkTests.Relative, "touch " + Q(ran)));
+
+        Assert.Equal(TaskRootWalkTests.MovedRoot("the relative path " + TaskRootLinkTests.Relative, sub, "/", sub), ex.Message);
         Assert.False(File.Exists(ran), "the worker ran");
         AssertNoRun(Path.Combine(sub, ".lean-worker"));
         AssertNoRun(Path.Combine(repo, ".lean-worker"));

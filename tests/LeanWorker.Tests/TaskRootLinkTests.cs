@@ -384,11 +384,16 @@ public sealed class TaskRootLinkTests : IDisposable
         Assert.Equal(Relative, await Workspace.ResolveRelativeAsync(Relative, wt));
     }
 
+    /// <summary>
+    /// #376 fix round 3: the folder above the repository has a <c>.lean-worker</c> folder and a stray <c>HEAD</c>: probed,
+    /// git's verdict unknown, refused naming it (without the <c>.lean-worker</c> it is not probed: <see cref="TaskRootWalkTests"/>).
+    /// </summary>
     [Fact]
-    public async Task An_unknown_verdict_of_the_folder_above_the_repository_is_refusedAsync()
+    public async Task An_unknown_verdict_of_a_folder_above_the_repository_with_launcher_state_is_refusedAsync()
     {
         string parent = Plain("lw-trk-p");
         await TaskRootTests.BreakAsync(parent, "a stray HEAD");
+        _ = Directory.CreateDirectory(Path.Combine(parent, ".lean-worker"));
         string w = await ContinueFromTrustTests.NewRepoAsync(parent);
         _ = TaskRootTests.TaskIn(w, "x");
 
