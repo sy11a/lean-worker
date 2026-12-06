@@ -4,6 +4,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace LeanWorker.Tests;
@@ -12,7 +13,8 @@ namespace LeanWorker.Tests;
 /// Review M2: the real probe (no fake handler) verifies who listens on the server's port before it writes a byte
 /// (ListenerCheck): exactly one LISTEN socket that can take the connection, this user's, held by the expected process.
 /// These cases use real loopback sockets of this process and the real /proc: the success path (the request goes out
-/// with the Basic header), a holder that does not match (exit 8 "cannot verify the process listening on &lt;url&gt;" and
+/// with the Basic header), a holder that does not match (exit 8 "cannot verify the process listening on &lt;url&gt;:
+/// &lt;reason&gt;", a transient reason followed by the new connection's, #332, and
 /// the listener reads no byte), two sockets on the port (SO_REUSEPORT), a wildcard listener beside the loopback one,
 /// and another uid's listener when the machine has one on loopback. The pure decisions over /proc texts ("no LISTEN
 /// entry", the ESTABLISHED entry, garbled input) and the holder lookup are in <see cref="ListenerCheckSeamTests"/>.
@@ -158,14 +160,28 @@ public sealed class ListenerCheckTests
         return (version, await served);
     }
 
-    private static async Task<LaunchRefusedException> CannotVerifyAsync(Uri url, ListenerIdentity? identity)
+    /// <summary>
+    /// The probe's exit-8 refusal "cannot verify the process listening on &lt;url&gt;: &lt;why&gt;" (#332: the reason in
+    /// the message, and as the detail), <paramref name="transient"/> as its class.
+    /// </summary>
+    private static async Task<LaunchRefusedException> CannotVerifyAsync(Uri url, ListenerIdentity? identity, string why, bool transient)
     {
         LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await ProbeAsync(url, identity));
         Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
-        Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
+        Assert.Equal("cannot verify the process listening on " + Shown(url) + ": " + why, ex.Message);
+        Assert.Equal(why, ex.Detail);
+        Assert.Equal(transient, ex.Transient);
         Assert.DoesNotContain(Password, ex.Message + ex.Detail, StringComparison.Ordinal);
         return ex;
     }
+
+    /// <summary>
+    /// A transient finding seen on the first connection and again on the new one (#332): both reasons, in order.
+    /// </summary>
+    private static string Twice(string why) => why + "; checked again on a new connection: " + why;
+
+    private static string TwoListening(int port) =>
+        "2 sockets listen for port " + port.ToString(CultureInfo.InvariantCulture) + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known";
 
     /// <summary>
     /// Probes <paramref name="url"/> with <paramref name="identity"/> while <paramref name="listener"/> accepts the
@@ -193,8 +209,9 @@ public sealed class ListenerCheckTests
             return;
         }
 
-        Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
-        Assert.Contains(notHeld, ex.Detail, StringComparison.Ordinal);
+        // Not held is transient (#332): a refusal names the first connection's finding and the new connection's.
+        Assert.Equal("cannot verify the process listening on " + Shown(url) + ": " + ex.Detail, ex.Message);
+        Assert.Matches(@"^the server side of this connection \(inode [0-9]+\) " + Regex.Escape(notHeld) + Regex.Escape("; checked again on a new connection: ") + ".+$", ex.Detail);
     }
 
     private static string? OwnCgroup()
@@ -271,8 +288,10 @@ public sealed class ListenerCheckTests
         }
         else
         {
-            Assert.Equal("cannot verify the process listening on " + Shown(url), ex.Message);
-            Assert.EndsWith(" did not finish within the probe's time", ex.Detail, StringComparison.Ordinal);
+            string why = "systemctl --user show -p ControlGroup --value " + unit + " did not finish within the probe's time";
+            Assert.Equal("cannot verify the process listening on " + Shown(url) + ": " + why, ex.Message);
+            Assert.Equal(why, ex.Detail);
+            Assert.False(ex.Transient);
         }
 
         Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(2)));
@@ -335,9 +354,11 @@ public sealed class ListenerCheckTests
         using Socket second = Listen(IPAddress.Loopback, port, reusePort: true);
         Uri url = UrlOf(IPAddress.Loopback, port);
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId));
+        // Two listeners is transient (#332: a listing read while it changes can list one twice): the new connection
+        // finds the same two, so both reasons are named.
+        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId), Twice(TwoListening(port)), transient: true);
 
-        Assert.Equal("2 sockets listen for port " + port.ToString(CultureInfo.InvariantCulture) + " (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known", ex.Detail);
+        Assert.Equal(Twice(TwoListening(port)), ex.Detail);
         Assert.Equal(0, await ReceivedBytesAsync(first, TimeSpan.FromSeconds(2)) + await ReceivedBytesAsync(second, TimeSpan.FromSeconds(2)));
     }
 
@@ -352,9 +373,9 @@ public sealed class ListenerCheckTests
         using Socket wildcard = Listen(IPAddress.IPv6Any, port, v6Only: true);
         Uri url = UrlOf(IPAddress.Loopback, port);
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId));
+        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId), Twice(TwoListening(port)), transient: true);
 
-        Assert.StartsWith("2 sockets listen for port " + port.ToString(CultureInfo.InvariantCulture), ex.Detail, StringComparison.Ordinal);
+        Assert.Equal(Twice(TwoListening(port)), ex.Detail);
         Assert.Equal(0, await ReceivedBytesAsync(loopback, TimeSpan.FromSeconds(2)));
     }
 
@@ -367,9 +388,9 @@ public sealed class ListenerCheckTests
         using Socket wildcard = Listen(IPAddress.Any, port, reusePort: true);
         Uri url = UrlOf(IPAddress.Loopback, port);
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId));
+        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId), Twice(TwoListening(port)), transient: true);
 
-        Assert.StartsWith("2 sockets listen for port " + port.ToString(CultureInfo.InvariantCulture), ex.Detail, StringComparison.Ordinal);
+        Assert.Equal(Twice(TwoListening(port)), ex.Detail);
         Assert.Equal(0, await ReceivedBytesAsync(loopback, TimeSpan.FromSeconds(2)) + await ReceivedBytesAsync(wildcard, TimeSpan.FromSeconds(2)));
     }
 
@@ -392,9 +413,10 @@ public sealed class ListenerCheckTests
         Uri url = UrlOf(IPAddress.Loopback, port);
         Assert.SkipUnless(Connects(port), "the other uid's listener on port " + port.ToString(CultureInfo.InvariantCulture) + " does not accept a connection on 127.0.0.1");
 
-        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId));
+        string why = "the listening socket belongs to uid " + uid.ToString(CultureInfo.InvariantCulture) + ", not to this user (uid " + euid.ToString(CultureInfo.InvariantCulture) + ")";
+        LaunchRefusedException ex = await CannotVerifyAsync(url, ListenerIdentity.Process(Environment.ProcessId), why, transient: false);
 
-        Assert.Equal("the listening socket belongs to uid " + uid.ToString(CultureInfo.InvariantCulture) + ", not to this user (uid " + euid.ToString(CultureInfo.InvariantCulture) + ")", ex.Detail);
+        Assert.Equal(why, ex.Detail);
     }
 
     /// <summary>

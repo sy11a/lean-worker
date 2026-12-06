@@ -511,6 +511,70 @@ public sealed class SessionFollowerTests : IDisposable
         Assert.Equal("succeeded", end?.Outcome);
     }
 
+    // ---- #332: a refusal's reason in the notes, once ----
+
+    private const string NoListener = "no listening socket for port 4096 is in /proc/net/tcp or /proc/net/tcp6";
+
+    private static int Count(string? text, string part)
+    {
+        int count = 0;
+        for (int at = text?.IndexOf(part, StringComparison.Ordinal) ?? -1; at >= 0; at = text!.IndexOf(part, at + part.Length, StringComparison.Ordinal))
+        {
+            count++;
+        }
+
+        return count;
+    }
+
+    private const string CrashedAfter = "the opencode 2 session could not be followed again for 2 min after the event stream dropped: GET /api/info: ";
+
+    [Fact]
+    public async Task A_listener_refusal_of_every_reconnect_identity_read_names_its_reason_once_in_the_crashed_noteAsync()
+    {
+        LaunchRefusedException refused = LaunchRefusedException.Unverified(new Uri("http://127.0.0.1:4096"), NoListener, transient: true);
+        _ = _api.Identities(_first, () => throw refused);
+        _ = _api.Drops(then: null, Connected(), Started());
+
+        SessionEnd? end = await FollowAsync();
+
+        Assert.Equal(SessionEnd.Crashed, end?.Outcome);
+        Assert.Equal(CrashedAfter + "cannot verify the process listening on http://127.0.0.1:4096: " + NoListener, end?.Note);
+        Assert.Equal(1, Count(end?.Note, NoListener));
+    }
+
+    [Fact]
+    public async Task A_refusal_whose_reason_is_only_its_detail_shows_the_detail_in_the_crashed_noteAsync()
+    {
+        _ = _api.Identities(_first, () => throw new LaunchRefusedException(LaunchRefused.ServerDown, "down", "no answer within 10 s"));
+        _ = _api.Drops(then: null, Connected(), Started());
+
+        SessionEnd? end = await FollowAsync();
+
+        Assert.Equal(SessionEnd.Crashed, end?.Outcome);
+        Assert.Equal(CrashedAfter + "down (no answer within 10 s)", end?.Note);
+    }
+
+    [Fact]
+    public async Task A_listener_refusal_of_a_new_stream_is_logged_as_a_drop_with_its_reason_onceAsync()
+    {
+        LaunchRefusedException refused = LaunchRefusedException.Unverified(new Uri("http://127.0.0.1:4096"), NoListener, transient: true);
+        _ = _api.Drops(then: null, Connected(), Started());
+        _ = _api.Fails(refused);
+        _ = _api.Hangs(Connected(), Succeeded());
+
+        SessionEnd? end = await FollowAsync();
+
+        Assert.Equal("succeeded", end?.Outcome);
+        string dropped;
+        lock (_log)
+        {
+            dropped = Assert.Single(_log, l => l.Contains(NoListener, StringComparison.Ordinal));
+        }
+
+        Assert.Equal("event stream dropped: cannot verify the process listening on http://127.0.0.1:4096: " + NoListener, dropped);
+        Assert.Equal(1, Count(dropped, NoListener));
+    }
+
     [Fact]
     public async Task An_answer_of_another_shape_on_the_stream_is_a_metering_failureAsync()
     {

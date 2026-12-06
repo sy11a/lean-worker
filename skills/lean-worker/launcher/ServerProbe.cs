@@ -144,7 +144,8 @@ internal sealed class ServerProbe
     /// address and port, then runs <see cref="ListenerCheck.VerifyAsync"/> on this connection (the server side of it,
     /// found by our socket's local endpoint; a finding still pending when the time runs out is kept in the request's
     /// options for <see cref="V2Call.SendAsync"/>) before handing the socket to the handler: until that passes, no byte of
-    /// the request (and so no password) is written. Shared by <see cref="Opencode2Api"/>: every connection either opens
+    /// the request (and so no password) is written; a transient refusal is checked once more on a new connection within
+    /// the same time (<see cref="ConnectVerifiedAsync"/>, #332). Shared by <see cref="Opencode2Api"/>: every connection either opens
     /// is verified this way (<paramref name="proc"/>: the /proc seam, null for the real one).
     /// </summary>
     internal static SocketsHttpHandler DirectHandler(Uri url, ListenerIdentity listener, IListenerProc? proc, TimeSpan connectTimeout)
@@ -170,8 +171,65 @@ internal sealed class ServerProbe
     private static ListenerCheck.LastFinding? LastFindingOf(HttpRequestMessage request) =>
         request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last : null;
 
+    /// <summary>
+    /// A connection to <paramref name="endpoint"/> that passed the listener check. When the check refuses on a transient
+    /// finding (<see cref="LaunchRefusedException.Transient"/>, #332), that connection is closed and the whole check runs
+    /// once more on a new one, under the same <paramref name="cancellationToken"/> (the call's deadline: no longer wait);
+    /// a definitive refusal is thrown at once. A second refusal, of either kind, names both reasons; a cancellation
+    /// during the second check leaves both in <paramref name="last"/>. Only the connection that passed is handed on, and
+    /// only its holders are recorded.
+    /// </summary>
     private static async ValueTask<Stream> ConnectVerifiedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc,
                                                                 ListenerCheck.LastFinding? last, CancellationToken cancellationToken)
+    {
+        string first;
+        try
+        {
+            return await ConnectCheckedAsync(endpoint, listener, url, proc, last, cancellationToken).ConfigureAwait(false);
+        }
+        catch (LaunchRefusedException ex) when (ex.Transient)
+        {
+            first = ex.Detail ?? ex.Message;
+        }
+
+        const string again = "; checked again on a new connection: ";
+        if (last is not null)
+        {
+            // A cancellation before the second check finds anything still names the first one's reason.
+            last.Text = first + again + "not finished";
+        }
+
+        try
+        {
+            Stream stream = await ConnectCheckedAsync(endpoint, listener, url, proc, last, cancellationToken).ConfigureAwait(false);
+            if (last is not null)
+            {
+                last.Text = null;
+            }
+
+            return stream;
+        }
+        catch (LaunchRefusedException ex)
+        {
+            throw LaunchRefusedException.Unverified(url, first + again + (ex.Detail ?? ex.Message), ex.Transient);
+        }
+        catch (ListenerCheckCanceledException ex) when (last is not null)
+        {
+            last.Text = first + again + ex.Finding;
+            throw;
+        }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            throw LaunchRefusedException.Unverified(url, first + again + "the new connection failed: " + ContextLine.Escape(ex.Message));
+        }
+    }
+
+    /// <summary>
+    /// One connection and one full listener check of it (<see cref="ListenerCheck.HoldersAsync"/>); its holders are
+    /// recorded in <paramref name="last"/> when it passes.
+    /// </summary>
+    private static async ValueTask<Stream> ConnectCheckedAsync(IPEndPoint endpoint, ListenerIdentity listener, Uri url, IListenerProc? proc,
+                                                               ListenerCheck.LastFinding? last, CancellationToken cancellationToken)
     {
         Socket? socket = new(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
@@ -179,7 +237,7 @@ internal sealed class ServerProbe
             socket.NoDelay = true;
             await socket.ConnectAsync(endpoint, cancellationToken).ConfigureAwait(false);
             IPEndPoint client = socket.LocalEndPoint as IPEndPoint
-                ?? throw new LaunchRefusedException(LaunchRefused.ServerDown, "cannot verify the process listening on " + Shown(url), "the connected socket has no local IP endpoint");
+                ?? throw LaunchRefusedException.Unverified(url, "the connected socket has no local IP endpoint");
             IReadOnlyList<int> holders = await ListenerCheck.HoldersAsync(endpoint, client, listener, url, proc, cancellationToken).ConfigureAwait(false);
             if (last is not null)
             {

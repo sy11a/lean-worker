@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Text.RegularExpressions;
 using Xunit;
 using H = LeanWorker.Tests.RunHardeningOpencode2Tests;
 
@@ -91,8 +92,10 @@ public sealed class RunHardeningOpencode2ChecksTests : IDisposable
         }
         else
         {
-            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port, ex.Message);
-            Assert.EndsWith(" did not finish within the probe's time", ex.Detail, StringComparison.Ordinal);
+            string why = "systemctl --user show -p ControlGroup --value " + unit + " did not finish within the probe's time";
+            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port + ": " + why, ex.Message);
+            Assert.Equal(why, ex.Detail);
+            Assert.False(ex.Transient);
         }
 
         Assert.Equal(0, await ReceivedBytesAsync(listener, TimeSpan.FromSeconds(2), connectionExpected: false));
@@ -128,8 +131,10 @@ public sealed class RunHardeningOpencode2ChecksTests : IDisposable
         }
         else
         {
-            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port, ex.Message);
-            Assert.Contains("is not an open socket of a process in cgroup " + other, ex.Detail, StringComparison.Ordinal);
+            // Not held is transient (#332): the refusal names the first connection's finding, then the new connection's.
+            Assert.Equal("cannot verify the process listening on http://127.0.0.1:" + port + ": " + ex.Detail, ex.Message);
+            Assert.Matches(@"^the server side of this connection \(inode [0-9]+\) is not an open socket of a process in cgroup "
+                           + Regex.Escape(other + "; checked again on a new connection: ") + ".+$", ex.Detail);
         }
 
         Assert.Equal(0, received);

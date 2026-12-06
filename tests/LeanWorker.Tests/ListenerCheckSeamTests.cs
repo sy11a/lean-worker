@@ -64,10 +64,15 @@ public sealed class ListenerCheckSeamTests
 
     private static ServerSocketFinding Examine(string tcp, string tcp6) => ListenerCheck.Examine(tcp, tcp6, _server, _client, Euid);
 
-    private static void AssertRefused(ServerSocketFinding finding, string why, bool retryable)
+    /// <summary>
+    /// A refusal: <paramref name="retryable"/> is whether this check reads /proc again for it, <paramref name="transient"/>
+    /// whether a new connection is checked once more (#332; every retryable finding is transient).
+    /// </summary>
+    private static void AssertRefused(ServerSocketFinding finding, string why, bool retryable, bool transient)
     {
         Assert.Equal(why, finding.Refusal);
         Assert.Equal(retryable, finding.Retryable);
+        Assert.Equal(transient, finding.Transient);
         Assert.Equal(0UL, finding.Inode);
     }
 
@@ -146,6 +151,9 @@ public sealed class ListenerCheckSeamTests
         ServerSocketFinding finding = Examine(Tcp(Listening(), ServerSide(), ClientSide()), Tcp6());
 
         Assert.Equal(ServerSocketFinding.Found(222), finding);
+        Assert.Null(finding.Refusal);
+        Assert.False(finding.Retryable);
+        Assert.False(finding.Transient);
     }
 
     [Fact]
@@ -154,7 +162,8 @@ public sealed class ListenerCheckSeamTests
         // Only ESTABLISHED entries, and listeners on another port, another address, or in another state.
         string tcp = Tcp(ServerSide(), ClientSide(), Line(3, "0100007F:1F91", Any4, "0A", Euid, 1), Line(4, "0200007F:1F90", Any4, "0A", Euid, 2), Line(5, Server4, Any4, "07", Euid, 3));
 
-        AssertRefused(Examine(tcp, Tcp6()), "no listening socket for port 8080 is in /proc/net/tcp or /proc/net/tcp6", retryable: false);
+        // For good within this check; transient across connections (#332: a listing read in pieces can leave it out).
+        AssertRefused(Examine(tcp, Tcp6()), "no listening socket for port 8080 is in /proc/net/tcp or /proc/net/tcp6", retryable: false, transient: true);
     }
 
     public static TheoryData<string, string> TwoListeners()
@@ -171,11 +180,11 @@ public sealed class ListenerCheckSeamTests
     [Theory]
     [MemberData(nameof(TwoListeners))]
     public void Two_listen_entries_for_the_port_are_refused_for_good(string tcp, string tcp6) =>
-        AssertRefused(Examine(tcp, tcp6), "2 sockets listen for port 8080 (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known", retryable: false);
+        AssertRefused(Examine(tcp, tcp6), "2 sockets listen for port 8080 (SO_REUSEPORT sharing or a wildcard listener): which one answers is not known", retryable: false, transient: true);
 
     [Fact]
     public void A_listener_of_another_uid_is_refused_for_good() =>
-        AssertRefused(Examine(Tcp(Listening(uid: 0), ServerSide()), Tcp6()), "the listening socket belongs to uid 0, not to this user (uid 1000)", retryable: false);
+        AssertRefused(Examine(Tcp(Listening(uid: 0), ServerSide()), Tcp6()), "the listening socket belongs to uid 0, not to this user (uid 1000)", retryable: false, transient: false);
 
     [Fact]
     public void No_established_entry_for_this_connection_is_retryable()
@@ -183,14 +192,14 @@ public sealed class ListenerCheckSeamTests
         // Another connection to the server (another client port) and our own side do not count.
         string tcp = Tcp(Listening(), ClientSide(), Line(3, Server4, "0100007F:9C41", "01", Euid, 444));
 
-        AssertRefused(Examine(tcp, Tcp6()), "no established socket for the server side of " + Connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
+        AssertRefused(Examine(tcp, Tcp6()), "no established socket for the server side of " + Connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true, transient: true);
     }
 
     [Fact]
     public void An_entry_of_this_connection_in_another_state_is_not_the_established_one()
     {
         // TIME_WAIT (06) of an earlier connection on the same ports.
-        AssertRefused(Examine(Tcp(Listening(), Line(1, Server4, Client4, "06", Euid, 0)), Tcp6()), "no established socket for the server side of " + Connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true);
+        AssertRefused(Examine(Tcp(Listening(), Line(1, Server4, Client4, "06", Euid, 0)), Tcp6()), "no established socket for the server side of " + Connection + " is in /proc/net/tcp or /proc/net/tcp6", retryable: true, transient: true);
     }
 
     [Fact]
@@ -198,16 +207,17 @@ public sealed class ListenerCheckSeamTests
     {
         ServerSocketFinding finding = Examine(Tcp(Listening(), ServerSide()), Tcp6(Line(0, MappedServer6, MappedClient6, "01", Euid, 555)));
 
-        AssertRefused(finding, "2 established sockets claim the server side of " + Connection, retryable: false);
+        // For good within this check; transient across connections (#332: a listing read in pieces can list one twice).
+        AssertRefused(finding, "2 established sockets claim the server side of " + Connection, retryable: false, transient: true);
     }
 
     [Fact]
     public void An_established_entry_of_another_uid_is_refused_for_good() =>
-        AssertRefused(Examine(Tcp(Listening(), ServerSide(uid: 1001)), Tcp6()), "the server side of " + Connection + " belongs to uid 1001, not to this user (uid 1000)", retryable: false);
+        AssertRefused(Examine(Tcp(Listening(), ServerSide(uid: 1001)), Tcp6()), "the server side of " + Connection + " belongs to uid 1001, not to this user (uid 1000)", retryable: false, transient: false);
 
     [Fact]
     public void Inode_0_is_not_accepted_yet_and_retryable() =>
-        AssertRefused(Examine(Tcp(Listening(), ServerSide(inode: 0)), Tcp6()), "the server side of " + Connection + " is not accepted by a process yet (inode 0)", retryable: true);
+        AssertRefused(Examine(Tcp(Listening(), ServerSide(inode: 0)), Tcp6()), "the server side of " + Connection + " is not accepted by a process yet (inode 0)", retryable: true, transient: true);
 
     [Fact]
     public void An_ipv4_connection_listed_in_tcp6_as_ipv4_mapped_is_found()
@@ -234,6 +244,7 @@ public sealed class ListenerCheckSeamTests
 
         Assert.StartsWith("/proc/net/tcp or /proc/net/tcp6 cannot be read: ", finding.Refusal, StringComparison.Ordinal);
         Assert.False(finding.Retryable);
+        Assert.False(finding.Transient);
         Assert.Equal(0UL, finding.Inode);
     }
 
@@ -381,11 +392,17 @@ public sealed class ListenerCheckSeamTests
 
     // ---- ListenerCheck.VerifyAsync over the fake /proc ----
 
-    private static async Task<LaunchRefusedException> CannotVerifyAsync(FakeProc proc, ListenerIdentity identity)
+    /// <summary>
+    /// The check's exit-8 refusal "cannot verify the process listening on &lt;url&gt;: &lt;why&gt;" (#332: the reason in
+    /// the message, and as the detail), <paramref name="transient"/> as its class.
+    /// </summary>
+    private static async Task<LaunchRefusedException> CannotVerifyAsync(FakeProc proc, ListenerIdentity identity, string why, bool transient)
     {
         LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await ListenerCheck.VerifyAsync(_server, _client, identity, _url, proc, TestContext.Current.CancellationToken));
         Assert.Equal(LaunchRefused.ServerDown, ex.ExitCode);
-        Assert.Equal("cannot verify the process listening on http://127.0.0.1:8080", ex.Message);
+        Assert.Equal("cannot verify the process listening on http://127.0.0.1:8080: " + why, ex.Message);
+        Assert.Equal(why, ex.Detail);
+        Assert.Equal(transient, ex.Transient);
         return ex;
     }
 
@@ -418,9 +435,10 @@ public sealed class ListenerCheckSeamTests
         FakeProc proc = new((11, V2(Unit), _holds222)) { Tables = [(Tcp(Listening(), ServerSide(inode: 0)), Tcp6())] };
         long start = Stopwatch.GetTimestamp();
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit));
+        const string Why = "the server side of " + Connection + " is not accepted by a process yet (inode 0)";
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit), Why, transient: true);
 
-        Assert.Equal("the server side of " + Connection + " is not accepted by a process yet (inode 0)", ex.Detail);
+        Assert.Equal(Why, ex.Detail);
         Assert.True(Stopwatch.GetElapsedTime(start) >= ListenerCheck.RetryWindow);
         Assert.True(proc.TcpReads > 1);
     }
@@ -430,9 +448,10 @@ public sealed class ListenerCheckSeamTests
     {
         FakeProc proc = new((11, V2(Unit + "2"), _holds222)) { Tables = [(Tcp(Listening(), ServerSide()), Tcp6())] };
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit));
+        const string Why = "the server side of this connection (inode 222) is not an open socket of a process in cgroup " + Unit;
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit), Why, transient: true);
 
-        Assert.Equal("the server side of this connection (inode 222) is not an open socket of a process in cgroup " + Unit, ex.Detail);
+        Assert.Equal(Why, ex.Detail);
         Assert.Equal(3, proc.TcpReads);
     }
 
@@ -441,9 +460,10 @@ public sealed class ListenerCheckSeamTests
     {
         FakeProc proc = new((11, V2(Unit), _holds222)) { Tables = [(Tcp(Listening(uid: 0), ServerSide()), Tcp6())] };
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit));
+        const string Why = "the listening socket belongs to uid 0, not to this user (uid 1000)";
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit), Why, transient: false);
 
-        Assert.Equal("the listening socket belongs to uid 0, not to this user (uid 1000)", ex.Detail);
+        Assert.Equal(Why, ex.Detail);
         Assert.Equal(1, proc.TcpReads);
     }
 
@@ -454,9 +474,10 @@ public sealed class ListenerCheckSeamTests
     {
         FakeProc proc = new() { ReadError = denied ? new UnauthorizedAccessException("denied") : new IOException("gone") };
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit));
+        string why = "/proc/net/tcp or /proc/net/tcp6 cannot be read: " + (denied ? "denied" : "gone");
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit), why, transient: false);
 
-        Assert.Equal("/proc/net/tcp or /proc/net/tcp6 cannot be read: " + (denied ? "denied" : "gone"), ex.Detail);
+        Assert.Equal(why, ex.Detail);
     }
 
     [Fact]
@@ -464,9 +485,10 @@ public sealed class ListenerCheckSeamTests
     {
         FakeProc proc = new() { Tables = [("garbage", Tcp6())] };
 
-        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit));
+        const string Why = "/proc/net/tcp or /proc/net/tcp6 cannot be read: the header line is missing";
+        LaunchRefusedException ex = await CannotVerifyAsync(proc, ListenerIdentity.Cgroup(Unit), Why, transient: false);
 
-        Assert.Equal("/proc/net/tcp or /proc/net/tcp6 cannot be read: the header line is missing", ex.Detail);
+        Assert.Equal(Why, ex.Detail);
         Assert.Equal(1, proc.TcpReads);
     }
 

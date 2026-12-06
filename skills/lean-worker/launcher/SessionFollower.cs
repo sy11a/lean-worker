@@ -315,7 +315,7 @@ internal sealed class SessionFollower
         }
         catch (LaunchRefusedException ex)
         {
-            Dropped($"{ex.Message} ({ex.Detail})");
+            Dropped(ex.Shown);
         }
         catch (LaunchException ex) when (Retryable(ex.HttpStatus))
         {
@@ -462,7 +462,7 @@ internal sealed class SessionFollower
         }
         catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException)
         {
-            return $"the event stream was silent for {Seconds(LivenessStep)} s and GET /api/info failed: {ex.Message}";
+            return $"the event stream was silent for {Seconds(LivenessStep)} s and GET /api/info failed: {LaunchException.ShownOf(ex)}";
         }
 
         if (_server.IsSameProcess(now))
@@ -553,7 +553,7 @@ internal sealed class SessionFollower
             catch (Exception ex) when (ex is LaunchRefusedException or HttpRequestException or IOException
                                            || (ex is LaunchException l && Retryable(l.HttpStatus)))
             {
-                _lastDrop = "GET /api/info: " + ex.Message;
+                _lastDrop = "GET /api/info: " + LaunchException.ShownOf(ex);
             }
             catch (LaunchException ex)
             {

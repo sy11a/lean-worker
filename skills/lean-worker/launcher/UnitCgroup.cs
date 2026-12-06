@@ -122,8 +122,7 @@ internal static class UnitCgroup
         }
     }
 
-    private static LaunchRefusedException Refused(Uri url, string why) =>
-        new(LaunchRefused.ServerDown, "cannot verify the process listening on " + ServerProbe.Shown(url), why);
+    private static LaunchRefusedException Refused(Uri url, string why) => LaunchRefusedException.Unverified(url, why);
 
     private static void Kill(Process process)
     {
