@@ -8,10 +8,11 @@ namespace LeanWorker.Tests;
 /// <summary>
 /// #359 through whole launches: <c>--continue-from</c> reads the previous run's summary.json and task.md through the run
 /// dir pinned at the validation (#245), once each. The folder is swapped, or task.md rewritten, inside the launch by a
-/// <c>git</c> wrapper put first on PATH: its first call with <c>-C &lt;the run dir&gt;</c> (the workspace anchor, right
-/// after the run dir was validated and before summary.json is read) runs one action, the next git call (after
+/// <c>git</c> wrapper put first on PATH: its probe of the launcher's working directory (<see cref="AtCwdProbe"/>: the
+/// first git call of <see cref="ContinueRoot.PlaceAsync"/>, right after the run dir was validated and before summary.json
+/// is read; since #373 fix round 1 git no longer runs on the run dir's path) runs one action, the next git call (after
 /// summary.json and task.md were read, before the new run's task.md is written) another; then it runs the real git.
-/// A folder swapped at that git call is refused, exit 2, by the #373 check after git ("not the folder that was
+/// A folder swapped at that git call is refused, exit 2, by the #373 pin check after it ("not the folder that was
 /// validated"), whichever of the two summaries would allow; a link, a FIFO (bounded wait) or a file over 1 MiB at summary.json or task.md is exit 2 with
 /// the reason; a missing one keeps its message; a tampered summary read through the pin still refuses (exit 1); the new
 /// task carries the bytes of task.md as it was read, not a later rewrite.
@@ -54,17 +55,28 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
     internal static string Q(string s) => "'" + s.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     /// <summary>
-    /// A folder with a <c>git</c> wrapper (see the class summary) for <paramref name="runDir"/>: <paramref name="atAnchor"/>
-    /// runs at the first call with <c>-C runDir</c>, <paramref name="afterLoad"/> at the next call; the flag files
-    /// <c>anchored</c> and <c>after</c> in the returned folder say they ran.
+    /// The shell test that a git call is <see cref="RepoToken.ProbeAsync"/> of the launcher's working directory (the
+    /// cwd's verdict <see cref="ContinueRoot.PlaceAsync"/> takes first, after the validation): <c>-C</c> the process's
+    /// own directory, untranslated (<c>LC_ALL=C</c>, <c>LANGUAGE</c> set and empty: <see cref="Git.RunUntranslatedResultAsync"/>,
+    /// which nothing before it in a launch uses), <c>rev-parse --show-toplevel</c>. Since #373 fix round 1 git no longer
+    /// runs on the run dir's path; this is the first git call between the validation and the first read of a run file.
     /// </summary>
-    private string GitWrapper(string runDir, string atAnchor, string afterLoad)
+    internal const string AtCwdProbe =
+        "[ \"$1\" = \"-C\" ] && [ \"$2\" = \"$(pwd -P)\" ] && [ \"$LC_ALL\" = C ] && [ \"${LANGUAGE-unset}\" = \"\" ] && " +
+        "case \" $* \" in *\" rev-parse --show-toplevel \"*) true ;; *) false ;; esac";
+
+    /// <summary>
+    /// A folder with a <c>git</c> wrapper (see the class summary): <paramref name="atAnchor"/> runs at the cwd's probe
+    /// (<see cref="AtCwdProbe"/>), <paramref name="afterLoad"/> at the next call; the flag files <c>anchored</c> and
+    /// <c>after</c> in the returned folder say they ran.
+    /// </summary>
+    private string GitWrapper(string atAnchor, string afterLoad)
     {
         string dir = _dirs.Create("lw-cfrl-git");
         string state = Q(dir);
         string script =
             "#!/bin/sh\n" +
-            "if [ ! -e " + state + "/anchored ] && [ \"$1\" = \"-C\" ] && [ \"$2\" = " + Q(runDir) + " ]; then\n" +
+            "if [ ! -e " + state + "/anchored ] && " + AtCwdProbe + "; then\n" +
             "  : > " + state + "/anchored\n" +
             "  " + atAnchor + "\n" +
             "elif [ -e " + state + "/anchored ] && [ ! -e " + state + "/after ]; then\n" +
@@ -135,8 +147,8 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
 
     /// <summary>
     /// The validated run dir is moved away and a look-alike (a copy: status.json naming the run, report.md, task.md) put
-    /// at its path, after the validation, during the git call that finds the workspace root (before summary.json is
-    /// read). One row: the look-alike's summary would allow and the real one refuses (git tamper); the other: the
+    /// at its path, after the validation, during the git call that finds the workspace root (the cwd's probe,
+    /// <see cref="AtCwdProbe"/>; before summary.json is read). One row: the look-alike's summary would allow and the real one refuses (git tamper); the other: the
     /// look-alike's refuses and the real one allows. Either way the launch is refused, exit 2, by the #373 check after
     /// git (before any run file is read), naming the run dir and "not the folder that was validated": the look-alike's
     /// summary decides nothing, and its task never reaches a new run. (No git call is left between that check and the
@@ -167,7 +179,7 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
         string away = Path.Combine(scratch, "away");
         string swap = "mv " + Q(firstDir) + " " + Q(away) + " && cp -R " + Q(away) + " " + Q(firstDir) + " && cp " + Q(lookAlikeSummary) + " " +
                       Q(summaryPath) + " && cp " + Q(lookAlikeTask) + " " + Q(Path.Combine(firstDir, ContinueFrom.TaskFile));
-        string git = GitWrapper(firstDir, swap, ":");
+        string git = GitWrapper(swap, ":");
         string marker = Path.Combine(_dirs.Create("lw-cfrl-mark"), "worker-ran");
 
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
@@ -306,7 +318,7 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
         await File.WriteAllBytesAsync(taskPath, Encoding.UTF8.GetBytes(Original), TestContext.Current.CancellationToken);
         string rewrite = Path.Combine(_dirs.Create("lw-cfrl-scratch"), "rewrite.md");
         await File.WriteAllTextAsync(rewrite, Rewrite, TestContext.Current.CancellationToken);
-        string git = GitWrapper(firstDir, ":", "cp " + Q(rewrite) + " " + Q(taskPath));
+        string git = GitWrapper(":", "cp " + Q(rewrite) + " " + Q(taskPath));
 
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, RunAsyncGolden.SuccessStream, Continuing(Path.GetFileName(firstDir), git), stateDir: state)
             .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken);

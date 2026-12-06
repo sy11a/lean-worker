@@ -8,8 +8,9 @@ namespace LeanWorker.Tests;
 /// The unit seams of the ContinueFrom trust pack. #372: a value spelled as a run id (<see cref="ContinueFrom.RunIdForm"/>)
 /// is looked up in the run index only, a folder of that name (<c>./&lt;run-id&gt;/</c>, <c>&lt;repo&gt;/&lt;run-id&gt;/</c>) is never
 /// taken for it, and a bare run id is never read unpinned (RunFileText, MissingReport, ReportText, CopyReport). #373: the
-/// workspace root of a pinned run is accepted only when it holds the validated real path and the pin still holds after
-/// git (<see cref="ContinueFrom.RootRefusal"/>, <see cref="ContinueFrom.WorkspaceRootAsync"/>). #374 n1: the value the
+/// workspace root of a pinned run is the workspace owning its runs root (fix round 1; the rule's own cases are
+/// <see cref="ContinueRootTests"/>), accepted only when it holds the validated real path and the pin still holds
+/// (<see cref="ContinueFrom.RootRefusal"/>, <see cref="ContinueFrom.WorkspaceRootAsync"/>). #374 n1: the value the
 /// continue: and escalate: lines print (<see cref="ContinueFrom.ContinueValueAsync"/>). In the process-state collection:
 /// some cases move the process's working directory (a relative path is resolved against it).
 /// </summary>
@@ -36,7 +37,7 @@ public sealed class ContinueFromTrustTests : IDisposable
 
     private static void SkipUnlessLinux() => Assert.SkipUnless(OperatingSystem.IsLinux(), "the run dir is pinned on Linux only");
 
-    private static void Point(string state, string runDir, int round = 1)
+    internal static void Point(string state, string runDir, int round = 1)
     {
         string folder = StatusIndex.Folder(EnvOf(state))!;
         JsonObject pointer = StatusIndex.Pointer(_started, runDir, "chain-1", parentRun: null, ["claude-session:s1"],
@@ -256,9 +257,13 @@ public sealed class ContinueFromTrustTests : IDisposable
         return (repo, run);
     }
 
+    /// <summary>
+    /// #373 fix round 1: the root no longer comes from git on the run dir's path, so the refusal names the workspace root
+    /// that does not hold the run dir (ContinueFrom.RootRefusal).
+    /// </summary>
     internal static string DoesNotHold(string runDir, string root)
     {
-        return "--continue-from: git placed the run dir " + runDir + " in " + root + ", which does not hold it (a folder changed while git ran)" +
+        return "--continue-from: the workspace root " + root + " does not hold the run dir " + runDir + " (a folder changed while it was checked)" +
                ContinueFromRunFilesLaunchTests.RootEnding;
     }
 
@@ -317,19 +322,31 @@ public sealed class ContinueFromTrustTests : IDisposable
         Assert.Contains(why, refusal, StringComparison.Ordinal);
         Assert.EndsWith(ContinueFromRunFilesLaunchTests.RootEnding, refusal, StringComparison.Ordinal);
         Assert.Equal(refusal, ContinueFrom.RootRefusal(run, root: null));
-        string cwd = _dirs.Create("lw-cft-cwd");
-        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await ContinueFrom.WorkspaceRootAsync(run.Path, run, cwd));
+        // #373 fix round 1: launched from its repository (the default runs root .lean-worker known from there), the run is
+        // placed in that repository and the broken pin is the refusal, whole.
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await ContinueFrom.WorkspaceRootAsync(run.Path, run, repo));
         Assert.Equal(refusal, ex.Message);
+        // From a working directory that knows no runs root holding it, the run is not placed at all.
+        string cwd = ResolvedPath.Of(_dirs.Create("lw-cft-cwd"));
+        LaunchException unplaced = await Assert.ThrowsAsync<LaunchException>(async () => await ContinueFrom.WorkspaceRootAsync(run.Path, run, cwd));
+        Assert.Equal(ContinueRootTests.Unplaced(run.Path, cwd), unplaced.Message);
     }
 
+    /// <summary>
+    /// #373 fix round 1: a pinned run in <c>&lt;repo&gt;/.lean-worker/runs/</c> continued from its repository is placed in
+    /// that repository; given as a path from a working directory outside it (no known runs root holds it) git's root of
+    /// the path is still taken; a pinned run under a runs root outside git, given as <c>--runs-root</c> from a working
+    /// directory outside git, is placed in that working directory.
+    /// </summary>
     [Fact]
     public async Task WorkspaceRootAsync_is_the_repository_of_a_pinned_run_and_the_cwd_outside_gitAsync()
     {
         SkipUnlessLinux();
         (string repo, ContinueFrom.ValidatedRun run) = await PinnedInRepoAsync();
-        string cwd = _dirs.Create("lw-cft-cwd");
+        string cwd = ResolvedPath.Of(_dirs.Create("lw-cft-cwd"));
 
-        Assert.Equal(await RepoToken.RootAsync(repo), await ContinueFrom.WorkspaceRootAsync(run.Path, run, cwd));
+        Assert.Equal(await RepoToken.RootAsync(repo), await ContinueFrom.WorkspaceRootAsync(run.Path, run, repo));
+        Assert.Equal(await RepoToken.RootAsync(repo), await ContinueFrom.WorkspaceRootAsync(run.Path, run, Directory.CreateDirectory(Path.Combine(repo, "sub")).FullName));
         Assert.Equal(await RepoToken.RootAsync(repo), await ContinueFrom.WorkspaceRootAsync(run.Path, pinned: null, cwd));
 
         string state = _dirs.Create("lw-cft-state");
@@ -339,7 +356,7 @@ public sealed class ContinueFromTrustTests : IDisposable
         ContinueFrom.ValidatedRun outside = ContinueFrom.ResolveRun(RunId, EnvOf(state), [root]);
         _ = Assert.NotNull(outside.Folder);
 
-        Assert.Equal(cwd, await ContinueFrom.WorkspaceRootAsync(outside.Path, outside, cwd));
+        Assert.Equal(cwd, (await ContinueRoot.PlaceAsync(outside.Path, outside, root, cwd, EnvOf(state))).Root);
     }
 
     // ---- #374 n1: the value the continue: and escalate: lines print

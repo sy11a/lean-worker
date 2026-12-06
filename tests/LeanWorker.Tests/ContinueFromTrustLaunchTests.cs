@@ -10,10 +10,10 @@ namespace LeanWorker.Tests;
 /// <c>&lt;repo&gt;/&lt;run-id&gt;/</c>) beside the indexed run of that id is not taken (the indexed run's git-tamper refusal
 /// stands and the forged task never reaches a new run); without an indexed run it is exit 2 and nothing of it is read
 /// (its files are FIFOs; every launch is bounded); <c>./&lt;run-id&gt;</c> given explicitly is still that path. #373: a
-/// <c>git</c> wrapper first on PATH acts at the call that finds the continued run's workspace root: a parent folder
-/// swapped for a link into another repository and back steers git there and is refused (exit 2, no new run, no
-/// worktree), as is the run dir swapped for a look-alike; the plain case uses the repository's root and a run outside
-/// git the working directory. #374 n1: the continue: and escalate: lines name the run id, which continues the run, and
+/// <c>git</c> wrapper first on PATH acts at the call that finds the continued run's workspace root (since fix round 1 the
+/// probe of the working directory): a parent folder swapped for a link into another repository is refused (exit 2, no
+/// new run, no worktree), as is the run dir swapped for a look-alike; the plain case uses the launcher's workspace (the
+/// repository's root from inside it, else the working directory). #374 n1: the continue: and escalate: lines name the run id, which continues the run, and
 /// the absolute path when the index no longer resolves the run id to the run dir.
 /// </summary>
 [Collection("launcher-process-state")]
@@ -229,18 +229,19 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
     // ---- #373: the workspace root of a pinned run ----
 
     /// <summary>
-    /// A git wrapper (in a folder of its own, returned) that, at the first call with <c>-C &lt;runDir&gt;</c>, runs
-    /// <paramref name="before"/>, the real git, then <paramref name="after"/>, and exits with git's code; every other
-    /// call is the real git. The flag file <c>anchored</c> says it acted.
+    /// A git wrapper (in a folder of its own, returned) that, at the git call that finds the workspace root (since #373 fix
+    /// round 1 the probe of the launcher's working directory, <see cref="ContinueFromRunFilesLaunchTests.AtCwdProbe"/>;
+    /// no git runs on the run dir's path any more), runs <paramref name="before"/>, the real git, then
+    /// <paramref name="after"/>, and exits with git's code; every other call is the real git. The flag file
+    /// <c>anchored</c> says it acted.
     /// </summary>
-    private string GitAround(string runDir, string before, string after)
+    internal static string GitAround(string dir, string before, string after)
     {
-        string dir = _dirs.Create("lw-cftl-git");
         string flag = Q(Path.Combine(dir, "anchored"));
         string git = Q(ContinueFromRunFilesLaunchTests.RealGit());
         string script =
             "#!/bin/sh\n" +
-            "if [ ! -e " + flag + " ] && [ \"$1\" = \"-C\" ] && [ \"$2\" = " + Q(runDir) + " ]; then\n" +
+            "if [ ! -e " + flag + " ] && " + ContinueFromRunFilesLaunchTests.AtCwdProbe + "; then\n" +
             "  : > " + flag + "\n" +
             "  " + before + "\n" +
             "  " + git + " \"$@\"; rc=$?\n" +
@@ -254,7 +255,7 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
         return dir;
     }
 
-    private static async Task AssertNoBranchAsync(string repo, string branch)
+    internal static async Task AssertNoBranchAsync(string repo, string branch)
     {
         Git.Result result = await Git.RunResultAsync(repo, "branch", "--list", branch) ?? throw new InvalidOperationException("git did not run");
         Assert.Equal(string.Empty, result.Stdout.Trim());
@@ -262,15 +263,17 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
     }
 
     /// <summary>
-    /// The first run lies in a repository (<c>&lt;repo&gt;/.lean-worker/runs/</c>) and is continued by run id with a
-    /// worktree asked for. One row: during the git call that finds the workspace root, <c>.lean-worker/runs</c> is
-    /// swapped for a link into another repository (holding a folder of that name) and swapped back after it, so git
-    /// answers the other repository while every pin check after it passes: refused, "does not hold it". The other: the
-    /// run dir is swapped for a look-alike (left in place): refused, "not the folder that was validated". Either way
-    /// exit 2, no worker, no new run, no inbox, no worktree or branch in either repository.
+    /// The first run lies in a repository (<c>&lt;repo&gt;/.lean-worker/runs/</c>) and is continued by run id, from a working
+    /// directory outside it, with a worktree asked for. Since #373 fix round 1 the git call that finds the workspace root
+    /// is the probe of the working directory, not of the run dir's path, so a parent swapped for a link and back during
+    /// it steers nothing any more. One row: during that call <c>.lean-worker/runs</c> is swapped for a link into another
+    /// repository (holding a folder of that name) and left so: the validated run dir no longer lies in the runs root it
+    /// was validated in, refused, "lies in no runs root known" (the link is put back before the other assertions). The
+    /// other: the run dir is swapped for a look-alike (left in place): refused, "not the folder that was validated".
+    /// Either way exit 2, no worker, no new run, no inbox, no worktree or branch in either repository.
     /// </summary>
     [Theory]
-    [InlineData("a parent swapped for a link into another repository and back")]
+    [InlineData("a parent swapped for a link into another repository")]
     [InlineData("the run dir swapped for a look-alike")]
     public async Task A_pin_broken_during_the_git_call_that_finds_the_root_is_exit_2_with_no_new_run_and_no_worktreeAsync(string row)
     {
@@ -288,11 +291,10 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
         string away = Path.Combine(_dirs.Create("lw-cftl-scratch"), "away");
         bool parent = row.StartsWith("a parent", StringComparison.Ordinal);
         string git = parent
-            ? GitAround(firstDir, "mv " + Q(runs) + " " + Q(away) + " && ln -s " + Q(Path.Combine(foreign, "sub")) + " " + Q(runs),
-                "rm " + Q(runs) + " && mv " + Q(away) + " " + Q(runs))
-            : GitAround(firstDir, "mv " + Q(firstDir) + " " + Q(away) + " && cp -R " + Q(away) + " " + Q(firstDir), ":");
+            ? GitAround(_dirs.Create("lw-cftl-git"), "mv " + Q(runs) + " " + Q(away) + " && ln -s " + Q(Path.Combine(foreign, "sub")) + " " + Q(runs), ":")
+            : GitAround(_dirs.Create("lw-cftl-git"), "mv " + Q(firstDir) + " " + Q(away) + " && cp -R " + Q(away) + " " + Q(firstDir), ":");
         string marker = Path.Combine(_dirs.Create("lw-cftl-mark"), "worker-ran");
-        string cwd = _dirs.Create("lw-cftl-cwd");
+        string cwd = ResolvedPath.Of(_dirs.Create("lw-cftl-cwd"));
 
         LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
             await BoundedAsync(RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"),
@@ -301,9 +303,11 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
         Assert.True(File.Exists(Path.Combine(git, "anchored")), "the wrapper did not act");
         if (parent)
         {
-            Assert.Equal("--continue-from: git placed the run dir " + firstDir + " in " + foreign + ", which does not hold it (a folder changed while git ran)" +
-                         ContinueFromRunFilesLaunchTests.RootEnding, ex.Message);
-            Assert.Equal(EntryType.Directory, NativeMethods.IdentityOf(runs)!.Value.Type);
+            Assert.Equal(ContinueRootTests.Unplaced(firstDir, cwd), ex.Message);
+            Assert.Equal(EntryType.Symlink, NativeMethods.IdentityOf(runs)!.Value.Type);
+            _ = Assert.Single(Directory.GetDirectories(Path.Combine(foreign, "sub")));
+            File.Delete(runs);
+            Directory.Move(away, runs);
         }
         else
         {
@@ -323,17 +327,22 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
     }
 
     /// <summary>
-    /// The plain case: a run in a repository continued by run id from a working directory outside it still launches,
-    /// and its worker runs in the repository's root; a run outside git continued by run id runs in the working directory.
+    /// The plain case: a run in a repository continued by run id from that repository (its root or a subfolder) still
+    /// launches, and its worker runs in the repository's root; a run outside git continued by run id runs in the working
+    /// directory. #373 fix round 1 (behaviour change): a run in a repository continued by run id from a working directory
+    /// outside it (its runs root given as an absolute <c>--runs-root</c>) runs in that working directory, the launcher's
+    /// own workspace, no longer in the repository holding the runs root.
     /// </summary>
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_pinned_run_launches_in_its_repositorys_root_or_outside_git_in_the_working_directoryAsync(bool insideGit)
+    [InlineData("in a repository, from its root")]
+    [InlineData("in a repository, from a subfolder")]
+    [InlineData("in a repository, from outside it")]
+    [InlineData("outside git, from outside git")]
+    public async Task A_pinned_run_launches_in_its_repositorys_root_or_outside_git_in_the_working_directoryAsync(string row)
     {
         string root;
         string? repo = null;
-        if (insideGit)
+        if (row.StartsWith("in a repository", StringComparison.Ordinal))
         {
             repo = await ContinueFromTrustTests.NewRepoAsync(_dirs.Create("lw-cftl-repo"));
             root = Path.Combine(repo, ".lean-worker");
@@ -347,15 +356,22 @@ public sealed class ContinueFromTrustLaunchTests : IDisposable
 
         string state = _dirs.Create("lw-cftl-state");
         string firstDir = await FirstRunAsync(root, state);
-        string cwd = ResolvedPath.Of(_dirs.Create("lw-cftl-cwd"));
-        Assert.Null(await RepoToken.RootAsync(cwd));
+        string cwd = row switch
+        {
+            "in a repository, from its root" => repo!,
+            "in a repository, from a subfolder" => Directory.CreateDirectory(Path.Combine(repo!, "sub")).FullName,
+            _ => ResolvedPath.Of(_dirs.Create("lw-cftl-cwd")),
+        };
+        bool fromRepo = row is "in a repository, from its root" or "in a repository, from a subfolder";
+        string expected = fromRepo ? repo! : cwd;
+        Assert.Equal(fromRepo ? repo : null, await RepoToken.RootAsync(cwd));
         string pwd = Path.Combine(_dirs.Create("lw-cftl-mark"), "pwd");
 
         (int code, string stdout) = await BoundedAsync(RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("pwd -P > '" + pwd + "'"),
             ContinuingIn(cwd, Path.GetFileName(firstDir)), stateDir: state));
 
         Assert.Equal(0, code);
-        Assert.Equal(repo ?? cwd, (await File.ReadAllTextAsync(pwd, TestContext.Current.CancellationToken)).Trim());
+        Assert.Equal(expected, (await File.ReadAllTextAsync(pwd, TestContext.Current.CancellationToken)).Trim());
         Assert.Equal(Path.GetFileName(firstDir), RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout))["continuesFrom"]!.GetValue<string>());
     }
 
