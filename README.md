@@ -625,10 +625,15 @@ for it, and a run id the index does not know is refused (exit `2`); a path (`./<
 absolute path) continues a run directory by its path. For a run the index resolved, the launcher
 (Linux) reads its `report.md`, `summary.json` and `task.md` through the folder it validated (#245,
 #359: opened once without following links, checked to be the same folder, the files read relative
-to it), and refuses the launch (exit `2`) when git, which finds the workspace from the run
-directory's path, places it in a repository that does not hold the validated folder, or the folder
-changed while git ran (#373). A run directory given as a path is read without following a link on
-the file itself, and off Linux by path; neither is pinned.
+to it). A run directory given as a path is read without following a link on the file itself, and
+off Linux by path; neither is pinned. The continued run's workspace is never found by git from the
+run directory's path (#373): a run in a runs root's `runs/` works in the workspace that owns that
+runs root (the repository the launcher runs in, or the worktree whose `.lean-worker` it is), a v2
+run in the launcher's own repository (else its current directory), and a git marker (`.git`,
+`HEAD`, `commondir`) in any folder below that root down to the run directory refuses the launch
+(exit `2`), as does a git verdict the launcher cannot read (#243). Only a run directory given as a
+path outside every runs root still takes git's root of its path. Every gate round of the chain
+keeps round 1's validated folder and root and checks both again.
 
 The launcher's own git calls carry `-c core.fsmonitor= -c core.hooksPath=/dev/null` before the
 subcommand: that stops the fsmonitor and the hooks, nothing else. A clean filter the worker

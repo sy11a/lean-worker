@@ -428,7 +428,8 @@ internal sealed class LaunchRun
             await _o.ResolveContinueFromRunAsync(cwd).ConfigureAwait(false);
         }
 
-        // #373: a continued run's root is checked against the run dir that was validated (Options.ContinueFromWorkspaceAsync).
+        // #373: a continued run's root is the workspace owning its runs root, never git's root of the run dir; a later
+        // gate round keeps round 1's root and validated run dir and checks them again (Options.ContinueFromWorkspaceAsync).
         _workspaceRoot = _o.TaskFile is not null
             ? await Workspace.ResolveAsync(Path.GetDirectoryName(Path.GetFullPath(_o.TaskFile))!, cwd).ConfigureAwait(false)
             : await _o.ContinueFromWorkspaceAsync(cwd).ConfigureAwait(false);

@@ -27,8 +27,10 @@
 // is a run id is looked up in the run index only, and a run id the index does not resolve is refused (exit 2); a folder
 // of that name (./<run-id>/, <repo>/<run-id>/) is never taken for it, and a bare run id is never read unpinned
 // (UnpinnedRunId). Everything else (a '/' anywhere, a trailing one too; ".", ".."; a name that is no run id) is a path.
-// #373: the workspace root of a pinned run (WorkspaceRootAsync) is git's root of the validated real path, accepted only
-// when that real path lies at or under it and the pin still holds after git ran (RootRefusal).
+// #373: the workspace root of a continued run is never git's root of a run dir in a known runs root or the state
+// directory: it is the workspace that owns that runs root (ContinueRoot, which states the rule), a git marker below it
+// down to the run dir is refused, and the pin is checked again afterwards (RootRefusal). Off Linux the root and marker
+// rules run too; only the pin check does not (nothing is pinned).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -184,31 +186,24 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// #373: the workspace root of the continued run in <paramref name="runDir"/>: git's root of its path, else
-    /// <paramref name="cwd"/> (outside git, as <see cref="Workspace.ResolveAsync"/>). For a run dir the index resolved
-    /// (<paramref name="pinned"/>), the root is accepted only when <see cref="RootRefusal"/> finds nothing (the
-    /// validated real path at or under git's root, the pin still holding after git ran); else a
-    /// <see cref="LaunchException"/> (exit 2) with the reason. A run dir given as a path is not checked (nothing pinned).
+    /// #373: the workspace root of the continued run in <paramref name="runDir"/>, under <see cref="ContinueRoot"/>'s rule
+    /// (never git on the run dir's own path for a run dir in a known runs root or the state directory; a git marker below
+    /// the root refused; #243's verdict, an unknown one refused; the pin of <paramref name="pinned"/> checked again), the
+    /// runs roots known from <paramref name="cwd"/> with no runs root given and the state directory of the process
+    /// environment. A refusal is a <see cref="LaunchException"/> (exit 2).
     /// </summary>
-    internal static async Task<string> WorkspaceRootAsync(string runDir, ValidatedRun? pinned, string cwd)
-    {
-        ArgumentNullException.ThrowIfNull(runDir);
-        string? root = await RepoToken.RootAsync(Path.GetFullPath(runDir)).ConfigureAwait(false);
-        if (pinned is not null && RootRefusal(pinned, root) is { } refused)
-        {
-            throw new LaunchException(refused);
-        }
-
-        return root ?? cwd;
-    }
+    internal static async Task<string> WorkspaceRootAsync(string runDir, ValidatedRun? pinned, string cwd) =>
+        (await ContinueRoot.PlaceAsync(runDir, pinned, runsRoot: null, cwd, name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false)).Root;
 
     /// <summary>
-    /// #373: why <paramref name="root"/> (git's root of the run dir's path, null outside git) is not the workspace root
-    /// of the run dir <paramref name="pinned"/> validated, or null when it is: its real path must lie at or under the
-    /// real path of <paramref name="root"/> (git ran on the path, outside the pin: a parent folder swapped during that
-    /// call steers it to another repository), and, on Linux, the run dir opened again after git must still be the folder
-    /// that was validated (device and inode, the path naming it, the kernel's path the checked one, its status.json
-    /// naming the run; <see cref="ReadPinned"/>). Off Linux nothing is pinned: only the first check runs.
+    /// #373: why <paramref name="root"/> (the workspace root <see cref="ContinueRoot"/> placed the run in, when it holds
+    /// the run dir; else null) is not the workspace root of the run dir <paramref name="pinned"/> validated, or null when
+    /// it is: the validated real path must still lie at or under the real path of <paramref name="root"/>, resolved again
+    /// after the marker check (a folder of the root's path swapped meanwhile), and, on Linux, the run dir opened again
+    /// after the root was found must still be the folder that was validated (device and inode, the path naming it, the
+    /// kernel's path the checked one, its status.json naming the run; <see cref="ReadPinned"/>). Off Linux nothing is
+    /// pinned (<see cref="ValidatedRun.Folder"/> null): only the first check runs here, while the root rule and the marker
+    /// rule (<see cref="ContinueRoot"/>), which need no pin, run on every platform.
     /// </summary>
     internal static string? RootRefusal(ValidatedRun pinned, string? root)
     {
@@ -219,7 +214,7 @@ internal static class ContinueFrom
         {
             if (root is not null && !ResolvedPath.IsAtOrUnder(pinned.Path, ResolvedPath.Of(Path.GetFullPath(root))))
             {
-                return $"--continue-from: git placed the run dir {shown} in {ContextLine.Escape(root)}, which does not hold it (a folder changed while git ran)" + Ending;
+                return $"--continue-from: the workspace root {ContextLine.Escape(root)} does not hold the run dir {shown} (a folder changed while it was checked)" + Ending;
             }
         }
         catch (LaunchException ex)
@@ -363,19 +358,32 @@ internal static class ContinueFrom
     /// </summary>
     public static async Task<IReadOnlyCollection<string>> KnownRunsRootsAsync(string? runsRoot, string cwd)
     {
+        string workspace = await RepoToken.RootAsync(cwd).ConfigureAwait(false) ?? cwd;
+        IReadOnlyList<(string Root, string Owner)> owners = await RunsRootOwnersAsync(runsRoot, cwd, workspace).ConfigureAwait(false);
+        return [.. owners.Select(o => o.Root).Distinct(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// #373: the runs roots of <see cref="KnownRunsRootsAsync"/>, each with the workspace that owns it: the given runs
+    /// root (from <paramref name="cwd"/>, and, when relative, from <paramref name="workspace"/>, the cwd's git root or the
+    /// cwd itself) is owned by <paramref name="workspace"/>; a worktree's <c>.lean-worker</c> by that worktree.
+    /// </summary>
+    internal static async Task<IReadOnlyList<(string Root, string Owner)>> RunsRootOwnersAsync(string? runsRoot, string cwd, string workspace)
+    {
         string given = runsRoot ?? ".lean-worker";
-        List<string> roots = [Path.GetFullPath(given, cwd)];
-        if (!Path.IsPathFullyQualified(given) && await RepoToken.RootAsync(cwd).ConfigureAwait(false) is { } gitRoot)
+        List<(string Root, string Owner)> owners = [(Path.GetFullPath(given, cwd), workspace)];
+        if (!Path.IsPathFullyQualified(given))
         {
-            roots.Add(Path.GetFullPath(given, gitRoot));
+            owners.Add((Path.GetFullPath(given, workspace), workspace));
         }
 
         if (runsRoot is null)
         {
-            roots.AddRange(await StatusScope.WorktreeRunsRootsAsync(cwd, roots[0], ReadBudget.Default()).ConfigureAwait(false));
+            List<string> worktrees = await StatusScope.WorktreeRunsRootsAsync(cwd, owners[0].Root, ReadBudget.Default()).ConfigureAwait(false);
+            owners.AddRange(worktrees.Select(root => (root, Path.GetDirectoryName(root) ?? root)));
         }
 
-        return [.. roots.Distinct(StringComparer.Ordinal)];
+        return owners;
     }
 
     /// <summary>
@@ -874,7 +882,7 @@ internal static class ContinueFrom
         return NamesRun(StatusFile.ReadHere(Path.Combine(real, RunStatus.FileName)).Bytes, run) ? new ValidatedRun(real, Folder: null) : null;
     }
 
-    private static bool SamePath(string a, string b) =>
+    internal static bool SamePath(string a, string b) =>
         string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), StringComparison.Ordinal);
 
     private static StatusIndexScan.Pointer? PointerOf(string folder, string name, ReadBudget budget)

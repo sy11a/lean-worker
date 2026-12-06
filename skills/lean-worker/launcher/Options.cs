@@ -180,10 +180,25 @@ internal sealed class Options
 
     /// <summary>
     /// #245: the run dir <see cref="ResolveContinueFromRunAsync"/> accepted from the run index, pinned to the folder that
-    /// was validated (Linux); null for a run dir given as a path, or off Linux. Every read of the continued run's
-    /// report checks it (<see cref="Continuation.MissingReport(string, Continuation.ValidatedRun?)"/>).
+    /// was validated (Linux; off Linux its <c>Folder</c> is null and the reads go by its validated real path); null for a
+    /// run dir given as a path. Every read of the continued run's report checks it
+    /// (<see cref="Continuation.MissingReport(string, Continuation.ValidatedRun?)"/>). Kept for every gate round of the
+    /// chain (#373 fix round 1): resolved once, in round 1.
     /// </summary>
     internal Continuation.ValidatedRun? ContinueFromRun;
+
+    /// <summary>
+    /// #373 fix round 1: whether <see cref="ResolveContinueFromRunAsync"/> has resolved <see cref="ContinueFrom"/> (round
+    /// 1 of a chain): a later round keeps <see cref="ContinueFromRun"/> instead of resolving the resolved path again
+    /// (which would drop the pin).
+    /// </summary>
+    private bool _continueFromResolved;
+
+    /// <summary>
+    /// #373 fix round 1: where round 1 placed the continued run (<see cref="ContinueRoot.PlaceAsync"/>); a later gate
+    /// round keeps its root and checks the run dir again (<see cref="ContinueRoot.Check"/>).
+    /// </summary>
+    private ContinueRoot.Placed? _continuePlaced;
 
     /// <summary>
     /// W4: the run's generation: the continued run's + 1, else 1 (<see cref="ResolveContinuation"/>).
@@ -196,32 +211,46 @@ internal sealed class Options
     /// <paramref name="cwd"/> (<see cref="Continuation.KnownRunsRootsAsync"/>) or a track folder of the state directory,
     /// and refused (exit 2) when the index resolves none: a folder of that name is never taken for it. Any other value is
     /// a path, retried against <paramref name="cwd"/>'s git root when relative and missing
-    /// (<see cref="Continuation.ResolveGivenAsync"/>).
+    /// (<see cref="Continuation.ResolveGivenAsync"/>). Resolved once: a later gate round of the chain (the same options)
+    /// keeps round 1's run dir and <see cref="ContinueFromRun"/> (#373 fix round 1).
     /// </summary>
     internal async Task ResolveContinueFromRunAsync(string cwd)
     {
+        if (_continueFromResolved)
+        {
+            return;
+        }
+
         ContinueFromRun = null;
         if (ContinueFrom is null)
         {
             return;
         }
 
+        bool byId = Continuation.RunIdForm(ContinueFrom) is not null;
         Continuation.ValidatedRun resolved = await Continuation.ResolveGivenAsync(ContinueFrom, RunsRoot, cwd, name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
         ContinueFrom = resolved.Path;
-        ContinueFromRun = resolved.Folder is null ? null : resolved;
+        ContinueFromRun = byId ? resolved : null;
+        _continueFromResolved = true;
     }
 
     /// <summary>
-    /// #373: the workspace root of the continued run (<see cref="Continuation.WorkspaceRootAsync"/>): git's root of its run
-    /// dir, else <paramref name="cwd"/>; for a run dir the index resolved, refused (exit 2) unless that root holds the
-    /// validated real path and the pin still holds after git ran (<see cref="ContinueFromRun"/>; null off Linux, where
-    /// nothing is pinned and the root is not checked).
+    /// #373: the workspace root of the continued run, never git's root of a run dir in a known runs root or the state
+    /// directory (<see cref="ContinueRoot.PlaceAsync"/>: the workspace that owns the runs root, a git marker below it
+    /// refused, #243's verdict, the pin of <see cref="ContinueFromRun"/> checked again; on every platform but the pin).
+    /// Round 1 places the run; a later gate round keeps that root and runs the checks again
+    /// (<see cref="ContinueRoot.Check"/>). A refusal is a <see cref="LaunchException"/> (exit 2).
     /// </summary>
     internal async Task<string> ContinueFromWorkspaceAsync(string cwd)
     {
         string runDir = ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from");
-        string root = await Continuation.WorkspaceRootAsync(runDir, ContinueFromRun, cwd).ConfigureAwait(false);
-        return root;
+        if (_continuePlaced is { } kept)
+        {
+            return ContinueRoot.Check(runDir, ContinueFromRun, kept).Root;
+        }
+
+        _continuePlaced = await ContinueRoot.PlaceAsync(runDir, ContinueFromRun, RunsRoot, cwd, name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
+        return _continuePlaced.Root;
     }
 
     /// <summary>
