@@ -32,7 +32,7 @@ internal static class StatusOptions
             a = parsed;
             return true;
         });
-        return CheckWaitOptions(CheckModes(CheckScopes(a)));
+        return CheckWaitOptions(CheckWaitsOnly(CheckModes(CheckScopes(a))));
     }
 
     private static StatusCommand.StatusArgs? Flag(StatusCommand.StatusArgs a, string arg)
@@ -49,14 +49,23 @@ internal static class StatusOptions
     }
 
     /// <summary>
-    /// The flags of --wait and --watch.
+    /// The flags of --wait and --watch: the pair that starts a session verb, then the rest.
     /// </summary>
     private static StatusCommand.StatusArgs? ModeFlag(StatusCommand.StatusArgs a, string arg)
     {
+        if (arg is "--wait")
+        {
+            return a with { Wait = true };
+        }
+
+        if (arg is "--watch")
+        {
+            return a with { Watch = true };
+        }
+
         return arg switch
         {
-            "--wait" => a with { Wait = true },
-            "--watch" => a with { Watch = true },
+            "--waits" => a with { WaitsOnly = true },
             "--any" => a with { Any = true },
             "--bell" => a with { Bell = true },
             _ => null,
@@ -99,6 +108,11 @@ internal static class StatusOptions
             throw new LaunchException("pass one scope: --owner <key>, --all, --here or --run <dir>");
         }
 
+        if (a.WaitsOnly && scopes > 0)
+        {
+            throw new LaunchException("--waits takes no scope: the waits view is sessionctl's snapshot alone (N1)");
+        }
+
         if (a.Owner is { } owner && !OwnerKeys.Valid(owner))
         {
             throw new LaunchException($"--owner needs a key of 1 to {OwnerKeys.MaxLength} characters of A-Z, a-z, 0-9 and _.:@/-");
@@ -133,6 +147,26 @@ internal static class StatusOptions
         if (new[] { a.Json, a.Wait, a.Watch }.Where(m => m).Skip(1).Any())
         {
             throw new LaunchException("pass one mode: --json, --watch, --wait or --whoami");
+        }
+
+        return a;
+    }
+
+    /// <summary>
+    /// --waits shows only the WAITS section (N5): no scope, no --whoami or --key, never with --wait,
+    /// and none of the run window's or --wait's own options. --json, --watch and their options stay.
+    /// </summary>
+    private static StatusCommand.StatusArgs CheckWaitsOnly(StatusCommand.StatusArgs a)
+    {
+        if (!a.WaitsOnly)
+        {
+            return a;
+        }
+
+        if (a.Whoami || a.Key || a.Wait || a.Since is not null || a.StartedAfter is not null
+            || a.Timeout is not null || a.Grace is not null || a.Expect is not null || a.Any)
+        {
+            throw new LaunchException("--waits takes no option but --json and --watch's --interval and --bell (N5)");
         }
 
         return a;

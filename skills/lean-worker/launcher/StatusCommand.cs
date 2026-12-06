@@ -7,6 +7,10 @@
 // exits with what the runs ended as; every mode exits 2 on a usage error or when no caller
 // identity can be found. It writes nothing; a scope that reads the index deletes the pointers of
 // runs that provably ended long ago (StatusIndexScan), on its first read only, and nothing else.
+// The WAITS section of sessionctl's snapshot (docs/spec/lw-runs-waits.md, N1-N5) rides the default
+// machine scope of the one-shot listing and of --watch, and is all `--waits` shows (N5).
+
+using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
@@ -49,6 +53,11 @@ internal static class StatusCommand
         public bool Wait { get; init; }
 
         public bool Watch { get; init; }
+
+        /// <summary>
+        /// --waits: only the WAITS section (N5).
+        /// </summary>
+        public bool WaitsOnly { get; init; }
 
         public bool Any { get; init; }
 
@@ -108,12 +117,23 @@ internal static class StatusCommand
             return 2;
         }
 
+        return await RunScopeAsync(a, since, output, reader, cwd, env, host).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The read of the scope and the mode it runs in: --wait and --watch repeat, --waits shows only
+    /// the WAITS section, the rest is the one-shot listing.
+    /// </summary>
+    private static async Task<int> RunScopeAsync(StatusArgs a, TimeSpan? since, TextWriter output, StatusReader reader, string cwd,
+        StatusEnvironment env, StatusHost? host)
+    {
         DateTimeOffset now = reader.Clock.GetUtcNow();
         // T1: with an opencode 2 server configured, the default scope is the whole machine (every indexed run, every
         // session of the server); --wait keeps the caller's own runs (a script waits for what it launched).
         bool machine = Machine(a, env.Sources);
         StatusArgs scope = machine ? a with { All = true } : a;
-        if (await StatusScope.ReadAsync(scope, cwd, reader, env, now, since, reap: true).ConfigureAwait(false) is not { } listing)
+        StatusScope.Listing? read = await StatusScope.ReadAsync(scope, cwd, reader, env, now, since, reap: true).ConfigureAwait(false);
+        if (read is null && !a.WaitsOnly)
         {
             string message = a.Run is not null
                 ? $"no run dir {TerminalText.Clean(Path.GetFullPath(a.Run, cwd), StatusText.ScopeLimit)}; usage: {Usage}"
@@ -122,20 +142,108 @@ internal static class StatusCommand
             return 2;
         }
 
-        // An invalid context-line.json (spec C3) is one error line under the header; the runs are listed as ever.
+        // N5: --waits needs no caller (the view is sessionctl's snapshot alone); its watch feeds on an empty scope.
+        StatusScope.Listing listing = read ?? EmptyWaits();
         string? contextLineError = HeaderError(env);
         if (host is not null && (a.Wait || a.Watch))
         {
-            // Every later read of --wait and --watch reaps nothing.
-            async Task<StatusScope.Listing?> ReadAgainAsync() =>
-                Named(await StatusScope.ReadAsync(scope, cwd, reader, env, reader.Clock.GetUtcNow(), since, reap: false).ConfigureAwait(false), machine);
+            // Every later read of --wait and --watch reaps nothing; a --waits watch falls back to the empty scope.
+            async Task<StatusScope.Listing?> ReadAgainAsync()
+            {
+                StatusScope.Listing? later = await ReadScopeAsync(scope, cwd, reader, env, since, machine, a.WaitsOnly).ConfigureAwait(false);
+                if (later is null && a.WaitsOnly)
+                {
+                    return EmptyWaits();
+                }
+
+                return Named(later, machine);
+            }
+
             return await RepeatAsync(a, Named(listing, machine)!, async () => await ReadAgainAsync().ConfigureAwait(false),
-                new Inputs(output, reader, env, host, contextLineError)).ConfigureAwait(false);
+                new Inputs(output, reader, env, host, contextLineError)
+                {
+                    Waits = machine || a.WaitsOnly,
+                    WaitsOnly = a.WaitsOnly,
+                }).ConfigureAwait(false);
+        }
+
+        if (a.WaitsOnly)
+        {
+            // N5: --waits (one-shot) shows only the WAITS section — sessionctl's snapshot alone, no run listing.
+            return await WaitsOnlyAsync(a, output, env, now).ConfigureAwait(false);
         }
 
         listing = await UnifyAsync(Named(listing, machine)!, a, env.Sources, reader).ConfigureAwait(false);
         StatusListing.Shown shown = StatusListing.Select(listing, reader, now, a.StartedAfter);
-        await StatusListing.PrintAsync(output, a.Json, listing, shown, now, a.Since ?? "24h", contextLineError).ConfigureAwait(false);
+        // N1: the waits section rides the default (machine) scope of the one-shot listing, when the snapshot exists.
+        WaitsView.Section? waits = machine ? WaitsView.Read(env.Sources.StateRoot, now) : null;
+        await StatusListing.PrintAsync(output, a.Json, listing, shown, now, a.Since ?? "24h", contextLineError, waits).ConfigureAwait(false);
+        return 0;
+    }
+
+    /// <summary>
+    /// The empty scope a --waits watch feeds on (N5: no run rows, the WAITS section only).
+    /// </summary>
+    private static StatusScope.Listing EmptyWaits() =>
+        new("waits", [], Since: null, OwnerColumn: false, Caller: null, "waits", Note: null);
+
+    /// <summary>
+    /// Every later read of --wait and --watch reaps nothing.
+    /// </summary>
+    private static async Task<StatusScope.Listing?> ReadScopeAsync(StatusArgs scope, string cwd, StatusReader reader, StatusEnvironment env,
+        TimeSpan? since, bool machine, bool waitsOnly)
+    {
+        StatusScope.Listing? read = await StatusScope.ReadAsync(scope, cwd, reader, env, reader.Clock.GetUtcNow(), since, reap: false).ConfigureAwait(false);
+        if (read is null && waitsOnly)
+        {
+            return EmptyWaits();
+        }
+
+        return Named(read, machine);
+    }
+
+    /// <summary>
+    /// The --waits scope (N5): only the WAITS section, plain or as the --json document's waits array.
+    /// Never triggers a tick, never delivers, never writes the store.
+    /// </summary>
+    private static async Task<int> WaitsOnlyAsync(StatusArgs a, TextWriter output, StatusEnvironment env, DateTimeOffset now)
+    {
+        WaitsView.Section? section = WaitsView.Read(env.Sources.StateRoot, now);
+        string path = SessionCtl.Root(env.Sources.StateRoot) is { } root ? Path.Combine(root, SessionCtl.SnapshotName) : "no state directory is known";
+        if (section is null)
+        {
+            // N5: a human line is a diagnostic, never stdout content — under --json the document is
+            // the only stdout there is, so the line goes to the error stream.
+            TextWriter sink = a.Json ? Console.Error : output;
+            await sink.WriteLineAsync($"lean-worker status: no sessionctl snapshot at {TerminalText.Clean(path, StatusText.ScopeLimit)}; install or enable sessionctl").ConfigureAwait(false);
+            if (!a.Json)
+            {
+                return 0;
+            }
+        }
+
+        if (a.Json)
+        {
+            JsonObject doc = new()
+            {
+                ["schema"] = StatusText.ListSchema,
+                ["generated_at"] = RunStatus.Stamp(now),
+            };
+            if (section is not null)
+            {
+                doc["waits"] = WaitsView.JsonRows(section);
+            }
+
+            await output.WriteLineAsync(doc.ToJsonString(Json.Indented)).ConfigureAwait(false);
+            return 0;
+        }
+
+        await output.WriteLineAsync(section!.Header).ConfigureAwait(false);
+        foreach (string line in WaitsView.PlainLines(section))
+        {
+            await output.WriteLineAsync(line).ConfigureAwait(false);
+        }
+
         return 0;
     }
 
@@ -187,9 +295,16 @@ internal static class StatusCommand
         $"{ContextLine.FileName} invalid: {TerminalText.Clean(reason, MessageLimit)}";
 
     /// <summary>
-    /// What --wait and --watch run with.
+    /// What --wait and --watch run with: the reader, the environment and host, the header's error
+    /// line and whether the waits section rides the scope (N1: the default machine scope; --waits
+    /// shows only the section).
     /// </summary>
-    private sealed record Inputs(TextWriter Output, StatusReader Reader, StatusEnvironment Env, StatusHost Host, string? ContextLineError);
+    private sealed record Inputs(TextWriter Output, StatusReader Reader, StatusEnvironment Env, StatusHost Host, string? ContextLineError)
+    {
+        public bool Waits { get; init; }
+
+        public bool WaitsOnly { get; init; }
+    }
 
     /// <summary>
     /// --wait (StatusWait) or --watch (StatusWatch) from the first read of the scope.
@@ -208,6 +323,8 @@ internal static class StatusCommand
             ContextLineError = inputs.ContextLineError,
             Sources = inputs.Env.Sources,
             Scope = StatusMerge.ScopeOf(a),
+            Waits = inputs.Waits,
+            WaitsOnly = inputs.WaitsOnly,
         };
         return await new StatusWatch(inputs.Reader, inputs.Host, inputs.Output, watch).RunAsync(first, read).ConfigureAwait(false);
     }

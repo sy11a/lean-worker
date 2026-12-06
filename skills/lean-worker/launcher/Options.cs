@@ -116,6 +116,17 @@ internal sealed class Options
                                      keys (--key: the one to pass to a launch's --owner); reaps index entries of runs
                                      ended over 7 days ago; LEAN_WORKER_STATUS=off stops the launcher writing
                                      status.json and its index entry
+          run [--track <t>] [--owner-track <o>] [--run <id>] [--deadline <dur>] [--note <text>] -- <command> [args…]
+                                     background work's only door (docs/spec/lw-runs-waits.md, U1-U6): stamps and
+                                     launches one transient systemd user service (systemd-run --user, --collect) and
+                                     returns at once; its end wakes the owner track (ExecStopPost of sessionctl's
+                                     edge hook) and is registered with lw wait; writes nothing but the launch stamp
+                                     <state>/sessionctl/launches/<unit>.json; an argument containing $ is refused
+          wait [--for <unit>] [--deadline <dur>] [--note <text>] [--owner-track <o>]
+                                     register a wait and be woken (A1-A4): one wait record in
+                                     <state>/sessionctl/waits/ and one line on stdout — end your turn; the wake
+                                     arrives later as a delivered message (unit waits wake at the unit's end, timed
+                                     waits at the deadline); never blocks, polls or sleeps
           sweep-worktrees [--repo <path>]... [--root <dir>] [--older-than-days <n>] [--apply] [--protect <glob>]...
                                      sweep the linked worktrees of the repositories (--repo, or every repository
                                      under --root; default the parent of this repository): one line per worktree,
@@ -601,7 +612,8 @@ internal sealed class Options
     {
         string? track = _ownerTrackResolved
             ? OwnerTrack
-            : await OwnerKeys.TrackAtLaunchAsync(OwnerTrack, Owner, root, Console.Error, required).ConfigureAwait(false);
+            : await OwnerKeys.TrackAtLaunchAsync(OwnerTrack, Owner, root, name => Environment.GetEnvironmentVariable(name),
+                async dir => await Git.RepositoryNameAsync(dir).ConfigureAwait(false), Console.Error, required).ConfigureAwait(false);
         _ownerTrackResolved = true;
         OwnerTrack = track ?? (required ? throw new LaunchException(OwnerKeys.NoTrackRefusal) : null);
     }

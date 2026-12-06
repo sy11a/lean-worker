@@ -1,6 +1,7 @@
-// The width rule both status tables share (StatusTable for v1, UnifiedTable for the one table of P3-10): the optional
-// columns are dropped in their drop order until the rest fits, NAME takes what is left up to NameMax, and the spare
-// beyond that goes to the table's last, wide column (the caller's choice).
+// The rules the status tables share (StatusTable and StatusText for v1, UnifiedTable for the one table of P3-10,
+// WaitsView for the waits section): the optional columns are dropped in their drop order until the rest fits, NAME
+// takes what is left up to NameMax, the spare beyond that goes to the table's last, wide column (the caller's
+// choice), and the plain lines pad every column to its widest value, the last one unpadded.
 
 namespace LeanWorker;
 
@@ -47,5 +48,18 @@ internal static class TableLayout
         int nameWidth = Math.Min(NameMax, NameMin + spare);
         spare -= nameWidth - NameMin;
         return ([.. ordered(kept).Select(c => withSpare(c, spare))], nameWidth);
+    }
+
+    /// <summary>
+    /// The plain lines of a table: one line per cell row of <paramref name="rows"/> (a titles row
+    /// when the caller puts it first), every one of the first <paramref name="columns"/> columns
+    /// padded to the widest value in it by <paramref name="pad"/>, two spaces between the columns,
+    /// each line's trailing spaces cut.
+    /// </summary>
+    public static List<string> PlainLines(int columns, IEnumerable<string[]> rows, Func<string, int, int, string> pad)
+    {
+        List<string[]> cells = [.. rows];
+        int[] widths = [.. Enumerable.Range(0, columns).Select(c => cells.Max(row => row[c].Length))];
+        return [.. cells.Select(row => string.Join("  ", row.Select((cell, c) => pad(cell, widths[c], c))).TrimEnd())];
     }
 }

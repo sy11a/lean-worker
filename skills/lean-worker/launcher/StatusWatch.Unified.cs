@@ -235,16 +235,20 @@ internal sealed partial class StatusWatch
 
     private async Task<List<StatusRow>> DrawUnifiedAsync(WatchFeed feed, WatchActions actions, DateTimeOffset now, CancellationToken stop)
     {
-        (StatusScope.Listing merged, List<StatusRow> rows) = UnifiedRows(feed, now);
+        // N5: --waits shows only the WAITS section; the run rows and their rings are not shown.
+        (StatusScope.Listing merged, List<StatusRow> rows) = settings.WaitsOnly ? (feed.Index, []) : UnifiedRows(feed, now);
         HashSet<StatusRow> unacknowledged = new(ReferenceEqualityComparer.Instance);
         int rings = 0;
-        foreach (StatusRow row in rows)
+        if (!settings.WaitsOnly)
         {
-            string key = StatusListing.RowKey(row);
-            rings += TrackUnified(key, row) ? 1 : 0;
-            if (_unacknowledged.Contains(key))
+            foreach (StatusRow row in rows)
             {
-                _ = unacknowledged.Add(row);
+                string key = StatusListing.RowKey(row);
+                rings += TrackUnified(key, row) ? 1 : 0;
+                if (_unacknowledged.Contains(key))
+                {
+                    _ = unacknowledged.Add(row);
+                }
             }
         }
 
@@ -254,6 +258,7 @@ internal sealed partial class StatusWatch
             Unified = true,
             SelectedIndex = actions.IndexIn(rows),
             Footer = actions.Footer(),
+            WaitsSection = settings.Waits || settings.WaitsOnly ? WaitsSection(now) : null,
         };
         await WriteFrameAsync(data, now, rings, stop).ConfigureAwait(false);
         return rows;
