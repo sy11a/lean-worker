@@ -33,20 +33,28 @@ internal sealed class WorkerGroup
     public int Survivors { get; private set; }
 
     /// <summary>
+    /// #318 m-b: whether the SIGKILL was withheld (members were left after the SIGTERM, but the group could not be proven
+    /// still the worker's): <see cref="Survivors"/> then got the SIGTERM only.
+    /// </summary>
+    public bool KillWithheld { get; private set; }
+
+    /// <summary>
     /// Records the group the worker leads, as read from the process it was started as.
     /// </summary>
     public void Resolved(int groupId) => GroupId = groupId;
 
     /// <summary>
-    /// Records the end of the group: the members that were still alive when it was signalled.
+    /// Records the end of the group: the members that were still alive when it was signalled, and whether the SIGKILL
+    /// was withheld.
     /// </summary>
-    public void Finished(int leftovers)
+    public void Finished(ProcessGroup.GroupEnd end)
     {
-        Leftovers = leftovers;
-        // The members that are still there after the kill: ProcessGroup.FinishAsync waits for the
-        // killed ones to die, so what is left is what the SIGKILL could not end. A group that was
-        // never signalled (the launcher's own, or one whose id could not be read) has no survivors
-        // to report.
-        Survivors = leftovers > 0 ? ProcessGroup.Alive(GroupId) : 0;
+        Leftovers = end.Leftovers;
+        KillWithheld = end.KillWithheld;
+        // The members that are still there after the end: ProcessGroup.FinishAsync waits for the
+        // killed ones to die, so what is left is what the SIGKILL could not end (or, withheld, what
+        // only got the SIGTERM). A group that was never signalled (the launcher's own, or one whose
+        // id could not be read) has no survivors to report.
+        Survivors = end.Leftovers > 0 ? ProcessGroup.Alive(GroupId) : 0;
     }
 }

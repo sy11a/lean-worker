@@ -50,6 +50,61 @@ internal sealed class ProcFs(string root)
     }
 
     /// <summary>
+    /// #318 m3: whether the entry of process <paramref name="pid"/> is provably gone (no <c>&lt;root&gt;/&lt;pid&gt;</c>):
+    /// a process that exited (and was reaped) between the listing and its stat read. False when the entry is there or
+    /// when that cannot be told (any other failure).
+    /// </summary>
+    public bool Gone(int pid)
+    {
+        if (pid <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = File.GetAttributes(Path.Combine(Root, pid.ToString(CultureInfo.InvariantCulture)));
+            return false;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// The pids listed in the root (its directories named by a number), in one read of the listing; null when the
+    /// listing cannot be read.
+    /// </summary>
+    public IReadOnlyList<int>? Pids()
+    {
+        List<string> dirs;
+        try
+        {
+            dirs = [.. Directory.EnumerateDirectories(Root)];
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        List<int> pids = [];
+        foreach (string dir in dirs)
+        {
+            if (int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out int pid))
+            {
+                pids.Add(pid);
+            }
+        }
+
+        return pids;
+    }
+
+    /// <summary>
     /// The parent pid and command name of a process (<see cref="ProcStat.Parent"/>); null when its stat line cannot be
     /// read or used.
     /// </summary>
@@ -209,24 +264,14 @@ internal sealed class ProcFs(string root)
     /// </summary>
     public bool? HasGroupMember(int pgid, int sid)
     {
-        IEnumerable<string> dirs;
-        try
-        {
-            dirs = [.. Directory.EnumerateDirectories(Root)];
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        if (Pids() is not { } pids)
         {
             return null;
         }
 
         bool unsure = false;
-        foreach (string dir in dirs)
+        foreach (int pid in pids)
         {
-            if (!int.TryParse(Path.GetFileName(dir), NumberStyles.None, CultureInfo.InvariantCulture, out int pid))
-            {
-                continue;
-            }
-
             ProcProbe probe = Stat(pid);
             if (probe.Kind is ProbeKind.Failed)
             {

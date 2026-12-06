@@ -1263,6 +1263,44 @@ As built (wakes pack, #255-#262):
   stderr line after an undelivered end is best effort too, so a closed stderr never adds a `route: none` line over
   the sender's own final line.
 
+As built (wakes pack 3, #318, #319; these replace the rules above where they differ):
+- A relay whose own exit is first seen at the time limit or on a stop (seen before any signal: m1) is ended as an exit
+  the wait saw: when the group read right after the start missed it, the moment is read at once and the group its
+  started pid leads is finished under the same proof as #313 (live members left, every one started not later than
+  that moment, no process holding the id); a relay still running there is killed as before (#318 m5).
+- The /proc scans of a group's finish read one listing; a stat read that fails because the process exited mid-scan
+  (its `/proc/<pid>` gone) counts as absent; any other failed read still finishes nothing left behind (the SIGKILL
+  of a signalled group has its own rule for those, below). A process holding the
+  group's id blocks a left-behind finish whatever its group, a zombie too (#318 m3).
+- `FinishAsync` reads the moment of the SIGTERM (`/proc/uptime` in clock ticks) before it sends it, and after the
+  wait sends the SIGKILL when all of these hold (#318 M1, M2; the worker's group, the relay's kill and the relay's
+  finish alike, m-c): (1) at least one live member is left; (2) the process holding the group's id
+  (`/proc/<pgid>/stat`) is absent or gone, or started not later than the moment; (3) every live member is in session
+  `pgid` (`ProcStat.Session`). A member started after the SIGTERM no longer withholds the kill, so a group that forks
+  on SIGTERM (or forks a replacement and exits) is killed: the group is made by setsid in place (pgid == sid), a pid
+  number is not handed out again while it is a live group's or session's id, and a group can only be joined from its
+  own session. An entry that cannot be read while its `/proc/<pid>` is still there (another user's under `hidepid`)
+  is no member and withholds nothing, as before #318; the holder's entry unreadable withholds the kill unless a member
+  started not later than the moment is alive (that member kept the id reserved since then). The moment unreadable:
+  only an absent holder passes (2). The listing unreadable: no SIGKILL. Remaining window, accepted and not provable
+  from /proc: the whole session dies inside the five seconds, the pid allocator wraps all the way round to the id, and
+  a new process takes it, calls setsid, forks and exits before the SIGKILL, which then reaches that foreign group (only
+  the worker could arrange it, and it can signal those processes itself). The left-behind check (#313) keeps its rule.
+- A withheld SIGKILL (members left after the SIGTERM, the rule not met) is recorded as such: the run's note is
+  `process-group: N processes left after SIGTERM, SIGKILL withheld (the group could not be proven the worker's)`, not
+  `N processes survived SIGKILL` (#318 m-b; `ProcessGroup.GroupEnd.KillWithheld`).
+- A runner throws only before the relay started (a plain failure, retried); once started, a failure of the real
+  runner kills what is left of the relay (its group when it was told at the start, finished under the rule above, then
+  its tree; an unknown group, the tree only: #319 m-d) and ends `Faulted` (`RelayRun`): `unknown: true`, final, never run
+  again, with the error `unknown: msg-relay (<cmd>) started and its end could not be followed (the runner failed); it
+  may have delivered, so it is not run again` (#319 m4). On a 409 that ends archived after the post, the attempt's
+  `Posted` is about the session the post went to while its target is the archived earlier holder; the attempt is final
+  and never read again (#319 m6).
+- Seams: `ProcessGroup`'s finish, left-behind check and member count take a `GroupHost` (the process table: listing,
+  stat probe, gone check; the uptime in ticks; the group signal; the clock of the waits; the launcher's own group);
+  `WakeRelay` has an internal constructor taking a `GroupHost`, the group read after the start and the wait for the
+  exit.
+
 ## 8. Permissions (P)
 
 - **P1** The launcher writes the floor as the ordered v2 `permissions` array of `{action, resource, effect}` (later
