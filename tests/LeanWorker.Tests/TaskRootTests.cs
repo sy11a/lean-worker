@@ -325,16 +325,21 @@ public sealed class TaskRootTests : IDisposable
     }
 
     /// <summary>
-    /// A task folder reached through a symlink is placed by its real path.
+    /// #376 fix round 1 (M1): a task folder that is itself a symbolic link below the launcher state (to a real task folder
+    /// in the same inbox) is refused, naming the link; the task by its real path is placed as before.
     /// </summary>
     [Fact]
-    public async Task A_symlinked_task_folder_is_placed_by_its_real_pathAsync()
+    public async Task A_task_folder_that_is_a_link_below_the_launcher_state_is_refused_naming_itAsync()
     {
         (string repo, string taskDir) = await InRepoAsync();
         string link = Path.Combine(repo, ".lean-worker", "inbox", "link");
         _ = Directory.CreateSymbolicLink(link, taskDir);
 
-        Assert.Equal(new Workspace.TaskPlace(repo, taskDir, repo), await Workspace.PlaceTaskAsync(link, runsRoot: null, repo));
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await Workspace.PlaceTaskAsync(link, runsRoot: null, repo));
+
+        Assert.Equal("--task: the path " + link + " follows the symbolic link " + link + " below the launcher state " + Path.Combine(repo, ".lean-worker") +
+                     " (#376: a link there would move the workspace root to wherever it leads); give the path without it, or look at it, remove it, and launch again", ex.Message);
+        Assert.Equal(new Workspace.TaskPlace(repo, taskDir, repo), await Workspace.PlaceTaskAsync(taskDir, runsRoot: null, repo));
     }
 
     // ---- an unknown verdict, a missing folder ----
