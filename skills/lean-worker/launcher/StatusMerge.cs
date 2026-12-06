@@ -153,7 +153,9 @@ internal static class StatusMerge
     internal static bool DeadTaken(ClaudeRecordSource.Record r)
     {
         ArgumentNullException.ThrowIfNull(r);
-        return r.TakenBy is not null && r.State is StatusStates.Lost && Path.GetFileName(r.File).Contains(ClaudeRecordSource.TakenInfix, StringComparison.Ordinal);
+        string name = Path.GetFileName(r.File);
+        return r.TakenBy is not null && r.State is StatusStates.Lost
+               && (name.Contains(ClaudeRecordSource.TakenInfix, StringComparison.Ordinal) || name.Contains(ClaudeRecordSource.LegacyTakenInfix, StringComparison.Ordinal));
     }
 
     private static void AddSourceNotes(List<string> notes, Inputs inputs)

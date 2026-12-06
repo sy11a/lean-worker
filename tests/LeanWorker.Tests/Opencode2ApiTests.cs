@@ -222,6 +222,61 @@ public sealed class Opencode2ApiTests : IDisposable
         Assert.Contains("(its directory is /work/other, not /work/repo)", ex.Message, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// #355 (m3): a confirmation that finds a session not this create's (the create answered another id; an existing
+    /// session with this id answered unchanged) sets <see cref="LaunchException.NotAskedFor"/>; one whose GET fails or
+    /// finds nothing does not (the session asked for may still be this create's).
+    /// </summary>
+    [Theory]
+    [InlineData("the create answers another id", true)]
+    [InlineData("the get answers another id", true)]
+    [InlineData("an existing archived session", true)]
+    [InlineData("an existing session in another directory", true)]
+    [InlineData("an existing session with no metadata", true)]
+    [InlineData("the get fails", false)]
+    [InlineData("the get finds nothing", false)]
+    public async Task CreateConfirmed_sets_NotAskedFor_only_for_a_session_that_is_not_this_createsAsync(string how, bool notAskedFor)
+    {
+        if (how is "the create answers another id")
+        {
+            Answer(HttpMethod.Post, () => SessionAnswer("ses_other"));
+        }
+        else if (how is "the get answers another id")
+        {
+            Answer(HttpMethod.Get, () => SessionAnswer("ses_other"));
+        }
+        else if (how is "the get fails")
+        {
+            Answer(HttpMethod.Get, () => FakeV2Server.Answer(HttpStatusCode.InternalServerError, "{\"error\":\"down\"}"));
+        }
+        else if (how is "the get finds nothing")
+        {
+            Answer(HttpMethod.Get, () => FakeV2Server.Answer(HttpStatusCode.NotFound, "{}"));
+        }
+        else
+        {
+            _server.Sessions.Add(how switch
+            {
+                "an existing archived session" => FakeV2Server.Session(Id, WorkDir, _meta.ToJson(), archived: true),
+                "an existing session in another directory" => FakeV2Server.Session(Id, "/work/other", _meta.ToJson()),
+                _ => FakeV2Server.Session(Id, WorkDir, metadata: null),
+            });
+        }
+
+        LaunchException ex = await Assert.ThrowsAnyAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+
+        Assert.Equal(notAskedFor, ex.NotAskedFor);
+        Assert.Equal(typeof(LaunchException), ex.GetType());
+        string expected = how switch
+        {
+            "the create answers another id" => $"the opencode 2 server created session ses_other instead of {Id}",
+            "the get fails" => "HTTP 500",
+            "the get finds nothing" => $"the opencode 2 session {Id} was created but GET /api/session/{Id} does not find it",
+            _ => $"the opencode 2 session {Id} is not the one the launcher asked for (",
+        };
+        Assert.Contains(expected, ex.Message, StringComparison.Ordinal);
+    }
+
     // ---- get and list
 
     [Fact]

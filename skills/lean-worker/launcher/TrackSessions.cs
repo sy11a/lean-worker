@@ -6,7 +6,7 @@
 //
 // Live (I3, the opencode side): a root session of the track with role orchestrator that is not archived. 2.4.2 has no
 // "lost" state (SessionInfo), so not archived is the whole test. A Claude record (T5) also holds a track in I3: that is
-// ClaudeRecordSource.LiveHolder's check (OrchestratorCommand), and the session-start hook (SessionStartHook) uses this one
+// ClaudeRecordSource.TrackHolder's check (OrchestratorCommand), and the session-start hook (SessionStartHook) uses this one
 // for the opencode side; this class covers opencode sessions only.
 
 using System.Globalization;
