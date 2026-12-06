@@ -574,6 +574,8 @@ internal sealed class WakeSender
         }
         catch (Exception ex) when (Failed(ex, cancellationToken))
         {
+            // #319 m4: by IWakeRelay's contract a runner throws only before the relay started (the real one ends a
+            // failure after the start as RelayRun.Faulted), so nothing was run: a plain failure, retried.
             return Fail(Relay, name, "msg-relay failed: " + ex.Message);
         }
 
@@ -585,18 +587,27 @@ internal sealed class WakeSender
                 Fail(Relay, name, string.Create(CultureInfo.InvariantCulture, $"msg-relay exited with {run.ExitCode}")),
             // #256: started, then killed on its time limit: it may have delivered (msg-relay has no id), so it is not
             // run again; recorded undelivered, its delivery unknown.
-            { End: RelayRun.Ending.KilledOnTimeLimit } => new WakeAttempt(Delivered: false, Relay, name, string.Create(CultureInfo.InvariantCulture,
-                $"unknown: msg-relay ({_relayCommand}) started and was killed at its time limit of {_relayTimeout.TotalSeconds} s; it may have delivered, so it is not run again"),
-                Final: true, Unknown: true),
+            { End: RelayRun.Ending.KilledOnTimeLimit } => RelayUnknown(name, string.Create(CultureInfo.InvariantCulture,
+                $"started and was killed at its time limit of {_relayTimeout.TotalSeconds} s")),
             // m3: started, then killed on a stop: unknown too; the stop itself ends the wake (DeliverAsync logs it).
             { End: RelayRun.Ending.KilledOnStop } => Stopped(name, cancellationToken),
             { End: RelayRun.Ending.NotStarted } => Fail(Relay, name, $"msg-relay ({_relayCommand}) could not be started"),
+            // #319 m4: started, then its runner failed: unknown, final, never run again (a retry could post it twice).
+            { End: RelayRun.Ending.Faulted } => RelayUnknown(name, "started and its end could not be followed (the runner failed)"),
             // #311: any other exit after the start (1, 4, a signal's 128 + n, ...) may follow a delivery: unknown, final,
             // not run again, as one killed at its time limit (#256); its one undelivered line goes to the handoff (K5).
-            _ => new WakeAttempt(Delivered: false, Relay, name, string.Create(CultureInfo.InvariantCulture,
-                $"unknown: msg-relay ({_relayCommand}) exited with {run.ExitCode} after it started; it may have delivered, so it is not run again"),
-                Final: true, Unknown: true),
+            _ => RelayUnknown(name, string.Create(CultureInfo.InvariantCulture, $"exited with {run.ExitCode} after it started")),
         };
+    }
+
+    /// <summary>
+    /// A msg-relay send that started and whose delivery is unknown (#256, #311, m3, #319 m4): undelivered, final, never
+    /// run again; <paramref name="what"/> says how it ended.
+    /// </summary>
+    private WakeAttempt RelayUnknown(string name, string what)
+    {
+        return new WakeAttempt(Delivered: false, Relay, name,
+            $"unknown: msg-relay ({_relayCommand}) {what}; it may have delivered, so it is not run again", Final: true, Unknown: true);
     }
 
     /// <summary>
@@ -606,9 +617,7 @@ internal sealed class WakeSender
     /// </summary>
     private WakeAttempt Stopped(string name, CancellationToken cancellationToken)
     {
-        WakeAttempt stopped = new(Delivered: false, Relay, name,
-            $"unknown: msg-relay ({_relayCommand}) started and was killed when the launcher was stopped; it may have delivered, so it is not run again",
-            Final: true, Unknown: true);
+        WakeAttempt stopped = RelayUnknown(name, "started and was killed when the launcher was stopped");
         if (!cancellationToken.IsCancellationRequested)
         {
             return stopped;

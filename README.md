@@ -645,7 +645,11 @@ that were still alive (`- leftovers: N`). Without `setsid` the worker runs as be
 leaves behind stays behind, and the run says so (`note: process-group: unavailable`). A worker
 that calls `setsid`/`setpgid` itself, or double-forks into a new session, leaves the group: the
 kill covers the children that stay in it (lean-worker#121 tracks a cgroup). Members that are still
-there after the SIGKILL are reported too (`note: process-group: N processes survived SIGKILL`).
+there after the SIGKILL are reported too (`note: process-group: N processes survived SIGKILL`). The
+SIGKILL is sent only when the group can be proven the worker's (the group id's holder is gone or older
+than the SIGTERM, and every member is in the worker's session); otherwise it is withheld and the run
+says so (`note: process-group: N processes left after SIGTERM, SIGKILL withheld (the group could not
+be proven the worker's)`).
 
 ## Cost notes from real runs
 
