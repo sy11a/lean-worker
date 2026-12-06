@@ -18,10 +18,11 @@
 // refused, naming the path. The location check (the real path under a runs root) runs before the validating open; a
 // parent folder swapped between the two is caught after the open: the kernel's path of the open folder
 // (/proc/self/fd/<fd>) must be the path that was checked, else the run dir is refused (and when /proc cannot be read,
-// too). What remains: off Linux nothing is pinned (the fallback reads by path, ReadByPath, and a
-// folder renamed between the check and the read is followed); a run dir given as a path, not a run id, is not pinned
-// either (no validation precedes it; only report.md's last part is not followed); summary.json and task.md of the
-// continued run are read by path (LaunchRun).
+// too). #359: summary.json (the #114 verdict) and task.md (handed on to the new worker) are read the same way
+// (RunFileText): through the pinned run dir, under the report's refusals. What remains: off Linux nothing is pinned
+// (the fallback reads by path, ReadByPath, and a folder renamed between the check and the read is followed); a run dir
+// given as a path, not a run id, is not pinned either (no validation precedes it; only the last part of report.md,
+// summary.json and task.md is not followed, on Linux).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -228,11 +229,56 @@ internal static class ContinueFrom
     /// (Linux: one descriptor opened without following a link; elsewhere <see cref="ReadByPath"/>): (bytes, null) is
     /// the report, (null, null) none there, (null, reason) a refusal. W2/W3 read a v2 worker's own report.md with it.
     /// </summary>
-    internal static (byte[]? Bytes, string? Reason) ReadRunReport(string runDir)
+    internal static (byte[]? Bytes, string? Reason) ReadRunReport(string runDir) => ReadRunFile(runDir, ReportFile);
+
+    /// <summary>
+    /// The file <paramref name="file"/> directly in <paramref name="runDir"/> read as <see cref="ReadRunReport"/> reads
+    /// report.md (Linux: one descriptor opened without following a link, a regular file, at most
+    /// <see cref="ReportLimit"/> bytes; elsewhere <see cref="ReadByPath"/>).
+    /// </summary>
+    private static (byte[]? Bytes, string? Reason) ReadRunFile(string runDir, string file)
     {
-        string path = Path.Combine(runDir, ReportFile);
+        string path = Path.Combine(runDir, file);
         return OperatingSystem.IsLinux() ? ReadOnce(path) : ReadByPath(path);
     }
+
+    /// <summary>
+    /// #359: the text (UTF-8, a leading byte order mark dropped) of <paramref name="file"/> (<see cref="SummaryFile"/>,
+    /// <see cref="TaskFile"/>) of the previous run in <paramref name="runDir"/>, read as its report.md is read
+    /// (<see cref="MissingReport(string, ValidatedRun?)"/>'s rules): through the run dir opened once and checked to be the
+    /// folder <paramref name="pinned"/> validated (device and inode, the path still naming it, the kernel's path,
+    /// status.json naming the run) when it was pinned (Linux, a run id resolved from the index); else, as the report,
+    /// without following a link on its last part (Linux) or by path (<see cref="ReadByPath"/>, elsewhere). Null when the
+    /// file is not there (the caller keeps its own meaning of a missing file); a read the rules refuse (the run dir not
+    /// the one validated, a link, not a regular file, over <see cref="ReportLimit"/>, no answer in time) is a
+    /// <see cref="LaunchException"/> (exit 2) naming the file and why.
+    /// </summary>
+    public static string? RunFileText(string runDir, ValidatedRun? pinned, string file)
+    {
+        ArgumentNullException.ThrowIfNull(runDir);
+        ArgumentNullException.ThrowIfNull(file);
+        (byte[]? bytes, string? reason) = pinned is null ? ReadRunFile(runDir, file) : ReadValidated(runDir, pinned, file);
+        if (bytes is not null)
+        {
+            return Json.Utf8.GetString(bytes).TrimStart((char)0xFEFF);
+        }
+
+        return reason is null
+            ? null
+            : throw new LaunchException($"--continue-from: the previous run's {ContextLine.Escape(Path.GetFullPath(Path.Combine(runDir, file)))} {reason} " +
+                                        $"(#359: it is read only as a regular file, not a link, directly in the run dir that was validated, of at most {ReportLimit.ToString(CultureInfo.InvariantCulture)} bytes); " +
+                                        "look at that run dir, or start a fresh run with --task instead");
+    }
+
+    /// <summary>
+    /// The summary file of a run dir (the continuation's verdict, #114, reads it; #359).
+    /// </summary>
+    public const string SummaryFile = "summary.json";
+
+    /// <summary>
+    /// The task file of a run dir (the continuation hands it on to the new worker; #359).
+    /// </summary>
+    public const string TaskFile = "task.md";
 
     /// <summary>
     /// <see cref="ReadRunReport"/> as trimmed UTF-8 text (a leading byte order mark dropped), or null with
@@ -248,7 +294,7 @@ internal static class ContinueFrom
     {
         string path = Path.Combine(runDir, ReportFile);
         string shown = ContextLine.Escape(Path.GetFullPath(path));
-        (byte[]? bytes, string? reason) = pinned is null ? ReadRunReport(runDir) : ReadValidated(runDir, pinned);
+        (byte[]? bytes, string? reason) = pinned is null ? ReadRunReport(runDir) : ReadValidated(runDir, pinned, ReportFile);
         if (bytes is not null)
         {
             problem = null;
@@ -265,11 +311,12 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// #245: report.md of the run dir <paramref name="pinned"/> names, read as <see cref="ReadPinned"/> reads it, under a
-    /// deadline, when the run dir was pinned (Linux); else (off Linux, or nothing pinned) <see cref="ReadRunReport"/>, the
-    /// fallback by path. A <paramref name="runDir"/> other than the validated path is refused.
+    /// #245, #359: <paramref name="file"/> (report.md, summary.json, task.md) of the run dir <paramref name="pinned"/>
+    /// names, read as <see cref="ReadPinned"/> reads it, under a deadline, when the run dir was pinned (Linux); else (off
+    /// Linux, or nothing pinned) <see cref="ReadRunFile"/>, the fallback by path. A <paramref name="runDir"/> other than
+    /// the validated path is refused.
     /// </summary>
-    private static (byte[]? Bytes, string? Reason) ReadValidated(string runDir, ValidatedRun pinned)
+    private static (byte[]? Bytes, string? Reason) ReadValidated(string runDir, ValidatedRun pinned, string file)
     {
         if (!SamePath(Path.GetFullPath(runDir), Path.GetFullPath(pinned.Path)))
         {
@@ -278,12 +325,12 @@ internal static class ContinueFrom
 
         if (pinned.Folder is not { } folder || !OperatingSystem.IsLinux())
         {
-            return ReadRunReport(runDir);
+            return ReadRunFile(runDir, file);
         }
 
         try
         {
-            return ReadBudget.Default().Run(() => ReadPinned(pinned.Path, RunOf(pinned.Path), folder, ReportFile), out PinnedRead? read) && read is not null
+            return ReadBudget.Default().Run(() => ReadPinned(pinned.Path, RunOf(pinned.Path), folder, file), out PinnedRead? read) && read is not null
                 ? (read.Bytes, read.Reason)
                 : (null, "did not answer in time");
         }

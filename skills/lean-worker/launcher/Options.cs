@@ -218,6 +218,24 @@ internal sealed class Options
         Continuation.ReportText(ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from"), ContinueFromRun);
 
     /// <summary>
+    /// #359: the text of the continued run's summary.json, read as its report.md is (<see cref="PreviousRunFileText"/>).
+    /// </summary>
+    internal string? PreviousSummaryText() => PreviousRunFileText(Continuation.SummaryFile);
+
+    /// <summary>
+    /// #359: the text of the continued run's task.md, read as its report.md is (<see cref="PreviousRunFileText"/>).
+    /// </summary>
+    internal string? PreviousTaskText() => PreviousRunFileText(Continuation.TaskFile);
+
+    /// <summary>
+    /// #359: the text of <paramref name="file"/> (summary.json, task.md) of the continued run, read as its report.md is
+    /// (<see cref="Continuation.RunFileText"/>: through the pinned run dir, <see cref="ContinueFromRun"/>); null when it is
+    /// not there; a read the rules refuse is a <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    private string? PreviousRunFileText(string file) =>
+        Continuation.RunFileText(ContinueFrom ?? throw new InvalidOperationException("a continuation without --continue-from"), ContinueFromRun, file);
+
+    /// <summary>
     /// W4: the continuation of the run in <see cref="ContinueFrom"/>, whose summary is <paramref name="previous"/>: a
     /// run without its report.md is refused (exit 2); <see cref="ContinuesFrom"/> (in <paramref name="firstRound"/>
     /// only: a later gate round continues nothing itself) and <see cref="Generation"/> are set.
