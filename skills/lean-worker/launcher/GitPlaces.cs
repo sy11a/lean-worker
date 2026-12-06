@@ -260,7 +260,9 @@ internal static class GitPlaces
         if (before is { Count: > 0 })
         {
             notes.Add("git: before the run the launcher's state folders already held " + Names([.. before]) +
-                      " (not made by this run; a later --task or --continue-from launch whose path crosses one is refused)");
+                      " (not made by this run; a later --task or --continue-from launch whose path crosses a git marker among them is refused, " +
+                      "as is one through a link below the runs root, or for --task below .lean-worker; a link that is the runs root itself " +
+                      "is followed while it stays inside its workspace, #373)");
         }
 
         IReadOnlyList<string>? after = before is null ? null : BelowWithLinks(tops);

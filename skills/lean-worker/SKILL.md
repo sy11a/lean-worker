@@ -201,11 +201,19 @@ marker a worker leaves in `.lean-worker/` during its run marks that run unverifi
 Refused as well (exit 2): a `.lean-worker` versioned as its own repository (its `.git` is a marker
 on the task's path); a symbolic link below `.lean-worker` on the task's path (an `inbox/` or a task
 folder that is a link — write the task into a real folder); a `.lean-worker` that is a link leading
-out of its repository. A relative `--task` from a subfolder that is itself a repository is refused
-when the repository around it has a `.lean-worker` and does not register it (as a submodule
-gitlink or a worktree): give the task by its absolute path if that nested checkout is meant. A
-relative `--task` that names a file under the cwd and a different one under the git root is
+out of its repository; a `task.md` that is itself a symbolic link, for a task in `.lean-worker/`
+(write the task text into the file). A relative `--task` or `--continue-from` from a repository
+that lies inside another working tree with a `.lean-worker` (a submodule, an in-repo worktree, a
+nested clone — whatever git data links them, since a worker can forge that) is refused: give the
+path absolute if that nested checkout is meant. A task under a nested repository's `.lean-worker/`
+launched from the outer repository is refused too: start the launcher inside the nested checkout
+with the task's absolute path. Limit: an absolute task into a nested repository's own
+`.lean-worker/`, launched from inside that repository, is accepted — the operator named it. An
+enclosing tree without `.lean-worker` (a dotfiles repository in the home folder) refuses nothing.
+A relative `--task` that names a file under the cwd and a different one under the git root is
 refused naming both. A link that appears in `.lean-worker/` during a run marks it unverified too.
+Launcher state on another disk is given by an absolute `--runs-root`, not by a link: a
+`.lean-worker` that is a link leading out of its repository is refused.
 
 ### Runs in flight
 

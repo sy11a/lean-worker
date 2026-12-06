@@ -267,13 +267,15 @@ internal sealed class Options
     /// </summary>
     internal async Task<string> TaskWorkspaceAsync(string cwd)
     {
-        string taskDir = Path.GetDirectoryName(Path.GetFullPath(TaskFile ?? throw new InvalidOperationException("a task launch without --task")))!;
+        string taskPath = Path.GetFullPath(TaskFile ?? throw new InvalidOperationException("a task launch without --task"));
+        string taskDir = Path.GetDirectoryName(taskPath)!;
+        string taskName = Path.GetFileName(taskPath);
         if (_taskPlaced is { } kept)
         {
-            return Workspace.CheckTask(taskDir, kept).Root;
+            return Workspace.CheckTask(taskDir, kept, taskName).Root;
         }
 
-        _taskPlaced = await Workspace.PlaceTaskAsync(taskDir, RunsRoot, cwd).ConfigureAwait(false);
+        _taskPlaced = await Workspace.PlaceTaskAsync(taskDir, RunsRoot, cwd, taskName).ConfigureAwait(false);
         return _taskPlaced.Root;
     }
 

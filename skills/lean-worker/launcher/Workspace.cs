@@ -28,9 +28,11 @@ namespace LeanWorker;
 // symbolic link followed below the runs root (or the .lean-worker anchor) refuses, naming it; the runs root (anchor) itself
 // may be a link only while it stays inside the folder that owns (holds) it: the real path must lie under that folder's
 // real path, and the markers are scanned along the real path. Row 2's root, when git found it strictly inside the
-// launcher's own workspace, must be registered there (NestedRepo; its own marker is the floor, so the floor cannot judge
-// it). (M2) A relative path is resolved only when the cwd's repository is not a nested one its enclosing working tree with a
-// .lean-worker does not register, and refused when it names a file under the cwd and another under the cwd's git root.
+// launcher's own workspace, is refused when that workspace or a working tree between them has a .lean-worker (NestedRepo;
+// its own marker is the floor, so the floor cannot judge it). (M2, fix round 2: no worktree or gitlink is proof, a worker can
+// forge either) A relative path is refused when the cwd's repository lies inside an enclosing working tree with a
+// .lean-worker, and when it names a file under the cwd and another under the cwd's git root. (n1) In the first two rows
+// the task file itself must not be a symbolic link: the task text comes from the folder that was placed.
 
 internal static class Workspace
 {
@@ -62,9 +64,10 @@ internal static class Workspace
     /// <summary>
     /// #376: places a task whose folder is <paramref name="taskDir"/> (the class rule) and checks it
     /// (<see cref="CheckTask"/>); a <see cref="LaunchException"/> (exit 2) when git's verdict is unknown, the folder does
-    /// not exist, or a git marker lies on its path below the floor.
+    /// not exist, or a git marker lies on its path below the floor. <paramref name="taskName"/> is the task file's name in
+    /// that folder.
     /// </summary>
-    internal static async Task<TaskPlace> PlaceTaskAsync(string taskDir, string? runsRoot, string cwd)
+    internal static async Task<TaskPlace> PlaceTaskAsync(string taskDir, string? runsRoot, string cwd, string taskName = ContinueFrom.TaskFile)
     {
         ArgumentNullException.ThrowIfNull(taskDir);
         string workspace = await RootRule.GitRootAsync(cwd, cwd, Unknown("the launcher's working directory", cwd)).ConfigureAwait(false);
@@ -79,7 +82,7 @@ internal static class Workspace
         TaskPlace placed = await InStateAsync(written, real, owners, cwd, workspace).ConfigureAwait(false)
             ?? (string.Equals(written, real, StringComparison.Ordinal) ? null : await InStateAsync(real, real, owners, cwd, workspace).ConfigureAwait(false))
             ?? new TaskPlace(await RootRule.GitRootAsync(real, cwd, Unknown("the task's folder", real)).ConfigureAwait(false), real, Floor: null);
-        return CheckTask(taskDir, placed);
+        return CheckTask(taskDir, placed, taskName);
     }
 
     /// <summary>
@@ -93,15 +96,23 @@ internal static class Workspace
     /// <summary>
     /// #376: the checks of a placed task (round 1 after <see cref="PlaceTaskAsync"/>, every later gate round on round 1's
     /// <paramref name="placed"/>): the task's folder still resolves to the real path it was placed at, and no git marker
-    /// lies in a folder from just below <see cref="TaskPlace.Floor"/> down to and including it. Returns
+    /// lies in a folder from just below <see cref="TaskPlace.Floor"/> down to and including it. For a task placed in launcher
+    /// state (a floor), the task file <paramref name="taskName"/> in that folder must not be a symbolic link (#376 n1). Returns
     /// <paramref name="placed"/>; else a <see cref="LaunchException"/> (exit 2).
     /// </summary>
-    internal static TaskPlace CheckTask(string taskDir, TaskPlace placed)
+    internal static TaskPlace CheckTask(string taskDir, TaskPlace placed, string taskName = ContinueFrom.TaskFile)
     {
         ArgumentNullException.ThrowIfNull(placed);
         RootRule.Recheck("--task: the task's folder", placed.Folder, ResolvedPath.Of(Path.GetFullPath(taskDir)), placed.Floor, placed.Root,
                          " (#376: the workspace root was placed for the folder round 1 found); look at it and launch again",
                          "#376: git would take that folder for a repository, and the launch would read the profiles and gates beside it");
+        string file = Path.Combine(placed.Folder, taskName);
+        if (placed.Floor is not null && new FileInfo(file).LinkTarget is { } target)
+        {
+            throw new LaunchException($"--task: the task file {ContextLine.Escape(file)} is a symbolic link (to {ContextLine.Escape(target)}) (#376: the task text must " +
+                                      "come from the folder that was placed in launcher state); put the task text itself there and launch again");
+        }
+
         return placed;
     }
 
@@ -144,8 +155,9 @@ internal static class Workspace
     /// followed below that anchor refuses, and so does a real path outside the folder holding the anchor (the anchor a link
     /// that leads out of it). The root is git's root of that folder (#243's verdict; the cwd really outside git); markers
     /// are refused from just below the root when it holds the task, else from just below that folder. A root git found
-    /// strictly inside the launcher's own <paramref name="workspace"/> must be registered there
-    /// (<see cref="NestedRepo.CheckEnclosingAsync"/>). Null when no such anchor lies on the path.
+    /// strictly inside the launcher's own <paramref name="workspace"/> is refused when that workspace or a working tree
+    /// between them has a <c>.lean-worker</c> (<see cref="NestedRepo.CheckEnclosingAsync"/>). Null when no such anchor lies
+    /// on the path.
     /// </summary>
     private static async Task<TaskPlace?> UnderStateAsync(string path, string real, IReadOnlyList<(string Root, string Owner)> owners, string cwd, string workspace)
     {
@@ -178,10 +190,10 @@ internal static class Workspace
         string floor = RootRule.Floor(real, root, parent) ?? throw Unresolved(root);
         if (ContinueFrom.SamePath(floor, root) && RootRule.Real(workspace) is { } own && ResolvedPath.IsAtOrUnder(floor, own) && !ContinueFrom.SamePath(floor, own))
         {
-            // #376 fix round 1: the root's own marker lies at the floor, where the scan does not look: compared with the
-            // launcher's workspace instead.
+            // #376: the root's own marker lies at the floor, where the scan does not look: compared with the launcher's
+            // workspace instead (fix round 2: refused whenever a tree up to that workspace has a .lean-worker).
             await NestedRepo.CheckEnclosingAsync(root, workspace, "--task",
-                "launch from inside that repository if its launcher state is meant").ConfigureAwait(false);
+                "if that nested checkout's launcher state is meant, start the launcher inside the nested checkout with the task's absolute path").ConfigureAwait(false);
         }
 
         return new TaskPlace(root, real, floor);
@@ -228,9 +240,9 @@ internal static class Workspace
     /// <c>.lean-worker/inbox/.../task.md</c> resolves from any subdirectory of the checkout.
     /// Returns the input unchanged when nothing matches, so the caller's own not-found error names
     /// exactly what was given.
-    /// #376 fix round 1: in a working tree, a relative path is refused (exit 2) when that tree is a repository nested in an
-    /// enclosing working tree with a .lean-worker that does not register it (M2, <see cref="NestedRepo.CheckEnclosingAsync"/>;
-    /// an absolute path is never checked), and when it names a file or folder both under the cwd and under the git root
+    /// #376: in a working tree, a relative path is refused (exit 2) when that tree lies inside an enclosing working tree
+    /// with a .lean-worker, whatever links it (M2, <see cref="NestedRepo.CheckEnclosingAsync"/>; an absolute path is never
+    /// checked), and when it names a file or folder both under the cwd and under the git root
     /// that are not the same (outside finding 1: a planted copy under a subfolder would replace the task text).
     /// </summary>
     public static async Task<string> ResolveRelativeAsync(string path, string cwd)
@@ -251,7 +263,7 @@ internal static class Workspace
 
         string shown = ContextLine.Escape(path);
         await NestedRepo.CheckEnclosingAsync(root, stopAt: null, $"the relative path {shown}",
-            "if that nested checkout is meant, give the path absolute; else look at it and launch from the enclosing working tree").ConfigureAwait(false);
+            "give the path absolute if the nested checkout is meant; else look at it and launch from the enclosing working tree").ConfigureAwait(false);
         string candidate = Path.Combine(root, path);
         bool there = File.Exists(candidate) || Directory.Exists(candidate);
         if (found && there && !ContinueFrom.SamePath(ResolvedPath.Of(here), ResolvedPath.Of(Path.GetFullPath(candidate))))
