@@ -198,6 +198,15 @@ task's folder — refuses the launch with exit 2 naming it: look at it, remove i
 git verdict the launcher cannot read (git failing in the cwd or the task's repo) refuses too. A
 marker a worker leaves in `.lean-worker/` during its run marks that run unverified (no `continue:`).
 
+Refused as well (exit 2): a `.lean-worker` versioned as its own repository (its `.git` is a marker
+on the task's path); a symbolic link below `.lean-worker` on the task's path (an `inbox/` or a task
+folder that is a link — write the task into a real folder); a `.lean-worker` that is a link leading
+out of its repository. A relative `--task` from a subfolder that is itself a repository is refused
+when the repository around it has a `.lean-worker` and does not register it (as a submodule
+gitlink or a worktree): give the task by its absolute path if that nested checkout is meant. A
+relative `--task` that names a file under the cwd and a different one under the git root is
+refused naming both. A link that appears in `.lean-worker/` during a run marks it unverified too.
+
 ### Runs in flight
 
 Below, `lw` stands for `dotnet run --project "<skill-dir>/launcher" -c Release --`. Every launch

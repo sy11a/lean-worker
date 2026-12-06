@@ -1141,24 +1141,49 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     worker's cwd) is by path, as for any workspace; the launcher's workspace is git's root of the cwd, which a
     marker planted between the repository and the cwd (a cwd below the repository's root) still moves, as it moves
     a `--task` launch.
-  - *#376, as built (`Workspace.PlaceTaskAsync`, `Workspace.CheckTask`, `RootRule`; `LaunchRun.ResolveWorkspaceAsync`
-    through `Options.TaskWorkspaceAsync`):* the root of a `--task` launch is placed by #373's rule, now shared
-    (`RootRule`: the verdict, the runs root owners, the floor, the marker scan; `ContinueRoot` uses it unchanged).
-    Before, it was git's nearest root of the task's folder, else the cwd, so a `.git` a worker left in `.lean-worker/`,
+  - *#376, as built (`Workspace.PlaceTaskAsync`, `Workspace.CheckTask`, `Workspace.ResolveRelativeAsync`, `RootRule`,
+    `NestedRepo`; `LaunchRun.ResolveWorkspaceAsync` through `Options.TaskWorkspaceAsync`; fix round 1 closes the
+    review's M1 and M2):* the root of a `--task` launch is placed by #373's rule, now shared (`RootRule`: the verdict,
+    the runs root owners, the floor, the marker scan, the re-check `RootRule.Recheck` of both flags). Before, it was
+    git's nearest root of the task's folder, else the cwd, so a `.git` a worker left in `.lean-worker/`,
     `.lean-worker/inbox/` or the task's folder made that folder the next launch's root, with the `profiles.json`
     (model, budget, write scope, tools, gates) beside it. First the launcher's own workspace W, as for #373 (an unknown
-    verdict refused, exit 2). Then, by the real path of the task's folder (a folder that does not exist is refused
-    as "task file not found", exit 2):
+    verdict refused, exit 2). A relative `--task` (or relative `--continue-from` path) is resolved first (below). Then
+    the task's folder is placed by its absolute path **as written** (`Path.GetFullPath`, no link resolved; a folder
+    that does not exist is refused as "task file not found", exit 2) against the runs roots known from the cwd (each in
+    its listed and its real form) and the folders named `.lean-worker` on it; only a written path that crosses no
+    launcher state is placed again by its real path (the same rows, then the last one):
 
-    | the task's folder lies | the root is | markers refused in |
-    |---|---|---|
-    | under a runs root known from the cwd (`--runs-root`, else `.lean-worker`, from the cwd and, relative, from W; without `--runs-root` each worktree's `.lean-worker`) that lies in the workspace owning it | that workspace (W, or the worktree) | every folder from just below the root down to and including the task's folder |
-    | else under a folder named `.lean-worker`, or under a known runs root outside its owner (an absolute `--runs-root` elsewhere); the innermost such anchor | git's root of the anchor's parent under #243's verdict (unknown refused), really outside git the cwd | every folder from just below that root down to the task's folder; from just below the anchor's parent when the root does not hold the task |
-    | anywhere else (no launcher state on the path) | git's root of the task's folder under #243's verdict (unknown refused), really outside git the cwd | none (git takes the nearest marker itself): the rule before #376 plus the verdict |
+    | the task's path (as written) lies | the root is | refused (exit 2) | markers refused in |
+    |---|---|---|---|
+    | under a runs root known from the cwd (`--runs-root`, else `.lean-worker`, from the cwd and, relative, from W; without `--runs-root` each worktree's `.lean-worker`) that lies in the workspace owning it | that workspace (W, or the worktree) | a symbolic link followed below the runs root (naming it); a runs root that lies in its owner as written but whose real path (or the task's) leads out of the owner's real path | every folder from just below the root down to and including the task's folder, along its real path |
+    | else under a folder named `.lean-worker`, or under a known runs root outside its owner (an absolute `--runs-root` elsewhere); the innermost such anchor | git's root of the folder holding the anchor under #243's verdict (unknown refused), really outside git the cwd | a link followed below the anchor; a real path outside the folder holding the anchor; a root git found strictly inside W that W does not register (when W, or a working tree between, has a `.lean-worker`: `NestedRepo`) | every folder from just below that root down to the task's folder; from just below the anchor's folder when the root does not hold the task |
+    | anywhere else (no launcher state on the path, as written or real) | git's root of the task's folder under #243's verdict (unknown refused), really outside git the cwd | | none (git takes the nearest marker itself): the rule before #376 plus the verdict |
 
-    A marker (`.git` folder or file, `HEAD`, `commondir`, as `GitPlaces.Entries`; an empty `.git` folder is none)
-    refuses the launch (exit 2, naming it). A later gate round keeps round 1's root, and checks again that the task's
-    folder resolves to the same real path and that no marker lies below the floor. What each use gets: a task in the
+    What a link may still do: a link at or above the runs root (the runs root itself, `.lean-worker` a link, or a link
+    in the path to the repository) is followed; `.lean-worker` itself a link is kept only while its target lies in the
+    folder that owns it (the owner stays that workspace, and the markers are scanned along the real path, so a
+    `.lean-worker` that leads to `R/scratch` with `R/scratch/.git` is refused by the marker). Row 2's own root: its
+    marker lies at the floor, where the scan does not look, so that root is compared with W instead: a root strictly
+    inside W must be reachable from W through registered links (below), else the launch is refused; launch from
+    inside that repository if its launcher state is meant. A marker (`.git` folder or file, `HEAD`, `commondir`, as
+    `GitPlaces.Entries`; an empty `.git` folder is none) refuses the launch (exit 2, naming it). A later gate round
+    keeps round 1's root, and checks again that the task's folder resolves to the same real path and that no marker
+    lies below the floor.
+
+    A relative path (`Workspace.ResolveRelativeAsync`, M2): inside a working tree W (git's root of the cwd), the path
+    is refused (exit 2) when W is a repository nested in an enclosing working tree that has a `.lean-worker` folder
+    and does not register it (`NestedRepo.CheckEnclosingAsync`): registered is a worktree in the enclosing tree's
+    `git worktree list`, or a gitlink (mode 160000) at that path in its `HEAD` tree, never `.gitmodules` alone. The
+    probe goes up one enclosing working tree at a time (git's root of the folder above the last one, each strictly
+    above it, so it ends at the file system root at the latest) until git says "outside"; every link of the chain must
+    be registered up to the first enclosing tree with a `.lean-worker` (an enclosing tree without one, such as a
+    dotfiles repository in the home folder, refuses nothing by itself); an unknown verdict of a folder on the way, or
+    of the registration, refuses. The message names W and the enclosing tree and says to give the path absolute if
+    the nested checkout is meant: an absolute `--task` is never probed. A relative path that names a file or folder
+    both under the cwd and under W, and they are not the same (by real path), is refused naming both (a copy planted
+    under a subfolder would replace the task text); one that exists in one place only resolves as before. What each
+    use gets: a task in the
     repository's own `.lean-worker` from its root or a subfolder: that repository, as before; a task in another
     repository's `.lean-worker` by its path (the cwd elsewhere, `--runs-root` not given or given as that runs root):
     that repository, as before; a task in a worktree's `.lean-worker`: that worktree, as before; `--worktree`: the
@@ -1166,19 +1191,27 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     the cwd, as before (now with the markers below the runs root's parent refused); a task
     outside launcher state (a submodule, a nested checkout, a scratch folder): git's root of its folder, else the cwd,
     as before. Behaviour changes: git's unknown verdict over the cwd or the task's folder refuses (before: the cwd);
-    a nested repository inside launcher state (a scratch repository in a run dir holding a task) is refused. The cwd
-    route of #373: a marker planted between the repository and a cwd below its root still moves W, but a task in the
-    repository's own `.lean-worker` then lies under no runs root of W and is placed by its `.lean-worker` anchor (the
-    repository, the scan from just below it), so the plant moves the root only for a task that lies under the
-    planted folder's own runs root; that, and a relative `--task` that the cwd resolves into the planted folder, stay
-    open. Run end: the launcher scans its state folders (the workspace's `.lean-worker`, the invoking repository's
-    with `--worktree`, the runs root; each at its real path, then two levels down: the inbox and the runs folder, a
-    task's folder and a run dir; no link followed; at most `GitPlaces.BelowFolders` folders) before the worker and
-    after it (`GitPlaces.Below`, `RepoToken.AppearedBelow`), inside git or out; a marker that appeared, or a scan that
-    could not judge, sets `git_metadata_verified: false` with a note, so neither `continue:` nor `escalate:` is
-    offered and `--continue-from` refuses the run (#114's unverified refusal). Not the tamper mark: nothing in the
-    watched git metadata changed, and git-status passes do not read a nested repository's config. A v2 run dir in
-    the state directory is not scanned at run end (#373's marker rule refuses it at `--continue-from`).
+    a nested repository inside launcher state (a scratch repository in a run dir holding a task, a `.lean-worker`
+    versioned as its own repository) is refused; a symbolic link below `.lean-worker` on the task's path (an inbox
+    or a task folder that is a link) is refused, as is a `.lean-worker` or `--runs-root` that is a link leading out of
+    the folder that holds it; a relative path from a nested repository its enclosing tree with `.lean-worker` does not
+    register, and a relative path that names two different files, are refused. `--continue-from` given as a path
+    (#373's last row, the review's outside finding 2): a run dir whose written path lies in a known runs root is
+    refused when its resolution follows a link below that runs root's `runs/` folder (`ContinueRoot.RefuseLinkInRunsRoot`;
+    `runs/` itself a link stays #373's); a run id is unchanged (pinned). Left open: a run dir given as a path deeper
+    than `runs/<run>` in a runs root, without a link, is still placed by git's root of its real folder; a marker
+    planted between the repository and a cwd below its root still moves W for an absolute `--task` (the relative one
+    is now refused unless registered). Run end: the launcher scans its state folders (the workspace's `.lean-worker`,
+    the invoking repository's with `--worktree`, the runs root; each at its real path, then two levels down: the inbox
+    and the runs folder, a task's folder and a run dir; no link followed, but every symbolic link to a folder, or a
+    dangling one, in a folder it lists is recorded; at most `GitPlaces.BelowFolders` folders) before the worker and
+    after it (`GitPlaces.BelowWithLinks`, `RepoToken.BelowVerdict`), inside git or out; a marker or such a link that
+    appeared, or a scan that could not judge, sets `git_metadata_verified: false` with a note (a new link is named in
+    its own note), so neither `continue:` nor `escalate:` is offered and `--continue-from` refuses the run (#114's
+    unverified refusal). A marker or link that was already there before the run is named in a note (m3) and not
+    blamed on the run (`git_metadata_verified` unchanged). Not the tamper mark: nothing in the watched git metadata
+    changed, and git-status passes do not read a nested repository's config. A v2 run dir in the state directory is
+    not scanned at run end (#373's marker rule refuses it at `--continue-from`).
   - *#374 n1, as built (`ContinueFrom.ContinueValueAsync`):* the `continue:` and `escalate:` lines name the run by its
     run id when the run index, from the launcher's cwd, resolves that run id to this very run dir (so the next
     launch takes the pinned route), else by its absolute path (any failure of the lookup gives the path).

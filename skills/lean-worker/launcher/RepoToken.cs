@@ -48,21 +48,22 @@ internal static class RepoToken
 
     /// <summary>
     /// #376: the git markers in the launcher state folders <paramref name="tops"/> and the folders below them, taken before
-    /// the worker (<see cref="GitPlaces.Below"/>; null when that cannot be judged), for <see cref="AppearedBelow"/>.
+    /// the worker, with the symbolic links to folders there (<see cref="GitPlaces.BelowWithLinks"/>; null when that cannot be
+    /// judged), for <see cref="BelowVerdict"/>.
     /// </summary>
-    public static IReadOnlyList<string>? MarkersBelow(IEnumerable<string> tops) => GitPlaces.Below(tops);
+    public static IReadOnlyList<string>? MarkersBelow(IEnumerable<string> tops) => GitPlaces.BelowWithLinks(tops);
+
+    /// <summary>
+    /// #376 fix round 1: the run-end verdict over the launcher state folders <paramref name="tops"/> since
+    /// <paramref name="before"/> (from <see cref="MarkersBelow"/>): unverified when a marker or a link appeared or a scan
+    /// could not judge, and the notes to add (<see cref="GitPlaces.BelowVerdict"/>).
+    /// </summary>
+    public static (bool Unverified, List<string> Notes) BelowVerdict(IReadOnlyList<string>? before, IEnumerable<string> tops) => GitPlaces.BelowVerdict(before, tops);
 
     /// <summary>
     /// #376: the launcher state folders a run watches below its workspace (<see cref="GitPlaces.StateFolders"/>).
     /// </summary>
     public static List<string> StateFolders(string workspace, string? invoking, string runsRoot) => GitPlaces.StateFolders(workspace, invoking, runsRoot);
-
-    /// <summary>
-    /// #376: whether a git marker appeared in or below the launcher state folders <paramref name="tops"/> since
-    /// <paramref name="before"/> (from <see cref="MarkersBelow"/>), checked after the worker without running git; true
-    /// when that cannot be told (<see cref="GitPlaces.AppearedBelow"/>).
-    /// </summary>
-    public static bool AppearedBelow(IReadOnlyList<string>? before, IEnumerable<string> tops) => GitPlaces.AppearedBelow(before, tops);
 
     /// <summary>
     /// Replaces every <see cref="Token"/> in each entry with <paramref name="root"/>. An entry containing

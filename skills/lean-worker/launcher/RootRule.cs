@@ -4,6 +4,9 @@
 // whose .lean-worker it is; and a git marker (`.git` folder or file, `HEAD`, `commondir`, as GitPlaces.Entries finds them;
 // an empty `.git` folder is none) in a folder from just below the root (the floor) down to and including the placed folder
 // refuses the launch, since git would take that folder for a repository. Nothing here follows a recorded pointer.
+// #376 fix round 1 (M1): a path is placed by its absolute path AS WRITTEN against the runs roots (their listed and their
+// real forms; Holding); a symbolic link followed below the launcher state that holds it refuses (LinkBelow); and a later
+// round re-checks a placing the same way for both flags (Recheck).
 
 namespace LeanWorker;
 
@@ -31,21 +34,48 @@ internal static class RootRule
     }
 
     /// <summary>
-    /// The first runs root known from <paramref name="cwd"/> (<see cref="ContinueFrom.RunsRootOwnersAsync"/>, in its
-    /// order) that <paramref name="holds"/> accepts (given the runs root as listed, not resolved, and its owner), with the
-    /// workspace that owns it; null when none does.
+    /// #376 fix round 1: the form of the folder <paramref name="top"/> (its full path as listed, else its real path) at or
+    /// under which <paramref name="written"/> (a full path, no link resolved) lies; null when it lies under neither.
     /// </summary>
-    internal static async Task<(string RunsRoot, string Owner)?> OwnerAsync(string? runsRoot, string cwd, string workspace, Func<string, string, bool> holds)
+    internal static string? Holding(string written, string top)
     {
-        foreach ((string root, string owner) in await ContinueFrom.RunsRootOwnersAsync(runsRoot, cwd, workspace).ConfigureAwait(false))
+        string listed = Path.TrimEndingDirectorySeparator(Path.GetFullPath(top));
+        if (ResolvedPath.IsAtOrUnder(written, listed))
         {
-            if (holds(root, owner))
-            {
-                return (root, owner);
-            }
+            return listed;
         }
 
-        return null;
+        return Real(top) is { } real && ResolvedPath.IsAtOrUnder(written, real) ? real : null;
+    }
+
+    /// <summary>
+    /// #376 fix round 1: the first symbolic link followed, resolving <paramref name="written"/>, below
+    /// <paramref name="top"/> (a form of a folder <paramref name="written"/> lies at or under, as <see cref="Holding"/>
+    /// gives it), at its real location (escaped for display); null when none is. A link at or above <paramref name="top"/>
+    /// (the top itself a link, a link in the path to it) is not below it. Resolving <paramref name="top"/> walks the same
+    /// components first, so its links are the first ones <paramref name="written"/>'s resolution follows.
+    /// </summary>
+    internal static string? LinkBelow(string written, string top)
+    {
+        _ = ResolvedPath.OfWithLinks(written, out IReadOnlyList<string> links);
+        _ = ResolvedPath.OfWithLinks(Path.GetFullPath(top), out IReadOnlyList<string> above);
+        return links.Count > above.Count ? ContextLine.Escape(links[above.Count]) : null;
+    }
+
+    /// <summary>
+    /// #376 fix round 1: the refusal (a <see cref="LaunchException"/>, exit 2) of a link <see cref="LinkBelow"/> finds below
+    /// <paramref name="top"/> on <paramref name="written"/>'s path, given with <paramref name="flag"/>.
+    /// </summary>
+    internal static void RefuseLinkBelow(string flag, string written, string top)
+    {
+        if (LinkBelow(written, top) is not { } link)
+        {
+            return;
+        }
+
+        throw new LaunchException($"{flag}: the path {ContextLine.Escape(written)} follows the symbolic link {link} below the launcher state " +
+                                  $"{ContextLine.Escape(top)} (#376: a link there would move the workspace root to wherever it leads); " +
+                                  "give the path without it, or look at it, remove it, and launch again");
     }
 
     /// <summary>
@@ -77,6 +107,31 @@ internal static class RootRule
         return entries.FirstOrDefault(e => Path.GetDirectoryName(e) is { } dir && !ContinueFrom.SamePath(dir, floor) && ResolvedPath.IsAtOrUnder(dir, floor)) is { } marker
             ? ContextLine.Escape(marker)
             : null;
+    }
+
+    /// <summary>
+    /// #373, #376: the re-check of a placed folder (round 1 after placing it, every later gate round on round 1's placing),
+    /// shared by a continued run and a <c>--task</c> launch: <paramref name="real"/> (the folder's real path now) must still
+    /// be <paramref name="placed"/>, and no git marker may lie in a folder from just below <paramref name="floor"/> (none
+    /// when null) down to and including it. <paramref name="subject"/> starts each refusal ("--task: the task's folder"),
+    /// <paramref name="moved"/> ends the first, <paramref name="why"/> explains the second. A refusal is a
+    /// <see cref="LaunchException"/> (exit 2).
+    /// </summary>
+    internal static void Recheck(string subject, string placed, string real, string? floor, string root, string moved, string why)
+    {
+        string shown = ContextLine.Escape(placed);
+        if (!ContinueFrom.SamePath(real, placed))
+        {
+            throw new LaunchException($"{subject} {shown} now resolves to {ContextLine.Escape(real)}{moved}");
+        }
+
+        if (floor is null || MarkerBelow(real, floor) is not { } marker)
+        {
+            return;
+        }
+
+        throw new LaunchException($"{subject} {shown} (workspace root {ContextLine.Escape(root)}) has a git marker on its path below " +
+                                  $"{ContextLine.Escape(floor)}: {marker} ({why}); look at it, remove it, and launch again");
     }
 
     /// <summary>

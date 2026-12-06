@@ -15,7 +15,9 @@
 // is used. No pin is needed for any of this: it runs off Linux too. On Linux a run dir the index resolved is then opened
 // again and must still be the folder that was validated (ContinueFrom.RootRefusal). A gate round after the first keeps
 // round 1's root and checks the markers and the pin again (Check). #376: the verdict, the runs root owners, the floor and
-// the marker scan are RootRule's, shared with a --task launch (Workspace.PlaceTaskAsync).
+// the marker scan are RootRule's, shared with a --task launch (Workspace.PlaceTaskAsync). #376 fix round 1: a run dir given
+// as a path that, as written, lies in a known runs root is refused when its resolution follows a symbolic link below that
+// runs root's runs/ folder (RefuseLinkInRunsRoot); the re-check of a later round is RootRule.Recheck, the --task one too.
 
 namespace LeanWorker;
 
@@ -44,7 +46,13 @@ internal static class ContinueRoot
         // an unknown verdict refused (git failing is not outside git).
         string workspace = await RootRule.GitRootAsync(cwd, cwd, Unknown("the launcher's working directory", cwd)).ConfigureAwait(false);
         string real = pinned?.Path ?? ResolvedPath.Of(Path.GetFullPath(runDir));
-        Placed placed = await InRunsRootAsync(real, runsRoot, cwd, workspace).ConfigureAwait(false) ?? InStateDir(real, workspace, env)
+        IReadOnlyList<(string Root, string Owner)> owners = await ContinueFrom.RunsRootOwnersAsync(runsRoot, cwd, workspace).ConfigureAwait(false);
+        if (pinned is null)
+        {
+            RefuseLinkInRunsRoot(Path.TrimEndingDirectorySeparator(Path.GetFullPath(runDir)), owners);
+        }
+
+        Placed placed = InRunsRoot(real, owners) ?? InStateDir(real, workspace, env)
             ?? (pinned is null
                 ? new Placed(await RootRule.GitRootAsync(real, workspace, Unknown("the run dir", real)).ConfigureAwait(false), real, Floor: null)
                 : throw new LaunchException($"--continue-from: the run dir {ContextLine.Escape(real)} lies in no runs root known from {ContextLine.Escape(cwd)} " +
@@ -63,38 +71,51 @@ internal static class ContinueRoot
     internal static Placed Check(string runDir, ContinueFrom.ValidatedRun? pinned, Placed placed)
     {
         ArgumentNullException.ThrowIfNull(placed);
-        string shown = ContextLine.Escape(placed.RunDir);
         string real = pinned?.Path ?? ResolvedPath.Of(Path.GetFullPath(runDir));
-        if (!ContinueFrom.SamePath(real, placed.RunDir))
-        {
-            throw new LaunchException($"--continue-from: the run dir {shown} now resolves to {ContextLine.Escape(real)}" + Ending);
-        }
-
-        if (placed.Floor is { } floor && RootRule.MarkerBelow(real, floor) is { } marker)
-        {
-            throw new LaunchException($"--continue-from: the run dir {shown} (workspace root {ContextLine.Escape(placed.Root)}) has a git marker on its path below " +
-                                      $"{ContextLine.Escape(floor)}: {marker} (#373: git would take that folder for a repository); look at it, remove it, and launch again");
-        }
-
+        RootRule.Recheck("--continue-from: the run dir", placed.RunDir, real, placed.Floor, placed.Root, Ending, "#373: git would take that folder for a repository");
         bool under = ResolvedPath.IsAtOrUnder(real, RootRule.Real(placed.Root) ?? placed.Root);
         string? refused = pinned is null ? null : ContinueFrom.RootRefusal(pinned, under ? placed.Root : null);
         return refused is null ? placed : throw new LaunchException(refused);
     }
 
     /// <summary>
-    /// The run placed in the runs root that holds it directly (<c>&lt;runs-root&gt;/runs/&lt;run&gt;</c>), among those known
-    /// from <paramref name="cwd"/>, with the workspace that owns it; null when none does.
+    /// #376 fix round 1 (the review's outside finding 2): a run dir given as a path is refused (exit 2) when, written as it
+    /// was given (<paramref name="written"/>, no link resolved), it lies in a known runs root (<paramref name="owners"/>,
+    /// listed or real form) and its resolution follows a symbolic link below that runs root's <c>runs/</c> folder (below the
+    /// runs root itself for a path outside <c>runs/</c>): the run dir would be placed wherever the link leads. A link at
+    /// <c>runs/</c> or above it is #373's and stays allowed.
     /// </summary>
-    private static async Task<Placed?> InRunsRootAsync(string real, string? runsRoot, string cwd, string workspace)
+    private static void RefuseLinkInRunsRoot(string written, IReadOnlyList<(string Root, string Owner)> owners)
+    {
+        foreach ((string root, _) in owners)
+        {
+            if (RootRule.Holding(written, root) is { } form)
+            {
+                RootRule.RefuseLinkBelow("--continue-from", written, RootRule.Holding(written, Path.Combine(form, "runs")) ?? form);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The run placed in the runs root that holds it directly (<c>&lt;runs-root&gt;/runs/&lt;run&gt;</c>), among those known
+    /// from the cwd (<paramref name="owners"/>, the first that holds it), with the workspace that owns it; null when none does.
+    /// </summary>
+    private static Placed? InRunsRoot(string real, IReadOnlyList<(string Root, string Owner)> owners)
     {
         if (Path.GetDirectoryName(real) is not { } parent || Path.GetDirectoryName(parent) is not { } realRunsRoot)
         {
             return null;
         }
 
-        (string, string Owner)? found = await RootRule.OwnerAsync(runsRoot, cwd, workspace,
-            (root, _) => RootRule.Real(Path.Combine(root, "runs")) is { } runs && ContinueFrom.SamePath(parent, runs)).ConfigureAwait(false);
-        return found is { } owned ? PlacedIn(real, owned.Owner, Path.GetDirectoryName(realRunsRoot) ?? realRunsRoot) : null;
+        foreach ((string root, string owner) in owners)
+        {
+            if (RootRule.Real(Path.Combine(root, "runs")) is { } runs && ContinueFrom.SamePath(parent, runs))
+            {
+                return PlacedIn(real, owner, Path.GetDirectoryName(realRunsRoot) ?? realRunsRoot);
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

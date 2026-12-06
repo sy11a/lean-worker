@@ -146,7 +146,8 @@ internal sealed class LaunchRun
     private bool _gitAppeared;
 
     // #376: the launcher state folders watched below the workspace (its .lean-worker, the invoking repository's with
-    // --worktree, the runs root), and the git markers in and below them when the probe ran (RepoToken.AppearedBelow compares).
+    // --worktree, the runs root), and the git markers and folder links in and below them when the probe ran
+    // (RepoToken.BelowVerdict compares).
     private List<string> _stateTops = [];
     private IReadOnlyList<string>? _gitBelow;
 
@@ -1516,11 +1517,11 @@ internal sealed class LaunchRun
     {
         // #376: below the workspace too, inside git or out: a marker that appeared in the launcher's state folders (the
         // inbox, the runs folder, a run dir) would place the next launch's root there.
-        if (RepoToken.AppearedBelow(_gitBelow, _stateTops))
-        {
-            _gitAppeared = true;
-            _notes.Add(GitEntryAppearedBelow);
-        }
+        // #376 fix round 1: a symbolic link to a folder that appeared there counts too (named in its note), and the markers
+        // and links that were there before the run are named, not blamed on it (m3).
+        (bool unverified, List<string> belowNotes) = RepoToken.BelowVerdict(_gitBelow, _stateTops);
+        _gitAppeared |= unverified;
+        _notes.AddRange(belowNotes);
 
         if (!_gitOutside || !RepoToken.Appeared(_gitEntries, _workspaceRoot))
         {
@@ -1535,13 +1536,6 @@ internal sealed class LaunchRun
     /// The note when a <c>.git</c> entry appeared along the workspace's path while the worker ran (#243).
     /// </summary>
     private const string GitEntryAppeared = "git: a .git entry appeared in the workspace (or a folder above it) during the run; its git metadata is not verified";
-
-    /// <summary>
-    /// #376: the note when a git marker appeared in the launcher's state folders below the workspace during the run (or
-    /// the scan could not tell).
-    /// </summary>
-    private const string GitEntryAppearedBelow = "git: a git marker (.git, HEAD, commondir) appeared in the launcher's state folders (.lean-worker, the runs root) during the run, " +
-                                                 "or they could not be scanned; its git metadata is not verified and the next launch from there is refused until it is removed";
 
     /// <summary>
     /// The note when the changed-files pass is skipped: the run changed the repository's own git
