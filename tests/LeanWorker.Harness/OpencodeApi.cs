@@ -13,6 +13,7 @@ namespace LeanWorker.Harness;
 internal sealed class OpencodeApi : IDisposable
 {
     private static readonly TimeSpan _callLimit = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan _promptLimit = TimeSpan.FromSeconds(60);
 
     private readonly HttpClient _client;
 
@@ -63,12 +64,16 @@ internal sealed class OpencodeApi : IDisposable
     }
 
     /// <summary>
-    /// <paramref name="method"/> <paramref name="path"/> with an optional JSON body; at most 15 s.
+    /// <paramref name="method"/> <paramref name="path"/> with an optional JSON body; at most 15 s, and 60 s for a
+    /// prompt POST, so that a load spike on the host does not fail a case (issue #377). Nothing is sent again: a prompt
+    /// the server did take would then run twice.
     /// </summary>
     public async Task<Answer> SendAsync(HttpMethod method, string path, JsonNode? body, CancellationToken cancel)
     {
+        ArgumentNullException.ThrowIfNull(path);
+        TimeSpan callLimit = method == HttpMethod.Post && path.EndsWith("/prompt", StringComparison.Ordinal) ? _promptLimit : _callLimit;
         using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        limit.CancelAfter(_callLimit);
+        limit.CancelAfter(callLimit);
         using HttpRequestMessage request = new(method, path);
         if (body is not null)
         {
@@ -86,7 +91,7 @@ internal sealed class OpencodeApi : IDisposable
         }
         catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
         {
-            return new Answer(0, "no answer within " + _callLimit.TotalSeconds.ToString(CultureInfo.InvariantCulture) + " s");
+            return new Answer(0, "no answer within " + callLimit.TotalSeconds.ToString(CultureInfo.InvariantCulture) + " s");
         }
     }
 

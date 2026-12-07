@@ -213,7 +213,16 @@ USE_TOOL=read:{"filePath": <a file in the work folder>}` (the `read` tool is wha
 permissions allow for `Read`; `SLOW=2` keeps the answer step at the stub when the stop comes). Run 2026-12-05: three
 `step_finish` lines with all-zero tokens, then the stop: `status: no-usage`, worker `exit_code` 137, launcher exit 1,
 `no_usage_steps_max` 3, the evidence line `- no-usage: 3 steps in a row without token numbers`, cost $0. The run took
-1m31s to 2m33s across runs for about 8 s of stub time (not investigated; the rule-level 1.19.6 runs above take seconds).
+1m31s to 2m33s across runs for about 8 s of stub time.
+
+**Where that time went (#347, 2026-12-07):** 1.19.6 installs `@opencode-ai/plugin` from the npm registry into its
+config folder, which the launcher makes anew for every run. Launch time: 110 s and 107 s as built; 9.1 s with the
+installed tree moved into the config folder; 9.3 s with `offline=true` in the rig HOME's `.npmrc` (the install fails at
+once, `background dependency install failed` in opencode's log). As built, the install was complete after about 10 s;
+the ~90 s that follow it are **unexplained**. `V1LaunchRig` writes that `.npmrc` by design: the rig runs offline, and
+the launcher's plugin is self-contained (it imports only node's own modules), so it loads without the package
+(HX-C6-no-usage-launch asserts that its tool hook wrote `hook.log`). Whether a real first v1 launch pays the same time
+was not measured: issue #392.
 
 The five HX-M7 cases (phase 3, P3-00) are in `SessionConfigCases.cs` and `PluginLoadCases.cs`, with helpers in
 `M7Probe.cs` and probe plugins in `fixtures/2.4.2/plugins/`. Unlike the sections above, they do **not** assert their

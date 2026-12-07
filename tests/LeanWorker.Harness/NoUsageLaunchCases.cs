@@ -57,5 +57,11 @@ public sealed class NoUsageLaunchCases
             && reads.TrueForAll(l => MeasureRig.Text(l["part"]?["state"]?["status"]) is not "error"),
             "the read tool steps did not run: " + string.Join('\n', reads.Select(l => l.ToJsonString())) + "\n" + seen);
         Assert.True(rig.Stub.AgentBodies.Count >= 3, "the stub saw fewer than three agent calls\n" + seen);
+
+        // #347: the rig's npm is offline, and the launcher's plugin loaded all the same: its tool hook wrote hook.log.
+        string log = Path.Combine(runDir, "hook.log");
+        string[] hooks = File.Exists(log) ? await File.ReadAllLinesAsync(log, cancel) : [];
+        GuardRun.Note(nameof(HX_C6_no_usage_launchAsync), "hook.log:\n" + string.Join('\n', hooks));
+        Assert.True(hooks.Where(l => l.EndsWith(" read", StringComparison.Ordinal)).Skip(1).Any(), "the plugin's tool hook did not fire for the reads\n" + seen);
     }
 }
