@@ -1,8 +1,11 @@
 // Spec V3: the plugins of the v2 home's global config are pinned. Every entry of `plugin` and `plugins` (2.4.2 reads
 // both) is a local plugin folder <home>/plugins/<name> whose content hash is listed for the server's version in
-// opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would
-// install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed top-level
-// keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the home root
+// opencode-versions.json, or (#239/#351, the 2026-12-07 ruling) a `-<id>` removal of a plugin by id that names no
+// pinned plugin — the configuration that keeps 2.4.2's worktree tools away without the guard; an npm plugin
+// (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would install it with bun into unhashed
+// node_modules). The config has "update": "disable" and only the allowed top-level keys (`policies` allowed in its
+// deny-only form, CheckPolicies), its folder holds only opencode.json and service.json, <home>/.opencode is absent or
+// empty, and the home root
 // holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
 // lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
@@ -132,9 +135,28 @@ internal static class PluginPins
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
     /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>experimental.hook</c>). <c>formatter</c>,
     /// <c>lsp</c> and <c>snapshots</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
-    /// <c>opencode2 install</c> writes no other key.
+    /// <c>policies</c> (#239/#351, the 2026-12-07 ruling) is allowed in its deny-only form (<see cref="CheckPolicies"/>:
+    /// an explicit denial is the configuration that keeps 2.4.2's worktree tools away without the guard, and a deny
+    /// can never allow anything or load code). <c>opencode2 install</c> writes no other key.
     /// </summary>
-    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "compaction"];
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "compaction", "policies"];
+
+    /// <summary>
+    /// The only <c>action</c> values a <c>policies</c> entry may carry (2.4.2's Config.InfoEncoded enum of the pinned
+    /// openapi.json; a deny on any of them only refuses).
+    /// </summary>
+    public static readonly string[] PolicyActions =
+        ["provider.use", "tool.use", "integration.connect", "integration.use", "mcp.use", "skill.use", "plugin.use", "websearch.use"];
+
+    /// <summary>
+    /// The most <c>policies</c> entries the check reads.
+    /// </summary>
+    public const int MaxPolicies = 100;
+
+    /// <summary>
+    /// The longest <c>policies</c> resource string the check reads.
+    /// </summary>
+    public const int MaxPolicyResourceLength = 400;
 
     /// <summary>
     /// R5 (P3-13): <c>compaction</c>, when present, is exactly <c>{"buffer": "&lt;N&gt;%"}</c> with N from 1 to 99 (the
@@ -155,6 +177,65 @@ internal static class PluginPins
         }
 
         throw new LaunchException($"{file}: compaction must be exactly {{\"buffer\": \"<1-99>%\"}} (V3, spec R5), got {ContextLine.Shown(node)}; run LeanWorker opencode2 install");
+    }
+
+    /// <summary>
+    /// #239/#351 (the 2026-12-07 ruling): <c>policies</c>, when present, is accepted in its deny-only form: an array
+    /// of at most <see cref="MaxPolicies"/> entries, each an object with exactly the keys <c>action</c>,
+    /// <c>resource</c> and <c>effect</c> (2.4.2's Config.InfoEncoded, additionalProperties false), <c>action</c> one of
+    /// <see cref="PolicyActions"/>, <c>effect</c> exactly <c>"deny"</c> (an allow would grant a tool or provider the
+    /// floor does not, so it refuses), and <c>resource</c> a string of at most
+    /// <see cref="MaxPolicyResourceLength"/> characters with no control, line-break or bidi character in it. This is
+    /// the configuration that keeps 2.4.2's worktree tools away without the guard
+    /// (<c>{"action": "tool.use", "resource": "opencode_worktree_remove", "effect": "deny"}</c>; the floor carries the
+    /// same deny, FloorV2.WorktreeTools); a deny can never allow anything or load code, so the trusted config widens
+    /// no further. Any other shape refuses (exit 2).
+    /// </summary>
+    private static void CheckPolicies(JsonNode? node, string file)
+    {
+        if (node is not JsonArray list)
+        {
+            throw new LaunchException($"{file}: policies must be an array of {{action, resource, effect}} denies (V3, #239), got {ContextLine.Kind(node)}");
+        }
+
+        if (list.Count > MaxPolicies)
+        {
+            throw new LaunchException($"{file}: policies holds more than {MaxPolicies.ToString(CultureInfo.InvariantCulture)} entries (V3, #239)");
+        }
+
+        for (int i = 0; i < list.Count; i++)
+        {
+            string where = $"policies[{i.ToString(CultureInfo.InvariantCulture)}]";
+            if (list[i] is not JsonObject policy)
+            {
+                throw new LaunchException($"{file}: {where} must be an object of exactly action, resource and effect (V3, #239), got {ContextLine.Kind(list[i])}");
+            }
+
+            if (policy.Select(p => p.Key).FirstOrDefault(k => k is not ("action" or "resource" or "effect")) is { } other)
+            {
+                throw new LaunchException($"{file}: {where} holds the key \"{ContextLine.Escape(other)}\", which a policies entry does not take (V3, #239); remove it");
+            }
+
+            if (Json.Str(policy, "action") is not { } action || !PolicyActions.Contains(action, StringComparer.Ordinal))
+            {
+                throw new LaunchException($"{file}: {where} action must be one of {string.Join(", ", PolicyActions)} (V3, #239), got {(policy.ContainsKey("action") ? ContextLine.Shown(policy["action"]) : "nothing")}");
+            }
+
+            if (Json.Str(policy, "effect") is not "deny")
+            {
+                throw new LaunchException($"{file}: {where} effect must be exactly \"deny\" (V3, #239: only a denial is accepted, an allow would grant what the floor does not), got {(policy.ContainsKey("effect") ? ContextLine.Shown(policy["effect"]) : "nothing")}");
+            }
+
+            if (Json.Str(policy, "resource") is not { } resource)
+            {
+                throw new LaunchException($"{file}: {where} resource must be a string (V3, #239), got {(policy.ContainsKey("resource") ? ContextLine.Shown(policy["resource"]) : "nothing")}");
+            }
+
+            if (resource.Length > MaxPolicyResourceLength || resource.Any(c => ContextLine.Refused(c)))
+            {
+                throw new LaunchException($"{file}: {where} resource holds a control, line-break or bidi character, or is longer than {MaxPolicyResourceLength.ToString(CultureInfo.InvariantCulture)} characters (V3, #239)");
+            }
+        }
     }
 
     /// <summary>
@@ -270,6 +351,10 @@ internal static class PluginPins
         }
 
         CheckCompaction(doc, file);
+        if (doc.ContainsKey("policies"))
+        {
+            CheckPolicies(doc["policies"], file);
+        }
 
         if (!doc.ContainsKey("provider"))
         {
@@ -316,8 +401,45 @@ internal static class PluginPins
                 throw new LaunchException($"{file}: {where} must be a string naming a pinned plugin folder (V3; an object-form entry is refused), got {ContextLine.Kind(list[i])}");
             }
 
+            // #239/#351 (the 2026-12-07 ruling): a `-<id>` entry removes a plugin by id (the loader, HX-M7-plugin-load)
+            // — the other configuration that keeps 2.4.2's worktree tools away without the guard (removing the built-in
+            // that provides them). Accepted when the id is a plain plugin-id string and names none of the version's
+            // pinned plugins (removing the guard, or the reload plugin an orchestrator needs, refuses here with its own
+            // sentence); any other form stays refused.
+            if (plugin.StartsWith('-'))
+            {
+                CheckRemoval(plugin, entry, file, where);
+                continue;
+            }
+
             CheckPlugin(plugin, home, entry, file, where);
         }
+    }
+
+    /// <summary>
+    /// #239/#351: a <c>-&lt;id&gt;</c> plugin-list entry: the id (without the dash) is a non-empty string of at most
+    /// 200 characters, only plugin-id characters (<c>A-Z a-z 0-9 @ / . _ -</c>, no control, line-break or bidi
+    /// character), and none of <paramref name="entry"/>'s pinned plugin names — removing a pinned plugin (the guard,
+    /// the reload plugin) refuses. Anything else (an odd id, or the pre-ruling form refusal) is a
+    /// <see cref="LaunchException"/>.
+    /// </summary>
+    private static void CheckRemoval(string plugin, OpencodeVersion entry, string file, string where)
+    {
+        string id = plugin[1..];
+        bool plain = id.Length is > 0 and <= 200
+            && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '@' or '/' or '.' or '_' or '-')
+            && !id.Any(c => ContextLine.Refused(c));
+        if (plain)
+        {
+            if (!entry.Plugins.ContainsKey(id))
+            {
+                return;
+            }
+
+            throw new LaunchException($"{file}: {where} removes the pinned plugin {ContextLine.Escape(id)}, which opencode-versions.json pins for version {ContextLine.Escape(entry.Version)} (V3, #239: a pinned plugin cannot be removed from the config); remove the entry");
+        }
+
+        throw new LaunchException($"{file}: {where} \"{ContextLine.Escape(plugin)}\" is not a -<id> removal of a plugin id (a-z, 0-9 and @/._-, at most 200 characters; V3, #239)");
     }
 
     /// <summary>

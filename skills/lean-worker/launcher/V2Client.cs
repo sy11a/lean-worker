@@ -22,6 +22,11 @@ internal sealed class V2Client
     // How often WaitOwnEndAsync reads the session after a crashed end.
     private static readonly TimeSpan _ownEndPoll = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// #351: how often the run's sweep re-checks the guard (one GET per tick, <see cref="V2WorkerChecks.SweepTickAsync"/>).
+    /// </summary>
+    public static readonly TimeSpan SweepStep = TimeSpan.FromSeconds(30);
+
     private readonly V2Connection _server;
     private readonly string _ownerTrack;
     private readonly string _sessionId;
@@ -210,6 +215,141 @@ internal sealed class V2Client
     // The floor the worker session was created with: the cap's second lock keeps it ahead of its deny-all (W2).
     private System.Text.Json.Nodes.JsonArray? _floor;
 
+    // #234: the git-copy import of the run (the plan resolved at launch, before the worker), or null.
+    internal GitImport.Plan? ImportPlan { get; private set; }
+
+    /// <summary>
+    /// #351: why the sweep found the guard lost or the answer foreign during the run (the check after the run, m8,
+    /// would find the same too; this one found it first), or null. The run is then never a success and was stopped.
+    /// </summary>
+    public string? GuardLost { get; private set; }
+
+    /// <summary>
+    /// #351, the sweep: every <see cref="SweepStep"/> while the run client works, ONE
+    /// <c>GET /api/plugin?location[directory]=&lt;the session's directory&gt;</c> (<see cref="V2WorkerChecks.SweepTickAsync"/>):
+    /// the guard must still be active for the session's location, the answer still be for it, and the list still hold
+    /// only the pinned plugins. A definitive failure (a <see cref="LaunchException"/>) notes
+    /// <see cref="GuardLost"/> — the run is never a success — and asks the stop, so a lost guard stops the run the
+    /// way the post-run check fails it (V2Client.PluginsAfterRunAsync, m8). A transport failure (the server did not
+    /// answer) is ridden out: the next tick reads again. Ends with <paramref name="cancellationToken"/>.
+    /// </summary>
+    private async Task SweepAsync(Action<WorkerStop> requestStop, CancellationToken cancellationToken)
+    {
+        if (_home is not { } home || _entry is not { } entry)
+        {
+            return;
+        }
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(SweepStep, TimeProvider.System, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            try
+            {
+                await V2WorkerChecks.SweepTickAsync(_server, home, entry, _workingDirectory, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                // Not a verdict: the server did not answer. The next tick reads again; the post-run check decides.
+                Log("the guard re-check could not read the plugin list this tick: " + ex.Message);
+            }
+            catch (Exception ex) when (ex is LaunchException)
+            {
+                LostGuard("the guard re-check failed during the run (D16, spec P2): " + ex.Message, requestStop);
+                return;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The run's guard re-check (<see cref="SweepAsync"/>) with the cancellation that ends it (the WatchFeed shape:
+    /// the loops held, cancelled first, then awaited).
+    /// </summary>
+    private sealed class Sweep : IDisposable
+    {
+        private readonly CancellationTokenSource _checks = new();
+        private readonly List<Task> _running = [];
+
+        public void Start(Func<CancellationToken, Task> run) => _running.Add(run(_checks.Token));
+
+        public void Dispose() => _checks.Dispose();
+
+        /// <summary>
+        /// Cancelled first, then awaited: a tick's stop request lands before the after-work reads its verdict, and the
+        /// sweep's own handling never lets a cancelled tick throw.
+        /// </summary>
+        public async Task EndAsync()
+        {
+            await _checks.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                await Task.WhenAll(_running).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or OperationCanceledException)
+            {
+                // The sweep's own handling has covered every verdict.
+            }
+        }
+    }
+
+    private Sweep StartSweep(Action<WorkerStop> requestStop)
+    {
+        Sweep sweep = new();
+        sweep.Start(async token => await SweepAsync(requestStop, token).ConfigureAwait(false));
+        return sweep;
+    }
+
+    /// <summary>
+    /// #351: the sweep's verdict is kept once (the note of the run), and the session is stopped like any other stop
+    /// the run asks for (N1).
+    /// </summary>
+    private void LostGuard(string why, Action<WorkerStop> requestStop)
+    {
+        if (GuardLost is not null)
+        {
+            return;
+        }
+
+        GuardLost = why;
+        Log(why);
+        requestStop(WorkerStop.MeteringFailure);
+    }
+
+    /// <summary>
+    /// #234: the private git dir copy of this run's git-writing profile imported into the real git dir (its new
+    /// objects and its branch ref; <see cref="GitImport.ImportAsync"/>, pinned config); a note when the copy held
+    /// nothing the import takes. Called by LaunchRun's after-worker pass with <paramref name="trusted"/> = no git
+    /// metadata tampering found: an untrusted repository takes nothing.
+    /// </summary>
+    internal async Task<bool> ImportGitCopyAsync(bool trusted, List<string> notes)
+    {
+        ArgumentNullException.ThrowIfNull(notes);
+        if (ImportPlan is not { } plan)
+        {
+            return false;
+        }
+
+        if (!trusted)
+        {
+            notes.Add("git-copy: the private git dir copy is not imported: the run's git metadata changed, so the repository is out of scope (git-metadata)");
+            return false;
+        }
+
+        await GitImport.ImportAsync(plan, notes).ConfigureAwait(false);
+        return true;
+    }
+
     /// <summary>
     /// The plugin check after the run (m8): why it failed (a plugin outside the pinned set appeared, or the guard is no
     /// longer active, during the run), or null. The run is then never a success.
@@ -243,7 +383,8 @@ internal sealed class V2Client
         live?.SessionCreated(_sessionId);
         using Opencode2Api api = new(_server);
         V2Drive? drive = null;
-        SessionFollower follower = Follower(api, meter, outcome, live, reason => drive?.Request(reason));
+        void RequestStop(WorkerStop reason) => drive?.Request(reason);
+        SessionFollower follower = Follower(api, meter, outcome, live, reason => RequestStop(reason));
         V2Stop stop = new(api, _sessionId, line => Log(line));
         drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
             async (target, why) =>
@@ -263,6 +404,7 @@ internal sealed class V2Client
             () => follower.End is { Outcome: not SessionEnd.Crashed },
             follower.FinalTurn);
         using V2Drive driven = drive;
+        using Sweep sweep = StartSweep(reason => RequestStop(reason));
         try
         {
             return await WhileFollowingAsync(follower, async () =>
@@ -278,6 +420,8 @@ internal sealed class V2Client
         }
         finally
         {
+            // The sweep first (a tick's stop request lands before the after-work reads its verdict), cancelled, then awaited.
+            await sweep.EndAsync().ConfigureAwait(false);
             await AfterRunAsync(follower, stop, outcome, live).ConfigureAwait(false);
         }
     }
@@ -302,7 +446,7 @@ internal sealed class V2Client
     /// <summary>
     /// After the run, the follower stopped: its end, failures and notes kept (a failed step of the cap's final turn
     /// too); the refusals settled (M6: the rejected asks no failure joined are counted now); the plugin list checked
-    /// again (m8).
+    /// again (m8). The sweep was cancelled and awaited by the caller first.
     /// </summary>
     private async Task AfterRunAsync(SessionFollower follower, V2Stop stop, Outcome outcome, RunStatus? live)
     {
@@ -335,6 +479,12 @@ internal sealed class V2Client
         if (PluginsAfterRun is { } drift)
         {
             all.Add(drift);
+        }
+
+        // #351: the sweep's mid-run verdict of a lost or foreign guard.
+        if (GuardLost is { } lost)
+        {
+            all.Add(lost);
         }
 
         // W2: a failed step of the cap's final turn (the run was stopped at once) is named in the summary.
@@ -446,6 +596,9 @@ internal sealed class V2Client
         WorkerSessionBody body = Opencode2Runtime.WorkerBody(_spec, sandbox);
         _floor = body.Permissions;
         FloorV2.CreateSandboxFolders(sandbox);
+        // #234: the private git dir copy of a git-writing profile (made before the session exists; null when there is
+        // nothing to copy), with the pin and the launch-time branch sha resolved here, before the worker runs.
+        ImportPlan = FloorV2.GitWritable(_spec) ? await GitImport.PlanAsync(sandbox).ConfigureAwait(false) : null;
         string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
             body, instructions, _spec.Generation, CancellationToken.None).ConfigureAwait(false);
         _ = string.Equals(id, _sessionId, StringComparison.Ordinal)
@@ -515,7 +668,7 @@ internal sealed class V2Client
     {
         ArgumentNullException.ThrowIfNull(notes);
         notes.AddRange(Notes);
-        bool error = ResumedAfterRestart is not null || StillRunning is not null || PluginsAfterRun is not null;
+        bool error = ResumedAfterRestart is not null || StillRunning is not null || PluginsAfterRun is not null || GuardLost is not null;
         Finish(o, End, MeteringFailed, error);
         if (End?.Outcome is SessionEnd.Crashed)
         {

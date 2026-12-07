@@ -291,7 +291,52 @@ internal static class V2WorkerChecks
             return $"{setpriv} is missing (the sandbox's pid 1 starts through `setpriv --pdeathsig KILL`, util-linux 2.33 or later)";
         }
 
-        ProcessStartInfo psi = new(bwrap)
+        // #334: the probe installs the seccomp filter too, so a bwrap or a host that cannot (--seccomp unsupported,
+        // seccomp unavailable) refuses the launch here rather than at the first shell call.
+        (string filter, string? problem) = SeccompProbeFile();
+        if (problem is not null)
+        {
+            return problem;
+        }
+
+        try
+        {
+            return ProbeSandbox(bwrap, filter);
+        }
+        finally
+        {
+            try { File.Delete(filter); } catch (IOException) { }
+        }
+    }
+
+    /// <summary>
+    /// The seccomp filter written to a temporary file for the launch probe (<see cref="RunsSandbox"/>, which runs on
+    /// Linux only: <see cref="SandboxProblem"/> refused the rest), and its refusal when the filter cannot be written
+    /// (fail closed, #334); null refusal: written.
+    /// </summary>
+    private static (string Path, string? Refusal) SeccompProbeFile()
+    {
+        string file = Path.Combine(Path.GetTempPath(), "lw-sandbox-probe-" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture) + ".bpf");
+        try
+        {
+            File.WriteAllBytes(file, FloorV2.SeccompFilter());
+            return (file, null);
+        }
+        catch (IOException ex)
+        {
+            File.Delete(file);
+            return (file, $"the seccomp filter cannot be written ({ContextLine.Escape(ex.Message)}), so the tool-shell sandbox cannot deny ptrace (#334)");
+        }
+    }
+
+    /// <summary>
+    /// The probe itself: bwrap with the sandbox's pid head, <c>--seccomp</c> and the filter on the fd the prefix's tail
+    /// opens (the same bash redirection), pid 1 through <see cref="FloorV2.PidOneDeathSignal"/>; null when the sandbox
+    /// ran, else why not.
+    /// </summary>
+    private static string? ProbeSandbox(string bwrap, string filter)
+    {
+        ProcessStartInfo psi = new("/bin/bash")
         {
             UseShellExecute = false,
             RedirectStandardOutput = true,
@@ -299,7 +344,12 @@ internal static class V2WorkerChecks
             RedirectStandardInput = true,
         };
         // #343: pid 1 starts through FloorV2.PidOneDeathSignal, so a missing setpriv (or one without --pdeathsig) fails here.
-        foreach (string arg in (string[])["--new-session", "--unshare-pid", "--as-pid-1", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", .. FloorV2.PidOneDeathSignal, "/bin/true"])
+        psi.ArgumentList.Add("-c");
+        psi.ArgumentList.Add($"exec {FloorV2.SeccompFd.ToString(CultureInfo.InvariantCulture)}< \"$1\" && shift && exec \"$@\"");
+        psi.ArgumentList.Add("lw-probe");
+        psi.ArgumentList.Add(filter);
+        psi.ArgumentList.Add(bwrap);
+        foreach (string arg in (string[])["--new-session", "--unshare-pid", "--as-pid-1", "--seccomp", FloorV2.SeccompFd.ToString(CultureInfo.InvariantCulture), "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", .. FloorV2.PidOneDeathSignal, "/bin/true"])
         {
             psi.ArgumentList.Add(arg);
         }
@@ -321,7 +371,7 @@ internal static class V2WorkerChecks
 
             // The process has exited: its short stderr is read to the end without waiting.
             string first = process.StandardError.ReadToEnd().Split('\n')[0];
-            return $"{bwrap} cannot run a sandbox with a new pid namespace here (exit {process.ExitCode.ToString(CultureInfo.InvariantCulture)}: {ContextLine.Escape(first.Length > 200 ? first[..200] : first)})";
+            return $"{bwrap} cannot run a sandbox with a new pid namespace and the seccomp filter here (exit {process.ExitCode.ToString(CultureInfo.InvariantCulture)}: {ContextLine.Escape(first.Length > 200 ? first[..200] : first)})";
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception or InvalidOperationException)
         {
@@ -426,6 +476,26 @@ internal static class V2WorkerChecks
         ArgumentNullException.ThrowIfNull(directory);
         using Opencode2Api api = new(server);
         return await ReadUntilListedAsync(async token => await api.PluginsAtAsync(directory, token).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// #351: the sweep tick's re-check: ONE <c>GET /api/plugin?location[directory]=…</c> for the session's location
+    /// (no retry loop, <see cref="PluginListWait"/>'s read-again does not apply mid-run), which must answer for that
+    /// location (<see cref="CheckLocation(string, string, string)"/>: the session's directory, where this run's worker session was created and
+    /// confirmed) and pass <see cref="CheckPluginList(JsonArray, V2Home, OpencodeVersion, string)"/> with
+    /// <see cref="GuardName"/> active. A <see cref="LaunchException"/> is definitive (the guard no longer active, an
+    /// answer for another location, a plugin outside the pinned set, a shape the launcher cannot read); a transport
+    /// failure (no answer in time, the socket down) is not: the caller rides it out and the next tick reads again.
+    /// </summary>
+    public static async Task SweepTickAsync(V2Connection server, V2Home home, OpencodeVersion entry, string directory, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(server);
+        ArgumentNullException.ThrowIfNull(home);
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(directory);
+        using Opencode2Api api = new(server);
+        (string? location, JsonArray list) = await api.PluginsAtAsync(directory, cancellationToken).ConfigureAwait(false);
+        CheckListAt(location, list, directory, home, entry, GuardName);
     }
 
     /// <summary>

@@ -21,6 +21,22 @@
 // floor allow it: the guard's execute.before refusal of a tool it does not know is the only refusal, and the launcher
 // runs a worker only after GET /api/plugin lists the guard active for the session's location (V2WorkerChecks,
 // V2Client.RunAsync). WorktreeActions is a redundant belt: the `*` deny already denies those names, and 2.4.2 uses none.
+// The 2026-12-07 ruling adds the policy-level belt: the floor denies the tools themselves (`{tool.use, <name>, deny}`,
+// WorktreeTools) after every allow, and the operator's global config may carry the same refusal (`policies`, accepted
+// by PluginPins) or remove the built-in provider (`-<id>`), so the floor alone keeps the tool away without the guard.
+//
+// #238: the sandbox head is started from a cleared environment (`env -i` with SandboxEnvironment's allow-list), so
+// neither a tool shell nor bwrap's pid 1 holds the provider keys or the unit's other variables; the server's git pins
+// are set back explicitly.
+//
+// #334: bwrap runs every tool shell under a seccomp-bpf filter (SandboxPaths.Seccomp, `--seccomp 35` and the tail's
+// shell redirection) that denies `ptrace` and `process_vm_writev`, so a tool shell cannot clear pid 1's parent-death
+// signal and the abort/timeout kill keeps working.
+//
+// #234: a profile whose git is writable no longer binds an allow-list writable; worker git writes a private GIT_DIR
+// copy under the run dir (SandboxPaths.GitCopy, CreateGitCopy), reading the real objects through
+// GIT_ALTERNATE_OBJECT_DIRECTORIES, and the launcher imports the copy's objects and the branch ref after the run
+// (GitImport) with the pinned config. The real git dir stays read-only in every mode.
 //
 // Search: 2.4.2's server-side grep, glob and list tools walk the file system inside the server, unsandboxed, and may
 // follow links (v1's ripgrep calls do), so the floor allows none of them. A profile's Glob and Grep become sandboxed
@@ -52,6 +68,49 @@ internal static class FloorV2
     public const string BwrapPath = "/usr/bin/bwrap";
 
     /// <summary>
+    /// #238: the <c>env</c> that starts the sandbox head from a cleared environment (<c>env -i</c> with an
+    /// allow-list): a fixed path, never looked up on PATH.
+    /// </summary>
+    public const string EnvPath = "/usr/bin/env";
+
+    /// <summary>
+    /// #334: the file descriptor number the shell opens the seccomp filter on for bwrap's <c>--seccomp</c>
+    /// (<c>35&lt;&lt;runDir&gt;/sandbox/seccomp.bpf&gt;</c> in the prefix's tail; bash's redirection, the server's
+    /// <c>SHELL</c> is pinned to bash).
+    /// </summary>
+    public const int SeccompFd = 35;
+
+    /// <summary>
+    /// #238: the allow-list <c>env -i</c> starts the sandbox head with — everything else of the server's
+    /// environment (the provider keys, the unit's other variables) never reaches bwrap, its pid 1 or a tool shell:
+    /// the model may run <c>env</c> or read <c>/proc/1/environ</c> and see only this list. The server's git pins
+    /// (spec 8a, <see cref="V2Home.ServerGitPins"/>) are set back explicitly (<c>GIT_CONFIG_NOSYSTEM</c>, then
+    /// <c>GIT_CONFIG_COUNT</c> and one <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c> pair per pin, the empty
+    /// <c>core.fsmonitor</c> value included), as is <c>GIT_CONFIG_GLOBAL</c> = the v2 home's checked
+    /// <c>.gitconfig</c> (shown read-only in the sandbox), and a fixed <c>PATH</c> and <c>SHELL</c>. The prefix's
+    /// own <c>--setenv</c> section (<c>HOME</c>, <c>TMPDIR</c>, the XDG folders) is applied by bwrap on top.
+    /// </summary>
+    public static string[] SandboxEnvironment(string v2Home)
+    {
+        ArgumentNullException.ThrowIfNull(v2Home);
+        List<string> a =
+        [
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "SHELL=" + UnitText.ServerShell,
+            "GIT_CONFIG_NOSYSTEM=1",
+        ];
+        a.Add("GIT_CONFIG_COUNT=" + V2Home.ServerGitPins.Count.ToString(CultureInfo.InvariantCulture));
+        for (int n = 0; n < V2Home.ServerGitPins.Count; n++)
+        {
+            a.Add("GIT_CONFIG_KEY_" + n.ToString(CultureInfo.InvariantCulture) + "=" + V2Home.ServerGitPins[n].Key);
+            a.Add("GIT_CONFIG_VALUE_" + n.ToString(CultureInfo.InvariantCulture) + "=" + V2Home.ServerGitPins[n].Value);
+        }
+
+        a.Add(V2Home.GitConfigGlobalVariable + "=" + Path.Combine(v2Home, PluginPins.GitConfigName));
+        return [.. a];
+    }
+
+    /// <summary>
     /// The shell bwrap runs, after <see cref="PidOneDeathSignal"/>
     /// (<c>/bin/bash -c '&lt;ShellScript&gt;' &lt;ShellScriptName&gt; '&lt;command&gt;'</c>).
     /// </summary>
@@ -68,6 +127,96 @@ internal static class FloorV2
     /// unarmed; the window existed before and is slightly longer by setpriv's exec, and nothing here can close it.
     /// </summary>
     public static readonly string[] PidOneDeathSignal = ["/usr/bin/setpriv", "--pdeathsig", "KILL"];
+
+    /// <summary>
+    /// #334: the seccomp-bpf filter every tool shell runs under (bwrap <c>--seccomp <see cref="SeccompFd"/></c>), as
+    /// bwrap expects it: the raw bytes of a classic-BPF program (an array of 8-byte <c>sock_filter</c> instructions,
+    /// host endianness), which bwrap reads whole from the descriptor and installs over the sandbox's processes. It
+    /// loads the syscall number (<c>seccomp_data.nr</c>, offset 0) and returns <c>ERRNO(EPERM)</c> for
+    /// <c>ptrace</c> (the abort/timeout route rests on pid 1's parent-death signal, which a tool shell could clear:
+    /// #334) and <c>process_vm_writev</c> (the same-memory writes ptrace would allow), and <c>ALLOW</c> for every
+    /// other call. The numbers are per architecture (X64: 101 and 311; Arm64, the asm-generic table: 117 and 271);
+    /// another architecture refuses the launch (fail closed). A host that cannot install the filter
+    /// (no seccomp, an old bwrap) fails the bwrap call itself, so the launch probe
+    /// (<see cref="V2WorkerChecks.RunsSandbox"/>) refuses and every tool shell fails: closed.
+    /// </summary>
+    public static byte[] SeccompFilter()
+    {
+        (uint ptrace, uint writev) = SeccompNumbers();
+        const ushort load = 0x20;
+        const ushort jeq = 0x15;
+        const ushort ret = 0x06;
+        const uint allow = 0x7fff0000;
+        const uint errnoEperm = 0x00050001;
+        (ushort code, byte jt, byte jf, uint k)[] program =
+        [
+            (load, 0, 0, 0),          // A = seccomp_data.nr
+            (jeq, 2, 0, ptrace),      // nr == ptrace  -> deny
+            (jeq, 1, 0, writev),      // nr == process_vm_writev -> deny
+            (ret, 0, 0, allow),       // everything else: allow
+            (ret, 0, 0, errnoEperm),  // deny: EPERM
+        ];
+        byte[] bytes = new byte[program.Length * 8];
+        for (int i = 0; i < program.Length; i++)
+        {
+            (ushort code, byte jt, byte jf, uint k) = program[i];
+            int at = i * 8;
+            bytes[at] = (byte)code;
+            bytes[at + 1] = (byte)(code >> 8);
+            bytes[at + 2] = jt;
+            bytes[at + 3] = jf;
+            bytes[at + 4] = (byte)k;
+            bytes[at + 5] = (byte)(k >> 8);
+            bytes[at + 6] = (byte)(k >> 16);
+            bytes[at + 7] = (byte)(k >> 24);
+        }
+
+        return bytes;
+    }
+
+    /// <summary>
+    /// The <c>ptrace</c> and <c>process_vm_writev</c> syscall numbers of this machine's architecture
+    /// (<see cref="SeccompFilter"/>); a <see cref="LaunchException"/> on an architecture no number is known for.
+    /// </summary>
+    private static (uint Ptrace, uint Writev) SeccompNumbers()
+    {
+        return System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+        {
+            System.Runtime.InteropServices.Architecture.X64 => (101u, 311u),
+            System.Runtime.InteropServices.Architecture.Arm64 => (117u, 271u),
+            _ => throw new LaunchException($"no seccomp syscall numbers are known for {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, so the tool-shell sandbox cannot deny ptrace (#334)"),
+        };
+    }
+
+    /// <summary>
+    /// #334: writes the seccomp filter (<see cref="SeccompFilter"/>) to <see cref="SandboxPaths.Seccomp"/> (mode
+    /// 0644, overwritten at every launch), so the sandbox prefix's shell redirection
+    /// <c>35&lt;</c> can hand it to bwrap. An existing entry of the path (a crashed run's, or a link planted there) is
+    /// removed first, never followed. A failure refuses (exit 2).
+    /// </summary>
+    public static void WriteSeccompFilter(SandboxPaths paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        string file = Checked(Path.GetFullPath(paths.Seccomp), "the seccomp filter file");
+        try
+        {
+            Directory.CreateDirectory(paths.Root);
+            if (PluginPins.Entry(file) is not null)
+            {
+                File.Delete(file);
+            }
+
+            File.WriteAllBytes(file, SeccompFilter());
+            if (!OperatingSystem.IsWindows())
+            {
+                File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"cannot write the seccomp filter {ContextLine.Escape(file)} (#334): {ContextLine.Escape(ex.Message)}");
+        }
+    }
 
     /// <summary>
     /// #331: the fixed outer script every tool shell runs, the model's command its <c>$1</c> (still one single-quoted
@@ -133,6 +282,26 @@ internal static class FloorV2
     public static readonly string[] WorktreeActions = ["worktree", "worktree*", "opencode_worktree_remove", "opencode_worktree*"];
 
     /// <summary>
+    /// #239 (the 2026-12-07 ruling): the worktree tools 2.4.2 offers the model, denied at the level a rule names a
+    /// tool itself (<see cref="PolicyAction"/>): the measured request of <c>opencode_worktree_remove</c>
+    /// (<c>{edit, &lt;the worktree's path relative to the location&gt;}</c>, HX-239-worktree-remove) cannot be refused
+    /// by a ruleset rule without refusing file edits, so the explicit deny is written as
+    /// <c>{tool.use, &lt;the tool's name&gt;, deny}</c>, appended after every allow (later rules win). The
+    /// <c>policies</c> route of the same shape is an accepted global configuration (<see cref="PluginPins"/>), and the
+    /// wildcard form covers the tools not measured. Whether 2.4.2 evaluates <c>tool.use</c> entries of a session's
+    /// ruleset (or of the config's <c>policies</c>) against a tool call is unmeasured; a deny on an action it does not
+    /// use is inert, as <see cref="WorktreeActions"/> is, and the guard's refusal stays (a harness case of the floor
+    /// pack's verify run measures it).
+    /// </summary>
+    public static readonly string[] WorktreeTools = ["opencode_worktree_remove", "opencode_worktree*"];
+
+    /// <summary>
+    /// #239: the policy action a rule names a tool by (the <c>policies</c> entry's <c>action: "tool.use"</c>,
+    /// Config.InfoEncoded of 2.4.2's openapi.json).
+    /// </summary>
+    public const string PolicyAction = "tool.use";
+
+    /// <summary>
     /// #236: v1's deny of every shell command naming a project plugin folder (<c>.opencode/plugin</c>, <c>plugins</c>;
     /// <see cref="OpencodeRuntime.ProjectPluginDeny"/>), kept raw and wrapped like every other shell deny, so the floor
     /// and the guard (each simple command, wrapped) refuse a tool shell's <c>sub/.opencode/plugin</c> by text. A list,
@@ -191,23 +360,17 @@ internal static class FloorV2
     ];
 
     // git subcommands that do not write the repository (v1's profiles allow only these); any other allowed git command,
-    // or a bypass profile, makes the git allow-list writable in the sandbox.
+    // or a bypass profile, makes git writable in the sandbox (#234: through the private git dir copy, not the allow-list).
     private static readonly string[] _readOnlyGit = ["git diff", "git status", "git log", "git show", "git blame", "git rev-parse", "git ls-files", "git grep"];
-
-    // The git dir entries a sandbox that writes git may write (spec 8a): the per-worktree ones in the git dir, the shared
-    // ones in the common dir; refs/heads/<run branch> is added from HEAD. Nothing else in either folder is writable. HEAD
-    // and index are not on it (N2): a crafted index (written in place, keeping the inode) or HEAD could add a gitlink that
-    // git outside the sandbox recurses into; git's own writes to them replace the file by rename, which a bind of the
-    // file never allowed anyway (deviation 2), so nothing is lost.
-    private static readonly string[] _gitWritableOwn = ["ORIG_HEAD", "COMMIT_EDITMSG", "logs"];
 
     /// <summary>
     /// The folders of the git allow-list (spec 8a): the git dir's <c>logs</c> and the common dir's <c>objects</c> and
     /// <c>logs</c>. A symlink under them is a launch-level error after the run (git outside the sandbox follows it when it
-    /// writes a reflog line or a loose object), and the git-status pass is skipped (LaunchRun).
+    /// writes a reflog line or a loose object), and the git-status pass is skipped (LaunchRun). #234: these folders are
+    /// no longer writable binds — a git-writing profile writes the private git dir copy — and the scan over them stays
+    /// as the after-run check of the read-only real dirs.
     /// </summary>
     public static readonly string[] GitWritableFolders = ["logs", "objects"];
-    private static readonly string[] _gitWritableCommon = ["objects", "logs", "packed-refs"];
 
     /// <summary>
     /// The floor of a worker session of <paramref name="spec"/> in <paramref name="paths"/> (see the file's header).
@@ -251,11 +414,7 @@ internal static class FloorV2
         }
 
         rules.Add(Rule(ExternalDirectory, "*", "deny"));
-        // WorktreeActions: redundant with the first rule, kept as a belt (#239: 2.4.2's worktree removal asks `edit`).
-        foreach (string action in WalkingActions.Concat(WorktreeActions))
-        {
-            rules.Add(Rule(action, "*", "deny"));
-        }
+        AddActionDenies(rules);
 
         AddShellDenies(spec.Denied.Append(ProjectPluginDenyEntry), prefix, rules);
         if (prefix is not null && searches.Count > 0)
@@ -272,6 +431,26 @@ internal static class FloorV2
     }
 
     /// <summary>
+    /// The floor's action denies, appended after every allow (later rules win): the walking server-side actions (spec
+    /// P1), the worktree action names (a redundant belt, #239) and — the 2026-12-07 ruling — the worktree tools at the
+    /// policy level (<see cref="PolicyAction"/>), so a floor without the guard refuses a worktree tool wherever 2.4.2
+    /// evaluates the ruleset's tool.use entries; inert where it does not (measured: the request itself is
+    /// <c>edit</c>, HX-239-worktree-remove).
+    /// </summary>
+    private static void AddActionDenies(JsonArray rules)
+    {
+        foreach (string action in WalkingActions.Concat(WorktreeActions))
+        {
+            rules.Add(Rule(action, "*", "deny"));
+        }
+
+        foreach (string tool in WorktreeTools)
+        {
+            rules.Add(Rule(PolicyAction, tool, "deny"));
+        }
+    }
+
+    /// <summary>
     /// A floor rule's resource for the shell pattern <paramref name="pattern"/> under <paramref name="prefix"/>: the
     /// wrapped form the guard writes, <c>&lt;prefix&gt; '&lt;pattern&gt;'</c> with each <c>'</c> written <c>'\''</c>.
     /// </summary>
@@ -283,7 +462,7 @@ internal static class FloorV2
     public static string Quote(string text) => "'" + text.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     /// <summary>
-    /// Whether the sandbox makes the git allow-list writable: in bypass mode, or when the profile allows a git command
+    /// Whether the sandbox runs git-copy mode (#234): in bypass mode, or when the profile allows a git command
     /// other than the read-only ones (<see cref="_readOnlyGit"/>).
     /// </summary>
     public static bool GitWritable(RunSpec spec)
@@ -303,20 +482,27 @@ internal static class FloorV2
     /// <summary>
     /// The bwrap invocation every tool shell of the session runs in, up to and including
     /// <c>-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '&lt;ShellScript&gt;' lean-worker-shell</c> (<see cref="ShellScript"/>,
-    /// #331; <see cref="PidOneDeathSignal"/>, #343) (spec section 8a), in this order: a new session, a new pid namespace
+    /// #331; <see cref="PidOneDeathSignal"/>, #343) (spec section 8a), in this order: #238, the head started from a
+    /// cleared environment — <c>/usr/bin/env -i</c> with <see cref="SandboxEnvironment"/>'s allow-list before
+    /// <see cref="BwrapPath"/>, so neither a tool shell nor bwrap's pid 1 holds the provider keys or the unit's other
+    /// variables, the server's git pins set back explicitly — then a new session, a new pid namespace
     /// with its own /proc (no other process's environ, cmdline or mem, nothing outside to ptrace or pidfd_getfd) whose
     /// pid 1 is the outer script (<c>--as-pid-1</c>, #331) and dies with the outer bwrap (no <c>--die-with-parent</c>,
-    /// #343), and a new IPC namespace; a
+    /// #343), and a new IPC namespace; <c>--seccomp <see cref="SeccompFd"/></c> (#334: the filter the tail's shell
+    /// redirection opens on <see cref="SandboxPaths.Seccomp"/>, denying <c>ptrace</c> and <c>process_vm_writev</c>
+    /// inside the sandbox); a
     /// read-only root and /sys; then the writable binds: the worktree (its <c>.git</c> read-only, or an empty read-only
-    /// folder when absent; its git dir and common dir read-only but for the allow-list when <see cref="GitWritable"/>;
-    /// its <c>.opencode</c> an empty read-only tmpfs), the per-run /tmp and the per-run HOME; then, after every writable
+    /// folder when absent; its git dir and common dir read-only but for the git-copy bind when
+    /// <see cref="GitWritable"/> and the copy was made (<see cref="GitCopySource"/>, #234); its <c>.opencode</c> an
+    /// empty read-only tmpfs), the per-run /tmp and the per-run HOME; then, after every writable
     /// bind so none can uncover them: <c>/run/user/&lt;uid&gt;</c> hidden, the v2 home hidden under an empty read-only
     /// tmpfs (only its <c>.gitconfig</c> identity shown, read-only), the password file's folder hidden likewise, the
-    /// protected user folders a writable bind holds bound read-only again, and the known sockets masked; the password
-    /// variables, the user bus's, and <c>BASH_ENV</c> and <c>ENV</c> (#335: a file a non-interactive bash would source)
-    /// unset. The server's git pins (<c>GIT_CONFIG_COUNT</c>, <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c>,
-    /// V2Home.ServerGitPins) are kept, not cleared: worker git then recurses into no nested repository and runs no
-    /// fsmonitor or hook, as the server's git does (a repository's own hooks do not run for a worker commit).
+    /// protected user folders a writable bind holds bound read-only again, and the known sockets masked; the
+    /// environment section (<c>HOME</c>, <c>TMPDIR</c>, the XDG folders; in git-copy mode <c>GIT_DIR</c> = the private
+    /// copy, <c>GIT_WORK_TREE</c> = the worktree and <c>GIT_OBJECT_DIRECTORY</c>/<c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>
+    /// the copy's objects and the real ones, so worker git writes the copy while the real git dir stays read-only);
+    /// and the tail, pid 1's start and the script, then the shell redirection that opens the seccomp filter:
+    /// <c>35&lt;&lt;runDir&gt;/sandbox/seccomp.bpf&gt;</c>.
     /// </summary>
     public static string SandboxPrefix(RunSpec spec, SandboxPaths paths)
     {
@@ -327,17 +513,22 @@ internal static class FloorV2
         string passwordDir = Checked(Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(Path.GetFullPath(paths.PasswordFile))!), "the password file's folder");
         string tmp = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Tmp)), "the run's sandbox tmp");
         string shellHome = Checked(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Home)), "the run's sandbox HOME");
+        string seccomp = Checked(Path.GetFullPath(paths.Seccomp), "the seccomp filter file");
         string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
+        GitCopySource? copy = GitWritable(spec) ? GitCopyOf(worktree) : null;
+        string? gitCopy = copy is null ? null : Checked(Path.GetFullPath(paths.GitCopy), "the private git dir copy");
         List<string> a =
         [
+            EnvPath, "-i", .. SandboxEnvironment(home),
             BwrapPath, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
+            "--seccomp", SeccompFd.ToString(CultureInfo.InvariantCulture),
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
         ];
 
         // The writable binds (each one is checked against every hidden or protected path below).
         List<string> writable = [worktree, tmp, shellHome];
         a.AddRange(["--bind", worktree, worktree]);
-        AddGitBinds(worktree, GitWritable(spec), a, writable);
+        AddGitBinds(worktree, gitCopy, a, writable);
         string opencode = Path.Combine(worktree, ".opencode");
         a.AddRange(["--tmpfs", opencode, "--remount-ro", opencode]);
         a.AddRange(["--bind", tmp, "/tmp", "--bind", shellHome, shellHome]);
@@ -346,16 +537,26 @@ internal static class FloorV2
         List<string> protectedFolders = ProtectedFolders();
         RefuseOverlaps(worktree, writable, hidden, protectedFolders);
         AddHiding(a, home, passwordDir, runtimeDir, protectedFolders, writable);
-        a.AddRange(["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR"]);
-        // #335: a non-interactive bash (pid 1's outer script and the inner `bash -c "$1"`) sources the file BASH_ENV (ENV
-        // in sh mode) names; the server's environment must not lead every tool shell to one. The guard requires both.
-        a.AddRange(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "BASH_ENV", "--unsetenv", "ENV"]);
         a.AddRange(["--setenv", "HOME", shellHome, "--setenv", "TMPDIR", "/tmp"]);
         a.AddRange(["--setenv", "XDG_CONFIG_HOME", shellHome + "/.config", "--setenv", "XDG_DATA_HOME", shellHome + "/.local/share"]);
         a.AddRange(["--setenv", "XDG_STATE_HOME", shellHome + "/.local/state", "--setenv", "XDG_CACHE_HOME", shellHome + "/.cache"]);
+        if (copy is { } made && gitCopy is not null)
+        {
+            // #234: worker git writes the private copy; the real git dir stays read-only, its objects are read through
+            // the alternates (the unit clears both variables for the server; they are set here on purpose). After the
+            // XDG pairs, where the guard's shape check takes them.
+            a.AddRange(["--setenv", "GIT_DIR", gitCopy, "--setenv", "GIT_WORK_TREE", worktree]);
+            a.AddRange(["--setenv", "GIT_OBJECT_DIRECTORY", Checked(Path.Combine(gitCopy, "objects"), "the private git dir's objects"),
+                "--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", Checked(Path.Combine(made.Common, "objects"), "the real objects dir"),]);
+        }
+
         a.Add("--");
         a.AddRange(PidOneDeathSignal);
         a.AddRange([InnerShell, "-c", Quote(ShellScript), ShellScriptName]);
+        // #334: the shell opens the seccomp filter on the fd bwrap's --seccomp reads (a bash redirection; SHELL is
+        // pinned to bash). A missing filter file fails the command (closed).
+        a.Add(SeccompFd.ToString(CultureInfo.InvariantCulture) + "<");
+        a.Add(seccomp);
         return string.Join(' ', a);
     }
 
@@ -415,7 +616,8 @@ internal static class FloorV2
 
     /// <summary>
     /// Creates the per-run sandbox folders (<see cref="SandboxPaths.Home"/>, <see cref="SandboxPaths.Tmp"/>; mode 700)
-    /// that bwrap binds; they must exist before the first shell call.
+    /// that bwrap binds, and writes the seccomp filter (<see cref="WriteSeccompFilter"/>, #334); they must exist before
+    /// the first shell call.
     /// </summary>
     public static void CreateSandboxFolders(SandboxPaths paths)
     {
@@ -426,6 +628,8 @@ internal static class FloorV2
                 ? Directory.CreateDirectory(folder)
                 : Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
+
+        WriteSeccompFilter(paths);
     }
 
     private static void AddShellAsks(RunSpec spec, List<string> searches, string prefix, JsonArray rules)
@@ -517,22 +721,40 @@ internal static class FloorV2
     /// and the guard rebuilds the prefix with the same rule (gitShape), so the prefix stays the same between calls. A
     /// <c>.git</c> folder that cannot be listed is not masked as absent: it takes the folder path, whose git dir cannot
     /// be examined (<c>commondir</c>: statx EACCES), so <c>SandboxPrefix</c> refuses the launch (fail closed).
-    /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). Only when
-    /// <paramref name="writable"/>, the allow-list is bound writable over them, each entry only when it exists as a
-    /// folder or a regular file: in the git dir <c>ORIG_HEAD</c>, <c>COMMIT_EDITMSG</c>, <c>logs</c>; in the common dir
-    /// <c>objects</c>, <c>logs</c>, <c>packed-refs</c> and <c>refs/heads/&lt;branch&gt;</c> of the branch HEAD names.
-    /// <c>HEAD</c>, <c>index</c> (N2), <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>commondir</c>,
-    /// <c>gitdir</c>, <c>worktrees/</c>, <c>modules/</c> and every other ref stay read-only, and an absent one cannot be
-    /// created, as its folder is read-only. A <c>.git</c> deeper in the worktree is writable: no launcher git call
+    /// The git dir and the common dir are bound read-only too (they may lie under a writable bind). #234: the old
+    /// allow-list of writable entries is gone — a profile whose git is writable (<see cref="GitWritable"/>, with a real
+    /// git dir and a branch named) writes the private git dir copy instead
+    /// (<paramref name="gitCopy"/>, <see cref="SandboxPaths.GitCopy"/>: the only writable bind, created at launch by
+    /// <see cref="CreateGitCopy"/>), led there by the environment (<c>GIT_DIR</c>/<c>GIT_WORK_TREE</c>, its objects
+    /// <c>GIT_OBJECT_DIRECTORY</c>, the real objects <c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>); the launcher imports the
+    /// copy's new objects and its <c>refs/heads/&lt;branch&gt;</c> after the run (GitImport) with the pinned config.
+    /// Nothing of the real git state is writable, and an absent entry cannot be created, as its folder is read-only.
+    /// A <c>.git</c> deeper in the worktree is writable: no launcher git call
     /// recurses into one (Git.NoRecursion), a v2 run refuses a repository with submodules (V2WorkerChecks), the server
     /// runs no snapshot git (V3 requires <c>"snapshots": false</c>; a git that runs <c>add</c> over the worktree would
     /// stage a nested <c>.git</c> as an embedded repository and recurse into it), and any other git the server runs is
     /// pinned by the unit's environment pairs (V2Home.ServerGitPins: no recursion, no fsmonitor, no hooks). The tool
-    /// shell keeps those pairs (bwrap passes the server's environment on, and the prefix neither sets nor unsets them),
-    /// so worker git in the sandbox behaves as the server's does; a worker that unsets them affects only its own
-    /// sandboxed git.
+    /// shell keeps those pairs: #238 sets them back explicitly in the cleared head, so worker git in the sandbox behaves
+    /// as the server's does; a worker that unsets them affects only its own sandboxed git.
     /// </summary>
-    private static void AddGitBinds(string worktree, bool writable, List<string> a, List<string> writableBinds)
+    private static void AddGitBinds(string worktree, string? gitCopy, List<string> a, List<string> writableBinds)
+    {
+        // The real .git (or gitdir file), git dir and common dir stay read-only in every mode (#234: the allow-list
+        // binds are gone; a git-writing profile writes the private copy instead).
+        AddGitBinds(worktree, a);
+        if (gitCopy is not { } copy)
+        {
+            return;
+        }
+
+        // #234, git-copy mode: the only writable bind is the private copy under the run dir; worker git is led there by
+        // the environment (GIT_DIR/GIT_WORK_TREE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES).
+        string bound = Checked(copy, "the private git dir copy");
+        a.AddRange(["--bind", bound, bound]);
+        writableBinds.Add(bound);
+    }
+
+    private static void AddGitBinds(string worktree, List<string> a)
     {
         string dotGit = Path.Combine(worktree, ".git");
         EntryType? type = PluginPins.Entry(dotGit)?.Type;
@@ -560,28 +782,144 @@ internal static class FloorV2
         {
             a.AddRange(["--ro-bind", dir, dir]);
         }
+    }
 
-        if (!writable)
+    /// <summary>
+    /// #234: where the worktree's git state that a private <see cref="SandboxPaths.GitCopy"/> must carry lives, or null
+    /// when there is none to copy (no real <c>.git</c>, or a <c>HEAD</c> that names no plain branch, whose commits the
+    /// launcher could not land). The git dir and common dir are resolved by the same rules the binds read
+    /// (<see cref="AddGitBinds(string, string, System.Collections.Generic.List{string}, System.Collections.Generic.List{string})"/>), the branch by <see cref="HeadBranch"/>.
+    /// </summary>
+    internal readonly record struct GitCopySource(string GitDir, string Common, string Branch);
+
+    /// <summary>
+    /// <see cref="GitCopySource"/> for <paramref name="worktree"/>; null when the worktree holds no real git dir (an
+    /// absent or empty <c>.git</c> is masked instead), a <c>.git</c> of another type, or a <c>HEAD</c> that names no
+    /// branch (a detached head's commits have no ref to land on, so the copy would take them and lose them).
+    /// </summary>
+    internal static GitCopySource? GitCopyOf(string worktree)
+    {
+        string dotGit = Path.Combine(worktree, ".git");
+        EntryType? type = PluginPins.Entry(dotGit)?.Type;
+        if (type is null || (type is EntryType.Directory && IsEmptyFolder(dotGit) is true) || type is not (EntryType.Directory or EntryType.Regular))
         {
-            return;
+            return null;
         }
 
-        List<string> entries = [.. _gitWritableOwn.Select(n => Path.Combine(gitDir, n)), .. _gitWritableCommon.Select(n => Path.Combine(common, n))];
-        if (HeadBranch(gitDir) is { } branch)
+        string gitDir = type is EntryType.Directory ? dotGit : LinkedGitDir(dotGit);
+        string common = gitDir;
+        string commonFile = Path.Combine(gitDir, "commondir");
+        if (PluginPins.Entry(commonFile)?.Type is EntryType.Regular)
         {
-            entries.Add(Path.Combine(common, "refs", "heads", branch));
+            common = Path.TrimEndingDirectorySeparator(Path.GetFullPath(File.ReadAllText(commonFile).Trim(), gitDir));
         }
 
-        foreach (string entry in entries.Distinct(StringComparer.Ordinal))
+        return HeadBranch(gitDir) is { } branch ? new GitCopySource(gitDir, common, branch) : null;
+    }
+
+    /// <summary>
+    /// #234: makes the private git dir copy (<see cref="SandboxPaths.GitCopy"/>, mode 700) the sandbox's worker git
+    /// writes (<see cref="SandboxPrefix"/>'s <c>GIT_DIR</c>), and returns what it copied (null when there is nothing:
+    /// no real git dir or a branchless <c>HEAD</c>, <see cref="GitCopySource"/>). Copied: <c>HEAD</c> (a regular file,
+    /// whose branch made the copy), the real index (so a commit commits the staged tree, not an empty one),
+    /// <c>packed-refs</c> and every regular file under both dirs' <c>refs/</c> (so the branch and its parents resolve);
+    /// the launch-time <c>refs/heads/&lt;branch&gt;</c> sha is returned in <see cref="GitCopySource"/>'s caller's hands.
+    /// Not copied, ever: <c>config</c>, <c>config.worktree</c>, <c>hooks</c>, <c>info</c>, <c>objects</c> (git reads
+    /// the real objects through <c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>), <c>commondir</c>, <c>gitdir</c>,
+    /// <c>worktrees/</c>, <c>modules/</c>. Every source entry must be a regular file or a folder (never a link,
+    /// never through one); anything else, and a copy that cannot be made, refuses the launch (exit 2).
+    /// </summary>
+    internal static FloorV2.GitCopySource? CreateGitCopy(SandboxPaths paths)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        GitCopySource? source = GitCopyOf(Path.TrimEndingDirectorySeparator(Path.GetFullPath(paths.Worktree)));
+        if (source is not { } copy)
         {
-            if (PluginPins.Entry(entry)?.Type is not (EntryType.Directory or EntryType.Regular))
+            return null;
+        }
+
+        string root = Checked(Path.GetFullPath(paths.GitCopy), "the private git dir copy");
+        try
+        {
+            Directory.CreateDirectory(paths.Root);
+            if (Directory.Exists(root))
+            {
+                Directory.Delete(root, recursive: true);
+            }
+
+            _ = OperatingSystem.IsWindows()
+                ? Directory.CreateDirectory(root)
+                : Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            CopyRegularFile(Path.Combine(copy.GitDir, "HEAD"), Path.Combine(root, "HEAD"));
+            CopyRegularFile(Path.Combine(copy.GitDir, "index"), Path.Combine(root, "index"));
+            CopyRegularFile(Path.Combine(copy.Common, "packed-refs"), Path.Combine(root, "packed-refs"));
+            CopyRefs(Path.Combine(copy.Common, "refs"), Path.Combine(root, "refs"));
+            CopyRefs(Path.Combine(copy.GitDir, "refs"), Path.Combine(root, "refs"));
+            _ = OperatingSystem.IsWindows()
+                ? Directory.CreateDirectory(Path.Combine(root, "objects"))
+                : Directory.CreateDirectory(Path.Combine(root, "objects"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return copy;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"cannot make the private git dir copy {ContextLine.Escape(root)} (#234): {ContextLine.Escape(ex.Message)}");
+        }
+    }
+
+    /// <summary>
+    /// Copies <paramref name="source"/> to <paramref name="target"/> when the source is a regular file, never through
+    /// a link (lstat); a missing source is nothing to copy; anything else refuses. The target is opened fresh (never
+    /// through a link either: the copy folder was made here).
+    /// </summary>
+    private static void CopyRegularFile(string source, string target)
+    {
+        if (PluginPins.Entry(source) is not { Type: EntryType.Regular })
+        {
+            if (PluginPins.Entry(source) is null)
+            {
+                return;
+            }
+
+            throw new LaunchException($"{ContextLine.Escape(source)} is not a regular file, so the private git dir copy refuses it (#234)");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        using FileStream from = File.Open(source, new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Options = FileOptions.SequentialScan });
+        using FileStream to = File.Open(target, new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write });
+        from.CopyTo(to);
+    }
+
+    /// <summary>
+    /// Copies every regular file of <paramref name="source"/>'s tree into <paramref name="target"/> (a ref file of the
+    /// copy keeps its relative path); links and entries of another type refuse (<see cref="CopyRegularFile"/>). A
+    /// missing source tree is nothing to copy.
+    /// </summary>
+    private static void CopyRefs(string source, string target)
+    {
+        switch (PluginPins.Entry(source)?.Type)
+        {
+            case null:
+                return;
+            case EntryType.Directory:
+                break;
+            default:
+                throw new LaunchException($"{ContextLine.Escape(source)} is not a folder, so the private git dir copy refuses it (#234)");
+        }
+
+        foreach (string entry in Directory.EnumerateFileSystemEntries(source, "*", new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.None,
+            IgnoreInaccessible = false,
+        }).Order(StringComparer.Ordinal))
+        {
+            EntryType? type = PluginPins.Entry(entry)?.Type;
+            if (type is EntryType.Directory)
             {
                 continue;
             }
 
-            string bound = Checked(entry, "a git allow-list entry");
-            a.AddRange(["--bind", bound, bound]);
-            writableBinds.Add(bound);
+            CopyRegularFile(entry, Path.Combine(target, Path.GetRelativePath(source, entry)));
         }
     }
 
@@ -714,7 +1052,7 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// m3: every writable bind (the worktree, the git allow-list, the per-run tmp and HOME) is checked against every
+    /// m3: every writable bind (the worktree, the per-run tmp and HOME) is checked against every
     /// hidden path (the v2 home, the password file's folder, <c>/run/user/&lt;uid&gt;</c>) and every protected folder: a
     /// writable bind at or under one, or one that holds a hidden path, refuses; a protected folder under a writable bind
     /// is bound read-only again in the prefix. The worktree must not hold the user's home either (whose start-up files no

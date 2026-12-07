@@ -497,31 +497,63 @@ const scanCommand = (cmd: string, directory: string): string | null => {
 
 const PREFIX = "lean-worker-guard: "
 const BWRAP = "/usr/bin/bwrap"
-// #331: the end of every sandbox prefix (FloorV2.ShellScript, FloorV2.ShellScriptName): bwrap runs a fixed outer bash
-// script whose $1 is the model's command (still the one single-quoted word after the prefix). The script runs that
-// command in a child bash, so an `exit` or `exec` in it, or a signal that kills it, ends only the child and the rest
-// of the script still runs: it keeps the command's status, sends SIGKILL to every other process of the pid namespace
-// (`kill -1` reaches all but pid 1 and the caller) and exits with that status. With --as-pid-1 (SANDBOX_HEAD) the
-// outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from inside the namespace
-// (`kill -KILL $PPID`, the command's own `kill -KILL -1`), so the epilogue still runs, and its exit kills every process
-// left in the namespace. Before this bwrap's own pid 1 could wait on a background process a command left running
-// (`(sleep 4242 &)`) after its parent bwrap was gone. A tool shell's $$ is 2 and its $PPID 1 (the guard refuses `$$`).
-// #343: bwrap runs the outer script through PID1_DEATH_SIGNAL (FloorV2.PidOneDeathSignal): `setpriv --pdeathsig KILL`
-// arms pid 1's parent-death signal against the outer bwrap and execs the script (pid 1 stays the script), so the
-// timeout or abort route (the outer bwrap killed) still ends the sandbox. It replaces --die-with-parent, which also
-// armed the signal on the outer bwrap against the opencode-pty *thread* that spawned it: that short-lived thread's exit
-// SIGKILLed a slow-starting bwrap during its setup (2.4.2: `Exit code: 137 (SIGKILL)`), and the command still ran. The `kill` runs with its stderr
-// closed (`2>&-`), not sent to /dev/null: a command could replace /dev/null in a writable /dev with a FIFO, and
-// opening it would block pid 1 in the epilogue. The script holds no `'`, `?`, `*` or backslash (the floor's wildcard
-// reads `?` and `*`), so the floor rules match it literally; `${PIPESTATUS[0]}` stands for `$?` for that reason.
+// The v2 home: this file lives in <v2 home>/plugins/lean-worker-guard/ (opencode2 install). Needed by SANDBOX_HEAD
+// (#238: the cleared head names the home's .gitconfig) and by checkShape, so it is derived before both.
+const V2_HOME = ((): string | null => {
+  try { return dirname(dirname(dirname(fileURLToPath(import.meta.url)))) } catch { return null }
+})()
+// #331: the end of every sandbox prefix up to the script's name (FloorV2.ShellScript, FloorV2.ShellScriptName): bwrap
+// runs a fixed outer bash script whose $1 is the model's command (still the one single-quoted word after the prefix).
+// The script runs that command in a child bash, so an `exit` or `exec` in it, or a signal that kills it, ends only the
+// child and the rest of the script still runs: it keeps the command's status, sends SIGKILL to every other process of
+// the pid namespace (`kill -1` reaches all but pid 1 and the caller) and exits with that status. With --as-pid-1
+// (SANDBOX_HEAD) the outer script is itself the namespace's pid 1: the kernel drops a SIGKILL sent to it from inside
+// the namespace (`kill -KILL $PPID`, the command's own `kill -KILL -1`), so the epilogue still runs, and its exit kills
+// every process left in the namespace. Before this bwrap's own pid 1 could wait on a background process a command left
+// running (`(sleep 4242 &)`) after its parent bwrap was gone. A tool shell's $$ is 2 and its $PPID 1 (the guard
+// refuses $$). #343: bwrap runs the outer script through PID1_DEATH_SIGNAL (FloorV2.PidOneDeathSignal):
+// `setpriv --pdeathsig KILL` arms pid 1's parent-death signal against the outer bwrap and execs the script (pid 1
+// stays the script), so the timeout or abort route (the outer bwrap killed) still ends the sandbox. It replaces
+// --die-with-parent, which also armed the signal on the outer bwrap against the opencode-pty *thread* that spawned it:
+// that short-lived thread's exit SIGKILLed a slow-starting bwrap during its setup (2.4.2: `Exit code: 137 (SIGKILL)`),
+// and the command still ran. The `kill` runs with its stderr closed (`2>&-`), not sent to /dev/null: a command could
+// replace /dev/null in a writable /dev with a FIFO, and opening it would block pid 1 in the epilogue. The script holds
+// no `'`, `?`, `*` or backslash (the floor's wildcard reads `?` and `*`), so the floor rules match it literally;
+// `${PIPESTATUS[0]}` stands for `$?` for that reason.
 const SHELL_SCRIPT = "/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s"
 const PID1_DEATH_SIGNAL = ["/usr/bin/setpriv", "--pdeathsig", "KILL"]
 const WRAP_TAIL = " -- " + PID1_DEATH_SIGNAL.join(" ") + " /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"
+// #334: after WRAP_TAIL the prefix ends with the bash redirection that opens the seccomp filter on the fd bwrap's
+// --seccomp reads: ` 35< <runDir>/sandbox/seccomp.bpf` (FloorV2.SeccompFd, FloorV2.SandboxPaths.Seccomp; the server's
+// SHELL is pinned to bash). A missing filter file fails the command (closed).
+const SECCOMP_FD = "35"
+const seccompFileOf = (runDir: string): string => join(resolve(runDir), "sandbox", "seccomp.bpf")
+const seccompTail = (runDir: string): string => ` ${SECCOMP_FD}< ${seccompFileOf(runDir)}`
 const REFUSED = ": 'lean-worker-guard refused' "
-// The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape. --as-pid-1
-// (#331): the outer script of WRAP_TAIL is the namespace's pid 1; checkBwrap probes with it.
-const SANDBOX_HEAD = [BWRAP, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc",
-  "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"]
+// #238: the allow-list `env -i` starts the sandbox head with (FloorV2.SandboxEnvironment): everything else of the
+// server's environment (the provider keys, the unit's other variables) never reaches bwrap, its pid 1 or a tool shell.
+// The server's git pins (V2Home.ServerGitPins) are set back explicitly, as are GIT_CONFIG_NOSYSTEM and
+// GIT_CONFIG_GLOBAL (the home's checked .gitconfig, shown read-only in the sandbox); bwrap's --setenv section adds
+// HOME, TMPDIR and the XDG folders on top.
+const SANDBOX_ENV_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+const SANDBOX_ENV_GIT_PINS: ReadonlyArray<readonly [string, string]> = [
+  ["submodule.recurse", "false"], ["diff.ignoreSubmodules", "all"], ["status.submoduleSummary", "false"],
+  ["core.fsmonitor", ""], ["core.hooksPath", "/dev/null"], ["protocol.file.allow", "never"], ["core.untrackedCache", "false"],
+]
+const sandboxEnv = (): string[] => {
+  const env = [SANDBOX_ENV_PATH, "SHELL=/bin/bash", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_COUNT=" + SANDBOX_ENV_GIT_PINS.length]
+  for (let n = 0; n < SANDBOX_ENV_GIT_PINS.length; n++) {
+    env.push(`GIT_CONFIG_KEY_${n}=${SANDBOX_ENV_GIT_PINS[n][0]}`, `GIT_CONFIG_VALUE_${n}=${SANDBOX_ENV_GIT_PINS[n][1]}`)
+  }
+  env.push("GIT_CONFIG_GLOBAL=" + join(V2_HOME ?? "", ".gitconfig"))
+  return env
+}
+// The fixed head of every sandbox prefix (FloorV2.SandboxPrefix); the rest is checked by checkShape. #238: started
+// through `env -i` with the allow-list, so bwrap and its pid 1 hold none of the server's environment; #334: the
+// seccomp filter's fd after --unshare-ipc. --as-pid-1 (#331): the outer script of WRAP_TAIL is the namespace's pid 1;
+// checkBwrap probes with it.
+const SANDBOX_HEAD = ["/usr/bin/env", "-i", ...sandboxEnv(), BWRAP, "--new-session", "--unshare-pid", "--as-pid-1",
+  "--unshare-ipc", "--seccomp", SECCOMP_FD, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"]
 const KNOWN_HOOKS = new Set(["tool:execute.before", "tool:execute.after", "permission:evaluate"])
 const HOOKS: ReadonlyArray<readonly [string, string]> = [["tool", "execute.before"], ["tool", "execute.after"], ["permission", "evaluate"]]
 const WRITE_TOOLS = new Set(["edit", "write", "apply_patch", "patch", "multiedit"])
@@ -544,13 +576,11 @@ const LOCK_WAIT_MS = 300000
 const MAX_CALL_IDS = 100000
 // The shells whose quoting the guard's '\'' form holds in (the server's SHELL).
 const POSIX_SHELLS = new Set(["bash", "sh"])
-// FloorV2's git allow-list (spec 8a, N2): the own git dir's entries, then the common dir's.
+// FloorV2's git allow-list (spec 8a, N2): the own git dir's entries, then the common dir's. #234: the launcher no
+// longer binds these writable; a git-writing profile writes the private git dir copy (<sandboxRoot>/git) instead, and
+// these stay as the rebuild's candidates should a prefix still carry them.
 const GIT_WRITABLE_OWN = ["ORIG_HEAD", "COMMIT_EDITMSG", "logs"]
 const GIT_WRITABLE_COMMON = ["objects", "logs", "packed-refs"]
-// The v2 home: this file lives in <v2 home>/plugins/lean-worker-guard/ (opencode2 install).
-const V2_HOME = ((): string | null => {
-  try { return dirname(dirname(dirname(fileURLToPath(import.meta.url)))) } catch { return null }
-})()
 
 type Rule = { action: string; resource: string; effect: string }
 type Session = { directory: string; runDir: string; blocked: boolean; rules: Rule[]; wrap: string | null }
@@ -574,14 +604,19 @@ const effectOf = (rules: Rule[], action: string, resource: string): string => {
 }
 
 // The sandbox prefix the floor's shell rules carry: one `<prefix> '...'` form for all of them, of the expected shape
-// (checkShape); null when the floor has no shell rule in that form (no shell for this session).
+// (checkShape); null when the floor has no shell rule in that form (no shell for this session). The prefix ends at the
+// script's name (`lean-worker-shell`) and then carries #334's seccomp redirection (`35< <runDir>/sandbox/seccomp.bpf`),
+// which the rules carry too and checkShape takes token by token.
 const sandboxPrefix = (rules: Rule[], directory: string, runDir: string): string | null => {
   const prefixes = new Set<string>()
   for (const r of rules) {
-    if (r.action !== "shell" || !r.resource.startsWith(BWRAP + " ")) continue
-    const at = r.resource.indexOf(WRAP_TAIL + " '")
-    if (at < 0) throw new Error("a sandboxed shell rule of the floor has no `" + WRAP_TAIL + "`")
-    prefixes.add(r.resource.slice(0, at + WRAP_TAIL.length))
+    if (r.action !== "shell" || !r.resource.startsWith(BWRAP + " ") && !r.resource.startsWith("/usr/bin/env -i ")) continue
+    const at = r.resource.indexOf(WRAP_TAIL + " " + SECCOMP_FD + "< ")
+    if (at < 0) throw new Error("a sandboxed shell rule of the floor has no `" + WRAP_TAIL + " " + SECCOMP_FD + "< `")
+    const rest = r.resource.slice(at + WRAP_TAIL.length)
+    const end = rest.indexOf(" '")
+    if (end < 0) throw new Error("a sandboxed shell rule of the floor ends in no quoted pattern")
+    prefixes.add(r.resource.slice(0, at + WRAP_TAIL.length) + rest.slice(0, end))
   }
   if (prefixes.size === 0) return null
   if (prefixes.size > 1) throw new Error("the floor's shell rules name more than one sandbox")
@@ -602,7 +637,7 @@ const unique = (items: string[]): string[] => [...new Set(items)]
 // gitdir file and commondir are read-only in the sandbox, so a tool shell cannot change what is read here): `fixed`
 // the masking or read-only binds, `writable` the allow-list entries in order (only those that existed at launch are in
 // the prefix, so the prefix's writable binds must be a subsequence of it).
-const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; writable: string[] } => {
+const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; writable: string[]; common: string } => {
   const dotGit = wt + "/.git"
   let entry: { isDirectory(): boolean; isFile(): boolean } | null = null
   try { entry = lstatSync(dotGit) } catch (e) {
@@ -611,7 +646,7 @@ const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; w
   // An empty .git folder (no entry at all; lstat a folder, not a link) counts as absent, as in FloorV2.AddGitBinds:
   // bwrap leaves the mask's mount point in the read-write worktree as such a folder after the first shell call. One
   // that cannot be listed keeps the folder's rules (fail closed).
-  if (entry === null || (entry.isDirectory() && isEmptyFolder(dotGit))) return { fixed: ["--tmpfs", dotGit, "--remount-ro", dotGit], writable: [] }
+  if (entry === null || (entry.isDirectory() && isEmptyFolder(dotGit))) return { fixed: ["--tmpfs", dotGit, "--remount-ro", dotGit], writable: [], common: wt }
   if (!entry.isDirectory() && !entry.isFile()) bad(dotGit + " is neither a folder nor a gitdir file")
   const fixed = ["--ro-bind", dotGit, dotGit]
   let gitDir = dotGit
@@ -631,18 +666,25 @@ const gitShape = (wt: string, bad: (why: string) => never): { fixed: string[]; w
       writable.push(common + "/refs/heads/" + branch)
     }
   } catch { /* no branch entry, as FloorV2.HeadBranch */ }
-  return { fixed, writable: unique(writable) }
+  return { fixed, writable: unique(writable), common }
 }
 
 // m9: the prefix is rebuilt from the session (its directory and runDir), the v2 home this file lives in, the password
 // file the floor names, the uid and the HOME under runDir, and compared token by token with FloorV2.SandboxPrefix's
-// order: the fixed head; `--bind W W` for the session's directory; the git binds (gitShape); W/.opencode masked;
+// order: the fixed head (#238: `env -i` with the allow-list before bwrap; #334: `--seccomp 35` after --unshare-ipc);
+// `--bind W W` for the session's directory; the git binds (gitShape), then either the git-copy bind
+// (`--bind <runDir>/sandbox/git <runDir>/sandbox/git`, #234: a git-writing profile's worker git writes the private
+// copy, and the environment part then carries `--setenv GIT_DIR <copy> --setenv GIT_WORK_TREE <worktree>
+// --setenv GIT_OBJECT_DIRECTORY <copy>/objects --setenv GIT_ALTERNATE_OBJECT_DIRECTORIES <real common>/objects`) or
+// the git allow-list binds; W/.opencode masked;
 // `--bind <runDir>/sandbox/tmp /tmp`, `--bind H H`; /run/user/<uid> masked (required when it exists now); the v2 home
 // (as written and real) under a read-only tmpfs with only its .gitconfig shown; the password file's folder (as written
 // and real) masked (required when it exists now); then the parts FloorV2 takes from the operator's machine, which the
 // guard cannot list itself, each held to a form that cannot uncover anything: protected folders (`--ro-bind P P` or a
 // masked P, P under a writable bind and neither at, under nor over a hidden path) and masked sockets
-// (`--ro-bind /dev/null S`); last, exactly the environment part and WRAP_TAIL (`setpriv`, then the epilogue script).
+// (`--ro-bind /dev/null S`); last, exactly the environment part (#238: no --unsetenv any more, the cleared head covers
+// it; the --setenv pairs, then in copy mode the four git pairs) and the tail (`setpriv`, then the epilogue script, then
+// `35< <runDir>/sandbox/seccomp.bpf`, #334).
 const checkShape = (prefix: string, directory: string, runDir: string, rules: Rule[]): void => {
   const bad = (why: string): never => { throw new Error("the floor's sandbox prefix is not of the expected shape: " + why) }
   const t = prefix.split(" ")
@@ -661,23 +703,32 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
   if (!isAbsolute(wt) || wt !== trimSlash(wt) || !sameDir(wt, trimSlash(resolve(directory)))) bad("the first writable bind is not the session's directory")
   take(wt, "the worktree's bind")
   take(wt, "the worktree's bind")
-  const git = gitShape(wt, bad)
-  for (const tok of git.fixed) take(tok, "the worktree's git binds")
-  const gitWritable: string[] = []
-  let next = 0
-  while (peek() === "--bind" && peek(2) !== "/tmp") {
-    const e = peek(1)
-    const at = git.writable.indexOf(e, next)
-    if (at < 0 || peek(2) !== e) bad("a writable bind that is not on the git allow-list: " + JSON.stringify(e))
-    gitWritable.push(e)
-    next = at + 1
-    k += 3
-  }
-  const opencode = wt + "/.opencode"
-  for (const tok of ["--tmpfs", opencode, "--remount-ro", opencode]) take(tok, "the worktree's .opencode mask")
   const sandboxRoot = join(resolve(runDir), "sandbox")
   const tmp = join(sandboxRoot, "tmp")
   const home = join(sandboxRoot, "home")
+  const gitCopyPath = join(sandboxRoot, "git")
+  const git = gitShape(wt, bad)
+  for (const tok of git.fixed) take(tok, "the worktree's git binds")
+  const gitWritable: string[] = []
+  let gitDirEnv: string[] = []
+  if (peek() === "--bind" && peek(1) === gitCopyPath && peek(2) === gitCopyPath) {
+    // #234: the private git dir copy is the only writable git bind; the environment part then leads git there.
+    k += 3
+    gitDirEnv = ["--setenv", "GIT_DIR", gitCopyPath, "--setenv", "GIT_WORK_TREE", wt,
+      "--setenv", "GIT_OBJECT_DIRECTORY", gitCopyPath + "/objects", "--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", git.common + "/objects"]
+  } else {
+    let next = 0
+    while (peek() === "--bind" && peek(2) !== "/tmp") {
+      const e = peek(1)
+      const at = git.writable.indexOf(e, next)
+      if (at < 0 || peek(2) !== e) bad("a writable bind that is not on the git allow-list: " + JSON.stringify(e))
+      gitWritable.push(e)
+      next = at + 1
+      k += 3
+    }
+  }
+  const opencode = wt + "/.opencode"
+  for (const tok of ["--tmpfs", opencode, "--remount-ro", opencode]) take(tok, "the worktree's .opencode mask")
   for (const tok of ["--bind", tmp, "/tmp", "--bind", home, home]) take(tok, "the run's tmp and HOME")
   const writable = [wt, ...gitWritable, tmp, home]
 
@@ -743,17 +794,17 @@ const checkShape = (prefix: string, directory: string, runDir: string, rules: Ru
     k += 3
   }
 
-  // #335: BASH_ENV and ENV unset too (a non-interactive bash, pid 1's outer script and the inner `bash -c "$1"`, would
-  // source the file either names from the server's environment); a prefix without them is refused.
-  const env = ["--unsetenv", "OPENCODE_PASSWORD", "--unsetenv", "OPENCODE_SERVER_PASSWORD", "--unsetenv", "XDG_RUNTIME_DIR",
-    "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "BASH_ENV", "--unsetenv", "ENV",
-    "--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
+  // #238: the head is started from a cleared environment (`env -i`), so the --unsetenv list of the pre-#238 prefix is
+  // gone; a prefix still carrying it is refused. What remains is bwrap's --setenv section, then in copy mode (#234)
+  // the four git pairs.
+  const env = ["--setenv", "HOME", home, "--setenv", "TMPDIR", "/tmp",
     "--setenv", "XDG_CONFIG_HOME", home + "/.config", "--setenv", "XDG_DATA_HOME", home + "/.local/share",
-    "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache"]
+    "--setenv", "XDG_STATE_HOME", home + "/.local/state", "--setenv", "XDG_CACHE_HOME", home + "/.cache", ...gitDirEnv]
   for (const tok of env) take(tok, "the environment part")
-  // #331, #343: exactly the fixed tail (setpriv, then the epilogue script), token by token; an older end
-  // (`-- /bin/bash -c`, or the script without setpriv) is refused.
-  for (const tok of WRAP_TAIL.trim().split(" ")) take(tok, "the shell and its epilogue")
+  // #331, #343, #334: exactly the fixed tail (setpriv, then the epilogue script, then the seccomp filter's
+  // redirection), token by token; an older end (`-- /bin/bash -c`, or the script without setpriv, or a prefix without
+  // the redirection) is refused.
+  for (const tok of (WRAP_TAIL + seccompTail(runDir)).trim().split(" ")) take(tok, "the shell and its epilogue")
   if (k !== t.length) bad("tokens after the shell's epilogue")
 }
 

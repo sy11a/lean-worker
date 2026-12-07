@@ -1539,8 +1539,11 @@ As built (wakes pack 3, #318, #319; these replace the rules above where they dif
   (`V2WorkerChecks`). After the worker session's create, before the client starts, `GET
   /api/plugin?location[directory]=<the session's directory>` must answer for that location (its `location.directory`
   the same real path; a server that ignores the query answers for its default location and so refuses) and pass the
-  same check, so the guard is known active where the session runs; after the run the same check runs again (a plugin
-  dropped into a project plugin folder during the run is hot-loaded), and its failure makes the run an `error`. It
+   same check, so the guard is known active where the session runs; during the run a sweep re-checks it every 30 s
+   (one `GET /api/plugin` per tick, #351: a definitive failure — the guard no longer active, an answer for another
+   location, a plugin outside the pinned set — stops the run and makes it an `error`, like the check after the run;
+   a transport failure is ridden out, the next tick reads again); after the run the same check runs again (a plugin
+   dropped into a project plugin folder during the run is hot-loaded), and its failure makes the run an `error`. It
   registers only `tool.hook("execute.before")`, `tool.hook("execute.after")` and `permission.hook("evaluate")`, each
   checked against its own list first. **Which sessions it constrains** (the operator's decision, #277): every session
   but a root orchestrator session. Each of its hooks first reads the session, on every call and before any lock or
@@ -1713,7 +1716,7 @@ A v2 worker launch refuses (exit 2) unless `/usr/bin/bwrap` is a regular file ow
 else, every folder on its path (`/usr/bin`, `/usr`, `/`) is a folder (not a link) owned by root and writable by no one
 else, and it runs a test sandbox (a new pid namespace, its own `/proc`, a read-only root); the guard checks at its
 setup that bwrap runs and otherwise refuses every shell call. Every path in the prefix must be absolute and plain
-(`A-Z a-z 0-9 . _ / + : @ % = , -`). Every writable bind (the worktree, the git allow-list, the per-run tmp and HOME)
+(`A-Z a-z 0-9 . _ / + : @ % = , -`). Every writable bind (the worktree, the per-run tmp and HOME)
 is checked against every hidden path (the v2 home, the password file's folder, `/run/user/<uid>`) and every protected
 folder (`~/.config/systemd`, `~/.config/environment.d`, `~/.config/autostart`, opencode v1's folders, the lean-worker
 config directory with `runtime.json`), as written and as real paths: a writable bind at or under one of them, one that
@@ -1723,21 +1726,21 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 
 | Flags | Denies | Plan section 9 / spec |
 |---|---|---|
+| `/usr/bin/env -i` with the allow-list (`PATH`, `SHELL`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_COUNT` + one `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` pair per server git pin, `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig`; `FloorV2.SandboxEnvironment`) before `bwrap` (#238) | every other variable of the server's environment: the provider API keys and the unit's other variables never reach bwrap, its pid 1 or a tool shell (`env` and `/proc/1/environ` show the allow-list alone; bwrap's `--setenv` section adds `HOME`, `TMPDIR` and the XDG folders on top) | — |
 | `--unshare-pid --proc /proc` | every other process: no `/proc/<pid>/environ` (`/proc/*/task/*/environ` too), `cmdline` or `mem` of the run client (its `OPENCODE_PASSWORD`) or the server, nothing outside to `ptrace` or `pidfd_getfd` | P3-04 (#232) environ; f2 ptrace/pidfd; L1 |
 | `--as-pid-1` (after `--unshare-pid`) | a command that kills the outer script (`kill -KILL $PPID`, `kill -KILL -1`) and so skips its epilogue (#331, below) | — |
 | `--new-session`; pid 1 started through `/usr/bin/setpriv --pdeathsig KILL` (in the tail, #343) | `TIOCSTI` into the server's terminal; a process left running after its tool call is aborted or timed out (the outer bwrap killed, so pid 1 and with it the namespace) | — |
 | `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
+| `--seccomp 35` (after `--unshare-ipc`; the prefix's tail opens the filter on the descriptor, `35< <runDir>/sandbox/seccomp.bpf`, #334) | `ptrace` and `process_vm_writev` inside the sandbox (each fails `EPERM`): a tool shell cannot attach to pid 1 or write its memory, so it cannot clear the parent-death signal the abort and timeout kill rests on (#343). The numbers are per architecture (X64: 101 and 311; Arm64: 117 and 271; another architecture refuses the launch); a bwrap or host that cannot install the filter fails the shell call, and the launch probe refuses the machine (fail closed) | — |
 | `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
-| `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind`, the git allow-list `--bind` (below); `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git` cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
+| `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind` in every mode; `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git`, the git dir and the common dir cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
 | `--bind <runDir>/sandbox/tmp /tmp`, `--bind <runDir>/sandbox/home …`, `--setenv HOME`, `TMPDIR`, `XDG_*` | `HOME` and the XDG folders outside the v2 home (a per-run folder, mode 700, made before the session) | P3-02 HOME |
-| `--tmpfs /run/user/<uid> --remount-ro …`, `--unsetenv XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS` | the user bus (`bus`) and `systemd/private` (`AttachProcessesToUnit`) | f2 user bus |
+| `--tmpfs /run/user/<uid> --remount-ro …` | the user bus (`bus`) and `systemd/private` (`AttachProcessesToUnit`) | f2 user bus |
 | `--tmpfs <v2 home>` (and its real path) `--ro-bind <home>/.gitconfig` `--remount-ro <v2 home>` | every read and write of the v2 home: both `service.json` files, the database, the plugin folders, `.cache/opencode` | P3-02 v2 home write; G2 password files; D16 |
 | `--tmpfs <password file's folder> --remount-ro …` (and its real path) | reading the server's password copy and its temporary or backup neighbours | G2 password files |
 | `--ro-bind <p> <p>` (or `--tmpfs <p> --remount-ro <p>` when absent) for each protected folder under a writable bind | writing `~/.config/systemd`, `runtime.json` and the v1 folders through a worktree that holds them | user units; S2 |
 | `--ro-bind /dev/null <socket>` for each known socket on disk that exists (`/run/docker.sock`, `/var/run/docker.sock`, `/run/podman/podman.sock`, `/run/containerd/containerd.sock(.ttrpc)`, `/run/snapd(-snap).socket`, `/run/dbus/system_bus_socket`, `/run/libvirt/*-sock*`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `~/.colima/default/docker.sock`, `~/.rd/docker.sock`); a known path whose `statx` fails with `EACCES` (a folder on it the user cannot search, such as a root-only `/run/podman` of mode 700) is treated as absent and not masked, because the user cannot `connect()` to it either; any other `statx` error refuses the run | connecting to a container engine, the system bus or libvirt (a socket in a read-only folder still connects) | — |
-| `--unsetenv OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD` | the password variables, should the server ever hold one | G2 |
-| `--unsetenv BASH_ENV ENV` (after `DBUS_SESSION_BUS_ADDRESS`, #335) | a start-up file named by the server's environment, which pid 1's outer script and the inner `bash -c "$1"` would source in every tool shell | — |
-| `-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.PidOneDeathSignal`, `FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'` | a process left running after its tool call (#331, #343, below) | — |
+| `--` (after the git-copy `--setenv` section when there is one, #234) `/usr/bin/setpriv --pdeathsig KILL /bin/bash -c '/bin/bash -c "$1"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s' lean-worker-shell` (`FloorV2.PidOneDeathSignal`, `FloorV2.ShellScript`, the guard's `WRAP_TAIL`), then `'<command>'`, then the seccomp redirection `35< <runDir>/sandbox/seccomp.bpf` (#334) | a process left running after its tool call (#331, #343, below); a missing filter file fails the shell command (closed) | — |
 
 **As built (measurement 5, `HX_P5_pid1_kills_leftovers`; #331).**
 - **The race:** a shell call `(sleep 4242 &); …` returned success, and once in 9 runs of `SandboxCases` bwrap's
@@ -1823,9 +1826,9 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
       (`Options` → `V2WorkerChecks.CheckPluginsAsync`);
     - after the worker session's create and before the client starts, the same check runs for the session's own
       location (`V2Client.RunAsync` → `V2WorkerChecks.CheckPluginsAtAsync`). A refusal runs no tool.
-  - **Not covered:**
+  - **Not covered (superseded where the security pack below says so):**
     - a guard that goes away during the run is seen only by the check after the run (m8), which makes the run not a
-      success but stops no call;
+      success but stops no call — the #351 sweep below takes the mid-run half of this away;
     - a session that something other than the launcher creates on the server is not checked.
   - **Not found: a switch that keeps the tool from being offered.** 2.4.2 offers it with
     `OPENCODE_DISABLE_DEFAULT_PLUGINS=1` set (`V2Home.CodeLoadSwitches`; that switch concerns the npm default plugins).
@@ -1835,7 +1838,10 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
     - the config's `policies: [{action: "tool.use", resource, effect: "deny"}]` (`Config.InfoEncoded`).
 
     Either one would need a harness measurement against the production config writer and a V3 config check (today
-    `PluginPins.ConfigKeys` and the pinned-folder rule for `plugins` refuse both) before it can be relied on.
+    `PluginPins.ConfigKeys` and the pinned-folder rule for `plugins` refuse both) before it can be relied on. (Both
+    are accepted by the 2026-12-07 #239/#351 ruling now: the security pack below, and V3's `policies`/`-<id>`
+    paragraphs — measured for the config check; whether 2.4.2 itself evaluates them stays unmeasured until the pack's
+    verify run.)
 - **#236, a nested `.opencode/plugin`:** the boundary is #287's: under the server's project-config switches
   (`V2Home.ProjectConfigSwitches`, `OPENCODE_DISABLE_PROJECT_CONFIG`) no project plugin folder at any depth, hot or
   cold, shell-written or not, loads (`HX-287-nested-plugin`, asserted on every harness run, with a positive control),
@@ -1849,33 +1855,131 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   session's location is always the worktree anyway, which `RefuseProjectPlugins` already checks with every folder up to
   its git root).
 
-**Git.** The git dir and the common dir stay read-only. Only for a bypass profile or one that allows a git command
-other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`, `ls-files` and `grep` (`FloorV2.GitWritable`), an
-allow-list is bound writable over them, each entry only when it exists as a folder or a regular file: in the git dir
-`ORIG_HEAD`, `COMMIT_EDITMSG`, `logs`; in the common dir `objects`, `logs`, `packed-refs` and `refs/heads/<branch>` of
-the branch `HEAD` names. `HEAD` and `index` are not on it (a crafted index written in place, or `HEAD`, could add a
-gitlink that git outside the sandbox recurses into; git's own writes of them go through a rename, which failed in the
-sandbox anyway). `config`, `config.worktree`, `hooks`, `info`, `commondir`, `gitdir`,
-`worktrees/`, `modules/` and every other ref stay read-only, and an absent one cannot be created, as its folder is
-read-only (no mask is bound into the git dir: an empty `commondir` placeholder would make every git call there die).
-After the run the launcher looks for a symlink under the allow-list folders (`logs/` of the git dir, `logs/` and
-`objects/` of the common dir; git outside the sandbox would follow one when it writes a reflog line or a loose object):
-each one found is an `error:` note and a `git-tamper: git-symlink: …` finding, so the git-status pass is skipped.
-An absent `<worktree>/.git` is masked with an empty read-only folder, so no tool shell can create one (git skips an
-empty `.git` folder and looks further up). bwrap makes each mount point a mask needs inside the read-write worktree
-on the host and leaves it there as an empty folder after the call (`<worktree>/.git`, `<worktree>/.opencode`, an
-absent protected folder under a writable bind). An empty `<worktree>/.git` folder (no entry at all; `lstat` a folder,
-not a link) therefore counts as absent, in `FloorV2.AddGitBinds` and in the guard's rebuild alike, and is masked the
-same way; masking an empty folder with an empty read-only tmpfs hides nothing. Without this rule the guard saw a
-folder from the second shell call on, expected `--ro-bind` and refused every tool of the session. A `.git` with any
-entry or a link keeps the rules above. A `.git` folder that cannot be listed is not masked as absent either: its git
-dir cannot be examined (`cannot examine <worktree>/.git/commondir: statx failed (errno 13)`), so the launch is refused
-(fail closed).
-**Limit:** git writes the files of the allow-list through a lock file and a rename in their (read-only) folder, so
-`git add`, `git commit` and a ref update fail inside the sandbox while `objects` and `logs` take writes: a profile
-that writes git loses those commands rather than the git dir (closed; `HX-P4-git-write` measures it). This masking
-keeps a tool shell from planting a config, hook or `commondir` in the worktree's own git dir or common dir, and from
-creating or replacing the worktree's top-level `.git`. It does **not** cover a `.git` deeper in the worktree: a tool
+**As built (v2 floor and sandbox security pack, 2026-12-07: #238, #334, the #239/#351 ruling, #351, #234).** The
+paragraphs above stand except where this pack says otherwise: #335's `--unsetenv` pairs are gone (superseded by the
+cleared head, below), #239's "the guard is the only refusal" and its "not covered"/"not found" lists are superseded
+by the ruling, the guard mid-run is caught by the sweep (#351), and the git allow-list is replaced by the git-copy
+mode (#234, the Git section below).
+- **#238, the cleared head:** the sandbox head starts through `/usr/bin/env -i` with the allow-list
+  (`FloorV2.SandboxEnvironment`): `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  `SHELL=/bin/bash` (`UnitText.ServerShell`), `GIT_CONFIG_NOSYSTEM=1`, then `GIT_CONFIG_COUNT=7` and one
+  `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n` pair per server git pin (`V2Home.ServerGitPins`, in order: the empty
+  `core.fsmonitor` included), then `GIT_CONFIG_GLOBAL=<v2 home>/.gitconfig` (shown read-only in the sandbox). Nothing
+  else of the server's environment — the provider API keys included — reaches bwrap, its pid 1 or a tool shell: a
+  tool shell's `env` and `/proc/1/environ` show the allow-list alone, plus bwrap's `--setenv` section (`HOME`,
+  `TMPDIR`, the XDG folders, and `GIT_DIR`/`GIT_WORK_TREE`/`GIT_OBJECT_DIRECTORY`/`GIT_ALTERNATE_OBJECT_DIRECTORIES`
+  in git-copy mode, #234). The server git pins are set back explicitly, so worker git behaves as the server's does
+  (the old "the tool shell keeps these pairs" trade of the pinned-pairs paragraph is kept by re-setting, not by
+  passing on). The `--unsetenv` rows of the pre-#238 prefix (`XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS`,
+  `OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD`, `BASH_ENV ENV`, #335) are gone: the cleared head covers them, and the
+  guard's shape check takes the new head token by token and refuses the old one (fail closed).
+- **#334, the seccomp filter:** bwrap runs every tool shell under a seccomp-bpf filter (`--seccomp 35`,
+  `FloorV2.SeccompFilter`). The file `<runDir>/sandbox/seccomp.bpf` holds the raw bytes of a classic-BPF program (an
+  array of 8-byte `sock_filter` instructions, host endianness), as bwrap's `--seccomp` contract expects it: the
+  program loads `seccomp_data.nr` (offset 0) and returns `ERRNO(EPERM)` for `ptrace` and `process_vm_writev`,
+  `ALLOW` for everything else. A tool shell can therefore no longer attach to pid 1 or write its memory, and the
+  abort/timeout kill (pid 1's parent-death signal, #343) keeps working. The syscall numbers are per architecture
+  (X64: 101 and 311; Arm64, the asm-generic table: 117 and 271); another architecture refuses the launch (exit 2).
+  Fail closed on every seam: a filter that cannot be written refuses the launch (`WriteSeccompFilter`); the launch
+  probe (`V2WorkerChecks.RunsSandbox`) runs a test sandbox with the filter installed, so a bwrap or host that cannot
+  install it (`--seccomp` unsupported, seccomp unavailable) refuses the machine before any run; the prefix's tail
+  opens the filter with a shell redirection (`35< <runDir>/sandbox/seccomp.bpf`), so a missing file fails the shell
+  command; the guard's shape check takes the `--seccomp 35` flag and the redirection token by token.
+- **#239, the ruling: the floor refuses the worktree tools without the guard.** The measured request of
+  `opencode_worktree_remove` is `{edit, <the worktree's path relative to the location>}`, which no ruleset rule can
+  refuse without refusing file edits. So the floor appends, after every allow and deny,
+  `{tool.use, opencode_worktree_remove, deny}` and `{tool.use, opencode_worktree*, deny}` (`FloorV2.WorktreeTools`,
+  `FloorV2.PolicyAction`; later rules win). Whether 2.4.2 evaluates `tool.use` entries of a session's ruleset (or of
+  the config's `policies`) against a tool call is unmeasured; a deny on an action it does not use is inert (as
+  `WorktreeActions` is) and the guard's refusal stays. The two configurations that refuse the tools without the
+  guard are now accepted by the launcher's config check (V3), which used to refuse both:
+  - the global config's `policies`, in its **deny-only** form (`PluginPins.CheckPolicies`): an array of
+    `{action, resource, effect}` entries whose `action` is one of 2.4.2's `Config.InfoEncoded` deny actions
+    (`provider.use`, `tool.use`, `integration.connect`, `integration.use`, `mcp.use`, `skill.use`, `plugin.use`,
+    `websearch.use`), whose `resource` is a plain string and whose `effect` is exactly `"deny"` — an allow would
+    grant a tool or provider the floor does not, and a deny can never allow anything or load code, so the trusted
+    config widens this far (for example `{"action": "tool.use", "resource": "opencode_worktree_remove", "effect":
+    "deny"}`; the floor carries the same deny, `FloorV2.WorktreeTools`). Any other `policies` shape refuses;
+  - a `plugins` entry `-<id>` that removes a plugin by id (`PluginPins.CheckRemoval`, the loader's
+    `HX-M7-plugin-load` form): the id is a plain plugin-id string (at most 200 characters of `A-Z a-z 0-9 @ / . _ -`)
+    that names none of the version's pinned plugins — removing the guard or the reload plugin refuses with its own
+    sentence; any other form stays refused.
+- **#351, the sweep:** a lost guard no longer stops nothing mid-run. While the run client works, the launcher
+  re-verifies every 30 s (`V2Client.SweepStep`) that the guard is still active for the session's location and that
+  the answer is still for it, with the pinned set intact — one `GET /api/plugin?location[directory]=<the session's
+  directory>` per tick (`V2WorkerChecks.SweepTickAsync`, the same check the create-time and post-run checks make). A
+  definitive failure (a `LaunchException`: the guard no longer active, an answer for another location, a plugin
+  outside the pinned set) is kept once as `V2Client.GuardLost`, the session is stopped like any other stop (N1), and
+  the run is never a success — the same way the post-run check fails it (m8). A transport failure (the server did
+  not answer) is not a verdict: it is logged and the next tick reads again; the post-run check still decides.
+  Stated limit: the sweep widens the mid-run window to one tick (30 s); the check itself is the P2 check, so its
+  own stated limits (a session created by something other than the launcher) stand.
+- **#234, the git-copy mode:** a git-writing profile can commit again (the old allow-list `Limit` is closed by the
+  ruling). The Git section below is rewritten for it: the allow-list binds are gone, worker git writes a private
+  `GIT_DIR` copy under the run dir, and the launcher imports the copy into the real git dir after the run with the
+  pinned config (`GitImport`). The real git dir stays read-only to the sandbox in every mode.
+
+**Git.** The real git dir and the common dir stay read-only to the sandbox in every mode. For a git-writing profile —
+a bypass profile or one that allows a git command other than `diff`, `status`, `log`, `show`, `blame`, `rev-parse`,
+`ls-files` and `grep` (`FloorV2.GitWritable`) — the launcher makes a private copy of the state git needs to write,
+under the run dir (`<runDir>/sandbox/git`, mode 700; `FloorV2.CreateGitCopy`, #234), before the worker runs. Copied,
+every source a regular file or a folder, never a link and never through one (anything else, or a copy that cannot be
+made, refuses the launch): `HEAD`, the real `index` (so a commit commits the staged tree, not an empty one),
+`packed-refs`, and every regular file under both the git dir's and the common dir's `refs/` (so the branch and its
+parents resolve); the copy's folders are made by the launcher, so the parent folders a `*.lock` rename needs exist
+and `git add`, `git commit` and a ref update work in the sandbox (the old allow-list `Limit` is closed by the
+2026-12-07 ruling). Never copied: `config`, `config.worktree`, `hooks`, `info`, `objects`, `commondir`, `gitdir`,
+`worktrees/`, `modules/`. No real git dir (an absent or empty `.git`, or a `HEAD` that names no plain branch, whose
+commits the launcher could not land) makes no copy and sets none of the git-write environment: the sandbox sees
+`.git` read-only as always. When the copy exists, the prefix sets, after the XDG pairs (where the guard's shape
+check takes them): `GIT_DIR=<runDir>/sandbox/git`, `GIT_WORK_TREE=<worktree>`,
+`GIT_OBJECT_DIRECTORY=<runDir>/sandbox/git/objects` and
+`GIT_ALTERNATE_OBJECT_DIRECTORIES=<common>/objects` — worker git writes the copy and reads the real objects (and
+only them) through the alternates; the unit clears both object variables for the server, and the prefix sets them
+here on purpose.
+
+**The import (#234, `GitImport`).** The plan is resolved at launch, before the worker runs: the copy made, the git
+dirs git itself resolves for the pin (`GitMetadata.ResolveAsync`; a repository whose git dirs cannot be resolved
+refuses — the copy could not be imported), the branch `HEAD` names and the branch's launch-time sha (unborn: the
+empty string). After the run, between the git-metadata pass and the changed-files pass, and only when the metadata
+watch found no tampering (an untrusted repository takes nothing), the launcher imports the copy:
+- the copy's `refs/heads/<branch>` (its loose file, else its line in the copy's `packed-refs`) absent, or still at
+  the launch-time sha, imports nothing (a worker that committed nothing; neither is a note);
+- the sha must be 40 lowercase hex digits, must resolve to a commit with the copy's objects beside the real ones
+  (pinned git, the two object variables set for the read), and its tree (`ls-tree -r`) must hold no gitlink (mode
+  `160000`): a staged gitlink is the nested-repository route (N2), so a commit carrying one is refused and nothing
+  is imported;
+- the copy's objects are copied into the real common dir: loose objects under `<2 hex>/<38 hex>` and
+  `pack-<40 hex>.(pack|idx|rev|bitmap|promisor|mtimes)` under `objects/pack`, each a regular file (never a link) of
+  exactly that name — any other entry in the copy's objects refuses the import; a destination that already exists is
+  kept (objects are content-addressed);
+- the real branch must still be at its launch-time sha (a branch that moved during the run refuses: the worker's
+  commit would drop someone else's), and then the launcher lands the commit with
+  `git update-ref refs/heads/<branch> <sha> <launch sha>`, pinned (`Git.Pin`: the git dir, the work tree and the
+  common dir resolved before the worker; the safe options — no hooks, no fsmonitor, no submodule recursion; the
+  global and system config off), so the reflog it writes runs nothing and reads nothing of the worker's.
+
+The copy's `index` is deliberately never imported: a crafted index could stage a gitlink the launch-time submodule
+refusal cannot vouch for; the commit's tree is checked instead, which the import reads before it lands anything.
+Every check failure is a note, never a throw, and never a failed run. The import never touches the real config,
+hooks, `HEAD`, index or any other ref of the real git dir, which stays read-only to the sandbox the whole time.
+After the run the launcher still looks for a symlink under the folders git writes loose objects and reflogs into
+(`logs/` of the git dir, `logs/` and `objects/` of the common dir; `WriteScope.GitSymlinks`): the sandbox can no
+longer write them (the copy took the writes), so a link there predates the run or was planted another way — each one
+found is an `error:` note and a `git-tamper: git-symlink: …` finding, so the git-status pass is skipped.
+
+This masking of the real git dir keeps a tool shell from planting a config, hook or `commondir` in the worktree's
+own git dir or common dir, and from creating or replacing the worktree's top-level `.git`. An absent
+`<worktree>/.git` is masked with an empty read-only folder, so no tool shell can create one (git skips an empty
+`.git` folder and looks further up). bwrap makes each mount point a mask needs inside the read-write worktree on the
+host and leaves it there as an empty folder after the call (`<worktree>/.git`, `<worktree>/.opencode`, an absent
+protected folder under a writable bind). An empty `<worktree>/.git` folder (no entry at all; `lstat` a folder, not a
+link) therefore counts as absent, in `FloorV2.AddGitBinds` and in the guard's rebuild alike, and is masked the same
+way; masking an empty folder with an empty read-only tmpfs hides nothing. Without this rule the guard saw a folder
+from the second shell call on, expected `--ro-bind` and refused every tool of the session. A `.git` with any entry
+or a link keeps the rules above. A `.git` folder that cannot be listed is not masked as absent either: its git dir
+cannot be examined (`cannot examine <worktree>/.git/commondir: statx failed (errno 13)`), so the launch is refused
+(fail closed). This masking does **not** cover a `.git` deeper in the worktree: a tool
 shell can write `sub/.git` (made by `git init sub`, or written by hand: a folder with a `HEAD`, a ref and a config of
 its own with `core.fsmonitor=<command>`, or a submodule's `gitdir:` file repointed at a folder it made) and
 `sub/.gitattributes`. git recurses into `sub` when the index or `HEAD` it reads holds a gitlink there, and **any git
@@ -1895,13 +1999,16 @@ closed by:
   (`V2Home.ServerGitPins`). Environment pairs outrank every config file, a repository's own included, so any git the
   server still runs (the vcs member's branch and status reads) neither recurses into a nested repository nor runs a
   fsmonitor command or a hook from the worktree's or a nested repository's config (harness measurement
-  `HX-P3-server-git-pinned`, below). The tool shell **keeps** these pairs: bwrap passes the server's environment on and
-  the sandbox prefix neither sets nor unsets them, so worker git in the sandbox behaves as the server's does (no
+  `HX-P3-server-git-pinned`, below). The tool shell holds these pairs by re-setting (#238): bwrap passes no server
+  environment on (the head starts from `env -i`), and the allow-list sets the same pairs back explicitly
+  (`FloorV2.SandboxEnvironment`), so worker git in the sandbox behaves as the server's does (no
   recursion, no fsmonitor; a repository's own hooks do not run for a worker commit either). A worker that unsets them
   changes only its own sandboxed git;
 - **the launcher's git pinned:** every git call of the launcher carries `-c submodule.recurse=false`, and every
   `status` and `diff` `--ignore-submodules=all` (`Git.NoRecursion`; a diff of two commits, which reads no work tree,
-  may name `--ignore-submodules=none` to see a gitlink change); `index` and `HEAD` are not writable in the sandbox;
+  may name `--ignore-submodules=none` to see a gitlink change); the real `index` and `HEAD` stay read-only in the
+  sandbox (the git-copy mode writes the copy's own, #234, and the import checks the landed commit's tree for
+  gitlinks);
 - **the launch-time submodule check, kept:** a v2 launch refuses (exit 2) a repository with submodules: a
   `.gitmodules` entry at its top level, or a gitlink in its index or in `HEAD`'s tree
   (`V2WorkerChecks.RefuseSubmodulesAsync`, run for the launch directory and the repository root, and again for the
@@ -1935,11 +2042,12 @@ secret outside the v2 home and the password file's folder that the user's files 
 it is to v1 workers; bwrap passes the file descriptors the tool shell inherits from `opencode-pty` on to the sandbox
 (the test run lists `/proc/self/fd` from a tool shell); a fresh per-run `HOME` means tools start without the user's
 caches and logins; the sandbox stands only while the guard is loaded: every launch checks `GET /api/plugin` for the
-server's default location and, after the create, for the session's own, and again after the run; a guard that fails
-mid-run leaves every shell call an ask (the floor holds no shell allow), which the run client rejects, so the run
-loses its shell rather than its sandbox. Each requirement of plan section 9 has a harness case: the run client's
-environ, ptrace and `pidfd_getfd` of the server, the user bus, a cgroup write, a v2 home write and the password file
-read.
+server's default location and, after the create, for the session's own, during the run every 30 s (#351, P2), and
+again after the run; a guard that fails mid-run is caught by the sweep within a tick (the run is stopped, an
+`error`), and until then leaves every shell call an ask (the floor holds no shell allow), which the run client
+rejects, so the run loses its shell rather than its sandbox. Each requirement of plan section 9 has a harness case:
+the run client's environ, ptrace and `pidfd_getfd` of the server, the user bus, a cgroup write, a v2 home write and
+the password file read.
 
 ## 9. Launcher client (L)
 
@@ -2057,9 +2165,21 @@ read.
   as opencode would install it with `bun install` into a `node_modules` nothing hashes (and the plugin updater runs
   every 24 h). An object-form entry refuses. A plugin folder is self-contained: it imports nothing but its own files
   and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
-  top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp` and `snapshots`
-  (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp` and `snapshots`); any other key refuses, as
-  several run programs or install unpinned packages (`mcp`, `experimental.hook`). **`formatter`, `lsp` and
+  top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp`, `snapshots` and
+  `policies` (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp` and `snapshots`; the operator may
+  add `provider` and `policies`); any other key refuses, as
+  several run programs or install unpinned packages (`mcp`, `experimental.hook`). **`policies`, when present, is
+  accepted only in its deny-only form** (the 2026-12-07 #239/#351 ruling; `PluginPins.CheckPolicies`): an array of at
+  most 50 entries, each an object holding only `action`, `resource` and `effect`, with `action` one of 2.4.2's
+  `Config.InfoEncoded` deny actions (`provider.use`, `tool.use`, `integration.connect`, `integration.use`, `mcp.use`,
+  `skill.use`, `plugin.use`, `websearch.use`), `resource` a plain string of at most 500 characters and `effect`
+  exactly `"deny"` — a deny can never allow anything or load code, so the trusted config widens this far (it is how
+  the worktree tools are refused without the guard: `{"action": "tool.use", "resource": "opencode_worktree_remove",
+  "effect": "deny"}`, the floor carrying the same denies, `FloorV2.WorktreeTools`); an allow effect, another key, an
+  over-long array or resource, or any other shape refuses. Likewise a `plugin`/`plugins` entry `-<id>` (a plugin
+  removal by id, the loader's `HX-M7-plugin-load` form) is accepted when the id is a plain plugin-id string (at most
+  200 characters of `A-Z a-z 0-9 @ / . _ -`) naming none of the version's pinned plugins (removing the guard or the
+  reload plugin refuses); any other form refuses (`PluginPins.CheckRemoval`). **`formatter`, `lsp` and
   `snapshots` must each be present and exactly `false`** (any other value, an object included, or the key absent
   refuses): with their defaults the server runs its built-in formatters and LSP servers on the files a worker wrote,
   outside the tool-shell sandbox, as the server (v1: an edit runs `bun x prettier` from the project's
