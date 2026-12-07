@@ -11,6 +11,7 @@ namespace LeanWorker.Tests;
 /// that provider's own id, never a password variable nor an <c>OPENCODE_*</c> name. (The run client's environment:
 /// <see cref="ClientEnvironmentTests"/>.)
 /// </summary>
+[Collection("launcher-process-state")]
 [UnsupportedOSPlatform("windows")]
 public sealed class ProviderPinsTests : IDisposable
 {
@@ -30,12 +31,20 @@ public sealed class ProviderPinsTests : IDisposable
     [InlineData("zai-coding-plan", "{env:ZAI_CODING_PLAN_API_KEY}")]
     [InlineData("anthropic", "{env:ANTHROPIC_API_KEY}")]
     [InlineData("my_prov2", "{env:MY_PROV2_API_KEY}")]
-    public void The_whole_api_key_naming_the_provider_own_variable_passes(string id, string key)
+    public void The_whole_api_key_naming_the_provider_own_variable_passes_but_not_to_an_unpinned_base_url(string id, string key)
     {
-        string text = Provider(id, "{\"options\":{\"apiKey\":\"" + key + "\",\"baseURL\":\"https://api.example.com/v1\"},\"models\":{\"m\":{\"limit\":{\"context\":1000}}}}");
+        string Text(string baseUrl) => Provider(id, "{\"options\":{\"apiKey\":\"" + key + "\",\"baseURL\":\"" + baseUrl + "\"},\"models\":{\"m\":{\"limit\":{\"context\":1000}}}}");
+        string local = Text("http://127.0.0.1:4000/v1");
+        string unpinned = Text("https://api.example.com/v1");
+        // #231: the origins are the shipped file's only (an empty config directory), never this machine's.
+        using EnvScope env = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory));
 
-        CheckText(text);
-        ProviderPins.Check(JsonNode.Parse(text)!["provider"], File);
+        CheckText(local);
+        ProviderPins.Check(JsonNode.Parse(local)!["provider"], File);
+        CheckText(unpinned);
+        LaunchException ex = Assert.Throws<LaunchException>(() => ProviderPins.Check(JsonNode.Parse(unpinned)!["provider"], File));
+
+        Assert.Contains("names https://api.example.com, which is not pinned for provider " + id, ex.Message, StringComparison.Ordinal);
     }
 
     [Theory]

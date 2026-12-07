@@ -13,6 +13,14 @@
 // {env:<ID>_API_KEY}, <ID> being that provider's own id upper-cased with '-' turned into '_' (provider.zai-coding-plan:
 // {env:ZAI_CODING_PLAN_API_KEY}), so one provider's key cannot be sent to another provider's baseURL; never a password
 // variable of the server (Opencode2Runtime.PasswordVariables, UnitText.PasswordVariables) nor any OPENCODE_* name.
+//
+// baseURL pin (#231, ProviderOrigins): a baseURL names a host pinned for that provider id, so the key can reach only
+// the pinned hosts: http:// to a loopback host for every provider (a local proxy or a test stub; the key never leaves
+// the machine), and every remote origin must be https:// and on the provider's list in provider-origins.json — the
+// shipped one next to the launcher holds each known provider's own API origin, the operator's file in the lean-worker
+// config directory replaces a provider's list. A missing, unreadable or malformed surface refuses every baseURL (fail
+// closed), as does a baseURL outside the list: exit 2, naming the provider and the origin. A provider with no entry
+// may reach no remote host at all.
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -214,6 +222,17 @@ internal static partial class ProviderPins
                 || !(uri.Scheme == Uri.UriSchemeHttps || (uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback)))
             {
                 throw Refuse(file, at + ".baseURL", "must be an https:// URL, or http:// to a loopback host, without user info");
+            }
+
+            // #231: the key may only reach a host pinned for this provider (ProviderOrigins; fail closed: a surface
+            // that cannot be read refuses too). Loaded only when a baseURL stands, so a config without one never
+            // needs the surface.
+            if (!ProviderOrigins.ForHost().Allows(id, uri))
+            {
+                string origin = uri.Scheme + "://" + uri.Host + (uri.IsDefaultPort
+                    ? string.Empty
+                    : ":" + uri.Port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                throw Refuse(file, at + ".baseURL", $"names {ContextLine.Escape(origin)}, which is not pinned for provider {id} (V3, #231: a provider's key may only reach its pinned hosts); add the origin to the provider's list in provider-origins.json (the operator's file replaces the shipped list) or remove the baseURL override");
             }
         }
 
