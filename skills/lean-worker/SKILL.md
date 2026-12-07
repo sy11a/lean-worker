@@ -218,7 +218,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
   also from a linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>`
   with the key `track:<track>` lists the track's runs. A launch with none goes on with
   `WARNING: no owner track` on stderr; `lw run` is stricter: no resolved track, no launch (exit 2).
-  A detached launch (a relay, a unit) takes this session's key: `--owner "$(lw status --whoami --key)"`.
+  A worker launch started outside this session (a relay, a unit) takes this session's key, got in this session's shell:
+  `lw <task.md> --owner "$(lw status --whoami --key)"`.
 - **opencode 2 runs: launch, end the turn, be woken.** A run on the opencode 2 runtime wakes its
   owner track itself when it ends: one message with the verdict, the exit code, the report path and
   the refused actions; a launch or gate chain that dies with an error wakes it too (verdict `error`).
@@ -257,8 +258,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
   2 orchestrator ends the turn and is woken instead of waiting). One route per launch: a worker run
   you already launched with `run_in_background` wakes you itself, so leave it out of the waiter.
   Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after` needs the `Z` or an
-  offset), launch the batch on one track (each member `lw run --track <t> -- <command...>`);
-  a worker member also carries the track itself, `--owner-track <t>`), then wait once:
+  offset), launch the batch on one track (each member `lw run --track <t> -- <command> [args…]`);
+  a worker member also carries the track itself, `--owner-track <t>`, then wait once:
   `lw status --wait --owner track:<t> --started-after "$t0" --expect <n> --timeout <dur>`.
   `<n>` is every run that owner key starts after `t0`, not only the ones you care about: a
   smaller `<n>` fixes the scope before the batch is in it. Claude Code: run it with
