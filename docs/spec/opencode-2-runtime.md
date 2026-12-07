@@ -280,7 +280,7 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   command is not `sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `fish`, `busybox`, `env`, `dotnet`, `LeanWorker` or
   `lean-worker`; none, or off Linux: no record. `startTicks` is that pid's `/proc/<pid>/stat` starttime (field 22),
   `bootId` the current `/proc/sys/kernel/random/boot_id`. I3 (plan G8) runs under an exclusive lock on
-   `<state>/orchestrators/<track@>.lock`: no record, a record of the same session (a resume, clear or compact fires the
+  `<state>/orchestrators/<track@>.lock`: no record, a record of the same session (a resume, clear or compact fires the
    hook again) or one that is not `running` by the reader's rule is replaced; a `running` record of another session, or
    a live opencode orchestrator session of the track (checked only with a v2 server configured, bounded to 3 s; a
    server that does not answer within 3 s — or that cannot be checked at all — refuses and the hook writes no record,
@@ -2083,7 +2083,7 @@ read.
   strictly; anything not allowed here refuses (exit 2) with its path:
   - `provider` is an object; each entry's id matches `[A-Za-z0-9._-]{1,64}` and the entry is an object holding only
     `name`, `options` and `models`; `npm` refuses (no SDK is installed at run time);
-   - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
+  - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
      loopback host, with no user info (`https://user:pass@host` refuses), and names a host pinned for that provider id
      (#231, `ProviderOrigins`): the pin is on the host, so port and path are free. `http://` passes only to a loopback
      host, for every provider (the operator's local proxy or a test stub; the key never leaves the machine). Every
