@@ -25,12 +25,16 @@ internal sealed class StubModel : IAsyncDisposable
     /// </summary>
     public const int CompletionTokens = 5;
 
+    private static readonly TimeSpan _drain = TimeSpan.FromSeconds(10);
+
     private readonly HttpListener _listener = new();
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
     private readonly List<string> _bodies = [];
     private readonly List<DateTimeOffset> _arrivals = [];
     private readonly Dictionary<string, int> _failed = new(StringComparer.Ordinal);
+    private readonly HashSet<Task> _handling = [];
+    private bool _stopping;
     private int _disposed;
 
     private StubModel(int port)
@@ -120,7 +124,9 @@ internal sealed class StubModel : IAsyncDisposable
 
     /// <summary>
     /// Stops listening; a hanging or running request ends with an aborted response. Idempotent: a second call does
-    /// nothing.
+    /// nothing. Every request in hand is first finished or aborted by its own handler (waited for up to 10 s): the
+    /// listener's stop also closes responses, and doing that while a handler writes one can end the test process with a
+    /// NullReferenceException (issue #360).
     /// </summary>
     public async ValueTask DisposeAsync()
     {
@@ -134,7 +140,22 @@ internal sealed class StubModel : IAsyncDisposable
         // listener is already closed then, so that exception is not a failure of the case that used the stub.
         try
         {
+            Task[] handling;
+            lock (_gate)
+            {
+                _stopping = true;
+                handling = [.. _handling];
+            }
+
             await _stop.CancelAsync();
+            try
+            {
+                await Task.WhenAll(handling).WaitAsync(_drain, TimeProvider.System, CancellationToken.None);
+            }
+            catch (TimeoutException)
+            {
+                // A handler stuck in a read that ignores the stop: the listener's stop below ends it.
+            }
         }
         finally
         {
@@ -216,8 +237,32 @@ internal sealed class StubModel : IAsyncDisposable
             return;
         }
 
+        TaskCompletionSource handled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_gate)
+        {
+            // A request that arrives while the stub stops is not touched here: the listener's stop closes it.
+            if (_stopping)
+            {
+                return;
+            }
+
+            _ = _handling.Add(handled.Task);
+        }
+
         _ = AcceptAsync();
-        await HandleAsync(context);
+        try
+        {
+            await HandleAsync(context);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _ = _handling.Remove(handled.Task);
+            }
+
+            handled.SetResult();
+        }
     }
 
     private async Task HandleAsync(HttpListenerContext context)
@@ -225,6 +270,10 @@ internal sealed class StubModel : IAsyncDisposable
         HttpListenerResponse response = context.Response;
         try
         {
+            // #360: every answer closes its connection (set before anything is written, so it holds for each path
+            // below, the abort included). A kept-alive connection would go on reading for a next request, and that read
+            // completing while the listener closes ends the process.
+            response.KeepAlive = false;
             if (context.Request.HttpMethod is not "POST" || context.Request.Url?.AbsolutePath is not "/v1/chat/completions")
             {
                 response.StatusCode = 404;
