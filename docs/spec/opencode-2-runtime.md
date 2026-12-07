@@ -1141,6 +1141,11 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     worker's cwd) is by path, as for any workspace; the launcher's workspace is git's root of the cwd, which a
     marker planted between the repository and the cwd (a cwd below the repository's root) still moves, as it moves
     a `--task` launch.
+  - *#244, the trust boundary:* what the continuation checks is where the continued run's dir is and that it is
+    the one named — #372's resolution (a run id only through the run index, a path by the rules above) and
+    #373's placing, markers, pin and re-checks. What it trusts is the run dir's content: `status.json`,
+    `summary.json` and the worktree list are read as the same-user worker that wrote them left them. Same-user
+    is the trust boundary the launcher assumes; nothing inside a run dir is authenticated beyond it.
   - *#376, as built (`Workspace.PlaceTaskAsync`, `Workspace.CheckTask`, `Workspace.ResolveRelativeAsync`, `RootRule`,
     `NestedRepo`; `LaunchRun.ResolveWorkspaceAsync` through `Options.TaskWorkspaceAsync`; fix round 1 closes the
     review's M1, fix round 2 its M2):* the root of a `--task` launch is placed by #373's rule, now shared (`RootRule`: the verdict,

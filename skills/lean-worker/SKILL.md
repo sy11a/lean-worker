@@ -109,7 +109,8 @@ Choose a profile from `.lean-worker/profiles.json` by task class. The template s
 `read`, `edit`, `code`, `research` and `review`. If none fits, add one to the file rather than
 passing a long list of flags. For a one-off, any profile value can be overridden per run with
 `--model`, `--effort`, `--tools`, `--allow` (repeatable), `--mcp-config`, `--max-budget-usd` or
-`--permission-mode` (`--help` lists everything).
+`--permission-mode` (`--help` lists everything). `--allow` REPLACES the profile's `allowedTools`
+(a caller states the full set; it cannot silently widen a profile).
 Design work and hard judgement stay with you; they do not go to a worker.
 
 In lean mode the worker gets none of the user's personal integrations: CLAUDE.md at every level,

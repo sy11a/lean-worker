@@ -527,6 +527,22 @@ Other commands (same `dotnet run ... --` prefix): `quota`, `cost`, `stats`, `pri
 `REMOVE|KEEP <reason> <path>`; a dry run without `--apply`), and
 `hook`, which the launcher installs into workers itself.
 
+Two session verbs sit beside them (`lw run`, `lw wait` in the skill text): `run` launches one task as a
+transient systemd user unit and returns at once — the unit's end is the wake — and `wait` registers the wait
+for the calling session and exits, so the session ends its turn and is woken when the unit ends or at the
+deadline. Both read the store `<state>/sessionctl/` (`<state>` is `LEAN_WORKER_STATE_DIR`, else
+`$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`), which sessionctl initiates. Every refusal
+is exit 2 with its reason; the two preconditions worth naming: no unit-name collision (the unit
+`lw-<track@>.<run>.service` must not match a loaded unit or an existing launch stamp), and the edge hook
+`bin/lw-edge` named in the unit's `ExecStopPost` must lie, with every link on the way to it, outside the
+caller's repository, worktree and run dir. `run` records nothing in `runs.jsonl` (a unit run is not a worker
+run) and refuses any argument containing `$`:
+
+```
+$ dotnet run --project <skill-dir>/launcher -c Release -- run --track ops -- git fetch --prune
+launched lw-ops.r20261207T091500-a1b2.service (track ops, run r20261207T091500-a1b2, deadline 2026-12-07T10:15:00Z); the unit's end wakes ops; register the wait with lw wait
+```
+
 A run can own its worktree: `--worktree <branch>` creates a worktree of the repository at
 `<parent of the repository>/.worktrees/<repository>/<name>` — named after the run, so `--name` is
 required; the worktrees never sit next to the projects — branches it from `--worktree-base`
