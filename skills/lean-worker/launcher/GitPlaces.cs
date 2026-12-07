@@ -5,6 +5,8 @@
 // `continue:` line, `git_metadata_verified: false`). The probe itself is RepoToken.ProbeAsync (before the worker) and
 // RepoToken.Appeared (after it).
 
+using System.Globalization;
+
 namespace LeanWorker;
 
 /// <summary>
@@ -40,6 +42,17 @@ internal static class GitPlaces
     private static readonly string[] _markers = [".git", "HEAD", "commondir"];
 
     private const string DotGit = ".git";
+
+    /// <summary>
+    /// A plain listing of one folder: dot entries included, an entry that cannot be read an error, nothing recursed.
+    /// </summary>
+    private static readonly EnumerationOptions _listing = new()
+    {
+        AttributesToSkip = FileAttributes.None,
+        IgnoreInaccessible = false,
+        RecurseSubdirectories = false,
+        ReturnSpecialDirectories = false,
+    };
 
     /// <summary>
     /// The start of git's message when its discovery walked up the whole path and found no repository ("not a git
@@ -100,21 +113,7 @@ internal static class GitPlaces
         {
             for (string? dir = Path.GetFullPath(workspace); dir is not null; dir = Path.GetDirectoryName(dir))
             {
-                foreach (string name in _markers)
-                {
-                    string path = Path.Combine(dir, name);
-                    if (KindOf(dir, name) is not { } kind)
-                    {
-                        continue;
-                    }
-
-                    if (name is DotGit && kind is EntryType.Directory && IsEmptyFolder(path))
-                    {
-                        continue;
-                    }
-
-                    found.Add(path);
-                }
+                AddMarkers(dir, found);
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
@@ -123,6 +122,257 @@ internal static class GitPlaces
         }
 
         return found;
+    }
+
+    /// <summary>
+    /// Adds the git markers (see the class) in <paramref name="dir"/> itself to <paramref name="found"/>; throws when a
+    /// name cannot be judged.
+    /// </summary>
+    private static void AddMarkers(string dir, List<string> found)
+    {
+        foreach (string name in _markers)
+        {
+            string path = Path.Combine(dir, name);
+            if (KindOf(dir, name) is not { } kind)
+            {
+                continue;
+            }
+
+            if (name is DotGit && kind is EntryType.Directory && IsEmptyFolder(path))
+            {
+                continue;
+            }
+
+            found.Add(path);
+        }
+    }
+
+    /// <summary>
+    /// #376: how many levels below a state folder <see cref="Below"/> looks: the folder itself, its children (the inbox,
+    /// the runs folder) and theirs (a task's folder, a run dir).
+    /// </summary>
+    internal const int BelowDepth = 2;
+
+    /// <summary>
+    /// #376: the most folders <see cref="Below"/> examines; more is a path it cannot judge.
+    /// </summary>
+    internal const int BelowFolders = 100_000;
+
+    /// <summary>
+    /// #376: the git markers (see the class) in each of <paramref name="tops"/> (launcher state folders: the workspace's
+    /// <c>.lean-worker</c>, the runs root) and in every real folder below one, <see cref="BelowDepth"/> levels down, as full
+    /// paths, sorted. A top is taken at its real path (as a later launch resolves it); below it no link is followed (a
+    /// symlinked folder is not entered; a <c>.git</c> link is a marker). A top that does not exist has none. Null when a
+    /// name cannot be judged, a folder cannot be listed, or more than <see cref="BelowFolders"/> folders lie there.
+    /// </summary>
+    internal static IReadOnlyList<string>? Below(IEnumerable<string> tops) => Scan(tops, links: false);
+
+    /// <summary>
+    /// #376 fix round 1: <see cref="Below"/>'s markers and, as full paths too, every symbolic link to a folder (or a
+    /// dangling one) found in the folders it lists (still never entered): a link below <c>.lean-worker</c> would move a
+    /// later launch's root (the review's M1). A link named <c>.git</c>, <c>HEAD</c> or <c>commondir</c> is a marker
+    /// either way; any other name in the list is a link (<see cref="IsMarker"/>).
+    /// </summary>
+    internal static IReadOnlyList<string>? BelowWithLinks(IEnumerable<string> tops) => Scan(tops, links: true);
+
+    /// <summary>
+    /// Whether an entry of <see cref="BelowWithLinks"/> is a git marker (by its name), not a link.
+    /// </summary>
+    internal static bool IsMarker(string entry) => _markers.Contains(Path.GetFileName(entry), StringComparer.Ordinal);
+
+    private static IReadOnlyList<string>? Scan(IEnumerable<string> tops, bool links)
+    {
+        ArgumentNullException.ThrowIfNull(tops);
+        SortedSet<string> found = new(StringComparer.Ordinal);
+        int folders = 0;
+        try
+        {
+            foreach (string top in tops)
+            {
+                string real = ResolvedPath.Of(Path.GetFullPath(top));
+                if (NativeKind(real) is not EntryType.Directory)
+                {
+                    continue;
+                }
+
+                Queue<(string Dir, int Depth)> pending = new([(real, 0)]);
+                while (pending.TryDequeue(out (string Dir, int Depth) next))
+                {
+                    if (++folders > BelowFolders)
+                    {
+                        return null;
+                    }
+
+                    List<string> here = [];
+                    AddMarkers(next.Dir, here);
+                    found.UnionWith(here);
+                    if (next.Depth < BelowDepth)
+                    {
+                        foreach (string child in RealFolders(next.Dir))
+                        {
+                            pending.Enqueue((child, next.Depth + 1));
+                        }
+
+                        if (links)
+                        {
+                            found.UnionWith(FolderLinks(next.Dir));
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or LaunchException)
+        {
+            return null;
+        }
+
+        return [.. found];
+    }
+
+    /// <summary>
+    /// #376: whether a git marker appeared below <paramref name="tops"/> (<see cref="Below"/>) since
+    /// <paramref name="before"/> was taken; true, too, when either scan could not judge.
+    /// </summary>
+    internal static bool AppearedBelow(IReadOnlyList<string>? before, IEnumerable<string> tops) => NewSince(before, Below(tops));
+
+    /// <summary>
+    /// #376: the note when a git marker appeared in the launcher's state folders below the workspace during the run (or
+    /// the scan could not tell).
+    /// </summary>
+    internal const string MarkerAppearedNote = "git: a git marker (.git, HEAD, commondir) appeared in the launcher's state folders (.lean-worker, the runs root) during the run, " +
+                                               "or they could not be scanned; its git metadata is not verified and the next launch from there is refused until it is removed";
+
+    /// <summary>
+    /// The most entries a note names; the rest are counted.
+    /// </summary>
+    private const int Named = 5;
+
+    /// <summary>
+    /// #376 fix round 1: the run-end verdict over the launcher state folders <paramref name="tops"/>, against
+    /// <paramref name="before"/> (<see cref="BelowWithLinks"/> taken before the worker; null when it could not judge):
+    /// <c>Unverified</c> when a git marker or a symbolic link to a folder appeared, or either scan could not judge; the
+    /// <c>Notes</c> name what appeared (<see cref="MarkerAppearedNote"/> for markers and a scan that could not judge, a
+    /// note naming each new link) and, not blamed on the run (m3), the markers and links that were there before it.
+    /// </summary>
+    internal static (bool Unverified, List<string> Notes) BelowVerdict(IReadOnlyList<string>? before, IEnumerable<string> tops)
+    {
+        List<string> notes = [];
+        if (before is { Count: > 0 })
+        {
+            notes.Add("git: before the run the launcher's state folders already held " + Names([.. before]) +
+                      " (not made by this run; a later --task or --continue-from launch whose path crosses a git marker among them is refused, " +
+                      "as is one through a link below the runs root, or for --task below .lean-worker; a link that is the runs root itself " +
+                      "is followed while it stays inside its workspace, #373)");
+        }
+
+        IReadOnlyList<string>? after = before is null ? null : BelowWithLinks(tops);
+        if (before is null || after is null)
+        {
+            notes.Add(MarkerAppearedNote);
+            return (true, notes);
+        }
+
+        string[] added = [.. after.Where(e => !before.Contains(e, StringComparer.Ordinal))];
+        if (added.Any(e => IsMarker(e)))
+        {
+            notes.Add(MarkerAppearedNote);
+        }
+
+        string[] newLinks = [.. added.Where(e => !IsMarker(e))];
+        if (newLinks.Length > 0)
+        {
+            notes.Add("git: a symbolic link to a folder appeared in the launcher's state folders (.lean-worker, the runs root) during the run: " + Names(newLinks) +
+                      "; its git metadata is not verified, and a later launch whose path follows it is refused until it is removed");
+        }
+
+        return (added.Length > 0, notes);
+    }
+
+    private static string Names(string[] entries)
+    {
+        string named = string.Join(", ", entries.Take(Named).Select(e => ContextLine.Escape(e)));
+        return entries.Length > Named ? named + " and " + (entries.Length - Named).ToString(CultureInfo.InvariantCulture) + " more" : named;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="after"/> holds a marker <paramref name="before"/> did not; true when either is null (a
+    /// scan that could not judge).
+    /// </summary>
+    private static bool NewSince(IReadOnlyList<string>? before, IReadOnlyList<string>? after)
+    {
+        if (before is null || after is not { } now)
+        {
+            return true;
+        }
+
+        return now.Any(e => !before.Contains(e, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// The type of <paramref name="path"/> itself (not followed); null when it does not exist.
+    /// </summary>
+    private static EntryType? NativeKind(string path)
+        => Path.GetDirectoryName(path) is { } dir ? KindOf(dir, Path.GetFileName(path)) : EntryType.Directory;
+
+    /// <summary>
+    /// The real folders directly in <paramref name="dir"/> (a symlink, even to a folder, is left out: never followed).
+    /// Throws when <paramref name="dir"/> cannot be listed.
+    /// </summary>
+    private static IEnumerable<string> RealFolders(string dir)
+        => [.. new DirectoryInfo(dir).EnumerateDirectories("*", _listing).Where(d => d.LinkTarget is null && !d.Attributes.HasFlag(FileAttributes.ReparsePoint)).Select(d => d.FullName)];
+
+    /// <summary>
+    /// #376 fix round 1: the symbolic links directly in <paramref name="dir"/> that lead to a folder or nowhere (a link to a
+    /// file is left out), not followed further; a marker name is left to <see cref="AddMarkers"/>. Throws when
+    /// <paramref name="dir"/> cannot be listed.
+    /// </summary>
+    private static List<string> FolderLinks(string dir)
+    {
+        IEnumerable<FileSystemInfo> links = new DirectoryInfo(dir).EnumerateFileSystemInfos("*", _listing)
+            .Where(e => e.LinkTarget is not null && !_markers.Contains(e.Name, StringComparer.Ordinal) && LeadsToFolderOrNowhere(e));
+        return [.. links.Select(e => e.FullName)];
+    }
+
+    /// <summary>
+    /// #376 fix round 3: whether the symbolic link <paramref name="link"/> leads to a folder or nowhere (dangling, a loop, a
+    /// path through a non-folder): judged by a stat that follows it and reports "missing", never by <see cref="File.Exists"/>
+    /// (true for a dangling link on Linux). Linux: statx following the link (<see cref="NativeMethods.TargetOf"/>); a link
+    /// to a regular file or to another kind of entry (a FIFO, a device) is left out; a stat that fails otherwise throws
+    /// (the scan cannot judge). Elsewhere: the final target (<see cref="FileSystemInfo.ResolveLinkTarget"/>) is a folder or
+    /// does not exist; a target that cannot be resolved counts as nowhere.
+    /// </summary>
+    private static bool LeadsToFolderOrNowhere(FileSystemInfo link)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return NativeMethods.TargetOf(link.FullName) is null or EntryType.Directory;
+        }
+
+        try
+        {
+            return link.ResolveLinkTarget(returnFinalTarget: true) is not { } target || Directory.Exists(target.FullName) || !Path.Exists(target.FullName);
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// #376 fix round 3: the type of the entry <paramref name="path"/> itself (an lstat, never followed); null when it does
+    /// not exist. Throws when it cannot be examined.
+    /// </summary>
+    internal static EntryType? EntryKind(string path) => NativeKind(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+
+    /// <summary>
+    /// #376: the launcher state folders a run watches below its workspace: <paramref name="workspace"/>'s
+    /// <c>.lean-worker</c>, the invoking repository's with <c>--worktree</c> (<paramref name="invoking"/>, null without),
+    /// and the runs root (<paramref name="runsRoot"/>, from the cwd when relative), each once.
+    /// </summary>
+    internal static List<string> StateFolders(string workspace, string? invoking, string runsRoot)
+    {
+        string?[] tops = [Path.Combine(workspace, ".lean-worker"), invoking is null ? null : Path.Combine(invoking, ".lean-worker"), Path.GetFullPath(runsRoot)];
+        return [.. tops.OfType<string>().Distinct(StringComparer.Ordinal)];
     }
 
     /// <summary>
@@ -163,16 +413,9 @@ internal static class GitPlaces
     /// </summary>
     private static bool IsEmptyFolder(string path)
     {
-        EnumerationOptions options = new()
-        {
-            AttributesToSkip = FileAttributes.None,
-            IgnoreInaccessible = false,
-            RecurseSubdirectories = false,
-            ReturnSpecialDirectories = false,
-        };
         try
         {
-            return !Directory.EnumerateFileSystemEntries(path, "*", options).Any();
+            return !Directory.EnumerateFileSystemEntries(path, "*", _listing).Any();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -186,13 +429,5 @@ internal static class GitPlaces
     /// that was empty and is filled now. True, too, when a name cannot be judged now or could not be before (the caller
     /// cannot tell).
     /// </summary>
-    internal static bool Appeared(IReadOnlyList<string>? before, string workspace)
-    {
-        if (before is null || Entries(workspace) is not { } after)
-        {
-            return true;
-        }
-
-        return after.Any(e => !before.Contains(e, StringComparer.Ordinal));
-    }
+    internal static bool Appeared(IReadOnlyList<string>? before, string workspace) => NewSince(before, before is null ? null : Entries(workspace));
 }

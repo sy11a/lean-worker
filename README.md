@@ -635,6 +635,18 @@ run in the launcher's own repository (else its current directory), and a git mar
 path outside every runs root still takes git's root of its path. Every gate round of the chain
 keeps round 1's validated folder and root and checks both again.
 
+A `--task` launch is placed by the same rule (#376): a task in the launcher's own runs root (the
+default `.lean-worker` of the repository the launcher runs in, or a worktree's `.lean-worker`) works
+in that repository or worktree; a task under another repository's `.lean-worker` works in git's
+root of the folder holding that `.lean-worker`; in both cases a git marker in any folder below that
+root down to the task's folder refuses the launch (exit `2`, naming it; the empty `.git` folder the
+v2 sandbox leaves counts as none), as does a git verdict the launcher cannot read. A task with no
+`.lean-worker` (and no runs root) on its path takes git's root of its folder, as before; outside git
+the launcher's current directory. At run end the launcher also scans its state folders (the
+workspace's `.lean-worker` and the runs root, two levels down, no link followed): a git marker that
+appeared there during the run makes the run unverified (`git_metadata_verified: false`, a note, no
+`continue:`/`escalate:` invitation).
+
 The launcher's own git calls carry `-c core.fsmonitor= -c core.hooksPath=/dev/null` before the
 subcommand: that stops the fsmonitor and the hooks, nothing else. A clean filter the worker
 planted (`filter.<x>.clean` in the config, named by a `.gitattributes`) still runs under

@@ -190,6 +190,37 @@ inner repo, not on the outer one. When the shell's cwd and the task's repo disag
 the prices and the gate specs load from the task's repo — the workspace comes first — the gate
 runs in it, and the run is recorded under that repo's `.lean-worker`, not under the cwd's.
 
+A task in `.lean-worker/` (#376) is the exception to "git's root of the task file": a task in the
+launcher's own runs root works in the repository (or worktree) owning that runs root, a task under
+another repo's `.lean-worker/` in git's root of the folder holding it, and a `.git` (or `HEAD`,
+`commondir`) left anywhere between that root and the task's folder — `.lean-worker/`, `inbox/`, the
+task's folder — refuses the launch with exit 2 naming it: look at it, remove it, launch again. A
+git verdict the launcher cannot read (git failing in the cwd or the task's repo) refuses too. A
+marker a worker leaves in `.lean-worker/` during its run marks that run unverified (no `continue:`).
+
+Refused as well (exit 2): a `.lean-worker` versioned as its own repository (its `.git` is a marker
+on the task's path); a symbolic link below `.lean-worker` on the task's path (an `inbox/` or a task
+folder that is a link — write the task into a real folder); a `.lean-worker` that is a link leading
+out of its repository; a `task.md` that is itself a symbolic link, for a task in `.lean-worker/`
+(write the task text into the file). A relative `--task` or `--continue-from` from a repository
+that lies inside another working tree with a `.lean-worker` (a submodule, an in-repo worktree, a
+nested clone — whatever git data links them, since a worker can forge that) is refused: give the
+path absolute if that nested checkout is meant. A task under a nested repository's `.lean-worker/`
+launched from the outer repository is refused too: start the launcher inside the nested checkout
+with the task's absolute path. Limit: an absolute task into a nested repository's own
+`.lean-worker/`, launched from inside that repository, is accepted — the operator named it. The
+check walks every folder above the repository on disk (not the roots git reports) and asks git
+only about one that has a `.lean-worker` entry (a folder, link or file of that name): inside a
+working tree, or git unsure, refuses. A folder above without `.lean-worker` (a dotfiles repository
+in the home folder) refuses nothing. A relative path is also refused when git's root of the cwd is
+not the nearest folder with a `.git` (a `core.worktree`, or `GIT_DIR`/`GIT_WORK_TREE`, moved it):
+launch from the git root or give the path absolute.
+A relative `--task` that names a file under the cwd and a different one under the git root is
+refused naming both. A link to a folder, or a dangling one, that appears in `.lean-worker/` during
+a run marks it unverified too.
+Launcher state on another disk is given by an absolute `--runs-root`, not by a link: a
+`.lean-worker` that is a link leading out of its repository is refused.
+
 ### Runs in flight
 
 Below, `lw` stands for `dotnet run --project "<skill-dir>/launcher" -c Release --`. Every launch
