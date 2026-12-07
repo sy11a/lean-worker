@@ -235,8 +235,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
   `systemd-run`: a unit launched by hand escapes this session's cgroup and its attribution is
   unsolved. `lw run [--track <t>] [--owner-track <o>] [--run <id>] [--deadline <dur>]
   [--note <text>] -- <command> [args…]` stamps and launches one transient systemd user unit and
-  returns at once; `--track <t>` is the unit's track and name, `--owner-track <o>` who gets woken
-  (`--run <id>` renames a launch whose unit name is taken). Run `lw wait` right after
+  returns at once; in that span the first flag names the unit's track, the second names who
+  gets woken, and the third renames a launch whose unit name is taken. Run `lw wait` right after
   — it prints `waiting <waitId> until <RFC3339> (wake <wakeId>); end your turn` — end the turn,
   and act when the wake arrives.
 - **No `$` in any `lw run` argument** (refused, exit 2, the argument named): systemd unescapes
@@ -245,7 +245,7 @@ writes a status file the `status` command reads; read it instead of the run's fi
 - **Jobs that are not session waits** keep `sy11a-unit-run` until the cutover — sessionctl's
   milestone, out of scope here. A session's own background work does not go through it.
 - **Owner track:** every run records the track it belongs to (`<repo>` or `<repo>/<name>`):
-  the launch's `--owner-track <track>` (`lw <task.md>` or `lw run`), else `LEAN_WORKER_TRACK`, else,
+  the launch's owner-track flag (of `lw <task.md>` or `lw run`), else `LEAN_WORKER_TRACK`, else,
   when the launch has a calling session, the repository's name (the main worktree's folder name,
   also from a linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>`
   with the key `track:<track>` lists the track's runs. A launch with none goes on with
@@ -291,8 +291,10 @@ writes a status file the `status` command reads; read it instead of the run's fi
   you already launched with `run_in_background` wakes you itself, so leave it out of the waiter.
   Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after` needs the `Z` or an
   offset), launch the batch on one track (each member `lw run --track <t> -- <command> [args…]`);
-  a worker member also carries the track itself, `--owner-track <t>`, then wait once:
-  `lw status --wait --owner track:<t> --started-after "$t0" --expect <n> --timeout <dur>`.
+  a worker member also carries the track itself (its own owner-track flag on the `lw run`
+  line), then wait once:
+  `lw status --wait --owner <key> --started-after "$t0" --expect <n> --timeout <dur>` (`<key>`
+  is that track's owner key, spelled `track:<t>` at launch).
   `<n>` is every run that owner key starts after `t0`, not only the ones you care about: a
   smaller `<n>` fixes the scope before the batch is in it. Claude Code: run it with
   `run_in_background` and `--timeout 25m` (background commands have time limits); the completion
@@ -310,7 +312,8 @@ writes a status file the `status` command reads; read it instead of the run's fi
     runs appeared, which is also what a wrong `--owner` key gives with `--expect`; the listing
     names them. Investigate before you relaunch anything.
 - **`--any`** returns as soon as one run ends. To wait for the rest, re-arm with the same scope
-  but without `--started-after` and `--expect`: the waiter then takes only the runs not yet ended,
+  — `--wait --owner <key> --timeout <dur> --any` — but without `--started-after` and `--expect`: the
+  waiter then takes only the runs not yet ended,
   so the run that woke you does not wake it again (with `--started-after`, runs that already
   ended count, and the same command returns at once with the same run).
 
