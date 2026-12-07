@@ -191,19 +191,23 @@ public sealed class V2HomeLinkWalkTests : IDisposable
 
     /// <summary>
     /// Review F1-a: in the cache and plugins a hard-linked file is allowed below a folder named exactly
-    /// <c>node_modules</c>, at any depth below the walked folder.
+    /// <c>node_modules</c> with a <c>package.json</c> beside it (issue #225), at any depth below the walked folder.
     /// </summary>
     [Fact]
     public void Hard_linked_files_in_the_cache_and_plugins_are_allowed()
     {
         LinuxOnly();
         string store = Write(Path.Combine(_base, "store", "index.js"));
+        _ = Write(Path.Combine(Cache, "package.json"));
+        _ = Write(Path.Combine(Cache, "sub", "package.json"));
+        _ = Write(Path.Combine(Plugins, "p", "package.json"));
+        _ = Write(Path.Combine(Plugins, "q", "package.json"));
         string cacheOne = Write(Path.Combine(Cache, "node_modules", "pkg", "a.js"));
         HardLink(cacheOne, Path.Combine(Cache, "node_modules", "pkg", "b.js"));
         HardLink(store, Path.Combine(Cache, "node_modules", "pkg", "index.js"));
         HardLink(store, InNewFolder(Path.Combine(Cache, "node_modules", "@scope", "pkg", "lib", "deep", "x.js")));
         HardLink(store, InNewFolder(Path.Combine(Cache, "sub", "node_modules", "pkg", "y.js")));
-        HardLink(store, InNewFolder(Path.Combine(Plugins, "node_modules", "plugin", "index.js")));
+        HardLink(store, InNewFolder(Path.Combine(Plugins, "q", "node_modules", "plugin", "index.js")));
         HardLink(store, InNewFolder(Path.Combine(Plugins, "p", "node_modules", "dep", "index.js")));
 
         V2Home home = Create();
@@ -232,6 +236,48 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         HardLink(store, file);
 
         Assert.Contains("has a file with 2 hard links at " + file + ": inside its opencode cache folder and plugins only a file below a node_modules folder may have more than one", Refused().Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Issue #225: a folder merely named <c>node_modules</c>, with no <c>package.json</c> file beside it, is no exempt
+    /// zone. A <c>package.json</c> elsewhere (inside it, one level up, or a folder of that name) does not make it one.
+    /// </summary>
+    [Theory]
+    [InlineData(".cache/opencode/node_modules/pkg/index.js", null)]
+    [InlineData(".cache/opencode/sub/node_modules/pkg/index.js", ".cache/opencode/package.json")]
+    [InlineData(".cache/opencode/node_modules/pkg/index.js", ".cache/opencode/node_modules/package.json")]
+    [InlineData(".cache/opencode/node_modules/pkg/index.js", ".cache/opencode/package.json/file")]
+    [InlineData("plugins/node_modules/plugin/index.js", null)]
+    [InlineData("plugins/p/node_modules/dep/index.js", "plugins/package.json")]
+    public void A_hard_linked_file_under_a_fake_zone_is_refused(string relative, string? elsewhere)
+    {
+        LinuxOnly();
+        if (elsewhere is not null)
+        {
+            _ = Write(Path.Combine(_root, elsewhere));
+        }
+
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string file = InNewFolder(Path.Combine(_root, relative));
+        HardLink(store, file);
+
+        Assert.Contains("has a file with 2 hard links at " + file + ": ", Refused().Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Issue #225: an otherwise empty planted <c>node_modules</c> holding only the second name of a file refuses.
+    /// </summary>
+    [Theory]
+    [InlineData(".cache/opencode/node_modules/second-name")]
+    [InlineData("plugins/p/node_modules/second-name")]
+    public void An_empty_fake_zone_given_one_hard_link_is_refused(string relative)
+    {
+        LinuxOnly();
+        string v1Db = Write(Path.Combine(V1Data, "opencode.db"));
+        string file = InNewFolder(Path.Combine(_root, relative));
+        HardLink(v1Db, file);
+
+        Assert.Contains("has a file with 2 hard links at " + file + ": ", Refused().Message, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -362,6 +408,7 @@ public sealed class V2HomeLinkWalkTests : IDisposable
     {
         LinuxOnly();
         string modules = Path.Combine(Cache, "node_modules");
+        _ = Write(Path.Combine(Cache, "package.json"));
         _ = Write(Path.Combine(modules, "typescript", "bin", "tsc"));
         _ = Write(Path.Combine(modules, "@scope", "real", "index.js"));
         _ = Write(Path.Combine(modules, "@scope", "real", "bin", "cli.js"));
@@ -627,16 +674,19 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         LinuxOnly();
         string store = Write(Path.Combine(_base, "store", "file"));
         string modules = Path.Combine(Cache, "node_modules");
+        _ = Write(Path.Combine(Cache, "package.json"));
+        _ = Write(Path.Combine(Plugins, "q", "package.json"));
+        string pluginModules = Path.Combine(Plugins, "q", "node_modules");
         string hardLinked = InNewFolder(Path.Combine(modules, "b", "f"));
         HardLink(store, hardLinked);
         string plain = Write(Path.Combine(modules, "b", "plain.js"));
         _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, "a", "l")), hardLinked);
         _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, "a", "p")), plain);
         _ = File.CreateSymbolicLink(InNewFolder(Path.Combine(modules, ".bin", "tool")), "../b/f");
-        string pluginFile = InNewFolder(Path.Combine(Plugins, "node_modules", "x", "index.js"));
+        string pluginFile = InNewFolder(Path.Combine(pluginModules, "x", "index.js"));
         HardLink(store, pluginFile);
         _ = File.CreateSymbolicLink(Path.Combine(modules, "a", "x"), pluginFile);
-        _ = Directory.CreateSymbolicLink(Path.Combine(Plugins, "node_modules", "dep"), Path.Combine(modules, "b"));
+        _ = Directory.CreateSymbolicLink(Path.Combine(pluginModules, "dep"), Path.Combine(modules, "b"));
 
         V2Home home = Create();
         home.Check();

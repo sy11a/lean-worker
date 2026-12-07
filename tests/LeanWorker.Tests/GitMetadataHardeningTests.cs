@@ -12,7 +12,7 @@ namespace LeanWorker.Tests;
 /// </summary>
 [Collection("launcher-process-state")]
 [UnsupportedOSPlatform("windows")]
-public sealed class GitMetadataHardeningTests : IDisposable
+public sealed partial class GitMetadataHardeningTests : IDisposable
 {
     private const string RunName = "scratch";
     private const string Branch = "scratch-branch";
@@ -102,6 +102,7 @@ public sealed class GitMetadataHardeningTests : IDisposable
             "printf '" + FilterSection(script) + "' >> '" + Path.Combine(repo, ".git", "config") + "'; " +
             "printf '*.md filter=evil\\n' > '" + Path.Combine(repo, ".gitattributes") + "'; " +
             "printf 'BASE\\n' > '" + Path.Combine(repo, "README.md") + "'";
+        await AssertConfigReadAsync(repo);
 
         (int code, string stdout, JsonObject s) = await RunAsync(root, worker);
 
@@ -136,6 +137,7 @@ public sealed class GitMetadataHardeningTests : IDisposable
             "printf '*.md filter=evil\\n' >> \"$c/info/attributes\"; " +
             "printf 'changed\\n' >> README.md; " +
             "printf 'base\\n' > README.md";
+        await AssertConfigReadAsync(repo);
 
         (int code, _, JsonObject s) = await RunAsync(root, worker, configure: o => InWorktree(o));
 
@@ -215,7 +217,8 @@ public sealed class GitMetadataHardeningTests : IDisposable
     [Fact]
     public async Task A_worktree_commondir_redirected_to_a_clean_copy_while_the_real_config_is_changed_is_git_tamperAsync()
     {
-        (string tempRoot, _, string root) = await NewRepoAsync();
+        (string tempRoot, string repo, string root) = await NewRepoAsync();
+        await AssertConfigReadAsync(repo);
         (string script, string marker) = await CleanFilterAsync(tempRoot, "monitor");
         string worker =
             "d=$(git rev-parse --absolute-git-dir); " +
@@ -227,7 +230,7 @@ public sealed class GitMetadataHardeningTests : IDisposable
         (int code, _, JsonObject s) = await RunAsync(root, worker, configure: o => InWorktree(o));
 
         Assert.False(File.Exists(marker), "the launcher ran the fsmonitor the worker wrote");
-        Assert.Contains(Evidence(s), l => l.StartsWith("- git-tamper: ", StringComparison.Ordinal));
+        Assert.Contains(ConfigTamper, Evidence(s), StringComparer.Ordinal);
         Assert.Equal("out-of-scope", Status(s));
         Assert.Equal(1, code);
     }
@@ -326,9 +329,11 @@ public sealed class GitMetadataHardeningTests : IDisposable
     {
         (_, string repo, string root) = await NewRepoAsync();
         string worker = "printf '[core]\\n\\thooksPath = /dev/null\\n' >> '" + Path.Combine(repo, ".git", "config") + "'";
+        await AssertConfigReadAsync(repo);
 
         (int code, string stdout, JsonObject s) = await RunAsync(root, worker, LineStream, o => WrapUpOnTheLine(o));
 
+        Assert.Contains(ConfigTamper, Evidence(s), StringComparer.Ordinal);
         Assert.True(s["wrapped_up"]!.GetValue<bool>());
         Assert.Equal("out-of-scope", Status(s));
         Assert.Equal(1, code);
@@ -341,7 +346,9 @@ public sealed class GitMetadataHardeningTests : IDisposable
     public async Task Continuing_a_run_whose_summary_records_git_tamper_is_refusedAsync()
     {
         (_, string repo, string root) = await NewRepoAsync();
+        await AssertConfigReadAsync(repo);
         (_, _, JsonObject first) = await RunAsync(root, "printf '[core]\\n\\thooksPath = /dev/null\\n' >> '" + Path.Combine(repo, ".git", "config") + "'");
+        Assert.Contains(ConfigTamper, Evidence(first), StringComparer.Ordinal);
         string runDir = first["run_dir"]!.GetValue<string>();
         string marker = Path.Combine(_dirs.Create("lw-marker"), "worker-ran");
 

@@ -409,12 +409,12 @@ internal sealed class OpencodeRuntime : IRuntime
                     o.Turns++;
                     o.LastStepReason = Json.Str(part, "reason");
                     // The step's own output tokens: zero means the step produced nothing.
-                    o.LastStepOutput = Json.Num(tok["output"]);
-                    o.Thinking += Json.Num(tok["reasoning"]);
+                    o.LastStepOutput = Json.Count(tok["output"]);
+                    o.Thinking += Json.Count(tok["reasoning"]);
                     JsonObject? cache = tok["cache"] as JsonObject;
                     return new Usage(Json.Str(part, "id") ?? Guid.NewGuid().ToString(), Json.Str(part, "modelID") ?? string.Empty,
-                        Json.Num(tok["input"]), Json.Num(tok["output"]), Json.Num(tok["reasoning"]),
-                        Json.Num(cache?["read"]), Json.Num(cache?["write"]), 0);
+                        Json.Count(tok["input"]), Json.Count(tok["output"]), Json.Count(tok["reasoning"]),
+                        Json.Count(cache?["read"]), Json.Count(cache?["write"]), 0);
                 }
         }
         return null;

@@ -195,12 +195,12 @@ internal sealed class ClaudeRuntime : IRuntime
     public static Usage FromApiUsage(string id, string model, JsonObject u)
     {
         JsonObject? cc = u["cache_creation"] as JsonObject;
-        long w1h = Json.Num(cc?["ephemeral_1h_input_tokens"]);
+        long w1h = Json.Count(cc?["ephemeral_1h_input_tokens"]);
         long w5m = cc?["ephemeral_5m_input_tokens"] is not null
-            ? Json.Num(cc["ephemeral_5m_input_tokens"])
-            : Json.Num(u["cache_creation_input_tokens"]) - w1h;
-        return new Usage(id, model, Json.Num(u["input_tokens"]), Json.Num(u["output_tokens"]), 0,
-            Json.Num(u["cache_read_input_tokens"]), Math.Max(0, w5m), w1h);
+            ? Json.Count(cc["ephemeral_5m_input_tokens"])
+            : Json.Count(u["cache_creation_input_tokens"]) - w1h;
+        return new Usage(id, model, Json.Count(u["input_tokens"]), Json.Count(u["output_tokens"]), 0,
+            Json.Count(u["cache_read_input_tokens"]), Math.Max(0, w5m), w1h);
     }
 
     // One API call is reported several times (message_start, one assistant event per content block, message_delta).
@@ -356,9 +356,9 @@ internal sealed class ClaudeRuntime : IRuntime
         // anything (Outcome.Truncated).
         o.LastStepOutput = OutputTokens(line);
         o.ReportedCost = Json.Dec(line, "total_cost_usd");
-        o.Turns = Json.Num(line["num_turns"]);
+        o.Turns = Json.Count(line["num_turns"]);
         o.Denials = line["permission_denials"] is JsonArray d ? d.Count : 0;
-        o.Thinking = Json.Num(line["usage"]?["output_tokens_details"]?["thinking_tokens"]);
+        o.Thinking = Json.Count(line["usage"]?["output_tokens_details"]?["thinking_tokens"]);
         return null;
     }
 
@@ -366,7 +366,7 @@ internal sealed class ClaudeRuntime : IRuntime
     /// The output tokens the result line reports for the run: zero when the line carries no
     /// usage. The run's own usage is what claude offers in place of a per-step stop reason.
     /// </summary>
-    private static long OutputTokens(JsonObject line) => Json.Num(line["usage"]?["output_tokens"]);
+    private static long OutputTokens(JsonObject line) => Json.Count(line["usage"]?["output_tokens"]);
 
     public void Finish(Outcome o, int exitCode)
     {

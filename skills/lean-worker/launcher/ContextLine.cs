@@ -265,10 +265,31 @@ internal sealed class ContextLine
 
     /// <summary>
     /// A character refused in a model key and in reason, signedBy and date, and escaped in every message and plain
-    /// line: C0 and C1 controls, DEL, the line and paragraph separators and the bidi controls.
+    /// line: C0 and C1 controls, DEL, the line and paragraph separators, the bidi override and isolate characters
+    /// and the three bidi marks (U+200E, U+200F, U+061C; issue #224). Unicode classes the marks as bidi controls
+    /// (Bidi_Control=Yes) like the overrides: a string that holds one can display differently from its bytes
+    /// (Trojan Source), so it is refused the same way.
     /// </summary>
-    internal static bool Refused(char c) =>
-        (int)c is < 0x20 or (>= 0x7F and <= 0x9F) or 0x2028 or 0x2029 or (>= 0x202A and <= 0x202E) or (>= 0x2066 and <= 0x2069);
+    internal static bool Refused(char c)
+    {
+        return (int)c is < 0x20 or (>= 0x7F and <= 0x9F) or 0x2028 or 0x2029 or (>= 0x202A and <= 0x202E) or (>= 0x2066 and <= 0x2069)
+            or 0x200E or 0x200F or 0x061C;
+    }
+
+    /// <summary>
+    /// What the refused character is, for the message that names it: one of the three bidi marks by name
+    /// (issue #224), the shared class of every other refused character.
+    /// </summary>
+    private static string KindOf(char c)
+    {
+        return (int)c switch
+        {
+            0x200E => "the left-to-right mark, a bidi control",
+            0x200F => "the right-to-left mark, a bidi control",
+            0x061C => "the Arabic letter mark, a bidi control",
+            _ => "a control, line-separator or bidi character",
+        };
+    }
 
     /// <summary>
     /// The text with every <see cref="Refused"/> character written as \uXXXX.
@@ -297,7 +318,7 @@ internal sealed class ContextLine
         {
             if (Refused(c))
             {
-                throw new LaunchException($"{file}: {field} contains the character {Code(c)} (a control, line-separator or bidi character), which is not allowed");
+                throw new LaunchException($"{file}: {field} contains the character {Code(c)} ({KindOf(c)}), which is not allowed");
             }
         }
     }

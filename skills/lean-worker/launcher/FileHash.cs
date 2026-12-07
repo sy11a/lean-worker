@@ -57,6 +57,23 @@ internal static class FileHash
     internal static string OfLink(string target) => Content(Json.Utf8.GetBytes("link:" + target));
 
     /// <summary>
+    /// The state of watched content that is not one file's raw bytes: the hash of the bytes given.
+    /// The shared git config's refusal state hashes git's error and the refused file's own bytes
+    /// (issue #200), so a config whose content changed under a refusal that did not still moves
+    /// its state. The caller keeps the marker's prefix, so the result differs from every plain
+    /// hash of a file.
+    /// </summary>
+    internal static string OfBytes(byte[] bytes) => Content(bytes);
+
+    /// <summary>
+    /// The state of a watched file whose watch is not its raw bytes but a text derived from them
+    /// (the shared git config is watched by its entries, not the whole file, issue #200): the hash
+    /// of the UTF-8 bytes of the text. A read that failed before a text could be made is recorded
+    /// by <see cref="Unreadable"/>, like a file read's failure.
+    /// </summary>
+    internal static string OfText(string text) => Content(Json.Utf8.GetBytes(text));
+
+    /// <summary>
     /// Whether a state says the file could not be read: it starts with the marker.
     /// </summary>
     internal static bool IsUnreadable(string state) => state.StartsWith(Marker);

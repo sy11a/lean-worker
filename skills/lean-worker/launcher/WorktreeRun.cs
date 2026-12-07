@@ -92,9 +92,11 @@ internal sealed class WorktreeRun
 
     /// <summary>
     /// One file of the setup the launcher put into a worktree: where it sits there (relative to the
-    /// root of the worktree) and the file it was copied from.
+    /// root of the worktree) and the file it was copied from. Internal so the staged set
+    /// (<see cref="SetupFiles"/>) can be shared with an existing worktree's runs root (issue #362);
+    /// never constructed outside the class.
     /// </summary>
-    private sealed record SetupFile(string Relative, string Source);
+    internal sealed record SetupFile(string Relative, string Source);
 
     private WorktreeRun(string repo, string path, string branch, string baseRef, string baseSha, List<SetupFile> copied,
         string unverifiable, Git.Pin? worktreePin, Git.Pin? repoPin)
@@ -1274,9 +1276,12 @@ internal sealed class WorktreeRun
 
     /// <summary>
     /// The files of the setup the launcher copies into a worktree: the profiles, the project notes,
-    /// the system notes and the per-provider code notes, each of them only when it exists.
+    /// the system notes and the per-provider code notes, each of them only when it exists. The one
+    /// set the launcher stages into a worktree (<see cref="CopySetup"/>) and into an existing
+    /// worktree's own runs root (<see cref="StageSetup"/>, issue #362), so both treat the same files
+    /// the same way.
     /// </summary>
-    private static List<SetupFile> SetupFiles(string setup)
+    internal static List<SetupFile> SetupFiles(string setup)
     {
         List<SetupFile> files = [];
         if (!Directory.Exists(setup))
@@ -1314,6 +1319,12 @@ internal sealed class WorktreeRun
         ".lean-worker/" + Path.GetRelativePath(setup, file).Replace(Path.DirectorySeparatorChar, '/');
 
     /// <summary>
+    /// <see cref="SetupFile"/>'s relative path prefix: every setup file sits in the worktree's (or
+    /// the runs root's) <c>.lean-worker</c>.
+    /// </summary>
+    private const string SetupFolder = ".lean-worker/";
+
+    /// <summary>
     /// Copies the setup into the worktree and records every file it created: the launcher deletes
     /// exactly those files again when it removes the worktree. A file the base tracks is never
     /// overwritten — it is skipped, and nothing is recorded for it. A symlink on the way to a
@@ -1348,5 +1359,71 @@ internal sealed class WorktreeRun
         }
 
         return copied;
+    }
+
+    /// <summary>
+    /// The main worktree of the linked worktree <paramref name="dir"/> sits in, or null when
+    /// <paramref name="dir"/> is not inside a linked worktree: it is the main tree itself, outside
+    /// git, or git could not be asked. The main worktree is the first one
+    /// <c>git worktree list --porcelain -z</c> names; it is the main tree again when git's root of
+    /// <paramref name="dir"/> is that first entry, so the launch from the main tree (or anywhere in
+    /// it) stages nothing (issue #362).
+    /// </summary>
+    public static async Task<string?> MainWorktreeAsync(string dir)
+    {
+        Git.Result? list = await Git.RunResultAsync(dir, "worktree", "list", "--porcelain", "-z").ConfigureAwait(false);
+        if (list is not { ExitCode: 0 } || ListedWorktrees(list.Stdout) is not { Count: > 0 } listed)
+        {
+            return null;
+        }
+
+        string main = listed[0].Path;
+        string? root = await RootAsync(dir).ConfigureAwait(false);
+        return main.Length > 0 && !main.Equals(root, StringComparison.Ordinal) ? main : null;
+    }
+
+    /// <summary>
+    /// The root git resolves for <paramref name="dir"/> (<c>rev-parse --show-toplevel</c>,
+    /// trimmed), or null when git does not resolve one. The tree an existing worktree's runs root
+    /// is anchored on (issue #362).
+    /// </summary>
+    internal static async Task<string?> RootAsync(string dir) =>
+        (await Git.RunAsync(dir, "rev-parse", "--show-toplevel").ConfigureAwait(false))?.Trim();
+
+    /// <summary>
+    /// #362: stages the setup files of <paramref name="setup"/> that the runs root
+    /// <paramref name="runsRoot"/> lacks into it — the same set as the --worktree path's copy
+    /// (<see cref="SetupFiles"/>), with the same never-overwrite rule and the same refusal on a
+    /// symlink on the way to a destination (<see cref="FirstLinkedComponent"/>, checked before the
+    /// never-overwrite skip like <see cref="CopySetup"/> checks it: a destination that is a link
+    /// refuses the staging instead of being skipped as present, and nothing is written through a
+    /// link, a runs root that is itself a link included). Returns the staged files' paths inside
+    /// the runs root (<c>.lean-worker/...</c>), in the order they were copied; empty when the runs
+    /// root already holds the whole setup. A file that disappears between the listing and the copy
+    /// fails the copy as File.Copy does.
+    /// </summary>
+    internal static List<string> StageSetup(string setup, string runsRoot)
+    {
+        List<string> staged = [];
+        foreach (SetupFile file in SetupFiles(setup))
+        {
+            string relative = file.Relative[SetupFolder.Length..];
+            string destination = Path.Combine(runsRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+            if (FirstLinkedComponent(runsRoot, relative) is { } linked)
+            {
+                throw new LaunchException($"the runs root holds a symlink at '{linked}'; the setup is not staged through it");
+            }
+
+            if (File.Exists(destination))
+            {
+                continue;
+            }
+
+            _ = Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            File.Copy(file.Source, destination, overwrite: false);
+            staged.Add(file.Relative);
+        }
+
+        return staged;
     }
 }
