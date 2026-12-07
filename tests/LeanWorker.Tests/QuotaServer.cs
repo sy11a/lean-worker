@@ -12,6 +12,8 @@ internal sealed class QuotaServer : IAsyncDisposable
 {
     private readonly HttpListener _listener = new();
     private readonly Task _loop;
+    private readonly object _serving = new();
+    private bool _closed;
     private int _requests;
 
     public QuotaServer(string body)
@@ -33,9 +35,7 @@ internal sealed class QuotaServer : IAsyncDisposable
                 {
                     HttpListenerContext ctx = await _listener.GetContextAsync();
                     _ = Interlocked.Increment(ref _requests);
-                    ctx.Response.ContentType = "application/json";
-                    await ctx.Response.OutputStream.WriteAsync(bytes, TestContext.Current.CancellationToken);
-                    ctx.Response.Close();
+                    Answer(ctx, bytes);
                 }
                 catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException)
                 {
@@ -66,7 +66,31 @@ internal sealed class QuotaServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _listener.Close();
+        lock (_serving)
+        {
+            _closed = true;
+            _listener.Close();
+        }
+
         await _loop.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+    }
+
+    // One response at a time and never while the listener closes: Close() also closes responses, and doing that while
+    // one is written can end the test process (issue #360).
+    private void Answer(HttpListenerContext context, byte[] bytes)
+    {
+        lock (_serving)
+        {
+            if (_closed)
+            {
+                return;
+            }
+
+            // No idle keep-alive connection is left reading when the listener closes (#360).
+            context.Response.KeepAlive = false;
+            context.Response.ContentType = "application/json";
+            context.Response.OutputStream.Write(bytes);
+            context.Response.Close();
+        }
     }
 }
