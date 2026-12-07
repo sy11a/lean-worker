@@ -202,7 +202,7 @@ anything else is a launch.
 - **Launch flags** (`Options.cs:7-80` usage text, parsed at `:119-200`):
   - task: `--task`, `--continue-from`, `--profile`, `--system`, `--name`;
   - model: `--runtime`, `--model`, `--effort`, `--variant`;
-  - tools and scope: `--tools`, `--allow` (repeatable), `--write-scope` (repeatable), `--mcp-config`;
+  - tools and scope: `--tools`, `--allow` (repeatable; replaces the profile's `allowedTools`), `--write-scope` (repeatable), `--mcp-config`;
   - budget: `--max-budget-usd`, `--wrap-up-at`, `--prices`;
   - mode and config: `--permission-mode`, `--runs-root`, `--claude-settings`, `--mode`, `--no-bare`,
     `--replace-system-prompt`, `--no-project-notes`, `--cache-ttl`;
