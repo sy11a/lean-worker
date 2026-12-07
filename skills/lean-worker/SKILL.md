@@ -199,15 +199,27 @@ writes a status file the `status` command reads; read it instead of the run's fi
   repository that are still live, or ended since earlier sessions, one line each.
 - **Your own children:** `lw status` lists the runs this session launched (one line per run; a
   gate chain is one line). Look once when you need to; do not poll it.
-- **Launches from a detached unit** (a `systemd-run` unit or a relay that starts the launcher
-  outside this session) are not this session's children. Get your key in this session's shell and
-  pass it on the launch: `--owner "$(lw status --whoami --key)"`.
+- **Your own background work goes through `lw run`** — never a bare `cmd &`, never a hand
+  `systemd-run`: a unit launched by hand escapes this session's cgroup and its attribution is
+  unsolved. `lw run [--track <t>] [--owner-track <o>] [--run <id>] [--deadline <dur>]
+  [--note <text>] -- <command> [args…]` stamps and launches one transient systemd user unit and
+  returns at once; `--track <t>` is the unit's track and name, `--owner-track <o>` who gets woken
+  (`--run <id>` renames a launch whose unit name is taken). Run `lw wait` right after
+  — it prints `waiting <waitId> until <RFC3339> (wake <wakeId>); end your turn` — end the turn,
+  and act when the wake arrives.
+- **No `$` in any `lw run` argument** (refused, exit 2, the argument named): systemd unescapes
+  `$$` in unit commands, so a shell variable would reach the unit corrupted. A command that needs
+  variables is wrapped in `sh -c` with literal values.
+- **Jobs that are not session waits** keep `sy11a-unit-run` until the cutover — sessionctl's
+  milestone, out of scope here. A session's own background work does not go through it.
 - **Owner track:** every run records the track it belongs to (`<repo>` or `<repo>/<name>`):
-  the launch's `lw <task.md> --owner-track <track>`, else `LEAN_WORKER_TRACK`, else, when the
-  launch has a calling session, the repository's name (the main worktree's folder name, also from a
-  linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>` with the key
-  `track:<track>` lists the track's runs. A
-  launch with none goes on with `WARNING: no owner track` on stderr; give a detached unit one.
+  the launch's `--owner-track <track>` (`lw <task.md>` or `lw run`), else `LEAN_WORKER_TRACK`, else,
+  when the launch has a calling session, the repository's name (the main worktree's folder name,
+  also from a linked worktree). It survives relaunches, unlike a pid key: `lw status --owner <key>`
+  with the key `track:<track>` lists the track's runs. A launch with none goes on with
+  `WARNING: no owner track` on stderr; `lw run` is stricter: no resolved track, no launch (exit 2).
+  A worker launch started outside this session (a relay, a unit) takes this session's key, got in this session's shell:
+  `lw <task.md> --owner "$(lw status --whoami --key)"`.
 - **opencode 2 runs: launch, end the turn, be woken.** A run on the opencode 2 runtime wakes its
   owner track itself when it ends: one message with the verdict, the exit code, the report path and
   the refused actions; a launch or gate chain that dies with an error wakes it too (verdict `error`).
@@ -241,11 +253,14 @@ writes a status file the `status` command reads; read it instead of the run's fi
   after the post`), and one marked `unknown: true` (msg-relay killed at its time limit or on a stop,
   or exited with a code other than 2 or 3 after it started, so it may have arrived): check before
   you act on it twice.
-- **One wake for a batch** of launches that have no wake of their own (detached units, relays).
-  One route per launch: a launch you already run with `run_in_background` wakes you itself, so
-  leave it out of the waiter. Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after`
-  needs the `Z` or an offset), launch the batch (each with `--owner <key>` when detached), then wait once:
-  `lw status --wait --owner <key> --started-after "$t0" --expect <n> --timeout <dur>`.
+- **One wake for a batch** of `lw run` launches that have no wake of their own — the waiter is for
+  scripts and for such batches (a single job takes `lw wait` and the turn ends instead; an opencode
+  2 orchestrator ends the turn and is woken instead of waiting). One route per launch: a worker run
+  you already launched with `run_in_background` wakes you itself, so leave it out of the waiter.
+  Record `t0=$(date -u +%FT%TZ)` before the launches (`--started-after` needs the `Z` or an
+  offset), launch the batch on one track (each member `lw run --track <t> -- <command> [args…]`);
+  a worker member also carries the track itself, `--owner-track <t>`, then wait once:
+  `lw status --wait --owner track:<t> --started-after "$t0" --expect <n> --timeout <dur>`.
   `<n>` is every run that owner key starts after `t0`, not only the ones you care about: a
   smaller `<n>` fixes the scope before the batch is in it. Claude Code: run it with
   `run_in_background` and `--timeout 25m` (background commands have time limits); the completion
