@@ -59,6 +59,12 @@ internal static class Opencode2Runtime
     /// session is confirmed, <paramref name="instructions"/> (the text the v1 path puts into its config's
     /// <c>instructions</c>) as the session's instruction entry <see cref="InstructionKey"/> (A1/G1). Nothing goes
     /// through the client's <c>OPENCODE_CONFIG_CONTENT</c> (ignored under <c>--server</c>).
+    /// <para>#364: the create and the confirm are two steps (<see cref="Opencode2Api.ConfirmAsync"/>); a confirm that
+    /// fails after the server created the session archives it by the create answer's id
+    /// (<see cref="SessionSteps.ArchiveAsync"/>, the orchestrator start's #355 shape) and the failure surfaces with the
+    /// archive's outcome noted after the reason (a refusal's detail, #285), so no leftover worker session stays on the
+    /// server. A session that is not this create's (<see cref="LaunchException.NotAskedFor"/>: the create answered
+    /// another id, or an existing one answered unchanged) is not archived (it may be a live session).</para>
     /// </summary>
     public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree,
                                                               WorkerSessionBody? worker, string? instructions, int generation = ContinueFrom.FirstGeneration,
@@ -67,7 +73,26 @@ internal static class Opencode2Runtime
         ArgumentNullException.ThrowIfNull(server);
         SessionMeta meta = WorkerMeta(ownerTrack, runDir, generation);
         using Opencode2Api api = new(server);
-        SessionInfo session = await api.CreateConfirmedAsync(meta, Path.GetFullPath(worktree), worker, cancellationToken).ConfigureAwait(false);
+        string id = meta.SessionId();
+        string directory = Path.GetFullPath(worktree);
+        SessionInfo created = await api.CreateSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
+        SessionInfo session;
+        try
+        {
+            session = await api.ConfirmAsync(created, id, meta, directory, cancellationToken, worker?.Permissions).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SessionSteps.Failure(ex))
+        {
+            string answer = $"the worker session {ContextLine.Escape(created.Id)} the server answered the create with";
+            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
+            {
+                throw SessionSteps.Refusal(ex, $"{answer} is not archived: not this run's session, and no worker session was started");
+            }
+
+            string archived = await SessionSteps.ArchiveAsync(api, created.Id).ConfigureAwait(false);
+            throw SessionSteps.Refusal(ex, $"{answer} {archived}, and no worker session was started");
+        }
+
         if (instructions is { Length: > 0 })
         {
             await api.PutInstructionAsync(session.Id, InstructionKey, instructions, cancellationToken).ConfigureAwait(false);

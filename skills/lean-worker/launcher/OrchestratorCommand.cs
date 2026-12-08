@@ -28,7 +28,6 @@
 
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
@@ -201,8 +200,8 @@ internal static class OrchestratorCommand
     /// <summary>
     /// M1, after the create (as a worker's step checks its session's location): lean-worker-reload still listed active
     /// at <paramref name="root"/>. A failure archives the new session (<c>PATCH {archived: true}</c>, HX-R3-succession)
-    /// and refuses (<see cref="Refusal"/>: exit 2, or a server check's 8 or 9), naming the session and whether the archive
-    /// went through (<see cref="ArchiveAsync"/>, read back). P3-13's watch repeats this
+    /// and refuses (<see cref="SessionSteps.Refusal"/>: exit 2, or a server check's 8 or 9), naming the session and whether the archive
+    /// went through (<see cref="SessionSteps.ArchiveAsync"/>, read back). P3-13's watch repeats this
     /// check for each live orchestrator (a plugin file added later loads while the server runs).
     /// </summary>
     private static async Task CheckAfterCreateAsync(Opencode2Api api, V2Connection server, V2Home home, OpencodeVersion entry, string root, string sessionId)
@@ -211,7 +210,7 @@ internal static class OrchestratorCommand
         {
             await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (StepFailure(ex))
+        catch (Exception ex) when (SessionSteps.Failure(ex))
         {
             throw await ArchivedRefusalAsync(api, ex, sessionId, archived => $"the new orchestrator session {ContextLine.Escape(sessionId)} {archived}").ConfigureAwait(false);
         }
@@ -232,12 +231,12 @@ internal static class OrchestratorCommand
         {
             return await api.ConfirmAsync(created, id, meta, root, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (StepFailure(ex))
+        catch (Exception ex) when (SessionSteps.Failure(ex))
         {
             string session = $"the orchestrator session {ContextLine.Escape(created.Id)} the server answered the create with";
             if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
             {
-                throw Refusal(ex, $"{session} is not archived: not this start's session, and no orchestrator was started");
+                throw SessionSteps.Refusal(ex, $"{session} is not archived: not this start's session, and no orchestrator was started");
             }
 
             throw await ArchivedRefusalAsync(api, ex, created.Id, archived => $"{session} {archived}").ConfigureAwait(false);
@@ -245,57 +244,14 @@ internal static class OrchestratorCommand
     }
 
     /// <summary>
-    /// The refusal of a step after the create that failed with <paramref name="ex"/> (<see cref="Refusal"/>): the
-    /// session <paramref name="sessionId"/> archived (<see cref="ArchiveAsync"/>), and the note
+    /// The refusal of a step after the create that failed with <paramref name="ex"/> (<see cref="SessionSteps.Refusal"/>):
+    /// the session <paramref name="sessionId"/> archived (<see cref="SessionSteps.ArchiveAsync"/>), and the note
     /// <paramref name="note"/> gives of the archive's outcome, then "and no orchestrator was started".
     /// </summary>
     private static async Task<LaunchException> ArchivedRefusalAsync(Opencode2Api api, Exception ex, string sessionId, Func<string, string> note)
     {
-        string archived = await ArchiveAsync(api, sessionId).ConfigureAwait(false);
-        return Refusal(ex, $"{note(archived)}, and no orchestrator was started");
-    }
-
-    /// <summary>
-    /// #285: the refusal of a step after the create, with <paramref name="note"/> (what became of the new session). A
-    /// <see cref="LaunchRefusedException"/> keeps its exit code (8 or 9), its fixed message and its detail, the note added
-    /// to the detail; any other failure is exit 2 with the note after its message.
-    /// </summary>
-    private static LaunchException Refusal(Exception ex, string note)
-    {
-        return ex is LaunchRefusedException refused
-            ? new LaunchRefusedException(refused.ExitCode, refused.Message, refused.Detail is { } detail ? $"{detail}; {note}" : note)
-            : new LaunchException($"{ex.Message}; {note}");
-    }
-
-    /// <summary>
-    /// <c>PATCH {archived: true}</c> of the new session, confirmed by reading it back (#285: <c>GET /api/session/&lt;id&gt;</c>
-    /// shows it archived): "is archived", or why not and that it is to be archived by hand (the PATCH failed, the read
-    /// back failed, found nothing, or shows it not archived).
-    /// </summary>
-    private static async Task<string> ArchiveAsync(Opencode2Api api, string sessionId)
-    {
-        try
-        {
-            await api.PatchSessionAsync(sessionId, new JsonObject { ["archived"] = true }, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception archive) when (StepFailure(archive))
-        {
-            return $"could not be archived ({archive.Message}); archive it by hand";
-        }
-
-        try
-        {
-            return await api.GetSessionAsync(sessionId, CancellationToken.None).ConfigureAwait(false) switch
-            {
-                { Archived: true } => "is archived",
-                null => "is not confirmed archived (the server answered the archive, but GET finds no such session); check it and archive it by hand",
-                _ => "is not archived (the server answered the archive, but the session reads back not archived); archive it by hand",
-            };
-        }
-        catch (Exception read) when (StepFailure(read))
-        {
-            return $"is not confirmed archived (the server answered the archive, but reading it back failed: {read.Message}); archive it by hand";
-        }
+        string archived = await SessionSteps.ArchiveAsync(api, sessionId).ConfigureAwait(false);
+        return SessionSteps.Refusal(ex, $"{note(archived)}, and no orchestrator was started");
     }
 
     /// <summary>
@@ -350,13 +306,6 @@ internal static class OrchestratorCommand
     }
 
     /// <summary>
-    /// The failures of a server step after the create (#228) that archive the new session and refuse; the same set for
-    /// the archive itself, so a failed archive never replaces the step's reason.
-    /// </summary>
-    private static bool StepFailure(Exception ex) =>
-        ex is LaunchException or IOException or HttpRequestException or OperationCanceledException or InvalidOperationException or UnauthorizedAccessException or ArgumentException;
-
-    /// <summary>
     /// #228, after the create and under the lock: the track listed again; another live orchestrator session created
     /// before <paramref name="own"/> (an older <c>time.created</c>; the same, and a lower id) holds the track, so the own
     /// session is archived and the start refused (exit 2). The newer of two always yields, so of two starts that both got
@@ -370,7 +319,7 @@ internal static class OrchestratorCommand
         {
             after = await TrackSessions.FindAsync(api, track, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (Exception ex) when (StepFailure(ex))
+        catch (Exception ex) when (SessionSteps.Failure(ex))
         {
             throw await ArchivedRefusalAsync(api, ex, own.Id,
                 archived => $"track {track} could not be listed again after the create (I3); the new orchestrator session {ContextLine.Escape(own.Id)} {archived}").ConfigureAwait(false);
@@ -382,7 +331,7 @@ internal static class OrchestratorCommand
             return;
         }
 
-        string holder = await ArchiveAsync(api, own.Id).ConfigureAwait(false);
+        string holder = await SessionSteps.ArchiveAsync(api, own.Id).ConfigureAwait(false);
         throw new LaunchException($"track {track} already has a live orchestrator session ({string.Join(", ", older.Select(s => ContextLine.Escape(s.Info.Id)))}), created before this start's (I3); "
                                   + $"the new orchestrator session {ContextLine.Escape(own.Id)} {holder}, and no orchestrator was started");
     }

@@ -68,7 +68,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <summary>
     /// <c>POST /api/session</c> with <c>{id, metadata, location: {directory}}</c> and nothing else (I4); returns the
     /// session the answer holds. An existing id is answered with that session unchanged, so the caller confirms it
-    /// (<see cref="CreateConfirmedAsync(SessionMeta, string, CancellationToken)"/>).
+    /// (<see cref="ConfirmAsync"/>).
     /// </summary>
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, CancellationToken cancellationToken)
     {
@@ -164,39 +164,15 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     }
 
     /// <summary>
-    /// Creates the session of <paramref name="meta"/> (its id: <see cref="SessionMeta.SessionId()"/>) in
-    /// <paramref name="directory"/>, then confirms it with a get (L1): the session must exist under that id, not
-    /// archived, with exactly this metadata and directory. A session that already had the id (the create returns it
-    /// unchanged) passes only when it is this very session. Returns the confirmed session.
-    /// </summary>
-    public async Task<SessionInfo> CreateConfirmedAsync(SessionMeta meta, string directory, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(meta);
-        string id = meta.SessionId();
-        SessionInfo created = await CreateSessionAsync(id, meta, directory, worker: null, cancellationToken).ConfigureAwait(false);
-        return await ConfirmAsync(created, id, meta, directory, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// <see cref="CreateConfirmedAsync(SessionMeta, string, CancellationToken)"/> with a worker's agent, model and
-    /// permissions in the create body (<see cref="WorkerSessionBody"/>).
-    /// </summary>
-    public async Task<SessionInfo> CreateConfirmedAsync(SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(meta);
-        string id = meta.SessionId();
-        SessionInfo created = await CreateSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
-        return await ConfirmAsync(created, id, meta, directory, cancellationToken, worker?.Permissions).ConfigureAwait(false);
-    }
-
-    /// <summary>
     /// The confirmation of a create (L1): the session created under <paramref name="id"/>, found by a get, and the
-    /// one asked for. With <paramref name="floor"/> (a worker's permission floor, spec P1), the session's
+    /// one asked for: it must exist under that id, not archived, with exactly this metadata and directory (a session
+    /// that already had the id — the create returns it unchanged — passes only when it is this very session). With
+    /// <paramref name="floor"/> (a worker's permission floor, spec P1), the session's
     /// <c>permissions</c> must equal it exactly: an existing session with this id and another floor is refused. #355:
     /// also called on its own after <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/>, so
     /// the caller knows the create answer's id when the confirmation fails. A session that is not this create's (another
-    /// id, or an existing one answered unchanged) throws a <see cref="LaunchException"/> with
-    /// <see cref="LaunchException.NotAskedFor"/> set.
+    /// id, an existing one answered unchanged, or one whose metadata the launcher cannot read) throws a
+    /// <see cref="LaunchException"/> with <see cref="LaunchException.NotAskedFor"/> set.
     /// </summary>
     internal async Task<SessionInfo> ConfirmAsync(SessionInfo created, string id, SessionMeta meta, string directory, CancellationToken cancellationToken,
                                                   JsonArray? floor = null)
@@ -488,7 +464,9 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public const int MaxMessagePages = 100;
 
     /// <summary>
-    /// Why <paramref name="confirmed"/> is not the session asked for, or null when it is.
+    /// Why <paramref name="confirmed"/> is not the session asked for, or null when it is. Metadata the launcher cannot
+    /// read is a mismatch too (#364: the refusal it feeds carries <see cref="LaunchException.NotAskedFor"/> — a session
+    /// the launcher cannot parse is not proven to be this create's own).
     /// </summary>
     private static string? Mismatch(SessionInfo confirmed, string id, SessionMeta meta, string directory)
     {
@@ -502,7 +480,22 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
             return "it is archived";
         }
 
-        if (confirmed.Metadata is null || SessionMeta.Read(confirmed.Metadata, id) != meta)
+        if (confirmed.Metadata is null)
+        {
+            return "its metadata is not the one sent";
+        }
+
+        SessionMeta read;
+        try
+        {
+            read = SessionMeta.Read(confirmed.Metadata, id);
+        }
+        catch (LaunchException ex)
+        {
+            return $"its metadata is not the one sent ({ex.Message})";
+        }
+
+        if (read != meta)
         {
             return "its metadata is not the one sent";
         }
