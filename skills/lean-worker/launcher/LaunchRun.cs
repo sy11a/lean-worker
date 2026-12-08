@@ -177,6 +177,20 @@ internal sealed class LaunchRun
     private WriteScope.Snapshot? _gitBefore;
     private QuotaReading? _quotaAfter;
 
+    // The workspace's HEAD when the run started (issue #401) and the diff of the working tree
+    // against it, read in the changed-files pass. Null when the workspace was not a git tree
+    // (no base), and the stat also null when the changed-files pass was skipped or the diff failed.
+    private string? _baseCommit;
+    private string? _baseDiffStat;
+
+    // The cap classification of this end (issue #401), decided with the status in
+    // ComputeSummaryStatsAsync, before the summary and the result block are built: the window that
+    // capped, its percent, and the adapter's reset time when it has one. Null when the end was not
+    // classified.
+    private string? _quotaCapWindow;
+    private decimal? _quotaCapPercent;
+    private DateTimeOffset? _quotaCapReset;
+
     // Status
     private string _status = string.Empty;
 
@@ -1312,16 +1326,9 @@ internal sealed class LaunchRun
         }
         else if (_o.ContinueFrom is not null)
         {
-            // Fresh worker, not a resumed session: the original task plus the previous worker's report.
-            // #359: task.md as LoadPrevious read it, through the pinned run dir; never read again by path.
-            string prevTask = CutSections(_prevTask ?? throw new InvalidOperationException("a continuation whose task.md was not read"));
-            string prevReport = ReadPreviousReport();
-            string nl = Environment.NewLine;
-            taskText = prevTask.TrimEnd() + nl + nl + Launcher.ContinuationHeading + nl + nl +
-                       $"A previous worker on this task stopped before finishing (status: {Json.Str(_prevSummary, "status")}). Its report is below. " +
-                       "Check the current state first (for example `git status` and `git diff --stat`) and do not redo finished work." +
-                       nl + nl + (prevReport.Length > 0 ? prevReport : "(the previous worker left no report)") + nl;
+            // Fresh worker, not a resumed session: the original task plus the previous run's handoff.
             name = _o.Name ?? Json.Str(_prevSummary, "name") ?? "continuation";
+            taskText = ContinuationTaskText();
         }
         else
         {
@@ -1391,13 +1398,47 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// The previous run's report for the handoff: the worker's own text, without the launcher's
-    /// evidence block about that run (the block stays in the run dir).
+    /// The continuation's task text (issue #359, #401): the previous run's task.md as
+    /// <c>LoadPrevious</c> read it (through the pinned run dir; never read again by path), cut at its
+    /// section headings, then the continuation heading, the previous run's evidence block handed
+    /// through — the launcher's own record of that run, under its own heading, which already names
+    /// the launcher as its author — and the previous WORKER's text under an explicit fenced label,
+    /// marked as claims to verify. The report-length cap stays the read's own
+    /// (<c>ContinueFrom.ReportLimit</c>, 1 MiB): what was read is what is handed on, no second cut.
     /// </summary>
-    private string ReadPreviousReport()
+    private string ContinuationTaskText()
     {
-        // W4: read under the same rules as the copy (a regular file, not a link, in the run dir, capped; else exit 2).
-        return EvidenceBlock.WorkerText(_o.PreviousReportText()).Trim();
+        string prevTask = CutSections(_prevTask ?? throw new InvalidOperationException("a continuation whose task.md was not read"));
+        string nl = Environment.NewLine;
+        (string workerText, string? evidence) = EvidenceBlock.Split(_o.PreviousReportText());
+        string claims = workerText.Trim();
+        // A fence one longer than any backtick run in the claims: the worker's own text can never
+        // close it early.
+        string fence = new('`', Math.Max(4, LongestBacktickRun(claims) + 1));
+        return prevTask.TrimEnd() + nl + nl + Launcher.ContinuationHeading + nl + nl +
+               $"A previous worker on this task stopped before finishing (status: {Json.Str(_prevSummary, "status")}). Its report is below. " +
+               "Check the current state first (for example `git status` and `git diff --stat`) and do not redo finished work." +
+               (evidence is null ? string.Empty : nl + nl + evidence.Trim()) +
+               nl + nl + fence + "the previous worker's claims — verify them" + nl +
+               (claims.Length > 0 ? claims : "(the previous worker left no report)") + nl + fence + nl;
+    }
+
+    /// <summary>
+    /// The length of the longest run of backtick characters in <paramref name="text"/>: the
+    /// continuation's fence is one longer than it, so the worker's own text can never close the
+    /// fence a shorter run would end.
+    /// </summary>
+    private static int LongestBacktickRun(string text)
+    {
+        int longest = 0;
+        int run = 0;
+        foreach (char c in text)
+        {
+            run = c is '`' ? run + 1 : 0;
+            longest = Math.Max(longest, run);
+        }
+
+        return longest;
     }
 
     private static string BuildGateTaskText(GateContext context)
@@ -1597,6 +1638,11 @@ internal sealed class LaunchRun
     private async Task TakeBeforeSnapshotsAsync()
     {
         _treeBefore = await WriteScope.TakeAsync(_workspaceRoot, _runsRoot).ConfigureAwait(false);
+        // The base commit (#401): the workspace's HEAD the run started from, read before the worker
+        // runs (an unpinned call, like every before-worker one; WriteScope.BaseCommitAsync). Null
+        // when the workspace is not a git tree, git is missing, or the tree has no commit yet; the
+        // evidence block and the summary then carry no base at all.
+        _baseCommit = await WriteScope.BaseCommitAsync(_workspaceRoot).ConfigureAwait(false);
         // With --worktree the repository the launcher was called in gets its own snapshot: the
         // worker works in the worktree, so anything that changes there is work outside it.
         _invokingBefore = await SnapshotInvokingAsync().ConfigureAwait(false);
@@ -1708,6 +1754,16 @@ internal sealed class LaunchRun
         // repository the launcher was called in joins the out-of-scope report, prefixed with
         // <invoking>/ so it reads as the invoking repo's.
         _outOfScope = await AddInvokingOutOfScopeAsync(_outOfScope, invokingBefore).ConfigureAwait(false);
+        // The base diff (#401), in this same pass — no second walk of the tree: one pinned
+        // `git diff --stat <base>` over the working tree (WriteScope.BaseDiffStatAsync), so a
+        // successor sees at a glance what the run's work looks like against the commit it started
+        // from. Skipped with the pass itself: a run whose git metadata was tampered with (or cannot
+        // be vouched for) gets no git call of the launcher's, so the stat stays unread (null) and
+        // the evidence block carries the base commit alone. Empty output (a clean tree) is kept
+        // as "" — the block says "none".
+        _baseDiffStat = _baseCommit is null || treeBefore is null
+            ? null
+            : await WriteScope.BaseDiffStatAsync(treeBefore, _baseCommit).ConfigureAwait(false);
         foreach (string path in _unverified)
         {
             _notes.Add($"unverified: {EvidenceBlock.OneLine(path)}");
@@ -2573,6 +2629,50 @@ internal sealed class LaunchRun
         return _outcome.IsError ? "error" : "success";
     }
 
+    /// <summary>
+    /// The cap-death gate (issue #401): whether this run's end shape is an upstream refusal a pool
+    /// cap could have caused. Exactly: the run ended <c>error</c> — not a crash, a timeout, a
+    /// budget stop or a no-usage stop — the end carried the worker harness's own error report
+    /// (<see cref="Outcome.HasResult"/> and <see cref="Outcome.UpstreamErrorReported"/>: the
+    /// harness rode the provider's refusal out and ended the run itself — claude's result line
+    /// with <c>is_error</c> true, the usage-limit ride-out, or opencode's error event), and no
+    /// launcher-side v2 status decided the end (<c>_v2Status</c> null: a metering failure, an
+    /// unreadable event, a resumed session or a still-running stop never saw the provider). The
+    /// exit-code-derived <see cref="Outcome.IsError"/> never decides here: on the v1 opencode
+    /// runtime any non-zero exit sets it, so a local crash after a text-producing step would
+    /// otherwise end <c>error</c> with a result — and a local crash while the pool is busy is not
+    /// a cap death.
+    /// </summary>
+    private bool UpstreamRefusalEnd =>
+        _status is "error" && _v2Status is null && _outcome.HasResult && _outcome.UpstreamErrorReported;
+
+    /// <summary>
+    /// The cap classification (issue #401): on an upstream-refusal end of a run whose provider
+    /// carries a readable quota (a subscription-billed provider with a quota adapter — the only
+    /// runs that have an after-reading at all), the first window of the reading at or over its
+    /// threshold (<see cref="QuotaReading.CappedParts"/>, the provider's own
+    /// <c>quota.maxPercent</c> — the shipped books give 90 for the 5h and 85 for the weekly
+    /// window) names the cap. When the re-read failed or no reading exists (claude-family legs on
+    /// <c>billing: auto</c> read no quota), there is nothing to classify and the field is absent —
+    /// today's behavior.
+    /// </summary>
+    private void DecideQuotaCap()
+    {
+        if (!UpstreamRefusalEnd || _quotaAfter is not { } after || after.CappedParts(NonNull(_providerInfo)) is not { } capped)
+        {
+            return;
+        }
+
+        _quotaCapWindow = capped.Name;
+        _quotaCapPercent = capped.Percent;
+        _quotaCapReset = capped.Reset;
+    }
+
+    /// <summary>
+    /// Whether this end was classified as a cap death (<see cref="DecideQuotaCap"/>).
+    /// </summary>
+    private bool QuotaCapped => _quotaCapWindow is not null;
+
     private async Task RunGateAsync()
     {
         // The gate only runs after a successful worker (a non-success status ends the chain with the
@@ -2902,9 +3002,19 @@ internal sealed class LaunchRun
         // continue: line (ContinuationAllowed, #243): inside git a known verdict and no findings;
         // really outside git there is no metadata, and the line is offered; git's verdict unknown
         // is no invitation.
-        _next = !ContinuationAllowed() || _status is "wrapped-up" or "success"
-            ? null
-            : Launcher.NextInChain(_chain, _provider, _model);
+        // #401: on a cap-classified end the chain entries of the provider whose window capped are
+        // skipped (they would die the same death); every other end keeps today's next.
+        DecideQuotaCap();
+        if (!ContinuationAllowed() || _status is "wrapped-up" or "success")
+        {
+            _next = null;
+        }
+        else
+        {
+            _next = QuotaCapped
+                ? Launcher.NextInChainSkippingProvider(_chain, _provider, _model, _provider)
+                : Launcher.NextInChain(_chain, _provider, _model);
+        }
     }
 
     private void BuildSummary()
@@ -2970,11 +3080,43 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
+    /// The summary's <c>quota_cap</c> (issue #401): the classified cap's window, percent and, when
+    /// the adapter gives one, the reset time (ISO 8601). Null — the key stays out of summary.json —
+    /// when the end was not classified.
+    /// </summary>
+    private JsonObject? QuotaCapJson()
+    {
+        if (_quotaCapWindow is not { } window)
+        {
+            return null;
+        }
+
+        JsonObject o = new() { ["window"] = window, ["percent"] = _quotaCapPercent };
+        if (_quotaCapReset is { } reset)
+        {
+            o["resets_at"] = reset.ToString("o");
+        }
+
+        return o;
+    }
+
+    /// <summary>
     /// The summary's fields after the fixed ones: what the launch asked for, the git metadata verdict and the
     /// context fill (spec C1, C6).
     /// </summary>
     private void AddRecordTail()
     {
+        // #401: the base the run started from and the diff against it (additive; null outside git),
+        // then the pool-cap classification of an error end — { window, percent, resets_at? }. The
+        // quota_cap key goes in only when the end was classified; consumers that do not know an
+        // added field ignore it, and the schema version stays.
+        _summary["base_commit"] = _baseCommit;
+        _summary["base_diff_stat"] = _baseDiffStat;
+        if (QuotaCapJson() is { } cap)
+        {
+            _summary["quota_cap"] = cap;
+        }
+
         if (_outcome.RefusedItems() is { } refused)
         {
             // Spec P5: a v2 run's refused actions, itemised {action, resources, count}; absent for every other run.
@@ -3267,7 +3409,7 @@ internal sealed class LaunchRun
         else if (_next is not null)
         {
             string value = await _o.ContinueValueAsync(RunDir).ConfigureAwait(false);
-            await Console.Out.WriteLineAsync($"escalate: --continue-from \"{value}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
+            await PrintEscalateAsync(value).ConfigureAwait(false);
         }
 
         foreach (string refusal in _outcome.RefusedLines())
@@ -3290,6 +3432,33 @@ internal sealed class LaunchRun
         // so the warning names them for what they are instead of "outside the write scope".
         string what = _writeScope is null ? "file(s) changed in the invoking repository" : "file(s) changed outside the write scope";
         await Console.Out.WriteLineAsync($"WARNING:  {_outOfScope.Count} {what}: {string.Join(", ", _outOfScope.Take(5))}{extras}. Check them before accepting the run.").ConfigureAwait(false);
+    }
+
+    private async Task PrintEscalateAsync(string value)
+    {
+        if (!QuotaCapped)
+        {
+            // The plain end: today's line, byte for byte.
+            await Console.Out.WriteLineAsync($"escalate: --continue-from \"{value}\" --model {_next} (next in the profile's chain; ask the operator first)").ConfigureAwait(false);
+            return;
+        }
+
+        // The cap-classified end (issue #401): the escalate line names the skip (the chain
+        // entries of the capped provider were passed over — they would die the same death)
+        // and the window's reset time when the adapter has one, and the ready relaunch line
+        // waits for the reset. PRINT ONLY: the launcher never relaunches itself (ruling 4);
+        // the orchestrator owns restarts.
+        string window = EvidenceBlock.OneLine(_quotaCapWindow!);
+        string reset = _quotaCapReset is { } r ? $" (resets {r.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)})" : string.Empty;
+        await Console.Out.WriteLineAsync($"escalate: --continue-from \"{value}\" --model {_next} (skipped {_provider}: {window} at {_quotaCapPercent!.Value.ToString("0.#", CultureInfo.InvariantCulture)}% capped{reset}; ask the operator first)").ConfigureAwait(false);
+        if (_quotaCapReset is not { } t)
+        {
+            return;
+        }
+
+        // The reset time plus two minutes, local wall clock (systemd --on-calendar form).
+        string when = t.AddMinutes(2).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        await Console.Out.WriteLineAsync($"resume after reset: systemd-run --user --on-calendar \"{when}\" bash -c 'exec {Launcher.RelaunchCommand($"--continue-from \"{value}\" --model {_next}")}' (print only, the launcher never relaunches itself; ask the operator first)").ConfigureAwait(false);
     }
 
     private async Task PrintReportAsync()

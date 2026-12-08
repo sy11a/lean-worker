@@ -27,6 +27,25 @@ internal sealed record QuotaReading(string Provider, string? Level, List<QuotaWi
         }
     }
 
+    /// <summary>
+    /// The first window of the reading that sits at or over its maxPercent — the threshold the
+    /// provider's own quota config gives (<see cref="Quota.MaxPercent"/>), the same window
+    /// <see cref="Quota.Headroom"/> would name — as its name, percent and reset time (issue #401's
+    /// cap classification). Null when no window is over its threshold.
+    /// </summary>
+    public (string Name, decimal Percent, DateTimeOffset? Reset)? CappedParts(Provider provider)
+    {
+        foreach (QuotaWindow w in Windows)
+        {
+            if (Quota.MaxPercent(provider, w) is { } max && w.Percent >= max)
+            {
+                return (w.Name, w.Percent, w.ResetsAt);
+            }
+        }
+
+        return null;
+    }
+
     public JsonObject ToJson()
     {
         return new()

@@ -98,7 +98,8 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     /// <summary>
     /// One v2 launch of <see cref="Track"/> in a worktree, with <paramref name="script"/>'s session.
     /// </summary>
-    private async Task<Launched> LaunchAsync(Script script, Action<Options>? configure = null, JsonObject? profile = null)
+    private async Task<Launched> LaunchAsync(Script script, Action<Options>? configure = null, JsonObject? profile = null,
+                                             (string Name, string? Value)[]? environment = null)
     {
         (string repo, string root) = await RunHardeningOpencode2Tests.NewRepoAsync(_dirs);
         (string config, string state, string home) = RunHardeningOpencode2Tests.Opencode2Files(_dirs, RunHardeningOpencode2Tests.RuntimeJson());
@@ -106,6 +107,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         _dirs.Track(Path.Combine(Path.GetDirectoryName(repo)!, ".worktrees", Path.GetFileName(repo)));
         string marker = Path.Combine(_dirs.Create("lw-oc2-mark"), "client-ran");
         WriteClient(home, marker);
+        await File.WriteAllTextAsync(Path.Combine(config, ContextLine.FileName), RunAsyncGolden.TestWindows, TestContext.Current.CancellationToken);
         if (profile is not null)
         {
             RunAsyncGolden.WriteProfile(root, "test", profile);
@@ -123,7 +125,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
             o.OwnerTrack = Track;
             V2Fixture.Launch(o, server, home);
             configure?.Invoke(o);
-        });
+        }, environment: environment ?? []);
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         _seen = [.. server.Requests];
         return new Launched(runDir, SessionMeta.SessionId(Track, Path.GetFileName(runDir)), code, stdout,
@@ -290,6 +292,36 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.Contains("\"permissions\"", patches[1].Body, StringComparison.Ordinal);
         Assert.Contains(Notes(run), n => n.StartsWith("the budget cap's final turn: the metadata PATCH (blocked: budget) failed", StringComparison.Ordinal)
                                          && n.Contains("; the budget cap's final turn: the permissions PATCH (deny all but the report write) failed, so the session was stopped at once (W2, fail closed): ", StringComparison.Ordinal));
+    }
+
+    // ---- #401: an end the launcher's own v2 status decided is never a cap death ----
+
+    [Fact]
+    public async Task A_v2_end_the_launcher_decided_is_not_classified_on_a_capped_poolAsync()
+    {
+        const string keyEnv = "LW_TEST_CAP_V2_KEY";
+        await using QuotaServer quota = new(QuotaServer.MinimaxUsed(99, 99));
+        string xdg = _dirs.Create("lw-oc2-cap-xdg");
+        _ = Directory.CreateDirectory(Path.Combine(xdg, "lean-worker"));
+        await File.WriteAllTextAsync(Path.Combine(xdg, "lean-worker", "prices.json"), """
+            {"rates":{"USD":1},
+             "providers":{"mmx":{"billing":"subscription","keyEnv":"@KEY@","quota":{"adapter":"minimax","url":"@URL@"}}},
+             "models":{"mmx/m1":{"input":1,"output":1}}}
+            """.Replace("@KEY@", keyEnv, StringComparison.Ordinal).Replace("@URL@", quota.Url, StringComparison.Ordinal), TestContext.Current.CancellationToken);
+
+        // The session succeeds with text, then the plugin check after the run fails: a harness-error end shape
+        // (a result that is an error) whose status the launcher itself decided.
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Plugins = _ => [];
+            return RefusedAsync(id, runDir, "DONE", refusal: false, leave: null, token);
+        }, o => o.Model = "mmx/m1", environment: [("XDG_CONFIG_HOME", xdg), ("XDG_CACHE_HOME", _dirs.Create("lw-oc2-cap-cache")), (keyEnv, "k")]);
+
+        Assert.True(run.Summary["status"]!.GetValue<string>() is "error", Why(run));
+        Assert.Contains(Notes(run), n => n.StartsWith("the plugin check after the run failed", StringComparison.Ordinal));
+        Assert.True(run.Summary["quota_after"] is not null, Why(run));
+        Assert.False(run.Summary.ContainsKey("quota_cap"), Why(run));
+        Assert.DoesNotContain("resume after reset:", run.Stdout, StringComparison.Ordinal);
     }
 
     // ---- W3 and the W6 order ----

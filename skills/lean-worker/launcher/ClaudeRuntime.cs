@@ -374,6 +374,9 @@ internal sealed class ClaudeRuntime : IRuntime
     {
         o.HasResult = true;
         o.IsError = Json.Bool(line, "is_error");
+        // The harness's own error report (the cap gate reads it, not the exit-code-derived IsError): on claude
+        // the two are the same signal, the result line's is_error.
+        o.UpstreamErrorReported = o.IsError;
         o.Report = Json.Str(line, "result") ?? string.Empty;
         o.SessionId = Json.Str(line, "session_id");
         o.Subtype = Json.Str(line, "subtype");

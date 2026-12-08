@@ -398,6 +398,9 @@ internal sealed class OpencodeRuntime : IRuntime
             case "error":
                 {
                     o.IsError = true;
+                    // The harness's own error report (the cap gate reads it): an error event, never the
+                    // exit-code-derived IsError that Finish sets on any non-zero exit.
+                    o.UpstreamErrorReported = true;
                     o.Texts.Add(line["error"]?.ToJsonString() ?? "error");
                     break;
                 }

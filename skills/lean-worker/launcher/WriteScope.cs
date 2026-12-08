@@ -81,6 +81,31 @@ internal static class WriteScope
     }
 
     /// <summary>
+    /// The commit the working tree's HEAD names (issue #401, the run's base): the before-worker pass
+    /// reads it as an unpinned call, like every before-worker one. Null when <paramref name="root"/>
+    /// is not a git working tree, git is missing, or the tree has no commit yet.
+    /// </summary>
+    public static async Task<string?> BaseCommitAsync(string root) =>
+        (await Git.RunAsync(root, "rev-parse", "HEAD").ConfigureAwait(false))?.Trim();
+
+    /// <summary>
+    /// The working tree's diff against its base commit as <c>git diff --stat</c> prints it
+    /// (issue #401), read in the after-worker pass, pinned to the snapshot's git dirs like its other
+    /// calls. Null when the snapshot carries no git dir to pin to, or the call failed; empty when
+    /// the tree is clean against the base. Submodule recursion is off (Git.NoRecursion).
+    /// </summary>
+    public static async Task<string?> BaseDiffStatAsync(Snapshot before, string baseCommit)
+    {
+        if (before.Pin() is not { } pin)
+        {
+            return null;
+        }
+
+        return await Git.RunPinnedResultAsync(pin, "-c", "core.quotePath=false", "diff", "--stat", baseCommit).ConfigureAwait(false)
+            is { ExitCode: 0 } diff ? diff.Stdout : null;
+    }
+
+    /// <summary>
     /// The dirty files of a status: path relative to the repository root → content hash. A file
     /// that is not there any more is recorded as deleted.
     /// </summary>

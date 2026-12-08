@@ -41,7 +41,7 @@ internal static partial class RunAsyncGolden
         "duration_ms", "total_cost_usd", "reported_cost_usd", "budget_usd", "wrap_up_usd", "wrapped_up", "hook_checks",
         "continued_from", "escalate_to", "worktree", "gate", "model_traits", "tokens", "context_first_call", "first_call_cache_read",
         "first_call_cache_read_share", "context_peak", "permission_denials", "write_scope", "changed_files", "out_of_scope",
-        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "continuesFrom", "generation", "owner_track", "fill", "fill_max", "no_usage_steps_max", "evidence_lines",
+        "session_id", "quota_before", "quota_after", "quota_used_pct", "notes", "base_commit", "base_diff_stat", "continuesFrom", "generation", "owner_track", "fill", "fill_max", "no_usage_steps_max", "evidence_lines",
     ];
 
     /// <summary>
@@ -64,7 +64,7 @@ internal static partial class RunAsyncGolden
     /// shipped file does not list (spec C5 refuses a launch without a known limit).
     /// </summary>
     internal const string TestWindows =
-        """{"schema": 1, "models": {"anthropic/claude-sonnet-9-9": {"window": 200000}, "minimax/MiniMax-M3": {"window": 200000}, "mmx/m1": {"window": 200000}, "plain/p1": {"window": 200000}}}""";
+        """{"schema": 1, "models": {"anthropic/claude-sonnet-9-9": {"window": 200000}, "minimax/MiniMax-M3": {"window": 200000}, "mmx/m1": {"window": 200000}, "mmx/m2": {"window": 200000}, "plain/p1": {"window": 200000}}}""";
 
     private static string Stub(string script, string name = "claude")
     {

@@ -292,11 +292,12 @@ public class RunAsyncCharacterizationTests
         Assert.NotEqual(firstDir, runDir, StringComparer.Ordinal);
         await AssertContinuationRecordAsync(root, firstDir, runDir);
         string nl = Environment.NewLine;
+        string evidence = EvidenceBlock.Split(await File.ReadAllTextAsync(Path.Combine(firstDir, "report.md"), TestContext.Current.CancellationToken)).Block!.Trim();
         Assert.Equal(
             "do nothing" + nl + nl + "## Continuation (lean-worker)" + nl + nl +
             "A previous worker on this task stopped before finishing (status: error). Its report is below. " +
             "Check the current state first (for example `git status` and `git diff --stat`) and do not redo finished work." +
-            nl + nl + "it broke" + nl,
+            nl + nl + evidence + nl + nl + "````the previous worker's claims — verify them" + nl + "it broke" + nl + "````" + nl,
             await File.ReadAllTextAsync(Path.Combine(runDir, "task.md"), TestContext.Current.CancellationToken));
 
         JsonObject s = RunAsyncGolden.Summary(runDir);
