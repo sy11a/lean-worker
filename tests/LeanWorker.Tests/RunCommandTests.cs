@@ -384,11 +384,97 @@ public sealed partial class RunCommandTests : IDisposable
                 "--user", "--unit=" + Unit, "--collect",
                 "-p", "Description=lw alpha/beta r1",
                 "-p", $"ExecStopPost={edge} {Unit}",
+                "-p", "Environment=LEAN_WORKER_STATE_DIR=" + _rig.State,
                 "--",
                 "sh", "-c", "echo 'hi there'; sleep 1", "--flag=x y",
             ],
             argv);
         Assert.Equal(1, systemd.Probes);
+    }
+
+    // ---------- U4: the unit's state directory pin (#382) ----------
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("relative/state")]
+    // Relative and not plain: passed over like any relative value, not refused.
+    [InlineData("relative,state")]
+    public async Task U4_without_an_absolute_state_dir_nothing_is_pinned_and_the_argv_has_no_EnvironmentAsync(string? stateDir)
+    {
+        // The store sits where the XDG fallback resolves it.
+        using SessionVerbRig rig = new(stateName: Path.Combine("xdg", "lean-worker"));
+        rig.HostVariables[StatusIndex.StateDirVariable] = stateDir;
+        rig.HostVariables["XDG_STATE_HOME"] = Path.Combine(rig.Base, "xdg");
+        FakeSystemd systemd = new();
+        FakeSystemd.RequireLaunchProgram();
+
+        SessionVerbRig.Outcome o = await rig.RunAsync(Cmd("true"), systemd);
+
+        Assert.Equal(0, o.Code);
+        Assert.True(File.Exists(rig.Stamp(Unit)));
+        Assert.Equal(
+            [
+                "--user", "--unit=" + Unit, "--collect",
+                "-p", "Description=lw alpha/beta r1",
+                "-p", $"ExecStopPost={ResolvedPath.Of(rig.Edge)} {Unit}",
+                "--",
+                "true",
+            ],
+            Assert.Single(systemd.Calls).Argv);
+    }
+
+    [Fact]
+    public async Task U4_a_state_dir_with_a_trailing_separator_is_pinned_without_itAsync()
+    {
+        _rig.HostVariables[StatusIndex.StateDirVariable] = _rig.State + "/";
+        FakeSystemd systemd = new();
+
+        SessionVerbRig.Outcome o = await GoAsync(Cmd("true"), systemd);
+
+        Assert.Equal(0, o.Code);
+        Assert.Contains("Environment=LEAN_WORKER_STATE_DIR=" + _rig.State, Assert.Single(systemd.Calls).Argv, StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("a,b", null)]
+    [InlineData("state", "cwd/../state")]
+    public async Task U4_a_state_dir_no_unit_line_carries_is_refused_before_the_probe_and_the_stampAsync(string stateName, string? spelled)
+    {
+        using SessionVerbRig rig = new(stateName: stateName);
+        if (spelled is not null)
+        {
+            rig.HostVariables[StatusIndex.StateDirVariable] = Path.Combine(rig.Base, spelled);
+        }
+
+        FakeSystemd systemd = new();
+        string[] before = rig.Tree();
+
+        SessionVerbRig.Outcome o = await rig.RunAsync(Cmd("true"), systemd);
+
+        Assert.Equal(2, o.Code);
+        Assert.Contains("LEAN_WORKER_STATE_DIR \"", o.Refusal, StringComparison.Ordinal);
+        Assert.Contains("must be a plain absolute path", o.Refusal, StringComparison.Ordinal);
+        Assert.Equal(0, systemd.Probes);
+        Assert.Empty(systemd.Calls);
+        Assert.Equal(before, rig.Tree());
+    }
+
+    [Fact]
+    public async Task U4_a_state_dir_with_a_space_is_refused_by_the_edge_hooks_check_firstAsync()
+    {
+        using SessionVerbRig rig = new(stateName: "a b");
+        FakeSystemd systemd = new();
+        string[] before = rig.Tree();
+
+        SessionVerbRig.Outcome o = await rig.RunAsync(Cmd("true"), systemd);
+
+        Assert.Equal(2, o.Code);
+        Assert.Contains("cannot be named in ExecStopPost", o.Refusal, StringComparison.Ordinal);
+        Assert.DoesNotContain("plain absolute path", o.Refusal, StringComparison.Ordinal);
+        Assert.Equal(0, systemd.Probes);
+        Assert.Empty(systemd.Calls);
+        Assert.Equal(before, rig.Tree());
     }
 
     [Fact]

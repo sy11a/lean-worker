@@ -84,7 +84,12 @@ internal static class SweepTimerText
     /// </summary>
     private static string Lines(params string[] lines) => string.Join('\n', lines) + "\n";
 
-    private static string PlainPath(string path, string what)
+    /// <summary>
+    /// The one path a unit line carries unquoted (the sweep timer's and `lw run`'s state pin, #382): a plain
+    /// absolute path of <c>A-Z a-z 0-9 / . _ @ + -</c> (<see cref="UnitText.Plain"/>, no <c>.</c> or <c>..</c>
+    /// part), given back trimmed of its trailing separator; anything else throws <see cref="LaunchException"/>.
+    /// </summary>
+    internal static string PlainPath(string path, string what)
     {
         ArgumentNullException.ThrowIfNull(path);
         string trimmed = Path.TrimEndingDirectorySeparator(path);

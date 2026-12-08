@@ -3,7 +3,8 @@
 // --user` call (U4) that returns at once. The unit's end is an edge (O2) that wakes the owner; the
 // verb itself waits for nothing and records nothing in runs.jsonl, status.json or the run index
 // (U6). Preconditions in order (U5): the store, its config, the edge hook outside the caller's
-// repository, worktree and run dir, no name collision, the stamp created. Exit 0 launched, 2
+// repository, worktree and run dir, the state directory pin of the unit (#382), no name collision,
+// the stamp created. Exit 0 launched, 2
 // refused with the reason on stderr.
 
 using System.Globalization;
@@ -75,17 +76,19 @@ internal static class RunCommand
         RefuseDotPart(track, "the track");
         RefuseDotPart(owner, "the owner track");
 
-        // U5, in order: the store and its real folders, its config, the edge hook, the collision probe, the stamp.
+        // U5, in order: the store and its real folders, its config, the edge hook, the unit's state pin, the collision
+        // probe, the stamp.
         string root = SessionCtl.RequireRoot(host.Env);
         SessionCtl.CheckStore(root, SessionCtl.LaunchesName, SessionCtl.WaitsName, SessionCtl.OutboxName, SessionCtl.BinName);
         TimeSpan waitsDefault = SessionCtl.LoadWaitsDefault(root, errors);
         string edge = await EdgeAsync(root, host).ConfigureAwait(false);
+        string? pinnedState = PinnedStateDir(host.Env);
         (string unit, string runId, DateTimeOffset deadline) = await ProbeAsync(host, a, track, waitsDefault).ConfigureAwait(false);
         string stampPath = WriteStamp(root, host, a, track, owner, unit, runId, deadline);
 
         // U4: the launch is one systemd-run --user call, and a failed launch deletes its stamp again, so no stamp for a
         // unit that never started haunts the tick's reconciliation (G3).
-        await SystemdLaunchAsync(host.Systemd, edge, a, track, unit, runId, stampPath).ConfigureAwait(false);
+        await SystemdLaunchAsync(host.Systemd, edge, pinnedState, a, track, unit, runId, stampPath).ConfigureAwait(false);
 
         // U6: one line on stdout, and nothing recorded anywhere else (a unit run is not a worker run, D15).
         return $"launched {unit} (track {track}, run {runId}, deadline {RunStatus.Stamp(deadline)}); the unit's end wakes {owner}; register the wait with lw wait";
@@ -135,10 +138,13 @@ internal static class RunCommand
 
     /// <summary>
     /// The one `systemd-run --user` call (U4): argv, no shell, `--collect`, the edge hook in
-    /// ExecStopPost, the deadline never passed to systemd (0.4). A failed launch deletes its stamp
+    /// ExecStopPost, the state directory pinned in Environment when the caller set it (#382: the
+    /// hook's ExecStopPost inherits the unit's env, not the caller's session, so without the pin a
+    /// store at a non-default LEAN_WORKER_STATE_DIR loses every edge wake to the hook's default-store
+    /// resolution), the deadline never passed to systemd (0.4). A failed launch deletes its stamp
     /// again (U4), so no stamp for a unit that never started haunts the tick's reconciliation (G3).
     /// </summary>
-    private static async Task SystemdLaunchAsync(SystemdRun systemd, string edge, Args a, string track, string unit, string runId, string stampPath)
+    private static async Task SystemdLaunchAsync(SystemdRun systemd, string edge, string? pinnedState, Args a, string track, string unit, string runId, string stampPath)
     {
         List<string> argv =
         [
@@ -149,6 +155,7 @@ internal static class RunCommand
             $"Description=lw {track} {runId}",
             "-p",
             $"ExecStopPost={edge} {unit}",
+            .. StateDirPin(pinnedState),
             "--",
             a.Command,
             .. a.CommandArgs,
@@ -169,6 +176,30 @@ internal static class RunCommand
             throw;
         }
     }
+
+    /// <summary>
+    /// The state directory the unit pins (#382): <see cref="StatusIndex.StateDirVariable"/> when the caller set it
+    /// to an absolute path (the only form the resolution takes; a relative value is passed over and nothing is
+    /// pinned — the hook then resolves the same default store the verb did). The value must be a plain absolute
+    /// path a unit line carries unquoted (the sweep timer's rule, <see cref="SweepTimerText.PlainPath"/>), so
+    /// anything wilder is refused here, after the edge hook's own path check, before the stamp.
+    /// </summary>
+    private static string? PinnedStateDir(Func<string, string?> env)
+    {
+        if (env(StatusIndex.StateDirVariable) is not { Length: > 0 } value || !Path.IsPathFullyQualified(value))
+        {
+            return null;
+        }
+
+        return SweepTimerText.PlainPath(value, StatusIndex.StateDirVariable);
+    }
+
+    /// <summary>
+    /// The `-p Environment=LEAN_WORKER_STATE_DIR=&lt;state&gt;` pair of U4's argv; empty when no state directory is
+    /// pinned (the unit stays as the default-store deployments know it).
+    /// </summary>
+    private static IReadOnlyList<string> StateDirPin(string? pinnedState) =>
+        pinnedState is null ? [] : ["-p", $"Environment={StatusIndex.StateDirVariable}={pinnedState}"];
 
     /// <summary>
     /// The arguments of the verb (U1). Every argument containing `$` is refused (U4: systemd unescapes
