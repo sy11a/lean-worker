@@ -1,0 +1,10 @@
+{
+  "providers": {
+    "anthropic": ["https://api.anthropic.com"],
+    "zai": ["https://api.z.ai"],
+    "zai-coding-plan": ["https://api.z.ai"],
+    "deepseek": ["https://api.deepseek.com"],
+    "minimax": ["https://api.minimax.io"],
+    "minimax-coding-plan": ["https://api.minimax.io"]
+  }
+}
