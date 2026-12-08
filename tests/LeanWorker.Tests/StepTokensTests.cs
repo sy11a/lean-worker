@@ -173,9 +173,26 @@ public sealed class StepTokensTests
     [InlineData("2.9", 2)]
     [InlineData("1000000.5", 1000000)]
     [InlineData("1e3", 1000)]
-    [InlineData("1e30", long.MaxValue)]
+    [InlineData("7.75", 7)]
+    [InlineData("1e30", Json.TokenCeiling)]
     public void A_fraction_or_exponent_above_1_is_truncated(string value, long expected) =>
         Assert.Equal(new StepTokens(expected, 0, 0, 0, 0), StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":" + value + "}}}")));
+
+    /// <summary>
+    /// Issue #217: a count is clamped into [0, <see cref="Json.TokenCeiling"/>], so no sum of fields can wrap negative.
+    /// </summary>
+    [Theory]
+    [InlineData("-9223372036854775808", 0)]
+    [InlineData("-1e30", 0)]
+    [InlineData("999999999999999", 999999999999999)]
+    [InlineData("1000000000000001", Json.TokenCeiling)]
+    [InlineData("9223372036854775807", Json.TokenCeiling)]
+    public void A_count_is_clamped_between_0_and_the_ceiling(string value, long expected)
+    {
+        StepTokens step = StepTokens.FromV1StepFinish(L("{\"part\":{\"tokens\":{\"input\":" + value + "}}}"))!;
+
+        Assert.Equal(new StepTokens(expected, 0, 0, 0, 0), step);
+    }
 
     [Fact]
     public void Claude_usage_with_only_bad_fields_is_an_empty_step_not_null()

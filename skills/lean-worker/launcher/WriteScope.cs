@@ -15,7 +15,9 @@ internal static class WriteScope
     /// <summary>
     /// The dirty files of a working tree: path relative to the repository root → content hash. A
     /// snapshot of the repository's own git metadata carries the git dirs it was taken over as well
-    /// (<see cref="GitDirs"/>): the after pass hashes exactly those dirs and runs no git at all.
+    /// (<see cref="GitDirs"/>): the after pass reads exactly those dirs — its one git call, the
+    /// shared config's snapshot, is pinned to them (<see cref="Git.Pin"/>) and names the path they
+    /// resolved, so nothing the worker wrote since can move it.
     /// </summary>
     internal sealed record Snapshot(string Root, Dictionary<string, string> Dirty, GitMetadata.Dirs? GitDirs = null)
     {
@@ -129,9 +131,11 @@ internal static class WriteScope
     }
 
     /// <summary>
-    /// The same snapshot, taken again over the git dirs the before pass resolved: no git call at
-    /// all, so a worker that rewrote the git dirs (the commondir, the gitdir file) cannot make the
-    /// after pass hash the copy it made — the redirect itself is a watched file.
+    /// The same snapshot, taken again over the git dirs the before pass resolved: every read names
+    /// a path those dirs resolved, and the one git call of the pass (the shared config's snapshot,
+    /// issue #200) is pinned to them, so a worker that rewrote the git dirs (the commondir, the
+    /// gitdir file) cannot make the after pass read the copy it made — the redirect itself is a
+    /// watched file.
     /// </summary>
     public static async Task<Snapshot?> TakeGitMetadataAsync(Snapshot before, string labelBase)
     {

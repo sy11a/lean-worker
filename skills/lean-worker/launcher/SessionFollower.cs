@@ -1171,16 +1171,16 @@ internal sealed class SessionFollower
     {
         string model = _stepModels.TryGetValue(message, out string? m) ? m : _model;
         JsonObject? cache = raw?["cache"] as JsonObject;
-        return new Usage(message, model, Json.Num(raw?["input"]), Json.Num(raw?["output"]), Json.Num(raw?["reasoning"]),
-            Json.Num(cache?["read"]), Json.Num(cache?["write"]), 0);
+        return new Usage(message, model, Json.Count(raw?["input"]), Json.Count(raw?["output"]), Json.Count(raw?["reasoning"]),
+            Json.Count(cache?["read"]), Json.Count(cache?["write"]), 0);
     }
 
     private void RootStep(StepTokens? tokens, JsonObject? raw, string? finish)
     {
         _outcome.Turns++;
         _outcome.LastStepReason = finish;
-        _outcome.LastStepOutput = Json.Num(raw?["output"]);
-        _outcome.Thinking += Json.Num(raw?["reasoning"]);
+        _outcome.LastStepOutput = Json.Count(raw?["output"]);
+        _outcome.Thinking += Json.Count(raw?["reasoning"]);
         _ = _meter.Fill?.Step(tokens);
         // W1: the root's fill reaching the line wraps the run up (wrapup.json).
         _ = _meter.CheckLine();

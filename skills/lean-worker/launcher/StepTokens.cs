@@ -24,7 +24,7 @@ internal sealed record StepTokens(long Input, long Output, long Reasoning, long 
 
     /// <summary>
     /// True when every field is 0: a step without token numbers (C6). The parsers read a field that is not a
-    /// number (null, a string) as 0, the way <see cref="Json.Num"/> reads it for the meter, and a positive number
+    /// number (null, a string) as 0, the way <see cref="Json.Count"/> reads it for the meter, and a positive number
     /// as at least 1, so a step is empty exactly when no field is a positive number.
     /// </summary>
     public bool IsEmpty => Input is 0 && Output is 0 && Reasoning is 0 && CacheRead is 0 && CacheWrite is 0;
@@ -96,35 +96,12 @@ internal sealed record StepTokens(long Input, long Output, long Reasoning, long 
     }
 
     /// <summary>
-    /// The field as a token count, read the way <see cref="Json.Num"/> reads it for the meter: an integer as is,
-    /// a fraction truncated, and 0 when the key is missing or the value is not a JSON number (null, a string,
-    /// a bool, an array, an object). Two departures keep the C6 rule on what the field says: a negative number
-    /// reads as 0 (a fill cannot shrink by it), and a positive fraction below 1 as 1 (it is a positive number,
-    /// so the step has numbers; the fill is one token above the meter's reading).
+    /// The field as a token count: read by the one shared reader the meter prices with
+    /// (<see cref="Json.Count"/>, issue #217), so the fill and the meter never read a field
+    /// differently. A field that is not a number reads as 0, a negative number as 0, a fraction
+    /// truncated and a positive fraction below 1 as 1 (it is a positive number, so the step has
+    /// numbers; the fill is one token above the meter's reading), a number at or beyond
+    /// <see cref="Json.TokenCeiling"/> as the ceiling.
     /// </summary>
-    private static long Field(JsonObject o, string key)
-    {
-        if (o[key] is not JsonValue v || v.GetValueKind() is not JsonValueKind.Number)
-        {
-            return 0;
-        }
-
-        if (v.TryGetValue(out long n))
-        {
-            return Math.Max(0, n);
-        }
-
-        // A value built in memory keeps its own type: an int-backed one does not answer a long request.
-        if (v.TryGetValue(out int i))
-        {
-            return Math.Max(0, i);
-        }
-
-        if (!v.TryGetValue(out double d) || double.IsNaN(d) || d <= 0)
-        {
-            return 0;
-        }
-
-        return d >= long.MaxValue ? long.MaxValue : Math.Max(1, (long)d);
-    }
+    private static long Field(JsonObject o, string key) => Json.Count(o[key]);
 }

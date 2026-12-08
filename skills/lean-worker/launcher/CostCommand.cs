@@ -114,8 +114,8 @@ internal static partial class CostCommand
 
             JsonObject? cache = tok["cache"] as JsonObject;
             calls.Add((Json.Str(row, "provider") ?? string.Empty, new Usage(Json.Str(row, "id") ?? string.Empty, Json.Str(row, "model") ?? string.Empty,
-                Json.Num(tok["input"]), Json.Num(tok["output"]), Json.Num(tok["reasoning"]),
-                Json.Num(cache?["read"]), Json.Num(cache?["write"]), 0)));
+                Json.Count(tok["input"]), Json.Count(tok["output"]), Json.Count(tok["reasoning"]),
+                Json.Count(cache?["read"]), Json.Count(cache?["write"]), 0)));
         }
 
         if (calls.Count is 0)

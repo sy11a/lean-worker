@@ -130,6 +130,12 @@ internal sealed class LaunchRun
     // touched the metadata, and no decision over the repository may be made (issue #114).
     private bool _gitTamperKnown;
 
+    // The watched files of the repository's own git metadata that are unreadable (a config git
+    // refuses) in both passes over an agreeing state: the launcher cannot tell whether the run
+    // changed them, so it reports them and withholds the clean verdict (issue #114), never
+    // counting them as unchanged.
+    private List<string> _gitUnverified = [];
+
     // Where the workspace stands towards git, taken once before the worker (#243, #358, RepoToken.ProbeAsync):
     // inside a working tree the run's own git metadata (the config, the hooks) is watched and the
     // summary carries the verdict over it; really outside one there is no metadata and the summary
@@ -554,9 +560,11 @@ internal sealed class LaunchRun
     /// Whether the launcher may decide over the worktree: only when it knows that the run did not
     /// touch the repository's own git metadata. A finding means the repository is not trusted any
     /// more (the worker planted a filter or a hook there); no verdict means the launcher never got
-    /// to look (the after pass did not run).
+    /// to look (the after pass did not run); a watched file that stayed unreadable over an
+    /// agreeing state means the launcher cannot tell whether the run changed it (<see
+    /// cref="_gitUnverified"/>) — none of the three decides.
     /// </summary>
-    private bool TamperAllowsDecision() => _gitTamperKnown && _gitTamper.Count is 0;
+    private bool TamperAllowsDecision() => _gitTamperKnown && _gitTamper.Count is 0 && _gitUnverified.Count is 0;
 
     /// <summary>
     /// #243, #357: whether the run may offer a continuation, the <c>continue:</c> line of a wrap-up and the
@@ -621,6 +629,18 @@ internal sealed class LaunchRun
         JsonObject? profile = null;
         _profileName = _o.Profile ?? Json.Str(prevSummary, "profile");
         string profilesPath = Path.Combine(_runsRoot, "profiles.json");
+        string? stagedFrom = null;
+        if (!File.Exists(profilesPath))
+        {
+            // #362: the runs root of an existing worktree gets the setup the --worktree path would
+            // have staged, so the launch does not die at once on the missing profiles.
+            (stagedFrom, string? staged) = await StageSetupAsync().ConfigureAwait(false);
+            if (staged is not null)
+            {
+                _notes.Add(EvidenceBlock.OneLine(staged));
+            }
+        }
+
         if (File.Exists(profilesPath))
         {
             JsonObject doc;
@@ -635,9 +655,79 @@ internal sealed class LaunchRun
         }
         else if (_profileName is not null && _o.ContinueFrom is null)
         {
-            throw new LaunchException($"--profile given but {profilesPath} does not exist");
+            throw new LaunchException($"--profile given but {profilesPath} does not exist{SetupToCopy(stagedFrom, profilesPath)}");
         }
         _profile = profile;
+    }
+
+    /// <summary>
+    /// #362: when the runs root has no profiles.json and the launcher runs in a linked worktree of
+    /// another tree, the setup files the worktree's runs root lacks are staged from the main
+    /// worktree's <c>.lean-worker</c> — the same set, the same never-overwrite rule and the same
+    /// no-symlink refusal as the --worktree path's copy (<see cref="WorktreeRun.StageSetup"/>, which
+    /// reads the same <c>SetupFiles</c> set) — so the launch of an existing worktree starts like a
+    /// --worktree one does: with the profiles, the project notes, the code notes and the system
+    /// notes of the repository. The staging runs only when the runs root is the worktree's own
+    /// <c>.lean-worker</c> — the runs root the --worktree path stages into as well; a --runs-root
+    /// anywhere else (a temp one, a shared one) gets nothing from the main tree, so a launch from a
+    /// foreign runs root neither gains the setup nor fails on a link in it. Returns the main
+    /// worktree the setup was looked for in (null when the launcher did not run in a linked
+    /// worktree, or the runs root is not the worktree's own <c>.lean-worker</c>) and the one-line
+    /// note of what was created (null when nothing was).
+    /// </summary>
+    private async Task<(string? MainRoot, string? Note)> StageSetupAsync()
+    {
+        string cwd = Directory.GetCurrentDirectory();
+        string? root = await WorktreeRun.RootAsync(cwd).ConfigureAwait(false);
+        if (string.IsNullOrEmpty(root))
+        {
+            return (null, null);
+        }
+
+        string own = Path.Combine(root, ".lean-worker");
+        if (!string.Equals(Path.GetFullPath(_runsRoot), Path.GetFullPath(own), StringComparison.Ordinal))
+        {
+            return (null, null);
+        }
+
+        string? main = await WorktreeRun.MainWorktreeAsync(cwd).ConfigureAwait(false);
+        if (main is null)
+        {
+            return (null, null);
+        }
+
+        string setup = Path.Combine(main, ".lean-worker");
+        if (!Directory.Exists(setup))
+        {
+            return (main, null);
+        }
+
+        List<string> staged = WorktreeRun.StageSetup(setup, _runsRoot);
+        if (staged.Count is 0)
+        {
+            return (main, null);
+        }
+
+        string created = string.Join(", ", staged.Select(f => f[".lean-worker/".Length..]));
+        return (main, $"setup: created {created} from {setup} (the runs root of this worktree had none)");
+    }
+
+    /// <summary>
+    /// The copy commands a launch refusal names when the main worktree has no profiles.json to
+    /// stage either (#362): the setup a fresh launch starts from, copied from the lean-worker
+    /// skill's templates, where <c>&lt;skill-dir&gt;</c> is the folder the lean-worker SKILL.md
+    /// sits in. Empty without a main worktree (the launch is not in one; the bare message stands).
+    /// </summary>
+    private static string SetupToCopy(string? mainRoot, string profilesPath)
+    {
+        if (mainRoot is null)
+        {
+            return string.Empty;
+        }
+
+        string dir = Path.GetDirectoryName(profilesPath)!;
+        return $"; its main worktree {mainRoot} has no profiles.json to stage either; copy the templates and launch again: " +
+               $"cp '<skill-dir>/templates/profiles.json' '{profilesPath}' && cp '<skill-dir>/templates/project.md' '{Path.Combine(dir, "project.md")}'";
     }
 
     /// <summary>
@@ -1627,10 +1717,13 @@ internal sealed class LaunchRun
     /// snapshot are out-of-scope findings — the run changed the repository's own git metadata
     /// (the config, the hooks), which every later git call runs: the launcher's own and the
     /// operator's next session (issue #114). The after pass hashes the very directories the
-    /// before pass resolved and runs no git at all, so a worker that redirected the worktree to a
-    /// copy of the git dir it made cannot hide behind the copy. Every error of the pass is a
-    /// finding of its own: the launcher cannot tell whether the run changed the metadata, and that
-    /// is never silence.
+    /// before pass resolved, and its one git call — the shared config's snapshot — runs pinned to
+    /// them (GitMetadata: the pin names the dirs and the path resolved before the worker), so a
+    /// worker that redirected the worktree to a copy of the git dir it made cannot hide behind
+    /// the copy. Every error of the pass is a finding of its own: the launcher cannot tell whether
+    /// the run changed the metadata, and that is never silence. A watched file that stayed
+    /// unreadable over an agreeing state (a config git refuses in both passes) is not a finding —
+    /// it is reported as unverified, and the clean verdict is withheld.
     /// </summary>
     private async Task SnapshotGitMetadataAsync()
     {
@@ -1670,6 +1763,8 @@ internal sealed class LaunchRun
             _notes.Add($"git-tamper: {EvidenceBlock.OneLine(path)}");
         }
 
+        AddGitUnverified(before, after);
+
         // A symlink under the git folders git writes loose objects and reflogs into (logs/, objects/): git outside the
         // sandbox would follow it. The sandbox cannot write the real git dir in any mode (the git-copy mode writes the
         // copy, #234), so a link here predates the run or was planted another way — still a finding: an error note and
@@ -1695,6 +1790,21 @@ internal sealed class LaunchRun
     /// after the run, so the launcher cannot tell whether the run changed it.
     /// </summary>
     private const string GitMetadataUnreadable = "git-metadata: unreadable after the run";
+
+    /// <summary>
+    /// The watched files of the git metadata that are unreadable in both passes over the same
+    /// state (a config git refuses over an unchanged file): not a change the launcher can blame on
+    /// the run, but no clean watch either — each one is a note, and the verdict over the metadata
+    /// is that the launcher could not verify it (<see cref="TamperAllowsDecision"/>).
+    /// </summary>
+    private void AddGitUnverified(WriteScope.Snapshot before, WriteScope.Snapshot after)
+    {
+        _gitUnverified = WriteScope.Unverified(before, after);
+        foreach (string path in _gitUnverified)
+        {
+            _notes.Add($"unverified: {EvidenceBlock.OneLine(path)}");
+        }
+    }
 
     /// <summary>
     /// The finding of a symlink under the git dir's writable folders (logs/, objects/; WriteScope.GitSymlinks).

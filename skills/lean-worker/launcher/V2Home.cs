@@ -286,7 +286,7 @@ internal sealed class V2Home
     /// every symlink leads (by real path) to something that exists inside those six walked folders and is not at, under
     /// or above a v1 folder (it is not descended: its target is walked in its own folder), and no regular file in <see cref="HardLinkFreeFolders"/> has more than one hard
     /// link (in the package caches, <see cref="HardLinkFolders"/>, they are allowed below a <c>node_modules</c> folder
-    /// only), and every symlink a link's resolution passes through sits inside those six walked folders. A path that
+    /// of a real package layout only, <see cref="IsPackageZone"/>), and every symlink a link's resolution passes through sits inside those six walked folders. A path that
     /// cannot be resolved or examined, or a folder that cannot be read, also refuses. The walk is bounded: more than
     /// <see cref="MaxWalkDepth"/> levels below a walked folder, or more than <see cref="MaxWalkEntries"/> entries in all,
     /// refuses instead of walking on.
@@ -368,10 +368,12 @@ internal sealed class V2Home
     }
 
     /// <summary>
-    /// The walked folders where a hard-linked file is allowed, but only below a <c>node_modules</c> component:
-    /// <c>CacheHome/opencode</c> and <see cref="Plugins"/>. Both are package caches (opencode 2 installs provider
-    /// packages into its cache folder; package managers hard-link package contents from their own store into
-    /// <c>node_modules</c>), so refusing hard links there would refuse every launch after the server's first use.
+    /// The walked folders where a hard-linked file is allowed, but only below a <c>node_modules</c>
+    /// component of a real package layout (<see cref="IsPackageZone"/>, a package.json beside the
+    /// <c>node_modules</c> folder; issue #225): <c>CacheHome/opencode</c> and <see cref="Plugins"/>.
+    /// Both are package caches (opencode 2 installs provider packages into its cache folder; package
+    /// managers hard-link package contents from their own store into <c>node_modules</c>), so
+    /// refusing hard links there would refuse every launch after the server's first use.
     /// Everywhere else in them (their top levels, <c>models.json</c>, <c>package.json</c>, lockfiles, any folder not below
     /// a <c>node_modules</c>) a hard-linked file refuses as in <see cref="HardLinkFreeFolders"/> (review F1-a): opencode
     /// and installers rewrite those files, and an in-place rewrite of one would change the v1 file it is a second name
@@ -406,7 +408,8 @@ internal sealed class V2Home
     /// Walks <paramref name="top"/> (when it exists) without following a link, refusing a symlink that leads out of
     /// the walked folders or to a v1 folder, or passes through a link outside them (<see cref="CheckLink"/>), a regular
     /// file with more than one hard link (unless <paramref name="packageCache"/> and the file is below a folder named
-    /// exactly <c>node_modules</c> below <paramref name="top"/>, <see cref="HardLinkFolders"/>), an entry that cannot be
+    /// exactly <c>node_modules</c> below <paramref name="top"/> that is part of a real package layout
+    /// (<see cref="IsPackageZone"/>, issue #225), <see cref="HardLinkFolders"/>), an entry that cannot be
     /// examined, a folder that cannot be read, and a walk past the bounds. A symlink outside that exemption also refuses
     /// when it leads into a package cache's <c>node_modules</c> zone or to a hard-linked file (<see cref="CheckLink"/>,
     /// review M1). An allowed symlink is not descended (its target is inside a walked folder, so it is walked there). An entry that disappears during the walk is skipped
@@ -441,7 +444,8 @@ internal sealed class V2Home
     /// <summary>
     /// One entry of <see cref="Walk"/> at <paramref name="depth"/> below <paramref name="top"/>, then (a folder) its
     /// entries one level deeper. <paramref name="belowNodeModules"/>: <paramref name="path"/> is below a folder named
-    /// exactly <c>node_modules</c> that is itself below <paramref name="top"/>. The recursion is at most
+    /// exactly <c>node_modules</c> that is itself below <paramref name="top"/> and part of a real package layout
+    /// (<see cref="IsPackageZone"/>, issue #225). The recursion is at most
     /// <see cref="MaxWalkDepth"/> deep.
     /// </summary>
     private static void Visit(string path, string top, int depth, WalkRules rules, bool packageCache, bool belowNodeModules, ref int entries)
@@ -460,7 +464,7 @@ internal sealed class V2Home
         if (!(packageCache && belowNodeModules) && entry is { Type: EntryType.Regular, Links: > 1 })
         {
             throw new LaunchException(packageCache
-                ? $"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: inside its opencode cache folder and plugins only a file below a node_modules folder may have more than one, as another could be a v1 file that a rewrite in place would change (spec 0.2, 0.3)"
+                ? $"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: inside its opencode cache folder and plugins only a file below a node_modules folder may have more than one, and only below one of a real package layout (a package.json beside it), as another could be a v1 file that a rewrite in place would change (spec 0.2, 0.3)"
                 : $"the v2 home has a file with {entry.Links.ToString(CultureInfo.InvariantCulture)} hard links at {ContextLine.Escape(path)}: nothing inside its data, state or config opencode folders or .opencode may have more than one, as another could be v1 data (spec 0.2, 0.3)");
         }
 
@@ -470,7 +474,7 @@ internal sealed class V2Home
         }
 
         bool childrenBelowNodeModules = belowNodeModules
-            || (depth > 0 && string.Equals(Path.GetFileName(path), "node_modules", StringComparison.Ordinal));
+            || (depth > 0 && IsPackageZone(path));
 
         foreach (string child in List(path, MaxWalkEntries - entries + 1))
         {
@@ -486,6 +490,29 @@ internal sealed class V2Home
 
             Visit(child, top, depth + 1, rules, packageCache, childrenBelowNodeModules, ref entries);
         }
+    }
+
+    /// <summary>
+    /// Whether the folder at <paramref name="path"/> opens the hard-link exemption (issue #225): a
+    /// folder named exactly <c>node_modules</c> whose parent folder holds a <c>package.json</c>
+    /// entry — a package root, the layout a package manager fills its <c>node_modules</c> from (a
+    /// project root for the walked folder's own zone, a package inside it for a nested
+    /// <c>node_modules</c>, whose parent package has its own package.json). A folder merely named
+    /// that — an empty one, or one planted beside no package.json — is no exempt zone: anything that
+    /// can create a folder there could otherwise create the exempt zone by name alone and place a
+    /// second name of a v1 file in it. The caller only asks below a walked folder, and only while no
+    /// outer zone is already open (a nested <c>node_modules</c> inside one keeps the zone open by
+    /// the outer one); the parent of the walked folder itself is never asked.
+    /// </summary>
+    private static bool IsPackageZone(string path)
+    {
+        if (!string.Equals(Path.GetFileName(path), "node_modules", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string parent = Path.GetDirectoryName(path) ?? path;
+        return File.Exists(Path.Combine(parent, "package.json"));
     }
 
     /// <summary>
