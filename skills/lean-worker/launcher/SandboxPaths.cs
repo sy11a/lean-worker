@@ -21,4 +21,23 @@ internal sealed record SandboxPaths(string Worktree, string V2Home, string Passw
     /// The tool shell's <c>/tmp</c>: <c>&lt;runDir&gt;/sandbox/tmp</c>.
     /// </summary>
     public string Tmp => Path.Combine(Root, "tmp");
+
+    /// <summary>
+    /// #334: the seccomp filter the sandbox prefix's shell redirection opens for bwrap's <c>--seccomp</c>:
+    /// <c>&lt;runDir&gt;/sandbox/seccomp.bpf</c>.
+    /// </summary>
+    public string Seccomp => Path.Combine(Root, "seccomp.bpf");
+
+    /// <summary>
+    /// #234: the private git dir copy a git-writing profile's worker git writes (<c>GIT_DIR</c>):
+    /// <c>&lt;runDir&gt;/sandbox/git</c>. The launcher imports it into the real git dir after the run (GitImport).
+    /// </summary>
+    public string GitCopy => Path.Combine(Root, "git");
+
+    /// <summary>
+    /// #234: where the import stages the copy's objects while git and the content check verify them (nothing
+    /// unverified reaches the real store; deleted after the import, rejected files included):
+    /// <c>&lt;runDir&gt;/sandbox/git-import</c>.
+    /// </summary>
+    public string GitImportStage => Path.Combine(Root, "git-import");
 }

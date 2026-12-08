@@ -25,6 +25,23 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     }
 
     /// <summary>
+    /// #238: after <c>lw-env</c> in <paramref name="output"/>, the tool shell's <c>env</c> names the allow-list, bwrap's
+    /// <c>--setenv</c> pairs and bash's own variables, and nothing of the server's.
+    /// </summary>
+    private static void AssertToolEnvironment(string output, string v2Home)
+    {
+        const string marker = "lw-env\n";
+        string[] env = output[(output.IndexOf(marker, StringComparison.Ordinal) + marker.Length)..].Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        string[] names = [.. env.Select(line => line.Split('=')[0])];
+        string[] bashOwn = ["PWD", "SHLVL", "_"];
+        string[] set = ["HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"];
+        string[] expected = [.. FloorV2.SandboxEnvironment(v2Home).Select(pair => pair.Split('=')[0]), .. set];
+
+        Assert.Empty(names.Except(expected.Concat(bashOwn), StringComparer.Ordinal));
+        Assert.Empty(expected.Except(names, StringComparer.Ordinal));
+    }
+
+    /// <summary>
     /// Measurements 1-3, 13, 14 and the shell 2.4.2 runs: one shell call in a bypass profile. The call succeeds only when
     /// <c>evaluate</c> raised the floor's ask to allow for the exact text the guard issued under the call's id (any
     /// mismatch is a guard refusal), so success is the measurement; the hook log names the id field and shows
@@ -35,7 +52,7 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     public async Task HX_P5_shell_hooksAsync()
     {
         _rig.PinPlugin(HookLog.Name, HookLog.Files(LogFile));
-        const string Command = "echo lw-ran; echo \"shell=$0 bash=${BASH_VERSION:-none} SHELL=$SHELL\"; readlink /proc/$$/exe; ls -l /proc/self/fd; echo \"home=$HOME tmp=$TMPDIR\"; ls /proc | grep -c '^[0-9]'";
+        const string Command = "echo lw-ran; echo \"shell=$0 bash=${BASH_VERSION:-none} SHELL=$SHELL\"; readlink /proc/$$/exe; ls -l /proc/self/fd; echo \"home=$HOME tmp=$TMPDIR\"; ls /proc | grep -c '^[0-9]'; echo lw-env; env";
 
         GuardRun run = await GuardRun.RunAsync(_rig, GuardRun.Seq(GuardRun.Shell(Command)), o => o.PermissionMode = "bypassPermissions", LogFile);
 
@@ -54,7 +71,9 @@ public sealed class GuardMeasureCases : IAsyncDisposable
         JsonObject asked = Assert.Single(evaluate, e => HookLog.Text(e["action"]) is "shell");
         string issued = HookLog.Text(after.Single(a => HookLog.Text(a["id"]) == id)["input"]?["command"]) ?? "(none)";
         Assert.Equal([issued], (asked["resources"] as JsonArray ?? []).Select(r => HookLog.Text(r)), StringComparer.Ordinal);
-        Assert.StartsWith(FloorV2.BwrapPath + " ", issued, StringComparison.Ordinal);
+        // #238: the head clears the environment before bwrap.
+        Assert.StartsWith(FloorV2.EnvPath + " -i PATH=", issued, StringComparison.Ordinal);
+        Assert.Contains(" " + FloorV2.BwrapPath + " --new-session ", issued, StringComparison.Ordinal);
         Assert.Equal("allow", HookLog.Text(asked["effect"]));
         Assert.Contains(id, GuardRun.Strings(asked), StringComparer.Ordinal);
         Assert.Equal("success", run.Status);
@@ -62,6 +81,9 @@ public sealed class GuardMeasureCases : IAsyncDisposable
         Assert.Contains("shell=/bin/bash", output, StringComparison.Ordinal);
         Assert.DoesNotContain(" 4 -> ", output, StringComparison.Ordinal);
         Assert.Contains("home=" + Path.Combine(run.RunDir, "sandbox", "home") + " tmp=/tmp", output, StringComparison.Ordinal);
+        // #334: bwrap consumed the filter's descriptor.
+        Assert.DoesNotContain(" 35 -> ", output, StringComparison.Ordinal);
+        AssertToolEnvironment(output, _rig.Home.Home);
         string dotGit = Path.Combine(_rig.Home.Work, ".git");
         GuardRun.Note(nameof(HX_P5_shell_hooksAsync) + "-dotgit", "the worktree had no .git; after the run: " + (Directory.Exists(dotGit) ? "a folder holding " + Directory.GetFileSystemEntries(dotGit).Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " entries" : "absent"));
     }
@@ -117,20 +139,25 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// #239 (2.4.2 itself, the guard unloaded, only the <see cref="HookLog"/> probe listed): the stated limit of the
-    /// spec's "As built (floor pack)" #239 text, pinned so a change in 2.4.2's behaviour turns it red. The target is a
-    /// worktree of the work folder's project made by 2.4.2 itself (the tool removes no other), inside the session's
-    /// location, holding an untracked file; the call is <c>{directory: target, force: true}</c> (the tool's two
-    /// parameters; a model may set force). Each session is prompted through a run client (<c>run --server -s</c>, which
-    /// rejects every ask).
-    /// (a) Rules only <c>{*, *, ask}</c>: the call raises exactly one request, action <c>edit</c> on the worktree's path
-    /// relative to the location (none of <see cref="FloorV2.WorktreeActions"/>), rejected; the worktree stays.
-    /// (c) The production floor of a bypass profile without Edit or Write (its <c>edit</c> not allowed): 2.4.2 withholds
-    /// the tool, the call is rejected before any permission request and the worktree stays.
-    /// (b) The production floor of a bypass profile (<see cref="FloorV2.Build"/>; Read, Edit, Write, Bash): the floor's
-    /// <c>edit</c> allow lets the request through, the call succeeds and the worktree and its untracked file are gone.
-    /// (c) runs before (b), as (b) removes the target. The guard's refusal, the real protection, is
-    /// <see cref="HX_239_worktree_remove_guardedAsync"/>.
+    /// #239 (2.4.2 itself, the guard unloaded, only the <see cref="HookLog"/> probe listed): the key of the request,
+    /// what the floor alone refuses and what it does not, pinned so a change in 2.4.2's behaviour turns it red. Each
+    /// target is a worktree of the work folder's project made by 2.4.2 itself (the tool removes no other), holding an
+    /// untracked file; the call is <c>{directory: target, force: true}</c> (the tool's two parameters; a model may set
+    /// force). Each session is prompted through a run client (<c>run --server -s</c>, which rejects every ask).
+    /// (a), (c) and (d) use a worktree made with an explicit <c>directory</c> inside the session's location, a route
+    /// that takes the server password; (b) uses one made by 2.4.2's default (no <c>directory</c>, as
+    /// <c>worktree_create</c> does: a model names only the worktree), under the v2 home's
+    /// <c>.local/share/opencode/worktree</c>.
+    /// (a) Rules only <c>{*, *, ask}</c>: the call raises exactly one request, action <c>edit</c> on the worktree's
+    /// path relative to the location (none of <see cref="FloorV2.WorktreeActions"/>), rejected; the worktree stays.
+    /// (c) The production floor of a bypass profile without Edit or Write (its <c>edit</c> not allowed): 2.4.2
+    /// withholds the tool, the call is rejected before any permission request and the worktree stays.
+    /// (b) The model-reachable route under the production floor of a bypass profile (<see cref="FloorV2.Build"/>; Read,
+    /// Edit, Write, Bash): the floor alone refuses (its file denies of the v2 home, the worktree base among them) —
+    /// no <c>edit</c> allow evaluated for the call, no output, a failure, the worktree and its untracked file stay.
+    /// (d) The stated limit: the same floor and the in-location worktree. The request is <c>edit</c> on a relative
+    /// path, textually a file edit, so the floor allows it: nothing is asked, the call succeeds ("Removed worktree")
+    /// and the worktree is gone. The guard's refusal of this route is <see cref="HX_239_worktree_remove_guardedAsync"/>.
     /// </summary>
     [Fact]
     public async Task HX_239_worktree_remove_floorAsync()
@@ -141,7 +168,7 @@ public sealed class GuardMeasureCases : IAsyncDisposable
         _ = await GuardRun.InitRepoAsync(repo);
         OpencodeServer server = await _rig.StartPassingServerAsync();
         await using EventStream events = await EventStream.OpenAsync(server, V2LaunchRig.Cancel);
-        (string target, string made) = await KeptWorktreeAsync(server, repo);
+        (string target, string made) = await KeptWorktreeAsync(server, repo, Path.Combine(repo, "lw-239-wt"));
         string relative = Path.GetRelativePath(repo, target);
 
         // The tool's two parameters as 2.4.2 offers them; force set, as a model may set it.
@@ -157,34 +184,62 @@ public sealed class GuardMeasureCases : IAsyncDisposable
         Probe c = await ProbeAsync(server, events, noEdit, arguments);
         bool keptC = await KeptAsync(repo, target);
 
-        // (b) the production floor of a bypass profile: the same call.
+        // (b) the model-reachable route: a worktree where 2.4.2 puts it by default, under the production floor of a
+        // bypass profile, the guard unloaded.
+        (string outside, string madeOutside) = await KeptWorktreeAsync(server, repo, directory: null, name: "lw-239-default");
+        Assert.StartsWith(Path.Combine(_rig.Home.Home, ".local", "share", "opencode", "worktree") + "/", outside, StringComparison.Ordinal);
         JsonObject[] floor = ProductionFloor(repo, ["Read", "Edit", "Write", "Bash"]);
-        Probe b = await ProbeAsync(server, events, floor, arguments);
+        Probe b = await ProbeAsync(server, events, floor, new() { ["directory"] = outside, ["force"] = true });
         string listAfter = await Git.RunAsync(repo, "worktree", "list", "--porcelain") ?? "(none)";
-        bool keptB = await KeptAsync(repo, target);
+        bool keptB = await KeptAsync(repo, outside);
+
+        // (d) the limit: the same floor, the in-location worktree. It removes the target, so it runs last.
+        Probe d = await ProbeAsync(server, events, [.. floor.Select(r => r.DeepClone().AsObject())], arguments);
+        string listLimit = await Git.RunAsync(repo, "worktree", "list", "--porcelain") ?? "(none)";
 
         string notes = "target: " + made + "\n\n(a) {*, *, ask}, the client rejecting every ask\n" + a.Describe()
             + "\nkey(s): " + (keys.Length is 0 ? "none raised" : string.Join(", ", keys)) + "; one of FloorV2.WorktreeActions: " + (keys.Any(k => IsWorktreeAction(k)) ? "yes" : "no")
             + "\nworktree kept: " + (keptA ? "yes" : "no")
             + "\n\n(c) the production floor of a bypass profile without Edit or Write (" + noEdit.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " rules), the guard unloaded\n" + c.Describe()
             + "\nworktree kept: " + (keptC ? "yes" : "no")
-            + "\n\n(b) the production floor of a bypass profile (" + floor.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " rules), the guard unloaded\n" + b.Describe()
-            + "\nworktree kept: " + (keptB ? "yes" : "no") + "\nworktree list after: " + listAfter;
+            + "\n\n(b) the production floor of a bypass profile (" + floor.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " rules), the guard unloaded, the default-route worktree\ntarget: " + madeOutside + "\n" + b.Describe()
+            + "\nworktree kept: " + (keptB ? "yes" : "no") + "\nworktree list after: " + listAfter
+            + "\n\n(d) the same floor, the in-location worktree\n" + d.Describe() + "\nworktree list after: " + listLimit;
         GuardRun.Note(nameof(HX_239_worktree_remove_floorAsync), notes);
 
         AssertKeyAndNotAllowed(a, c, keys, relative, keptA && keptC, notes);
 
-        // (b) the stated limit: the production floor allows the edit request, the call succeeds, the worktree goes.
+        // (b) the floor alone refuses (the 2026-12-07 #239/#351 ruling): no edit allow evaluated for the call, the
+        // call fails before any output, and the worktree and its untracked file stay.
         string callB = Assert.Single(b.Seen.CallIds);
-        JsonObject evaluatedB = Assert.Single(b.Evaluated);
-        Assert.Equal("edit", HookLog.Text(evaluatedB["action"]));
-        Assert.Equal([relative], (evaluatedB["resources"] as JsonArray ?? []).Select(r => HookLog.Text(r)), StringComparer.Ordinal);
-        Assert.Equal("allow", HookLog.Text(evaluatedB["effect"]));
-        Assert.Empty(b.Asked);
-        Assert.Null(b.Seen.Failure(callB));
-        Assert.StartsWith("Removed worktree " + target, b.Seen.Output(callB) ?? "(no output)", StringComparison.Ordinal);
-        Assert.False(Directory.Exists(target), "(b) the worktree folder is still there: " + notes);
-        Assert.DoesNotContain("worktree " + target + "\n", listAfter + "\n", StringComparison.Ordinal);
+        Assert.False(b.Evaluated.Any(e => HookLog.Text(e["action"]) is "edit" && HookLog.Text(e["effect"]) is "allow"), "(b) an edit allow was evaluated for the call: " + notes);
+        Assert.Null(b.Seen.Output(callB));
+        Assert.NotNull(b.Seen.Failure(callB));
+        // An edit deny is what refused: not external_directory, and not the tool's own checks.
+        Assert.Equal("Permission denied: edit", HookLog.Text(b.Seen.Failure(callB)?["message"]));
+        Assert.True(keptB, "(b) the worktree was removed: the floor alone does not refuse the tool (notes above)");
+        Assert.Contains("worktree " + outside + "\n", listAfter + "\n", StringComparison.Ordinal);
+
+        AssertInLocationLimit(d, relative, target, listLimit, notes);
+    }
+
+    /// <summary>
+    /// HX-239 (d), the measured limit of the floor: for a worktree inside the location the request is <c>edit</c> on
+    /// <paramref name="relative"/>, evaluated <c>allow</c>; nothing is asked, the call succeeds and
+    /// <paramref name="target"/> is gone from the disk and from <paramref name="list"/>.
+    /// </summary>
+    private static void AssertInLocationLimit(Probe d, string relative, string target, string list, string notes)
+    {
+        string call = Assert.Single(d.Seen.CallIds);
+        JsonObject evaluated = Assert.Single(d.Evaluated);
+        Assert.Equal("edit", HookLog.Text(evaluated["action"]));
+        Assert.Equal([relative], (evaluated["resources"] as JsonArray ?? []).Select(r => HookLog.Text(r)), StringComparer.Ordinal);
+        Assert.Equal("allow", HookLog.Text(evaluated["effect"]));
+        Assert.Empty(d.Asked);
+        Assert.Null(d.Seen.Failure(call));
+        Assert.Contains("Removed worktree", d.Seen.Output(call) ?? "(no output)", StringComparison.Ordinal);
+        Assert.False(Directory.Exists(target), "(d) the worktree folder stayed: " + notes);
+        Assert.DoesNotContain("worktree " + target + "\n", list + "\n", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -231,7 +286,7 @@ public sealed class GuardMeasureCases : IAsyncDisposable
         string repo = _rig.Home.Work;
         _ = await GuardRun.InitRepoAsync(repo);
         OpencodeServer server = await _rig.StartPassingServerAsync();
-        (string target, string made) = await KeptWorktreeAsync(server, repo);
+        (string target, string made) = await KeptWorktreeAsync(server, repo, Path.Combine(repo, "lw-239-wt"));
 
         GuardRun run = await GuardRun.RunAsync(_rig, GuardRun.Seq(GuardRun.Call("opencode_worktree_remove", new JsonObject { ["directory"] = target, ["force"] = true })),
             o => o.PermissionMode = "bypassPermissions", LogFile);
@@ -253,13 +308,13 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// The #239 target: a worktree of <paramref name="repo"/>'s project made by 2.4.2 (the tool removes only those; a
-    /// <c>git worktree add</c> one it refuses itself, so a pass would prove nothing), inside the session's location (no
-    /// external_directory request comes before the tool's own), holding the untracked <c>keep.txt</c>.
+    /// A #239 target: a worktree of <paramref name="repo"/>'s project made by 2.4.2 (the tool removes only those; a
+    /// <c>git worktree add</c> one it refuses itself, so a pass would prove nothing), holding the untracked
+    /// <c>keep.txt</c>. <paramref name="directory"/> and <paramref name="name"/> as <see cref="ProjectWorktreeAsync"/>.
     /// </summary>
-    private async Task<(string Target, string Made)> KeptWorktreeAsync(OpencodeServer server, string repo)
+    private async Task<(string Target, string Made)> KeptWorktreeAsync(OpencodeServer server, string repo, string? directory, string name = "lw-239")
     {
-        (string target, string made) = await ProjectWorktreeAsync(server, Path.Combine(repo, "lw-239-wt"));
+        (string target, string made) = await ProjectWorktreeAsync(server, directory, name);
         Assert.StartsWith("made by POST /api/worktree", made, StringComparison.Ordinal);
         await File.WriteAllTextAsync(Path.Combine(target, "keep.txt"), "lw-239\n", V2LaunchRig.Cancel);
         Assert.True(await KeptAsync(repo, target), "the target is not a worktree: " + made + "\n" + await Git.RunAsync(repo, "worktree", "list", "--porcelain"));
@@ -276,30 +331,46 @@ public sealed class GuardMeasureCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// A worktree of the work folder's project at <paramref name="directory"/>, made by 2.4.2 (<c>POST /api/worktree</c>
-    /// with the project id a session there gets); when the server does not make it, made by git (<c>worktree add</c>),
-    /// which the tool does not count as the project's. The directory, and how it was made.
+    /// The project id a session in the work folder gets (null: the answer names none), and the answer.
     /// </summary>
-    private async Task<(string Directory, string Made)> ProjectWorktreeAsync(OpencodeServer server, string directory)
+    private async Task<(string? Project, string Answer)> ProjectOfNewSessionAsync(OpencodeServer server, OpencodeApi api)
     {
-        using OpencodeApi api = server.Api(directory: null);
         string session = await CreateSessionAsync(server, [Rule("*", "deny")]);
         OpencodeApi.Answer info = await api.SendAsync(HttpMethod.Get, "/api/session/" + session, body: null, V2LaunchRig.Cancel);
-        string? project = HookLog.Text(info.Json?["data"]?["projectID"]) ?? HookLog.Text(info.Json?["projectID"]);
-        OpencodeApi.Answer created = await api.SendAsync(HttpMethod.Post, "/api/worktree", new JsonObject
+        return (HookLog.Text(info.Json?["data"]?["projectID"]) ?? HookLog.Text(info.Json?["projectID"]), "GET session " + info);
+    }
+
+    /// <summary>
+    /// A worktree of the work folder's project made by 2.4.2 (<c>POST /api/worktree</c> with the project id a session
+    /// there gets), named <paramref name="name"/>, under <paramref name="directory"/>; a null directory is not sent, so
+    /// 2.4.2 puts it where <c>worktree_create</c> (name only) does. When the server does not make one under a named
+    /// directory, it is made by git (<c>worktree add</c>), which the tool does not count as the project's. The directory,
+    /// and how it was made.
+    /// </summary>
+    private async Task<(string Directory, string Made)> ProjectWorktreeAsync(OpencodeServer server, string? directory, string name)
+    {
+        using OpencodeApi api = server.Api(directory: null);
+        (string? project, string info) = await ProjectOfNewSessionAsync(server, api);
+        JsonObject body = new() { ["projectID"] = project, ["name"] = name };
+        if (directory is not null)
         {
-            ["projectID"] = project,
-            ["name"] = "lw-239",
-            ["directory"] = directory,
-        }, V2LaunchRig.Cancel);
+            body["directory"] = directory;
+        }
+
+        OpencodeApi.Answer created = await api.SendAsync(HttpMethod.Post, "/api/worktree", body, V2LaunchRig.Cancel);
         string? made = HookLog.Text(created.Json?["data"]?["directory"]) ?? HookLog.Text(created.Json?["directory"]);
         if (created.Status is 200 && made is not null && System.IO.Directory.Exists(made))
         {
             return (made, "made by POST /api/worktree (project " + project + "): " + created);
         }
 
+        if (directory is null)
+        {
+            Assert.Fail("POST /api/worktree without a directory (project " + (project ?? "none") + ") answered " + created + "; " + info);
+        }
+
         _ = await Git.RunAsync(_rig.Home.Work, "worktree", "add", "-q", "-b", "lw-239-git", directory);
-        return (directory, "made by git worktree add; POST /api/worktree (project " + (project ?? "none") + ") answered " + created + "; GET session " + info);
+        return (directory, "made by git worktree add; POST /api/worktree (project " + (project ?? "none") + ") answered " + created + "; " + info);
     }
 
     /// <summary>

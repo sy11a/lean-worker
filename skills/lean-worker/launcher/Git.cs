@@ -201,6 +201,24 @@ internal static class Git
     }
 
     /// <summary>
+    /// <see cref="RunPinnedResultAsync(Pin, string[])"/> with extra environment variables set for the call (they override the
+    /// inherited ones; used by the git-copy import to read the private copy's objects beside the real ones,
+    /// <c>GIT_OBJECT_DIRECTORY</c>/<c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>). The same pin, the same safe options, the
+    /// same config.
+    /// </summary>
+    internal static async Task<Result?> RunPinnedResultAsync(Pin pin, IReadOnlyDictionary<string, string> environment, params string[] args)
+    {
+        ProcessStartInfo psi = Pinned(pin, args);
+        foreach ((string name, string value) in environment)
+        {
+            psi.Environment[name] = value;
+        }
+
+        using Process? p = Start(psi);
+        return p is null ? null : await FinishAsync(p).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// The start info of a call pinned to <paramref name="pin"/>: the git dir and the work tree named,
     /// the safe options before the arguments, the global and the system config off and the common git
     /// dir in the environment.

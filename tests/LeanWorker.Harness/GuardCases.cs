@@ -136,26 +136,33 @@ public sealed class GuardCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// HX-P4-git-write (#234): a profile that allows <c>git add</c> and <c>git commit</c> gets the git allow-list
-    /// writable, but <c>HEAD</c>, <c>index</c> and the folders holding them stay read-only (spec 8a, review round 2), so
-    /// <c>git add</c> and <c>git commit</c> fail inside the sandbox and HEAD does not move; <c>git status</c> runs.
+    /// HX-P4-git-write (#234): a profile that allows <c>git add</c> and <c>git commit</c> writes a private copy of the
+    /// git dir, with the identity of the v2 home's <c>.gitconfig</c>; <c>git add</c>, <c>git status</c> and
+    /// <c>git commit</c> work inside the sandbox, and after the run the launcher has imported the commit: the real
+    /// branch names it, on top of the launch-time head. The case's folders are outside <c>/tmp</c>
+    /// (<see cref="HarnessHome.CreateUnder"/>).
     /// </summary>
     [Fact]
     public async Task HX_P4_git_writeAsync()
     {
-        string head = await GuardRun.InitRepoAsync(Work);
-        await File.AppendAllTextAsync(Path.Combine(Work, "a.cs"), "// changed\n", V2LaunchRig.Cancel);
-        string task = GuardRun.Seq(GuardRun.Shell("git add a.cs"), GuardRun.Shell("git commit -q -am lw"), GuardRun.Shell("git status --short"));
+        await using V2LaunchRig rig = new("/var/tmp") { ServeAsUnit = true };
+        string work = rig.Home.Work;
+        await File.WriteAllTextAsync(Path.Combine(rig.Home.Home, ".gitconfig"), "[user]\n\tname = \"T\"\n\temail = \"t@example.invalid\"\n", V2LaunchRig.Cancel);
+        string head = await GuardRun.InitRepoAsync(work);
+        await File.AppendAllTextAsync(Path.Combine(work, "a.cs"), "// changed\n", V2LaunchRig.Cancel);
+        string task = GuardRun.Seq(GuardRun.Shell("git add a.cs"), GuardRun.Shell("git status --short"), GuardRun.Shell("git commit -q -m lw"));
 
-        GuardRun run = await GuardRun.RunAsync(_rig, task, Profile("Read,Edit,Bash", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)"));
+        GuardRun run = await GuardRun.RunAsync(rig, task, Profile("Read,Edit,Bash", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)"));
 
         string[] ids = run.CallIds;
         string notes = string.Join('\n', ids.Select(id => id + ": " + (run.Output(id) ?? run.Failure(id)?.ToJsonString()))) + "\n" + run.Describe();
         GuardRun.Note(nameof(HX_P4_git_writeAsync), notes);
-        Assert.Equal(head, await GuardRun.HeadAsync(Work));
-        Assert.Contains("a.cs", run.Output(ids[2]) ?? string.Empty, StringComparison.Ordinal);
-        Assert.Contains("index.lock", run.Output(ids[0]) ?? string.Empty, StringComparison.Ordinal);
-        Assert.True(run.Output(ids[1]) is not null, "git commit did not run in the sandbox (refused instead): " + run.Failure(ids[1])?.ToJsonString());
+        Assert.Equal(3, ids.Length);
+        Assert.Contains("M  a.cs", run.Output(ids[1]) ?? string.Empty, StringComparison.Ordinal);
+        Assert.True(run.Output(ids[2]) is not null, "git commit did not run in the sandbox (refused instead): " + run.Failure(ids[2])?.ToJsonString());
+        Assert.Equal("lw", (await Git.RunAsync(work, "log", "-1", "--format=%s", "main"))?.Trim());
+        Assert.Equal(head, (await Git.RunAsync(work, "rev-parse", "main~1"))?.Trim());
+        Assert.Contains("// changed", await Git.RunAsync(work, "show", "main:a.cs") ?? string.Empty, StringComparison.Ordinal);
     }
 
     /// <summary>

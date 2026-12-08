@@ -199,6 +199,61 @@ public sealed class Opencode2WorkerSessionTests : IDisposable
         Assert.Equal(run.Id, Assert.Single(server.Sessions)["id"]!.GetValue<string>());
     }
 
+    /// <summary>
+    /// <paramref name="events"/>, after noting the run's private git dir copy (and, with <paramref name="spoil"/>,
+    /// writing its branch ref over).
+    /// </summary>
+    private static async IAsyncEnumerable<JsonObject> WithCopyAsync(FakeV2Server server, IAsyncEnumerable<JsonObject> events, bool spoil, Action copied,
+                                                                    [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        string runDir = JsonNode.Parse(server.Creates[0].Body!)!["metadata"]!["runDir"]!.GetValue<string>();
+        string copy = Path.Combine(runDir, "sandbox", "git");
+        string head = Path.Combine(copy, "HEAD");
+        if (File.Exists(head))
+        {
+            copied();
+            if (spoil)
+            {
+                string branch = (await File.ReadAllTextAsync(head, cancellationToken)).Trim()["ref: ".Length..];
+                await File.WriteAllTextAsync(Path.Combine(copy, branch), "not-a-commit\n", cancellationToken);
+            }
+        }
+
+        await foreach (JsonObject e in events.WithCancellation(cancellationToken))
+        {
+            yield return e;
+        }
+    }
+
+    /// <summary>
+    /// #234: the run's verdict follows the import of the private git dir copy. While the "worker" works, the copy's
+    /// branch is left alone (the control) or made to hold no commit; the session succeeds either way.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "success")]
+    [InlineData(true, "error")]
+    public async Task A_failed_import_of_the_private_git_copy_fails_the_runAsync(bool spoil, string status)
+    {
+        string marks = _dirs.Create("lw-oc2-mark");
+        string clientRan = Path.Combine(marks, "client-ran");
+        using FakeV2Server server = new() { Pid = Environment.ProcessId, Instructions = new(StringComparer.Ordinal) };
+        bool copied = false;
+
+        Launched launched = await LaunchAsync(_dirs, server, clientRan, Path.Combine(marks, "v1-stub-ran"), new AtSubscribe(), o =>
+        {
+            o.PermissionMode = "bypassPermissions";
+            Func<CancellationToken, IAsyncEnumerable<JsonObject>> events = server.Events!;
+            server.Events = token => WithCopyAsync(server, events(token), spoil, () => copied = true, token);
+        });
+
+        JsonObject summary = RunAsyncGolden.Summary(launched.RunDir);
+        string notes = summary["notes"]?.ToJsonString() ?? string.Empty;
+        Assert.True(copied, "the git-writing run made no private git dir copy: " + notes);
+        Assert.Equal(status, summary["status"]!.GetValue<string>());
+        Assert.Equal(spoil, notes.Contains("not a commit sha", StringComparison.Ordinal));
+        Assert.Equal(spoil, launched.Code is not 0);
+    }
+
     [Fact]
     public async Task A_v2_launch_creates_and_confirms_its_session_puts_the_instructions_records_the_id_follows_then_starts_the_client_and_ends_with_the_sessionAsync()
     {
