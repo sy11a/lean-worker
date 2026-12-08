@@ -534,7 +534,9 @@ const REFUSED = ": 'lean-worker-guard refused' "
 // server's environment (the provider keys, the unit's other variables) never reaches bwrap, its pid 1 or a tool shell.
 // The server's git pins (V2Home.ServerGitPins) are set back explicitly, as are GIT_CONFIG_NOSYSTEM and
 // GIT_CONFIG_GLOBAL (the home's checked .gitconfig, shown read-only in the sandbox); bwrap's --setenv section adds
-// HOME, TMPDIR and the XDG folders on top.
+// HOME, TMPDIR and the XDG folders on top. #348: with this head none of bash's other start-up inputs from the
+// server's environment reach either bash — no exported function (BASH_FUNC_*), no SHELLOPTS/BASHOPTS, no PS4+xtrace —
+// so no --clearenv shape is needed either; the head's token-by-token check refuses a widened allow-list.
 const SANDBOX_ENV_PATH = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 const SANDBOX_ENV_GIT_PINS: ReadonlyArray<readonly [string, string]> = [
   ["submodule.recurse", "false"], ["diff.ignoreSubmodules", "all"], ["status.submoduleSummary", "false"],

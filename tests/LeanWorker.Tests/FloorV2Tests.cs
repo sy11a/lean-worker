@@ -1195,6 +1195,81 @@ public sealed class FloorV2Tests : IDisposable
         _ = Assert.Throws<LaunchException>(() => FloorV2.SandboxPrefix(Spec(["Bash"]), Paths(worktree: link)));
     }
 
+    // ---- #397: the per-run /tmp bind would cover a worktree or git copy under /tmp ----
+
+    /// <summary>
+    /// A link outside <c>/tmp</c> to <c>/tmp</c> itself: the real-path route in, with nothing written there.
+    /// </summary>
+    private string LinkToTmp()
+    {
+        string link = Path.Combine(_dirs.Create("lw-fv2-totmp"), "link");
+        _ = Directory.CreateSymbolicLink(link, "/tmp");
+        return link;
+    }
+
+    private static string HiddenByTmp(string path) =>
+        path + " lies under /tmp, which the sandbox's per-run /tmp bind covers after the worktree and git-copy binds, so the tool shell would start in an empty folder: no v2 run starts there (#397)";
+
+    [Theory]
+    [InlineData("/tmp")]
+    [InlineData("/tmp/lw-fv2-no-such/wt")]
+    public void A_worktree_at_or_under_tmp_is_refused(string worktree)
+    {
+        LaunchException ex = Assert.Throws<LaunchException>(() => FloorV2.SandboxPrefix(Spec(["Bash"]), Paths(worktree: worktree)));
+
+        Assert.Equal(HiddenByTmp(worktree), ex.Message);
+    }
+
+    [Theory]
+    [InlineData("", "/tmp")]
+    [InlineData("lw-fv2-no-such", "/tmp/lw-fv2-no-such")]
+    public void A_worktree_reached_through_a_link_into_tmp_is_refused_by_its_real_path(string below, string real)
+    {
+        string worktree = Path.TrimEndingDirectorySeparator(Path.Combine(LinkToTmp(), below));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => FloorV2.SandboxPrefix(Spec(["Bash"]), Paths(worktree: worktree)));
+
+        Assert.Equal(HiddenByTmp(real), ex.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_private_git_dir_copy_under_tmp_is_refused_as_written_and_by_its_real_path(bool throughLink)
+    {
+        string runDir = Path.Combine(throughLink ? LinkToTmp() : "/tmp", "lw-fv2-no-such-run");
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), Paths(runDir: runDir)));
+
+        Assert.Equal(HiddenByTmp("/tmp/lw-fv2-no-such-run/sandbox/git"), ex.Message);
+    }
+
+    [Theory]
+    [InlineData("parent/.worktrees/repo/track")]
+    [InlineData("rig")]
+    public void A_worktree_and_git_copy_outside_tmp_are_not_refused(string layout)
+    {
+        string root = Path.Combine("/var/tmp", "lw-fv2-rig-" + Guid.NewGuid().ToString("N"));
+        _dirs.Track(root);
+        string worktree = Directory.CreateDirectory(Path.Combine(root, layout)).FullName;
+        MakeGitDir(Path.Combine(worktree, ".git"), "main");
+        string runDir = Directory.CreateDirectory(Path.Combine(root, "run")).FullName;
+
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), Paths(worktree: worktree, runDir: runDir)));
+
+        Assert.True(IndexOf(t, "--setenv", "GIT_DIR", Path.Combine(runDir, "sandbox", "git")) >= 0, "not in git-copy mode");
+    }
+
+    /// <summary>
+    /// #348: bash's start-up inputs stay off the allow-list <c>env -i</c> starts the sandbox head with.
+    /// </summary>
+    [Fact]
+    public void The_allow_list_names_none_of_bashs_start_up_inputs()
+    {
+        Assert.DoesNotContain(FloorV2.SandboxEnvironment(_home).Select(pair => pair.Split('=')[0]), name =>
+            name.StartsWith("BASH_FUNC_", StringComparison.Ordinal) || name is "SHELLOPTS" or "BASHOPTS" or "PS4");
+    }
+
     [Theory]
     [InlineData("a b")]
     [InlineData("a'b")]

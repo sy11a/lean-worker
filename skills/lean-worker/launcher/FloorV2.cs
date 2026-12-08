@@ -34,7 +34,10 @@
 //
 // #238: the sandbox head is started from a cleared environment (`env -i` with SandboxEnvironment's allow-list), so
 // neither a tool shell nor bwrap's pid 1 holds the provider keys or the unit's other variables; the server's git pins
-// are set back explicitly.
+// are set back explicitly. #348: with the head cleared, none of bash's other start-up inputs from the server's
+// environment reach either bash of the sandbox — no exported function (BASH_FUNC_*; a BASH_FUNC_kill would otherwise
+// override the epilogue's kill -KILL -1), no SHELLOPTS/BASHOPTS, no PS4+xtrace — so the issue's --clearenv shape is
+// not needed; the guard's shape check pins this allow-list exactly, token by token, so a widened one is refused.
 //
 // #334: bwrap runs every tool shell under a seccomp-bpf filter (SandboxPaths.Seccomp, `--seccomp 35` and the tail's
 // shell redirection) that checks the architecture first (anything but AUDIT_ARCH_X86_64/AUDIT_ARCH_AARCH64 gets
@@ -541,7 +544,8 @@ internal static class FloorV2
     /// copy, <c>GIT_WORK_TREE</c> = the worktree and <c>GIT_OBJECT_DIRECTORY</c>/<c>GIT_ALTERNATE_OBJECT_DIRECTORIES</c>
     /// the copy's objects and the real ones, so worker git writes the copy while the real git dir stays read-only);
     /// and the tail, pid 1's start and the script, then the shell redirection that opens the seccomp filter:
-    /// <c>35&lt;&lt;runDir&gt;/sandbox/seccomp.bpf&gt;</c>.
+    /// <c>35&lt;&lt;runDir&gt;/sandbox/seccomp.bpf&gt;</c>. The launch refuses a worktree or the private git dir copy
+    /// under /tmp, which the per-run /tmp bind covers after them (<see cref="RefuseTmpHidden"/>, #397).
     /// </summary>
     public static string SandboxPrefix(RunSpec spec, SandboxPaths paths)
     {
@@ -556,6 +560,7 @@ internal static class FloorV2
         string runtimeDir = "/run/user/" + paths.Uid.ToString(CultureInfo.InvariantCulture);
         GitCopySource? copy = GitWritable(spec) ? GitCopyOf(worktree) : null;
         string? gitCopy = copy is null ? null : Checked(Path.GetFullPath(paths.GitCopy), "the private git dir copy");
+        RefuseTmpHidden(worktree, gitCopy);
         List<string> a =
         [
             EnvPath, "-i", .. SandboxEnvironment(home),
@@ -597,6 +602,33 @@ internal static class FloorV2
         a.Add(SeccompFd.ToString(CultureInfo.InvariantCulture) + "<");
         a.Add(seccomp);
         return string.Join(' ', a);
+    }
+
+    /// <summary>
+    /// #397: the per-run /tmp bind (<c>--bind &lt;runDir&gt;/sandbox/tmp /tmp</c>, after the worktree and git-copy
+    /// binds) covers every bind before it whose target lies under /tmp, so a worktree or a private git dir copy there
+    /// would start the tool shell in an empty folder (git: not a git repository) instead of failing the launch: each
+    /// is refused, both paths named. Both spellings count (as written and as the real path: a bind through a link out
+    /// of /tmp lands under /tmp inside the sandbox too).
+    /// </summary>
+    private static void RefuseTmpHidden(string worktree, string? gitCopy)
+    {
+        List<string> bound = [.. Distinct(worktree, ResolvedPath.Of(worktree))];
+        if (gitCopy is not null)
+        {
+            bound.AddRange(Distinct(gitCopy, ResolvedPath.Of(gitCopy)));
+        }
+
+        foreach (string path in bound)
+        {
+            foreach (string tmp in Distinct("/tmp", ResolvedPath.Of("/tmp")))
+            {
+                if (ResolvedPath.IsAtOrUnder(path, tmp))
+                {
+                    throw new LaunchException($"{ContextLine.Escape(path)} lies under {ContextLine.Escape(tmp)}, which the sandbox's per-run /tmp bind covers after the worktree and git-copy binds, so the tool shell would start in an empty folder: no v2 run starts there (#397)");
+                }
+            }
+        }
     }
 
     /// <summary>
