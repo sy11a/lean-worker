@@ -98,6 +98,73 @@ public class OpencodeScratchDirectoryTests
         Assert.True(File.Exists(Path.Combine(runDir, "opencode-config.json")));
     }
 
+    // #66: the scratch is made under TMPDIR and removed by the path recorded then, whatever TMPDIR says in the worker.
+    [Fact]
+    public async Task The_temp_directory_is_made_under_TMPDIR_and_removed_by_its_recorded_pathAsync()
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "TMPDIR is the POSIX temp variable");
+        string tmp = Directory.CreateTempSubdirectory("lw-own-tmp").FullName;
+        try
+        {
+            using EnvScope scope = new(("TMPDIR", tmp));
+            string runsRoot = Directory.CreateTempSubdirectory("lw-runs").FullName;
+            string task = Path.Combine(runsRoot, "task.md");
+            await File.WriteAllTextAsync(task, "do nothing", TestContext.Current.CancellationToken);
+            string capture = Directory.CreateTempSubdirectory("lw-capture").FullName;
+            string xdgCapture = Path.Combine(capture, "xdg.txt");
+            string script = RecordScript(xdgCapture, Path.Combine(capture, "plugin.txt"),
+                """
+                export TMPDIR=/nonexistent
+                printf '%s\n' '{"type":"text","sessionID":"s1","part":{"messageID":"m1","text":"DONE"}}'
+                """);
+
+            (_, int code) = await RunLauncherAsync(runsRoot, task, script);
+
+            Assert.Equal(0, code);
+            string recordedXdg = await File.ReadAllTextAsync(xdgCapture, TestContext.Current.CancellationToken);
+            Assert.Equal(tmp, Path.GetDirectoryName(recordedXdg));
+            Assert.False(Directory.Exists(recordedXdg));
+        }
+        finally
+        {
+            Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    // #66: a missing plugin refuses before the directory is made. The shipped plugin beside the test binaries is
+    // moved aside for the row; the collection runs alone.
+    [Fact]
+    public void A_missing_plugin_creates_no_temp_directory()
+    {
+        using FakeOnPath path = new("opencode");
+        string tmp = Directory.CreateTempSubdirectory("lw-own-tmp").FullName;
+        string runDir = Directory.CreateTempSubdirectory("lw-rundir").FullName;
+        string plugin = Path.Combine(AppContext.BaseDirectory, "opencode-plugin.ts");
+        string aside = plugin + ".aside";
+        File.Move(plugin, aside);
+        try
+        {
+            using EnvScope scope = new(("TMPDIR", tmp));
+            RunSpec spec = new(
+                RunDir: runDir, Provider: "anthropic", Model: "claude-haiku-4-5",
+                Effort: "medium", Variant: null, Tools: ["Read"], Allowed: [], Denied: [], Budget: 2m, WrapUp: false, PermissionMode: "acceptEdits",
+                McpConfig: null, SystemFile: null, ReplaceSystemPrompt: false, Mode: "bare", CacheTtl: "5m",
+                KeepClaudeMd: true, KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null,
+                ProviderInfo: new Provider("anthropic", o: null));
+
+            LaunchException ex = Assert.Throws<LaunchException>(() => new OpencodeRuntime().Prepare(spec));
+
+            Assert.StartsWith("opencode plugin not found next to the launcher", ex.Message, StringComparison.Ordinal);
+            Assert.Empty(Directory.GetDirectories(tmp, "lean-worker-*"));
+        }
+        finally
+        {
+            File.Move(aside, plugin);
+            Directory.Delete(tmp, recursive: true);
+            Directory.Delete(runDir, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task A_non_zero_exit_still_removes_the_temp_directoryAsync()
     {

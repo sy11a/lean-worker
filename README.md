@@ -124,6 +124,11 @@ The orchestrator reads the repository and asks you about anything it cannot see.
   and `{test command}` placeholders are replaced with your own commands, and you add profiles
   for your own task classes.
 
+A wrapper that execs its arguments (a script that runs whatever follows it) must never be allowed with a
+bare `:*` suffix: that entry lets a worker run any command and voids the allow-list (#69). Name the exact
+forms instead — `Bash(sh …/dotnet-lock.sh dotnet:*)` and `Bash(sh …/dotnet-lock.sh --short dotnet:*)`,
+never `Bash(sh …/dotnet-lock.sh:*)`.
+
 Then **read and edit both files by hand**. They are yours, and the skill never overwrites your edits.
 
 ### 3. Authentication and modes
@@ -517,6 +522,8 @@ dotnet run --project <skill-dir>/launcher -c Release -- --task .lean-worker/inbo
 | `--no-user-env` | off | Lean mode: do not carry your user settings' `env` block into the worker |
 | `--claude-settings <file>` | none | Passed to `claude` as `--settings`. It counts as an API key only if it has an `apiKeyHelper`. In lean mode it is merged with the exclusions |
 | `--no-bare` | off | Alias for `--mode lean` |
+| `--workspace <dir>` | the cwd's tree | The workspace root of a `--task` launch (#120): the worker, the write scope and the gate run there. Without an explicitly named `--runs-root`, a task placed in another tree's launcher state refuses (exit 2, naming both paths) instead of silently reading that tree's profiles and running there |
+| `--runs-root <dir>` | `.lean-worker` | Where profiles.json, project.md and the run records live |
 
 A setting comes from the command-line option if one is given, otherwise from the profile,
 otherwise from the built-in default. The worker always runs with `--strict-mcp-config`, so it

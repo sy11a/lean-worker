@@ -742,8 +742,9 @@ internal sealed class WorktreeRun
     /// behind after its worktree is gone is a note, not a reason.
     /// </summary>
     // The processes the worker left behind cannot race the decision here: the worker's own process
-    // group is signalled when the worker exits, before this decision (issue #116). A process that
-    // leaves the group on its own is out of the launcher's reach either way.
+    // group is signalled when the worker exits, and its escaped descendants (a child that left the
+    // group) are killed by the subreaper sweep right after, both before this decision (issue #116).
+    // A process that survives both is out of the launcher's reach either way.
     private async Task RemoveAsync(Git.Pin worktree, Git.Pin repo)
     {
         // The same refusal once more, at the moment of deletion: a path turned dirty after the

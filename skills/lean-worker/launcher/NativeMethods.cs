@@ -64,6 +64,12 @@ internal static partial class NativeMethods
     // <errno.h>: EEXIST (link(2)'s refusal when the new name is taken).
     private const int Eexist = 17;
 
+    // <sys/prctl.h>: PR_SET_CHILD_SUBREAPER (#116: the launcher collects the worker's orphaned descendants).
+    private const int PrSetChildSubreaper = 36;
+
+    // <sys/wait.h>: WNOHANG (waitpid reaps only a child that has exited already).
+    private const int WNoHang = 1;
+
     /// <summary>
     /// The process's effective uid.
     /// </summary>
@@ -397,6 +403,32 @@ internal static partial class NativeMethods
 
     public const int SigKill = 9;
 
+    /// <summary>
+    /// Makes this process the subreaper of its descendants (<c>prctl(PR_SET_CHILD_SUBREAPER, 1)</c>, #116): when a
+    /// descendant dies, its orphaned children are reparented to this process instead of init, so they can be found
+    /// (their parent pid is this process's) and signalled. False off Linux or when the call fails (an old kernel):
+    /// the caller then keeps the current kill path alone.
+    /// </summary>
+    public static bool BecomeSubreaper()
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return false;
+        }
+
+        return prctl(PrSetChildSubreaper, 1) is 0;
+    }
+
+    /// <summary>
+    /// One non-blocking reap of the one child <paramref name="pid"/> (<c>waitpid(pid, …, WNOHANG)</c>): the pid
+    /// itself when it has exited (> 0), 0 while it is this process's child but has not exited, -1 when there is no
+    /// such child (it is gone, or was never waitable here). Only a pid the caller signalled itself is ever passed —
+    /// the sweep's killed orphans (#116): a blanket <c>waitpid(-1)</c> would also collect one of the launcher's
+    /// other children that a .NET Process object is tracking (the v2 server, a concurrent git call), and the
+    /// runtime can FailFast when that wait of its own then finds no child.
+    /// </summary>
+    public static int ReapChild(int pid) => waitpid(pid, out _, WNoHang);
+
     private static NativeCallException Failed(string call)
     {
         int errno = Marshal.GetLastPInvokeError();
@@ -454,4 +486,12 @@ internal static partial class NativeMethods
     [LibraryImport(LibC)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     private static partial nint sysconf(int name);
+
+    [LibraryImport(LibC, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int prctl(int option, nint arg2);
+
+    [LibraryImport(LibC, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    private static partial int waitpid(int pid, out int status, int options);
 }

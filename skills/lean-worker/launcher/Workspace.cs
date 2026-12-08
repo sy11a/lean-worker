@@ -65,12 +65,17 @@ internal static class Workspace
     /// #376: places a task whose folder is <paramref name="taskDir"/> (the class rule) and checks it
     /// (<see cref="CheckTask"/>); a <see cref="LaunchException"/> (exit 2) when git's verdict is unknown, the folder does
     /// not exist, or a git marker lies on its path below the floor. <paramref name="taskName"/> is the task file's name in
-    /// that folder.
+    /// that folder. #120: <paramref name="workspaceRoot"/> is the workspace the launch runs in (an explicit
+    /// <c>--workspace</c>; null: git's verdict over <paramref name="cwd"/>, as before), and with
+    /// <paramref name="refuseOutsideWorkspace"/> a task whose placed root lies outside that workspace refuses,
+    /// naming the task file and both roots — the workspace follows the launcher's working directory, never
+    /// silently the task file's tree.
     /// </summary>
-    internal static async Task<TaskPlace> PlaceTaskAsync(string taskDir, string? runsRoot, string cwd, string taskName = ContinueFrom.TaskFile)
+    internal static async Task<TaskPlace> PlaceTaskAsync(string taskDir, string? runsRoot, string cwd, string taskName = ContinueFrom.TaskFile,
+        string? workspaceRoot = null, bool refuseOutsideWorkspace = false)
     {
         ArgumentNullException.ThrowIfNull(taskDir);
-        string workspace = await RootRule.GitRootAsync(cwd, cwd, Unknown("the launcher's working directory", cwd)).ConfigureAwait(false);
+        string workspace = workspaceRoot ?? await RootRule.GitRootAsync(cwd, cwd, Unknown("the launcher's working directory", cwd)).ConfigureAwait(false);
         string written = Path.TrimEndingDirectorySeparator(Path.GetFullPath(taskDir));
         string real = ResolvedPath.Of(written);
         if (!Directory.Exists(real))
@@ -82,7 +87,44 @@ internal static class Workspace
         TaskPlace placed = await InStateAsync(written, real, owners, cwd, workspace).ConfigureAwait(false)
             ?? (string.Equals(written, real, StringComparison.Ordinal) ? null : await InStateAsync(real, real, owners, cwd, workspace).ConfigureAwait(false))
             ?? new TaskPlace(await RootRule.GitRootAsync(real, cwd, Unknown("the task's folder", real)).ConfigureAwait(false), real, Floor: null);
+        if (refuseOutsideWorkspace)
+        {
+            RefuseOutsideWorkspace(taskDir, placed, workspace, taskName, requireStatePlacement: workspaceRoot is null);
+        }
+
         return CheckTask(taskDir, placed, taskName);
+    }
+
+    /// <summary>
+    /// #120: a task placed in launcher state (a runs root it sits in, <see cref="TaskPlace.Floor"/>) that lies
+    /// outside the workspace the launch runs in (<paramref name="workspace"/>: the cwd's git root, or the
+    /// <c>--workspace</c> override) is refused, naming the task file and both roots: the workspace follows the
+    /// launcher's working directory, so a launch meant for one checkout cannot silently run in another tree's
+    /// launcher state — the operator's task would be read, recorded and worked on there. With the
+    /// <c>--workspace</c> override every placement must lie in it, a state placement or not. A task outside
+    /// launcher state keeps git's root of its own folder (and the below-workspace scan its behaviour, #380).
+    /// The task's tree itself is the way out: launch from it, or pass <c>--workspace</c> pointing at it.
+    /// <paramref name="taskName"/> is the task file's name as the caller gave it (<c>--task</c>), and the
+    /// refusal names that file, not the default task.md.
+    /// </summary>
+    private static void RefuseOutsideWorkspace(string taskDir, TaskPlace placed, string workspace, string taskName, bool requireStatePlacement)
+    {
+        if (requireStatePlacement && placed.Floor is null)
+        {
+            return;
+        }
+
+        string realRoot = RootRule.Real(placed.Root) ?? placed.Root;
+        string realWorkspace = RootRule.Real(workspace) ?? workspace;
+        if (ResolvedPath.IsAtOrUnder(realRoot, realWorkspace))
+        {
+            return;
+        }
+
+        throw new LaunchException(
+            $"--task: the task file {ContextLine.Escape(Path.Combine(taskDir, taskName))} lives in {ContextLine.Escape(placed.Root)}, outside the workspace " +
+            $"{ContextLine.Escape(workspace)} the launch would run in (#120: the workspace follows the launcher's working directory, so the worker does not silently run in " +
+            $"the task file's tree); launch from {ContextLine.Escape(placed.Root)}, or pass --workspace {ContextLine.Escape(placed.Root)} to run there on purpose");
     }
 
     /// <summary>

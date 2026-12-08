@@ -24,6 +24,12 @@ internal static class WorkerProcess
         RunStatus? live = null, V2Drive? v2 = null)
     {
         ProcessStartInfo psi = StartInfo(prep);
+        // #116: the launcher becomes its descendants' subreaper before the worker starts, so the worker's
+        // orphaned children are reparented here when it exits (a child that left the group is out of the group
+        // kill's reach, and free to race the worktree decision otherwise). Its own children are snapshotted so
+        // the sweep never kills them. Off Linux, or when prctl fails, both are no-ops and the group kill alone
+        // remains — the fallback.
+        IReadOnlySet<int>? childrenBefore = Subreaper.Arm() ? Subreaper.Children() : null;
         using Process p = Process.Start(psi) ?? throw new LaunchException($"could not start {prep.Executable}");
         using CancellationTokenSource cts = new();
         MeterState state = new();
@@ -54,12 +60,7 @@ internal static class WorkerProcess
         }
         finally
         {
-            // The worker has exited — or the launch failed before it could: whatever it left
-            // behind is reparented to init and out of a tree kill's reach, so the group it shared
-            // with the worker is signalled here — before the run decides what becomes of the
-            // worktree (issue #116). The finally: an exception from the group resolve, the writers,
-            // the stdin write or the wait must not leave the group behind.
-            await prep.FinishGroupAsync().ConfigureAwait(false);
+            await FinishWorkerEndAsync(prep, childrenBefore, p.Id).ConfigureAwait(false);
         }
 
         _ = await Task.WhenAny(Task.WhenAll(pumpTask, errDone), Task.Delay(TimeSpan.FromSeconds(30), TimeProvider.System, CancellationToken.None)).ConfigureAwait(false);
@@ -69,6 +70,29 @@ internal static class WorkerProcess
         bool capKilled;
         lock (state.Gate) { (capKilled, prep.FirstStop) = (state.CapKilled, state.FirstStop); }
         return (p.ExitCode, timedOut, capKilled);
+    }
+
+    /// <summary>
+    /// The end of the worker process, on every path out of <see cref="RunAsync"/>: the group it shared with the
+    /// worker is signalled (issue #116), and the descendants the group kill cannot reach — they left the group,
+    /// and the subreaper collected them at the worker's exit — are killed and reaped, still before the run
+    /// decides what becomes of the worktree. The sweep is skipped when the subreaper could not be armed
+    /// (off Linux, or prctl failed): the orphans went to init, and the group kill alone remains — the fallback.
+    /// <paramref name="workerPid"/> is how the sweep tells the worker's escapees from any other child this
+    /// process happens to host (by session, see <see cref="Subreaper.Sweep"/>).
+    /// </summary>
+    private static async Task FinishWorkerEndAsync(Prepared prep, IReadOnlySet<int>? childrenBefore, int workerPid)
+    {
+        // The worker has exited — or the launch failed before it could: whatever it left behind must not
+        // hold the run. The finally of the caller: an exception from the group resolve, the writers, the
+        // stdin write or the wait must not leave the group behind.
+        await prep.FinishGroupAsync().ConfigureAwait(false);
+        if (childrenBefore is null)
+        {
+            return;
+        }
+
+        _ = Subreaper.Sweep(childrenBefore, workerPid);
     }
 
     /// <summary>
