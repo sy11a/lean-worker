@@ -19,7 +19,8 @@ internal static class Opencode2Runtime
     /// exit 2) and is usable (else exit 8); the process listening on the server's URL is verified and the server
     /// answers <c>GET /api/info</c> with a version (else exit 8); <paramref name="accepted"/> lists that version (else
     /// exit 9); the v2 home's global config passes the V3 plugin pins (<see cref="PluginPins.Check"/>) of that
-    /// version's entry (else exit 2). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
+    /// version's entry (else exit 2), and its <c>compaction.buffer</c>, when present, is what the host's context line
+    /// computes now (else exit 2, #297: raising a line needs a reinstall). Returns the server's version. <paramref name="handler"/> and <paramref name="listener"/> are the
     /// in-process seams of <see cref="ServerProbe"/>.
     /// </summary>
     public static async Task<string> CheckServerAsync(RuntimeConfig config, IReadOnlyList<string> v1Folders, OpencodeVersions accepted,
@@ -44,7 +45,7 @@ internal static class Opencode2Runtime
         V2Connection connection = await new ServerProbe(handler, listener: listener).ConnectAsync(server.Url, password, server.Unit, cancellationToken).ConfigureAwait(false);
         string version = connection.Version;
         ServerProbe.CheckVersion(version, accepted, server.Url);
-        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+        PluginPins.Check(home, accepted.Entry(version) ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"), recompute: () => CompactionBuffer.ForHost());
         return (connection, home);
     }
 

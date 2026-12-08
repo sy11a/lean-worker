@@ -146,8 +146,12 @@ internal static class PluginPins
     /// R5 (P3-13): <c>compaction</c>, when present, is exactly <c>{"buffer": "&lt;N&gt;%"}</c> with N from 1 to 99 (the
     /// measured percent form, HX-M7-plugin-api); any other key of it (<c>auto</c>, <c>prune</c>, ...) or form refuses. A
     /// config without it (written before P3-13) passes: the reload plugin still checks, only the backstop is missing.
+    /// With <paramref name="recompute"/> given (#297: the launch check passes it), the buffer is recomputed from the
+    /// host's context line and compared: any other value — one the line cannot produce — refuses, naming both numbers;
+    /// the configured value is never rewritten (raising or lowering a line needs a reinstall). The recompute is
+    /// evaluated only when the config carries a buffer.
     /// </summary>
-    private static void CheckCompaction(JsonObject doc, string file)
+    private static void CheckCompaction(JsonObject doc, string file, Func<CompactionBuffer>? recompute)
     {
         if (!doc.TryGetPropertyValue("compaction", out JsonNode? node))
         {
@@ -157,6 +161,17 @@ internal static class PluginPins
         if (node is JsonObject c && c.Count is 1 && c["buffer"] is JsonValue v && v.GetValueKind() is JsonValueKind.String
             && v.TryGetValue(out string? buffer) && CompactionBuffer.Percent(buffer) is not null)
         {
+            if (recompute is null)
+            {
+                return;
+            }
+
+            CompactionBuffer expected = recompute();
+            if (CompactionBuffer.Percent(buffer) != CompactionBuffer.Percent(expected.Value))
+            {
+                throw new LaunchException($"{file}: compaction.buffer \"{buffer}\" does not match what the context line computes now (\"{expected.Value}\") (V3, #297): the config was written for another line, so raising or lowering a line needs a reinstall; run LeanWorker opencode2 install");
+            }
+
             return;
         }
 
@@ -239,9 +254,11 @@ internal static class PluginPins
     /// <c>plugins</c> each absent or an array of strings, every one exactly (no npm plugin, D16)
     /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
     /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
-    /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>.
+    /// <see cref="FolderHash"/> equals <c>entry.Plugins[name]</c>. With <paramref name="recompute"/> given (#297: the
+    /// launch check passes <see cref="CompactionBuffer.ForHost"/>), the config's <c>compaction.buffer</c> must also be
+    /// what the host's context line computes now.
     /// </summary>
-    public static void Check(V2Home home, OpencodeVersion entry)
+    public static void Check(V2Home home, OpencodeVersion entry, Func<CompactionBuffer>? recompute = null)
     {
         ArgumentNullException.ThrowIfNull(home);
         ArgumentNullException.ThrowIfNull(entry);
@@ -275,7 +292,7 @@ internal static class PluginPins
             CheckList(doc[key], key, home, entry, file);
         }
 
-        CheckCompaction(doc, file);
+        CheckCompaction(doc, file, recompute);
 
         if (!doc.ContainsKey("provider"))
         {

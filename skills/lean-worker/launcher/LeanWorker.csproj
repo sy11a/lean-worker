@@ -24,6 +24,9 @@
     <!-- Next to the executable, where the launcher finds them through AppContext.BaseDirectory. -->
     <None Include="prices.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="context-line.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Spec V3 (#231): the origins a provider's options.baseURL may name; the operator's provider-origins.json in
+         the lean-worker config directory replaces a provider's list. -->
+    <None Include="provider-origins.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="opencode-plugin.ts" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

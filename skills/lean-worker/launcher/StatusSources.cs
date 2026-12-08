@@ -138,8 +138,8 @@ internal sealed class StatusSources
     /// #266: the checks a v2 launch makes that `status`'s connection does not need, run read-only: the v2 home against
     /// this user's v1 folders (<see cref="V2Home.Create(string, IReadOnlyList{string})"/>), the password file not inside
     /// it (<see cref="Opencode2Runtime.RefusePasswordInsideHome"/>) and, with the server's <paramref name="version"/>, the
-    /// home's global config against that version's V3 pins (<see cref="PluginPins.Check"/>). The header text of the
-    /// first that fails, or null when they pass.
+    /// home's global config against that version's V3 pins (<see cref="PluginPins.Check"/>, the compaction buffer
+    /// recomputed from the host's context line, #297). The header text of the first that fails, or null when they pass.
     /// </summary>
     internal static string? LaunchCheck(Opencode2Config server, string? version)
     {
@@ -151,7 +151,7 @@ internal sealed class StatusSources
             if (version is not null)
             {
                 PluginPins.Check(home, OpencodeVersions.Shipped().Entry(version)
-                    ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"));
+                    ?? throw new LaunchException($"opencode-versions.json has no entry for the accepted version {ContextLine.Escape(version)}"), recompute: () => CompactionBuffer.ForHost());
             }
 
             return null;

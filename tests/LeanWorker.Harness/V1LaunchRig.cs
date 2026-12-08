@@ -67,6 +67,13 @@ internal sealed class V1LaunchRig : IAsyncDisposable
         string binary = OpencodeBinary.Require(Version, Home.RealHome);
         Stub = StubModel.Start();
         Home.WriteV1Config(Stub.BaseUrl, []);
+
+        // #347, by design: the rig runs offline. 1.19.6 installs its plugin package from the network into the
+        // launcher's fresh config folder, and such a launch took ~100 s longer (MEASURED.md; not all of it explained).
+        // The rig cannot fill that folder (the launcher names it anew for each run), so npm in the rig's HOME is
+        // offline: the install fails at once, and the launcher's plugin, which is self-contained (it imports only
+        // node's own modules), loads without it.
+        File.WriteAllText(Path.Combine(Home.Home, ".npmrc"), "offline=true\n");
         _config = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-config")).FullName;
         State = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-state")).FullName;
         RunsRoot = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-runs")).FullName;

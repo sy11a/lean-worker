@@ -39,6 +39,8 @@ public sealed class ServerIdentityTests
     private sealed class InfoServer : IDisposable
     {
         private readonly HttpListener _listener = new();
+        private readonly object _serving = new();
+        private bool _closed;
 
         public InfoServer(long pid)
         {
@@ -60,9 +62,7 @@ public sealed class ServerIdentityTests
                         return;
                     }
 
-                    context.Response.ContentType = "application/json";
-                    await context.Response.OutputStream.WriteAsync(body, CancellationToken.None);
-                    context.Response.Close();
+                    Answer(context, body);
                 }
             }, CancellationToken.None);
         }
@@ -74,7 +74,33 @@ public sealed class ServerIdentityTests
         /// <summary>
         /// Closing the listener ends the serving loop.
         /// </summary>
-        public void Dispose() => _listener.Close();
+        public void Dispose()
+        {
+            lock (_serving)
+            {
+                _closed = true;
+                _listener.Close();
+            }
+        }
+
+        // Never while the listener closes: Close() also closes responses, and doing that while one is written can end
+        // the test process (issue #360).
+        private void Answer(HttpListenerContext context, byte[] body)
+        {
+            lock (_serving)
+            {
+                if (_closed)
+                {
+                    return;
+                }
+
+                // No idle keep-alive connection is left reading when the listener closes (#360).
+                context.Response.KeepAlive = false;
+                context.Response.ContentType = "application/json";
+                context.Response.OutputStream.Write(body);
+                context.Response.Close();
+            }
+        }
     }
 
     private static async Task<Opencode2Api> VerifiedAsync(InfoServer server)

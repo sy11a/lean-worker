@@ -197,8 +197,10 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   too, so zero orchestrators and two exit 2 (fails closed; start again). An archive that fails leaves the newer
   session live beside the older one; the refusal names it and says to archive it by hand. It covers what the lock
   cannot: no state directory known (no lock), a track that names no
-  record file (I1 allows a part starting with `.`), two state directories, another host on the same server. Not
-  closed: a hook whose server check gets no answer in 3 s still writes its record (A3, a context line), and a Claude
+  record file (I1 allows a part starting with `.`), two state directories, another host on the same server. Closed
+  (#388, operator ruling 2026-12-07): a hook whose server check gets no answer in 3 s — or whose server cannot be
+  checked at all — refuses and writes no record (A3 still: exit 0, the reason in the session's context and on
+  stderr); until then the record was the last route to two orchestrators on one track. Still not closed: a Claude
   session and an opencode start with different state directories do not see each other's lock or record.
   As built (orchestrator residue pack, #354, #355, #285): a Claude record of the track that cannot be judged refuses
   the start (exit 2; fails closed), both before the server is reached and under the lock: one that cannot be read (no
@@ -279,10 +281,11 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   `lean-worker`; none, or off Linux: no record. `startTicks` is that pid's `/proc/<pid>/stat` starttime (field 22),
   `bootId` the current `/proc/sys/kernel/random/boot_id`. I3 (plan G8) runs under an exclusive lock on
   `<state>/orchestrators/<track@>.lock`: no record, a record of the same session (a resume, clear or compact fires the
-  hook again) or one that is not `running` by the reader's rule is replaced; a `running` record of another session, or
-  a live opencode orchestrator session of the track (checked only with a v2 server configured, bounded to 3 s; a
-  server that does not answer is a line in the context, not a refusal) takes the track: the hook writes no record,
-  prints `track <t> already has a live orchestrator (...); this session is not that track's orchestrator: end it or
+   hook again) or one that is not `running` by the reader's rule is replaced; a `running` record of another session, or
+   a live opencode orchestrator session of the track (checked only with a v2 server configured, bounded to 3 s; a
+   server that does not answer within 3 s — or that cannot be checked at all — refuses and the hook writes no record,
+   the reason in the context and on stderr, fail closed, #388) takes the track: the hook writes no record,
+   prints `track <t> already has a live orchestrator (...); this session is not that track's orchestrator: end it or
   start it with another track` as SessionStart `hookSpecificOutput.additionalContext` and to stderr, and writes
   `<track@>.taken.<8 hex of SHA-256 of its session id>.json` (the record's fields plus `takenBy`, the holder's
   session id). Each run removes the track's `.taken.` files that are not `running`, and the new holder's own. Files:
@@ -923,8 +926,10 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     "N%"}` into the v2 home config (plan G17), N = floor(100 - 5 - the highest line in percent) over the default and
     every model entry of the operator's and the shipped `context-line.json` (0.40: `"55%"`, compaction at 45 % of the
     window; a line above 0.94 holds N at 1), and prints the string with what it came from. V3's config check allows
-    `compaction` only as exactly `{buffer: "<1-99>%"}`; a config without it (an install before P3-13) passes. The
-    buffer is not recomputed at launch: raising a line needs a reinstall.
+    `compaction` only as exactly `{buffer: "<1-99>%"}`; a config without it (an install before P3-13) passes. At a v2
+    launch (and at `status`'s launch check) the buffer is recomputed from the host's context line and compared (#297):
+    a config whose buffer differs from what the line now computes — a buffer the line cannot produce — refuses (exit
+    2, naming both numbers), so raising or lowering a line needs a reinstall; the configured value is never rewritten.
 - **R6** The battery for R1-R5: fill 39 % no reload; 41 % reload; successor alive; predecessor archived; each
   failure path of R4; what an attached TUI does (recorded here when measured). (D11, open 2) the `HX-R*` cases
 - **R7** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the
@@ -2244,7 +2249,16 @@ the password file read.
   - `provider` is an object; each entry's id matches `[A-Za-z0-9._-]{1,64}` and the entry is an object holding only
     `name`, `options` and `models`; `npm` refuses (no SDK is installed at run time);
   - `options` holds only `baseURL`, `apiKey` and `headers`. `baseURL` is an absolute `https://` URL, or `http://` to a
-    loopback host, with no user info (`https://user:pass@host` refuses). `apiKey`, when present, is exactly
+     loopback host, with no user info (`https://user:pass@host` refuses), and names a host pinned for that provider id
+     (#231, `ProviderOrigins`): the pin is on the host, so port and path are free. `http://` passes only to a loopback
+     host, for every provider (the operator's local proxy or a test stub; the key never leaves the machine). Every
+     remote origin must be `https://` and on the provider's list in `provider-origins.json`: the shipped file next to
+     the launcher holds each known provider's own API origin, and the operator's file in the lean-worker config
+     directory replaces a provider's list wholesale (the exact list is the operator's: add its proxy or regional
+     origins there; entries are `https://` URLs without user info, and a provider with no entry anywhere may reach no
+     remote host at all). A missing, unreadable or malformed `provider-origins.json` refuses every `baseURL` (fail
+     closed), and the check runs only where a `baseURL` stands, so a config without one never needs the surface. A
+     `baseURL` outside the list refuses (exit 2) naming the provider and the origin. `apiKey`, when present, is exactly
     `{env:<ID>_API_KEY}`, where `<ID>` is that entry's own provider id upper-cased with `-` turned into `_`
     (`provider.zai`: `{env:ZAI_API_KEY}`; `provider.zai-coding-plan`: `{env:ZAI_CODING_PLAN_API_KEY}`; an id whose
     name would not match `^[A-Z][A-Z0-9_]*_API_KEY$`, one with a `.` for example, can hold no `apiKey`). No literal
@@ -2253,11 +2267,10 @@ the password file read.
     `baseURL` of a made-up provider. The name is never one of the server's password variables
     (`OPENCODE_SERVER_PASSWORD`, `OPENCODE_PASSWORD`) nor any `OPENCODE_*` name, even where the rule would let it
     through (a provider id `opencode`), so a config cannot send the server's password to a provider as its bearer
-    key. `headers` is an object of plain strings. Stated limit: a provider's `baseURL` is not pinned, so the binding
-    above does not keep a provider's own key from its own `baseURL`, whatever host that names (an `apiKey` of
-    `{env:ANTHROPIC_API_KEY}` under `provider.anthropic` with any `https://` `baseURL`; a built-in provider that reads
-    its env key by default with only `baseURL` overridden; ids that differ only in case or `-`/`_` map to one variable);
-    a pinned `baseURL` list is the operator's decision;
+    key. `headers` is an object of plain strings. Stated limit (the ids, not the origins: #231 pinned the origins):
+    ids that differ only in case or `-`/`_` still map to one key variable; each of their `baseURL`s is pinned on its
+    own, so such a duplicate can only reach the loopback hosts unless the operator pinned it, but the surface cannot
+    tell the two ids apart; refusing two ids that map to one variable is the operator's decision;
   - `models.<m>` holds only `name`, `limit`, `headers` (plain strings: the zai affinity headers v1 sets) and
     `options`. `limit` holds only `context`, `input` and `output`, each a non-negative integer. A model's `options` is
     an object that may not hold `baseURL`, `apiKey`, `headers` or `npm` (they would bypass the checks above), and
@@ -2382,6 +2395,7 @@ until the pilot ends.
 |---|---|---|---|
 | `runtime.json` | `$XDG_CONFIG_HOME/lean-worker/` (else `~/.config/lean-worker/`; `LEAN_WORKER_CONFIG_DIR` for tests) | the operator, `install.sh` writes the default | below |
 | `context-line.json` | same directory | the operator (entries above 0.40), PRs of this repository for the defaults it ships | below |
+| `provider-origins.json` | next to the launcher (shipped defaults), the operator's in the same lean-worker config directory replacing a provider's list | PRs of this repository for the shipped defaults, the operator for proxies and regional hosts (V3, #231) | `{providers: {<provider id>: ["https://<origin>", ...]}}`, entries `https://` URLs without user info; loopback `http://` is allowed without an entry |
 | `opencode-versions.json` | `skills/lean-worker/launcher/`, embedded in the build | pull requests (V2) | below |
 | v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
 | password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2); the launcher passes it to a v2 run's client as `OPENCODE_PASSWORD` only (operator decision #232, L1) |
