@@ -9,7 +9,7 @@
 //
 // The session id is chosen by the launcher (I4): "ses_lw" + the first 24 hex digits of SHA-256 of "<track>/<run>", the
 // input and digits of K2's message id ("msg_lw" + the same digits). POST /api/session with an id that exists returns
-// that session unchanged, so a create is always confirmed against this metadata (Opencode2Api.CreateConfirmedAsync).
+// that session unchanged, so a create is always confirmed against this metadata (Opencode2Api.ConfirmAsync).
 
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;

@@ -87,6 +87,15 @@ public sealed class Opencode2ApiTests : IDisposable
     private static HttpResponseMessage SessionAnswer(string id) =>
         FakeV2Server.Answer(HttpStatusCode.OK, new JsonObject { ["data"] = FakeV2Server.Session(id, WorkDir, _meta.ToJson()) }.ToJsonString());
 
+    /// <summary>
+    /// The two steps the production callers take (#355, #364): the create, then the confirm of its answer.
+    /// </summary>
+    private async Task<SessionInfo> CreateThenConfirmAsync()
+    {
+        SessionInfo created = await _api.CreateSessionAsync(Id, _meta, WorkDir, Token);
+        return await _api.ConfirmAsync(created, Id, _meta, WorkDir, Token);
+    }
+
     private static async Task<object?> CallAsync(Opencode2Api api, string call)
     {
         return call switch
@@ -133,7 +142,7 @@ public sealed class Opencode2ApiTests : IDisposable
     [Fact]
     public async Task CreateConfirmed_creates_then_gets_and_returns_the_confirmed_sessionAsync()
     {
-        SessionInfo confirmed = await _api.CreateConfirmedAsync(_meta, WorkDir, Token);
+        SessionInfo confirmed = await CreateThenConfirmAsync();
 
         Assert.Equal(["POST /api/session", "GET /api/session/" + Id], _server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
         Assert.Equal(Id, confirmed.Id);
@@ -145,7 +154,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         _server.Sessions.Add(FakeV2Server.Session(Id, WorkDir, _meta.ToJson()));
 
-        SessionInfo confirmed = await _api.CreateConfirmedAsync(_meta, WorkDir, Token);
+        SessionInfo confirmed = await CreateThenConfirmAsync();
 
         Assert.Equal(Id, confirmed.Id);
         _ = Assert.Single(_server.Sessions);
@@ -156,7 +165,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         Answer(HttpMethod.Post, () => SessionAnswer("ses_other"));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Equal($"the opencode 2 server created session ses_other instead of {Id}", ex.Message);
     }
@@ -166,7 +175,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         Answer(HttpMethod.Get, () => SessionAnswer("ses_other"));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Contains("(the get answered session ses_other)", ex.Message, StringComparison.Ordinal);
     }
@@ -176,7 +185,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         Answer(HttpMethod.Get, () => FakeV2Server.Answer(HttpStatusCode.NotFound, "{}"));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Equal($"the opencode 2 session {Id} was created but GET /api/session/{Id} does not find it", ex.Message);
     }
@@ -186,7 +195,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         _server.Sessions.Add(FakeV2Server.Session(Id, WorkDir, _meta.ToJson(), archived: true));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Equal($"the opencode 2 session {Id} is not the one the launcher asked for (it is archived); an existing session with this id is answered unchanged", ex.Message);
     }
@@ -197,7 +206,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         _server.Sessions.Add(FakeV2Server.Session(Id, WorkDir, metadata.Length is 0 ? null : JsonNode.Parse(metadata)!.AsObject()));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Contains("(its metadata is not the one sent)", ex.Message, StringComparison.Ordinal);
     }
@@ -207,7 +216,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         _server.Sessions.Add(FakeV2Server.Session(Id, WorkDir, new JsonObject { ["track"] = "repo/name", ["mine"] = true }));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Contains("has the unknown key \"mine\"", ex.Message, StringComparison.Ordinal);
     }
@@ -217,7 +226,7 @@ public sealed class Opencode2ApiTests : IDisposable
     {
         _server.Sessions.Add(FakeV2Server.Session(Id, "/work/other", _meta.ToJson()));
 
-        LaunchException ex = await FailsAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await FailsAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Contains("(its directory is /work/other, not /work/repo)", ex.Message, StringComparison.Ordinal);
     }
@@ -233,6 +242,7 @@ public sealed class Opencode2ApiTests : IDisposable
     [InlineData("an existing archived session", true)]
     [InlineData("an existing session in another directory", true)]
     [InlineData("an existing session with no metadata", true)]
+    [InlineData("an existing session with unknown-key metadata", true)]
     [InlineData("the get fails", false)]
     [InlineData("the get finds nothing", false)]
     public async Task CreateConfirmed_sets_NotAskedFor_only_for_a_session_that_is_not_this_createsAsync(string how, bool notAskedFor)
@@ -259,11 +269,12 @@ public sealed class Opencode2ApiTests : IDisposable
             {
                 "an existing archived session" => FakeV2Server.Session(Id, WorkDir, _meta.ToJson(), archived: true),
                 "an existing session in another directory" => FakeV2Server.Session(Id, "/work/other", _meta.ToJson()),
+                "an existing session with unknown-key metadata" => FakeV2Server.Session(Id, WorkDir, new JsonObject { ["track"] = "repo/name", ["mine"] = true }),
                 _ => FakeV2Server.Session(Id, WorkDir, metadata: null),
             });
         }
 
-        LaunchException ex = await Assert.ThrowsAnyAsync<LaunchException>(async () => await _api.CreateConfirmedAsync(_meta, WorkDir, Token));
+        LaunchException ex = await Assert.ThrowsAnyAsync<LaunchException>(async () => await CreateThenConfirmAsync());
 
         Assert.Equal(notAskedFor, ex.NotAskedFor);
         Assert.Equal(typeof(LaunchException), ex.GetType());
@@ -272,6 +283,7 @@ public sealed class Opencode2ApiTests : IDisposable
             "the create answers another id" => $"the opencode 2 server created session ses_other instead of {Id}",
             "the get fails" => "HTTP 500",
             "the get finds nothing" => $"the opencode 2 session {Id} was created but GET /api/session/{Id} does not find it",
+            "an existing session with unknown-key metadata" => $"the opencode 2 session {Id} is not the one the launcher asked for (its metadata is not the one sent (the metadata of session {Id} has the unknown key \"mine\")",
             _ => $"the opencode 2 session {Id} is not the one the launcher asked for (",
         };
         Assert.Contains(expected, ex.Message, StringComparison.Ordinal);
