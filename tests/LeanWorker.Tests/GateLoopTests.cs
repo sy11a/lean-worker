@@ -10,9 +10,14 @@ namespace LeanWorker.Tests;
 /// RunAsyncGolden) plus a real "sh" gate script that reads a counter file to vary its outcome per round.
 /// </summary>
 [Collection("launcher-process-state")]
-public class GateLoopTests
+public sealed class GateLoopTests : IDisposable
 {
-    private static string NewScratch() => Directory.CreateTempSubdirectory("lw-gate-loop").FullName;
+    // #66: the scratch folders live under TMPDIR (Path.GetTempPath) and are removed with the class.
+    private readonly TempDirs _scratch = new();
+
+    public void Dispose() => _scratch.Dispose();
+
+    private string NewScratch() => _scratch.Create("lw-gate-loop");
 
     private static string ReportJson(int count)
     {

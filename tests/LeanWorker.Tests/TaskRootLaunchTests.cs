@@ -179,8 +179,10 @@ public sealed class TaskRootLaunchTests : IDisposable
 
     /// <summary>
     /// The normal uses still launch, the worker in the root the table gives: the repository (from its root, from a
-    /// subfolder with the task relative), another repository whose <c>.lean-worker</c> holds the task, a worktree whose
-    /// <c>.lean-worker</c> holds it, a worktree made by <c>--worktree</c> from the repository, the cwd for a task in an
+    /// subfolder with the task relative), another repository whose <c>.lean-worker</c> holds the task and a worktree
+    /// whose <c>.lean-worker</c> holds it (both named on purpose with <c>--workspace</c>, #120; without it:
+    /// <see cref="Another_trees_launcher_state_refuses_naming_the_task_file_and_both_rootsAsync"/>), a worktree made by
+    /// <c>--worktree</c> from the repository, the cwd for a task in an
     /// absolute runs root outside every repository and for a task outside any repository, the inner repository of a nested
     /// checkout.
     /// </summary>
@@ -227,7 +229,7 @@ public sealed class TaskRootLaunchTests : IDisposable
         if (use is "another repository's .lean-worker by path")
         {
             string y = await ContinueFromTrustTests.NewRepoAsync(_dirs.Create("lw-trl-y"));
-            return new Use(repo, Path.Combine(TaskRootTests.TaskIn(y, ".lean-worker", "inbox", "job"), "task.md"), RunsRoot: null, y);
+            return new Use(repo, Path.Combine(TaskRootTests.TaskIn(y, ".lean-worker", "inbox", "job"), "task.md"), RunsRoot: null, y, o => o.WorkspaceOverride = y);
         }
 
         if (use is "a worktree's .lean-worker")
@@ -235,7 +237,7 @@ public sealed class TaskRootLaunchTests : IDisposable
             string wt = Path.Combine(_dirs.Create("lw-trl-wt"), "wt");
             await TaskRootTests.GitAsync(repo, "worktree", "add", "-b", "lw-trl-wt", wt);
             wt = ResolvedPath.Of(wt);
-            return new Use(repo, Path.Combine(TaskRootTests.TaskIn(wt, ".lean-worker", "inbox", "job"), "task.md"), RunsRoot: null, wt);
+            return new Use(repo, Path.Combine(TaskRootTests.TaskIn(wt, ".lean-worker", "inbox", "job"), "task.md"), RunsRoot: null, wt, o => o.WorkspaceOverride = wt);
         }
 
         if (use is "--worktree")
@@ -264,6 +266,98 @@ public sealed class TaskRootLaunchTests : IDisposable
         Assert.Equal("from the repository root", use);
         return new Use(repo, inRepo, RunsRoot: null, repo);
     }
+
+    // ---- #120: the workspace follows the caller ----
+
+    private static void AssertOutsideWorkspace(LaunchException ex, string taskDir, string placed, string workspace)
+    {
+        Assert.StartsWith(
+            $"--task: the task file {Path.Combine(taskDir, "task.md")} lives in {placed}, outside the workspace {workspace} the launch would run in (#120",
+            ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith($"launch from {placed}, or pass --workspace {placed} to run there on purpose", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("another repository's .lean-worker by path")]
+    [InlineData("a worktree's .lean-worker")]
+    public async Task Another_trees_launcher_state_refuses_naming_the_task_file_and_both_rootsAsync(string use)
+    {
+        (string repo, string taskDir) = await InRepoAsync();
+        Use u = await UseOfAsync(use, repo, taskDir);
+        string ran = MarkFile("worker-ran");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await BoundedAsync(RunAsyncGolden.RunAsync(taskDir, RunAsyncGolden.Worker("touch " + Q(ran)), Launching(u.Cwd, u.TaskFile, u.RunsRoot))));
+
+        AssertOutsideWorkspace(ex, Path.GetDirectoryName(u.TaskFile)!, u.Expected, repo);
+        Assert.False(File.Exists(ran), "the worker ran");
+        AssertNoRun(Path.Combine(repo, ".lean-worker"));
+        AssertNoRun(Path.Combine(u.Expected, ".lean-worker"));
+    }
+
+    [Fact]
+    public async Task A_named_runs_root_keeps_the_placement_in_another_treeAsync()
+    {
+        (string repo, string taskDir) = await InRepoAsync();
+        string y = await ContinueFromTrustTests.NewRepoAsync(_dirs.Create("lw-trl-y"));
+        string other = TaskRootTests.TaskIn(y, ".lean-worker", "inbox", "job");
+        string pwd = MarkFile("pwd");
+
+        (int code, _) = await LaunchAsync(repo, other, Path.Combine(y, ".lean-worker"), "pwd -P > " + Q(pwd));
+
+        Assert.Equal(0, code);
+        Assert.Equal(y, await PwdAsync(pwd));
+    }
+
+    // With --workspace every placement must lie in it: another tree's state, and a task outside any launcher state.
+    [Theory]
+    [InlineData(".lean-worker")]
+    [InlineData("docs")]
+    public async Task A_workspace_override_refuses_a_placement_outside_itAsync(string folder)
+    {
+        (string repo, _) = await InRepoAsync();
+        string y = await ContinueFromTrustTests.NewRepoAsync(_dirs.Create("lw-trl-y"));
+        string other = TaskRootTests.TaskIn(y, folder, "inbox", "job");
+        string ran = MarkFile("worker-ran");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await LaunchAsync(repo, other, runsRoot: null, "touch " + Q(ran), o => o.WorkspaceOverride = repo));
+
+        AssertOutsideWorkspace(ex, other, y, repo);
+        Assert.False(File.Exists(ran), "the worker ran");
+    }
+
+    [Fact]
+    public async Task A_workspace_that_is_no_directory_refuses_the_launchAsync()
+    {
+        (string repo, string taskDir) = await InRepoAsync();
+        string missing = Path.Combine(repo, "no-such-folder");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await LaunchAsync(repo, taskDir, runsRoot: null, "true", o => o.WorkspaceOverride = missing));
+
+        Assert.Equal($"--workspace: no directory {missing}", ex.Message);
+        AssertNoRun(Path.Combine(repo, ".lean-worker"));
+    }
+
+    [Fact]
+    public async Task A_workspace_override_on_a_continued_run_is_refused_not_ignoredAsync()
+    {
+        (string repo, string taskDir) = await InRepoAsync();
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await LaunchAsync(repo, taskDir, runsRoot: null, "true", o =>
+            {
+                o.TaskFile = null;
+                o.ContinueFrom = taskDir;
+                o.WorkspaceOverride = repo;
+            }));
+
+        Assert.Equal("--workspace names the workspace of a --task launch; a --continue-from launch is placed by its run directory", ex.Message);
+    }
+
+    [Fact]
+    public void The_workspace_option_is_parsed() => Assert.Equal("/some/tree", Options.Parse(["--workspace", "/some/tree"]).WorkspaceOverride);
 
     // ---- an unknown verdict, a missing folder ----
 

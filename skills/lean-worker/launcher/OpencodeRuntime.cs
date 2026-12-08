@@ -61,20 +61,23 @@ internal sealed class OpencodeRuntime : IRuntime
         return new Prepared(opencode, a, env, "opencode " + string.Join(' ', a.Select(x => Runtimes.Quote(x))), ScratchDirectory: xdg, WorkingDirectory: s.WorkspaceRoot);
     }
 
-    // A clean config home: a unique temporary directory under the system temp path, outside the repository,
-    // removed after the run. No global instructions, plugins, skills or MCP servers reach the worker.
-    // Logins stay in the data directory, which is not moved.
+    // A clean config home: a unique temporary directory under the system temp path (TMPDIR is
+    // followed, Path.GetTempPath is what CreateTempSubdirectory builds under), outside the
+    // repository, removed after the run (LaunchRun.RemoveScratch). No global instructions,
+    // plugins, skills or MCP servers reach the worker. Logins stay in the data directory, which
+    // is not moved. The plugin is looked up BEFORE the directory is made (#66): a missing plugin
+    // must not leave a fresh temporary directory behind.
     private static string InstallPlugin(string runDir)
     {
-        string xdg = Directory.CreateTempSubdirectory($"lean-worker-{Path.GetFileName(Path.GetFullPath(runDir))}-").FullName;
-        string pluginDir = Path.Combine(xdg, "opencode", "plugins");
-        _ = Directory.CreateDirectory(pluginDir);
         string plugin = Path.Combine(AppContext.BaseDirectory, "opencode-plugin.ts");
         if (!File.Exists(plugin))
         {
             throw new LaunchException($"opencode plugin not found next to the launcher: {plugin}");
         }
 
+        string xdg = Directory.CreateTempSubdirectory($"lean-worker-{Path.GetFileName(Path.GetFullPath(runDir))}-").FullName;
+        string pluginDir = Path.Combine(xdg, "opencode", "plugins");
+        _ = Directory.CreateDirectory(pluginDir);
         File.Copy(plugin, Path.Combine(pluginDir, "lean-worker.ts"), overwrite: true);
         return xdg;
     }
@@ -466,13 +469,16 @@ internal sealed class OpencodeRuntime : IRuntime
     {
         // opencode has no final result event: the run ends when the session goes idle. A last step that asked for
         // tools means the session was cut off before the model could answer (an auto-rejected permission prompt).
-        o.HasResult = o.Texts.Count > 0 && o.LastStepReason is not "tool-calls";
-        // The provider's output limit cut the last step off: it is the terminal reason of the run,
-        // and a step that produced nothing makes the run truncated (Outcome.Truncated), not a
-        // success.
-        if (o.LastStepReason is "length")
+        // #121b: the final step's own reason decides — a step that finished on the provider's error reasons
+        // produced nothing usable, so text an earlier step of the message left is not a result, whatever it says.
+        bool failed = o.LastStepReason is "error" or "content-filter" or "other" or "unknown" && o.LastStepOutput is 0;
+        o.HasResult = !failed && o.Texts.Count > 0 && o.LastStepReason is not "tool-calls";
+        // The provider's finish reason of the final step is the run's terminal reason (#115, #121b): "length"
+        // (the output limit) makes the run truncated (Outcome.Truncated); the provider's error reasons are
+        // recorded so the summary never reports a failed finish as a plain success.
+        if (o.LastStepReason is "length" or "error" or "content-filter" or "other" or "unknown")
         {
-            o.TerminalReason = "length";
+            o.TerminalReason = o.LastStepReason;
         }
 
         if (exitCode is not 0)

@@ -45,6 +45,9 @@ internal sealed class Options
           --prices <file>            price file merged over the shipped and user ones (default <runs-root>/prices.json)
           --permission-mode <mode>   acceptEdits | dontAsk | plan | manual | auto | bypassPermissions
           --runs-root <dir>          default .lean-worker
+          --workspace <dir>          the workspace root of a --task launch, instead of the launcher's working
+                                     directory's tree (#120): the worker, the write scope and the gate run there;
+                                     a task placed in another tree's launcher state refuses (exit 2, naming both)
           --worktree <branch>        run the worker in a new worktree of this repository, created from
                                      --worktree-base (needs --name) at <parent>/.worktrees/<repo>/<name>;
                                      the worktree is removed again when the run leaves it empty
@@ -273,8 +276,12 @@ internal sealed class Options
     /// <summary>
     /// #376: the workspace root of a <c>--task</c> launch, never git's nearest root of a task folder that lies in launcher
     /// state (<see cref="Workspace.PlaceTaskAsync"/>: the workspace owning the runs root, a git marker below it refused,
-    /// #243's verdict). Round 1 places the task; a later gate round keeps that root and checks the task's folder again
-    /// (<see cref="Workspace.CheckTask"/>). A refusal is a <see cref="LaunchException"/> (exit 2).
+    /// #243's verdict). #120: without an explicitly named <c>--runs-root</c>, the launcher state the task sits in must
+    /// be the workspace's own — the cwd's tree, or the <c>--workspace</c> override — and a task placed by another
+    /// tree's launcher state refuses (exit 2, naming the task file and both roots), so a launch meant for one
+    /// checkout never silently runs in the task file's tree. Round 1 places the task; a later gate round keeps that
+    /// root and checks the task's folder again (<see cref="Workspace.CheckTask"/>). A refusal is a
+    /// <see cref="LaunchException"/> (exit 2).
     /// </summary>
     internal async Task<string> TaskWorkspaceAsync(string cwd)
     {
@@ -286,8 +293,29 @@ internal sealed class Options
             return Workspace.CheckTask(taskDir, kept, taskName).Root;
         }
 
-        _taskPlaced = await Workspace.PlaceTaskAsync(taskDir, RunsRoot, cwd, taskName).ConfigureAwait(false);
+        // #120: the explicit override, resolved once with round 1's placing. Null: the workspace follows the cwd
+        // (the git verdict PlaceTaskAsync resolves for it; its refusal behaviour is unchanged, #380 n1). The
+        // refusal of another tree's launcher state holds while the runs root is the unnamed default: with
+        // --runs-root named the operator has chosen the tree, and the placement stands.
+        string? workspaceRoot = WorkspaceOverride is null ? null : WorkspaceRootOverride();
+        bool refuseOutside = RunsRoot is null || WorkspaceOverride is not null;
+        _taskPlaced = await Workspace.PlaceTaskAsync(taskDir, RunsRoot, cwd, taskName, workspaceRoot, refuseOutsideWorkspace: refuseOutside).ConfigureAwait(false);
         return _taskPlaced.Root;
+    }
+
+    /// <summary>
+    /// The resolved <c>--workspace</c> value (#120): its full path, which must be a directory. A missing directory
+    /// refuses the launch (exit 2) before anything runs.
+    /// </summary>
+    private string WorkspaceRootOverride()
+    {
+        string full = Path.GetFullPath(WorkspaceOverride ?? throw new InvalidOperationException("a workspace override without --workspace"));
+        if (!Directory.Exists(full))
+        {
+            throw new LaunchException($"--workspace: no directory {ContextLine.Escape(full)}");
+        }
+
+        return full;
     }
 
     /// <summary>
@@ -404,6 +432,10 @@ internal sealed class Options
     // The worktree the run owns (--worktree): the branch and the ref it is branched from.
     public string? Worktree;
     public string? WorktreeBase;
+
+    // The workspace a --task launch runs in (--workspace, #120): the explicit override of the
+    // launcher's working directory. Null: the workspace follows the cwd.
+    public string? WorkspaceOverride;
 
     // --opencode: "v1" or "v2" (already checked); null: runtime.json's opencodeDefault, else v1 (spec 0.4).
     public string? Opencode;
@@ -701,7 +733,8 @@ internal sealed class Options
     }
 
     /// <summary>
-    /// The worktree options: the branch the run owns and the ref it is branched from.
+    /// The worktree options: the branch the run owns and the ref it is branched from; the workspace
+    /// override of a <c>--task</c> launch (<c>--workspace</c>, #120).
     /// </summary>
     private bool TrySetWorktree(string arg, Func<string> next)
     {
@@ -709,6 +742,7 @@ internal sealed class Options
         {
             case "--worktree": { Worktree = next(); return true; }
             case "--worktree-base": { WorktreeBase = next(); return true; }
+            case "--workspace": { WorkspaceOverride = next(); return true; }
         }
 
         return false;

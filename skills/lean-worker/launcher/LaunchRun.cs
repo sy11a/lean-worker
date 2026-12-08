@@ -422,6 +422,13 @@ internal sealed class LaunchRun
     // read from that workspace.
     private async Task ResolveWorkspaceAsync()
     {
+        if (_o.WorkspaceOverride is not null && _o.TaskFile is null)
+        {
+            // #120: the override names the workspace of a --task launch; a continued run is placed by its run
+            // directory (#373), so the flag has no meaning there and is refused instead of ignored.
+            throw new LaunchException("--workspace names the workspace of a --task launch; a --continue-from launch is placed by its run directory");
+        }
+
         if (_o.TaskFile is null && _o.ContinueFrom is null)
         {
             // ValidateInputsAsync (still later in RunAsync) reports the missing-input error; there
@@ -454,7 +461,9 @@ internal sealed class LaunchRun
             return;
         }
 
-        _notes.Add($"workspace {_workspaceRoot} (anchored on the task's location; the launcher's own cwd {cwd} is ignored)");
+        _notes.Add(_o.WorkspaceOverride is null
+            ? $"workspace {_workspaceRoot} (anchored on the task's location; the launcher's own cwd {cwd} is ignored)"
+            : $"workspace {_workspaceRoot} (--workspace, #120; the launcher's own cwd {cwd} is ignored)");
     }
 
     /// <summary>
@@ -2687,10 +2696,12 @@ internal sealed class LaunchRun
     /// it is a trusted input from any source, and it is invisible to the trust set
     /// otherwise.
     ///
-    /// Remaining gap (deliberate, no P/Invoke): a detached process that swaps a trusted
-    /// file between two hashes and restores it before the next hash escapes the check.
-    /// Killing the worker's process group would shrink that window; the launcher does
-    /// not take that step.
+    /// Remaining gap: a detached process that swaps a trusted file between two hashes and
+    /// restores it before the next hash escapes the check. The worker's processes no longer
+    /// outlive the run's end: the launcher arms the child subreaper before the worker starts,
+    /// signals the worker's process group at its exit, and kills and reaps the escapees the
+    /// group cannot reach, by pid (#116, Subreaper.Sweep) — so the swap itself has to happen
+    /// while the worker is live, between two hashes.
     /// After a clean check, the declared outputs that are in the trusted set are re-hashed into
     /// <see cref="PostGateOutputs"/> so the next round's baseline accepts the gate's own write and
     /// nothing else.

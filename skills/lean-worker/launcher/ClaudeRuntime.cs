@@ -262,7 +262,7 @@ internal sealed class ClaudeRuntime : IRuntime
     }
 
     // A main-chain message_start opens the call the next main-chain message_delta finishes.
-    private void StartStep(JsonObject line, string id, JsonObject usage)
+    private void StartStep(JsonObject line, string id, JsonObject usage, Outcome o)
     {
         if (!MainChain(line))
         {
@@ -271,6 +271,9 @@ internal sealed class ClaudeRuntime : IRuntime
 
         _streamingMain = id;
         _ = _streamedSteps.Add(id);
+        // #121a: a new call is a new step — the previous call's stop reason no longer decides the
+        // run's end; only the final step's own reason does (Outcome.Truncated).
+        o.LastStepReason = null;
         MergeStep(id, usage);
     }
 
@@ -283,7 +286,25 @@ internal sealed class ClaudeRuntime : IRuntime
 
         MergeStep(id, usage);
         FinishStep(id, o);
+        // #121a: the call's own stop_reason is the step's finish reason, in the API's vocabulary
+        // ("max_tokens" when the output limit cut it off). The last one written belongs to the
+        // final step; it is mapped into the runtime's own vocabulary ("length"), which is what
+        // Outcome.Truncated and the run's terminal reason read.
+        if (ev["delta"] is not JsonObject delta || Json.Str(delta, "stop_reason") is not { } reason)
+        {
+            return;
+        }
+
+        o.LastStepReason = MapStopReason(reason);
     }
+
+    /// <summary>
+    /// A claude stop reason in the runtime's own vocabulary: the API's <c>max_tokens</c> (the output limit) is
+    /// <c>length</c> — the shape a truncated final step carries, on the <c>message_delta</c> events'
+    /// <c>delta.stop_reason</c> and on the result line's <c>stop_reason</c> (#121a). Every other reason is kept as
+    /// the API spells it.
+    /// </summary>
+    private static string MapStopReason(string reason) => reason is "max_tokens" ? "length" : reason;
 
     /// <summary>
     /// The model Claude Code names on an assistant message it made up itself (an API error, an interruption):
@@ -314,7 +335,7 @@ internal sealed class ClaudeRuntime : IRuntime
         if (evType is "message_start" && ev["message"] is JsonObject start && start["usage"] is JsonObject su)
         {
             _streaming = Json.Str(start, "id") ?? Guid.NewGuid().ToString();
-            StartStep(line, _streaming, su);
+            StartStep(line, _streaming, su, o);
             return Merge(FromApiUsage(_streaming, Json.Str(start, "model") ?? string.Empty, su));
         }
 
@@ -341,16 +362,33 @@ internal sealed class ClaudeRuntime : IRuntime
             return Merge(FromApiUsage(id, Json.Str(msg, "model") ?? string.Empty, u));
         }
 
-        if (type is not "result")
-        {
-            return null;
-        }
+        return type is "result" ? ParseResult(line, o) : null;
+    }
+
+    /// <summary>
+    /// The result line, the run's last: the report, the cost and the usage of the run — and the
+    /// final step's own stop reason (#121a, <see cref="ParseStreamEvent"/>), which decides whether
+    /// the run was truncated (<see cref="Outcome.Truncated"/>).
+    /// </summary>
+    private static Usage? ParseResult(JsonObject line, Outcome o)
+    {
         o.HasResult = true;
         o.IsError = Json.Bool(line, "is_error");
         o.Report = Json.Str(line, "result") ?? string.Empty;
         o.SessionId = Json.Str(line, "session_id");
         o.Subtype = Json.Str(line, "subtype");
         o.TerminalReason = Json.Str(line, "terminal_reason");
+        // #121a: the result line carries the final step's stop_reason (the same API vocabulary the
+        // message_delta events carry; "max_tokens" when the output limit cut the final call off).
+        // It is what tells the run truncated (Outcome.Truncated), and "length" is the provider's
+        // stop reason the summary records for it.
+        string? stop = Json.Str(line, "stop_reason");
+        o.LastStepReason = stop is null ? o.LastStepReason : MapStopReason(stop);
+        if (stop is not null && o.LastStepReason is "length")
+        {
+            o.TerminalReason = "length";
+        }
+
         // The run's output tokens, as the result line reports them: claude has no per-step stop
         // reason of its own, so the result's usage is what tells whether the run produced
         // anything (Outcome.Truncated).
@@ -370,6 +408,15 @@ internal sealed class ClaudeRuntime : IRuntime
 
     public void Finish(Outcome o, int exitCode)
     {
+        // #121a: a run whose final step never reached a result line still carries the step's own
+        // stop reason (from its last message_delta): it is the run's terminal reason, so a run cut
+        // off by the output limit says so in the summary even when the CLI died before the result.
+        if (o.LastStepReason is not "length")
+        {
+            return;
+        }
+
+        o.TerminalReason = "length";
     }
 
     /// <summary>

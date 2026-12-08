@@ -34,6 +34,27 @@ public sealed class V2ClientFinishTests
     private static void Set(V2Client client, string property, object? value) =>
         typeof(V2Client).GetProperty(property)!.SetValue(client, value);
 
+    // #121b: the final step's own reason decides, whatever the session's end says and whatever text came before.
+    [Theory]
+    [InlineData("error", 0, false)]
+    [InlineData("content-filter", 0, false)]
+    [InlineData("other", 0, false)]
+    [InlineData("unknown", 0, false)]
+    [InlineData("error", 5, true)]
+    [InlineData("length", 0, true)]
+    public void A_final_step_on_an_error_reason_with_no_output_voids_the_earlier_text(string reason, long output, bool hasResult)
+    {
+        Outcome o = Done(reason);
+        o.LastStepOutput = output;
+
+        V2Client.Finish(o, new SessionEnd("succeeded", Note: null), meteringFailed: false, resumed: false);
+
+        Assert.Equal(hasResult, o.HasResult);
+        Assert.Equal(reason, o.TerminalReason);
+        // "length" with no output keeps its text as a result here and is stopped by Outcome.Truncated instead.
+        Assert.Equal(reason is "length", o.Truncated);
+    }
+
     [Fact]
     public void A_succeeded_session_with_text_is_a_clean_result()
     {

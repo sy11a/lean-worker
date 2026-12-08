@@ -740,10 +740,15 @@ internal sealed class V2Client
     {
         ArgumentNullException.ThrowIfNull(o);
         bool succeeded = end?.Outcome is "succeeded";
-        o.HasResult = succeeded && o.Texts.Count > 0 && o.LastStepReason is not "tool-calls";
-        if (o.LastStepReason is "length")
+        // #121b: the final step's own reason decides — a step that finished on the provider's error reasons
+        // produced nothing usable, so text an earlier step of the message left is not a result, whatever the
+        // session's end says.
+        bool failed = o.LastStepReason is "error" or "content-filter" or "other" or "unknown" && o.LastStepOutput is 0;
+        o.HasResult = !failed && succeeded && o.Texts.Count > 0 && o.LastStepReason is not "tool-calls";
+        // The provider's finish reason of the final step is the run's terminal reason (#115, #121b).
+        if (o.LastStepReason is "length" or "error" or "content-filter" or "other" or "unknown")
         {
-            o.TerminalReason = "length";
+            o.TerminalReason = o.LastStepReason;
         }
 
         o.TerminalReason ??= end?.Outcome;

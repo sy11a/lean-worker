@@ -73,7 +73,7 @@ public sealed class RunHardeningTests : IDisposable
 
     // ---- #115: a run cut off by the output limit ----
 
-    private async Task<(int Code, JsonObject Summary)> RunOpencodeAsync(string stepFinishTokensAndReason, bool withText = true)
+    private async Task<(int Code, JsonObject Summary)> RunOpencodeAsync(string stepFinishTokensAndReason, bool withText = true, string? earlierStep = null)
     {
         Assert.SkipWhen(OperatingSystem.IsWindows(), "needs a POSIX shell");
         string root = _dirs.NewRoot();
@@ -81,7 +81,8 @@ public sealed class RunHardeningTests : IDisposable
         string stub = Path.Combine(stubDir, "opencode");
         string text = withText ? "printf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s1\",\"part\":{\"messageID\":\"m1\",\"text\":\"DONE\"}}'\n" : string.Empty;
         string step = "printf '%s\\n' '{\"type\":\"step_finish\",\"sessionID\":\"s1\",\"part\":{\"id\":\"p1\"," + stepFinishTokensAndReason + "}}'\n";
-        await File.WriteAllTextAsync(stub, "#!/bin/sh\ncat >/dev/null\n" + text + step, TestContext.Current.CancellationToken);
+        string earlier = earlierStep is null ? string.Empty : "printf '%s\\n' '{\"type\":\"step_finish\",\"sessionID\":\"s1\",\"part\":{\"id\":\"p0\"," + earlierStep + "}}'\n";
+        await File.WriteAllTextAsync(stub, "#!/bin/sh\ncat >/dev/null\n" + text + earlier + step, TestContext.Current.CancellationToken);
         File.SetUnixFileMode(stub, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
         string? oldPath = Environment.GetEnvironmentVariable("PATH");
@@ -158,6 +159,118 @@ public sealed class RunHardeningTests : IDisposable
         Assert.NotEqual(0, code);
         Assert.Equal("truncated", s["status"]!.GetValue<string>());
         Assert.Equal("length", s["terminal_reason"]!.GetValue<string>());
+    }
+
+    // ---- #121b: a final step on a provider error reason with no output voids the earlier text ----
+
+    [Theory]
+    [InlineData("error")]
+    [InlineData("content-filter")]
+    [InlineData("other")]
+    [InlineData("unknown")]
+    public async Task An_opencode_final_error_step_with_no_output_is_never_a_success_despite_earlier_textAsync(string reason)
+    {
+        (int code, JsonObject s) = await RunOpencodeAsync(Tokens(0, reason), earlierStep: Tokens(50, "stop"));
+
+        Assert.NotEqual(0, code);
+        Assert.Equal("no-result", s["status"]!.GetValue<string>());
+        Assert.Equal(reason, s["terminal_reason"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("length")]
+    [InlineData("error")]
+    public async Task An_opencode_intermediate_step_that_recovered_is_not_fatalAsync(string reason)
+    {
+        (int code, JsonObject s) = await RunOpencodeAsync(Tokens(50, "stop"), earlierStep: Tokens(0, reason));
+
+        Assert.Equal(0, code);
+        Assert.Equal("success", s["status"]!.GetValue<string>());
+        Assert.NotEqual(reason, s["terminal_reason"]?.GetValue<string>(), StringComparer.Ordinal);
+    }
+
+    // ---- #121a: the claude shape's stop_reason, on the message_delta events and on the result line ----
+
+    private static string Emit(string json) => "printf '%s\\n' '" + json + "'\n";
+
+    // One main-chain API call: message_start, then the message_delta that carries its stop_reason.
+    private static string Call(string id, string stopReason, int output)
+    {
+        return Emit("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"" + id + "\",\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}}") +
+            Emit("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"" + stopReason + "\"},\"usage\":{\"output_tokens\":" + output.ToString(CultureInfo.InvariantCulture) + "}}}");
+    }
+
+    private static string ResultLine(string? stopReason, string result, int output)
+    {
+        return Emit("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"" + result + "\",\"session_id\":\"s1\",\"total_cost_usd\":0.01,\"num_turns\":1," +
+            (stopReason is null ? string.Empty : "\"stop_reason\":\"" + stopReason + "\",") +
+            "\"usage\":{\"input_tokens\":10,\"output_tokens\":" + output.ToString(CultureInfo.InvariantCulture) + "},\"permission_denials\":[]}");
+    }
+
+    private async Task<(int Code, JsonObject Summary)> RunClaudeStreamAsync(string script)
+    {
+        Assert.SkipWhen(OperatingSystem.IsWindows(), "needs a POSIX shell");
+        (int code, string stdout) = await RunAsyncGolden.RunAsync(_dirs.NewRoot(), script);
+        return (code, RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout)));
+    }
+
+    private static void AssertTruncated(int code, JsonObject s)
+    {
+        Assert.NotEqual(0, code);
+        Assert.Equal("truncated", s["status"]!.GetValue<string>());
+        Assert.Equal("length", s["terminal_reason"]!.GetValue<string>());
+        HasLine(s, "- status: truncated");
+        HasLine(s, "- terminal_reason: length");
+    }
+
+    [Fact]
+    public async Task A_claude_result_line_stop_reason_max_tokens_with_no_output_is_truncatedAsync()
+    {
+        (int code, JsonObject s) = await RunClaudeStreamAsync(ResultLine("max_tokens", string.Empty, 0));
+
+        AssertTruncated(code, s);
+    }
+
+    [Fact]
+    public async Task A_claude_message_delta_max_tokens_with_no_result_line_is_truncatedAsync()
+    {
+        (int code, JsonObject s) = await RunClaudeStreamAsync(Call("m1", "max_tokens", 0));
+
+        AssertTruncated(code, s);
+    }
+
+    [Fact]
+    public async Task A_claude_message_delta_max_tokens_before_a_result_line_without_a_stop_reason_is_truncatedAsync()
+    {
+        (int code, JsonObject s) = await RunClaudeStreamAsync(Call("m1", "max_tokens", 0) + ResultLine(stopReason: null, string.Empty, 0));
+
+        AssertTruncated(code, s);
+    }
+
+    [Theory]
+    [InlineData("end_turn")]
+    [InlineData(null)]
+    public async Task A_claude_intermediate_max_tokens_that_recovered_is_not_fatalAsync(string? resultStopReason)
+    {
+        (int code, JsonObject s) = await RunClaudeStreamAsync(
+            Call("m1", "max_tokens", 0) + Call("m2", "end_turn", 20) + ResultLine(resultStopReason, "DONE", 20));
+
+        Assert.Equal(0, code);
+        Assert.Equal("success", s["status"]!.GetValue<string>());
+        Assert.NotEqual("length", s["terminal_reason"]?.GetValue<string>(), StringComparer.Ordinal);
+    }
+
+    // The next call's message_start clears the earlier reason, even when the CLI dies before that call's delta.
+    [Fact]
+    public async Task A_claude_next_call_clears_the_earlier_max_tokensAsync()
+    {
+        (int code, JsonObject s) = await RunClaudeStreamAsync(
+            Call("m1", "max_tokens", 0) +
+            Emit("{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"model\":\"claude-haiku-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}}"));
+
+        Assert.NotEqual(0, code);
+        Assert.NotEqual("truncated", s["status"]!.GetValue<string>(), StringComparer.Ordinal);
+        Assert.NotEqual("length", s["terminal_reason"]?.GetValue<string>(), StringComparer.Ordinal);
     }
 
     // ---- #118: unreadable files are compared by their metadata ----

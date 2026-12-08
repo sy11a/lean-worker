@@ -255,7 +255,8 @@ public class WorkspaceRootTests
             string taskDir = Directory.CreateDirectory(Path.Combine(repo, ".lean-worker", "inbox", "wk")).FullName;
             await File.WriteAllTextAsync(Path.Combine(taskDir, "task.md"), "do nothing", TestContext.Current.CancellationToken);
 
-            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "note" };
+            // #120: the cwd is not the task's tree, so the runs root is named: the placement stands.
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), RunsRoot = Path.Combine(repo, ".lean-worker"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "note" };
             (int code, string stdout, string cwd) = await RunWithStubAsync(o, outside, stubDir);
 
             Assert.NotEqual(2, code);
@@ -275,9 +276,38 @@ public class WorkspaceRootTests
     }
 
     /// <summary>
-    /// The runs root follows the task's repo, not the shell: when the cwd is another checkout with
-    /// its own ".lean-worker", the profiles, the prices and the run record come from the task's
-    /// repo — the workspace comes first — and the cwd's runs root is not read at all.
+    /// The <c>--workspace</c> note says the override, not the task's location, anchored the run (#120).
+    /// </summary>
+    [Fact]
+    public async Task The_workspace_override_note_names_the_flagAsync()
+    {
+        string repo = Directory.CreateTempSubdirectory("lw-ws-note2").FullName;
+        string outside = Directory.CreateTempSubdirectory("lw-ws-note2-outside").FullName;
+        string stubDir = WriteStub("claude", "cat >/dev/null\nexit 0\n");
+        try
+        {
+            RunGit(repo, "init", "-q");
+            string taskDir = Directory.CreateDirectory(Path.Combine(repo, ".lean-worker", "inbox", "wk")).FullName;
+            await File.WriteAllTextAsync(Path.Combine(taskDir, "task.md"), "do nothing", TestContext.Current.CancellationToken);
+
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), WorkspaceOverride = repo, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "note2" };
+            (int code, string stdout, string cwd) = await RunWithStubAsync(o, outside, stubDir);
+
+            Assert.NotEqual(2, code);
+            Assert.Contains($"note:     workspace {Path.GetFullPath(repo)} (--workspace, #120; the launcher's own cwd {cwd} is ignored)", stdout, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(repo, recursive: true);
+            Directory.Delete(outside, recursive: true);
+            Directory.Delete(stubDir, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// The runs root follows the workspace, not the shell: from another checkout with its own ".lean-worker" the
+    /// launch refuses (#120, both roots named, nothing recorded); with <c>--workspace</c> naming the task's repo the
+    /// profiles, the prices and the run record come from there and the cwd's runs root is not read at all.
     /// </summary>
     [Fact]
     public async Task The_workspaces_runs_root_wins_over_a_cwd_with_its_own_lean_workerAsync()
@@ -300,7 +330,13 @@ public class WorkspaceRootTests
             await File.WriteAllTextAsync(Path.Combine(otherRuns, "profiles.json"),
                 """{"defaultProfile":"from-cwd-repo","profiles":{"from-cwd-repo":{"runtime":"claude"}}}""", TestContext.Current.CancellationToken);
 
-            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "runs-root-order" };
+            Options refused = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "runs-root-refused" };
+            LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunWithStubAsync(refused, otherRepo, stubDir));
+            Assert.Contains($"the task file {Path.Combine(taskDir, "task.md")} lives in {GitRoot(taskRepo)}, outside the workspace {GitRoot(otherRepo)} ", ex.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(taskRuns, "runs")), "a refused launch recorded a run");
+            Assert.False(Directory.Exists(Path.Combine(otherRuns, "runs")), "a refused launch recorded a run");
+
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), WorkspaceOverride = taskRepo, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "runs-root-order" };
             (int code, string stdout, _) = await RunWithStubAsync(o, otherRepo, stubDir);
 
             Assert.NotEqual(2, code);
@@ -395,8 +431,8 @@ public class WorkspaceRootTests
 
     /// <summary>
     /// The incident's exact shape: the launcher's cwd is outside every repo (a scratch directory)
-    /// and the task path is absolute. The worker still runs at the task's repo root, and the run is
-    /// recorded under that repo's runs root.
+    /// and the task path is absolute. The launch refuses (#120); with <c>--workspace</c> naming the
+    /// task's repo the worker runs at its root and the run is recorded under its runs root.
     /// </summary>
     [Fact]
     public async Task Worker_runs_in_the_tasks_repo_root_when_the_launcher_cwd_is_outside_any_repoAsync()
@@ -411,7 +447,13 @@ public class WorkspaceRootTests
             string taskDir = Directory.CreateDirectory(Path.Combine(repo, ".lean-worker", "inbox", "wk")).FullName;
             await File.WriteAllTextAsync(Path.Combine(taskDir, "task.md"), "do nothing", TestContext.Current.CancellationToken);
 
-            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "outside-cwd" };
+            Options refused = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "outside-refused" };
+            LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () => await RunWithStubAsync(refused, scratch, stubDir));
+            Assert.Contains($"the task file {Path.Combine(taskDir, "task.md")} lives in {GitRoot(repo)}, outside the workspace ", ex.Message, StringComparison.Ordinal);
+            Assert.Contains(Path.GetFileName(scratch), ex.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(capture, "pwd.txt")), "the worker ran");
+
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), WorkspaceOverride = repo, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "outside-cwd" };
             (int code, string stdout, _) = await RunWithStubAsync(o, scratch, stubDir);
 
             Assert.NotEqual(2, code);
@@ -430,7 +472,7 @@ public class WorkspaceRootTests
     /// <summary>
     /// The opencode runtime gets the same workspace as the claude one: the worker's working
     /// directory and its PWD are the task's repo root (opencode reads its project directory from
-    /// PWD), even when the launcher's cwd is somewhere else entirely.
+    /// PWD), even when the launcher's cwd is somewhere else entirely (<c>--workspace</c>, #120).
     /// </summary>
     [Fact]
     public async Task The_opencode_worker_runs_in_the_tasks_repo_root_with_that_pwdAsync()
@@ -448,7 +490,7 @@ public class WorkspaceRootTests
             string taskDir = Directory.CreateDirectory(Path.Combine(repo, ".lean-worker", "inbox", "wk")).FullName;
             await File.WriteAllTextAsync(Path.Combine(taskDir, "task.md"), "do nothing", TestContext.Current.CancellationToken);
 
-            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = "opencode-workspace" };
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), WorkspaceOverride = repo, Runtime = "opencode", Model = "anthropic/claude-haiku-4-5", Mode = "auto", Name = "opencode-workspace" };
             (int code, _, _) = await RunWithStubAsync(o, scratch, stubDir);
 
             Assert.NotEqual(2, code);
@@ -501,7 +543,7 @@ public class WorkspaceRootTests
             };
             await File.WriteAllTextAsync(Path.Combine(runsRoot, "profiles.json"), profiles.ToJsonString(), TestContext.Current.CancellationToken);
 
-            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "gate-workspace" };
+            Options o = new() { TaskFile = Path.Combine(taskDir, "task.md"), Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "gate-workspace", WorkspaceOverride = repo };
             (int code, string stdout, _) = await RunWithStubAsync(o, scratch, stubDir);
 
             Assert.Equal(0, code);

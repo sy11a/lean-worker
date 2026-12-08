@@ -38,7 +38,8 @@ namespace LeanWorker;
 
 /// <summary>
 /// The hashes of the git metadata of a working tree: the common git dir's config (by its entries,
-/// issue #200), every file under its hooks (by name, so an added or a removed hook counts), the
+/// issue #200), the global git config files (by their entries, issue #121c), every file under its hooks (by
+/// name, so an added or a removed hook counts), the
 /// attributes file, the per-worktree config and the files that redirect a worktree (or a whole
 /// repository) to the git dir it belongs to. The directories are the ones git itself resolved before
 /// the worker ran, never a string-built ".git".
@@ -180,7 +181,8 @@ internal static class GitMetadata
 
     /// <summary>
     /// The watched files of the two git dirs: the config, the attributes file and the per-worktree
-    /// config of the common git dir; the per-worktree config and the two files that redirect a
+    /// config of the common git dir; the global git config files (#121c,
+    /// <see cref="GlobalConfigs"/>); the per-worktree config and the two files that redirect a
     /// worktree to the git dir it belongs to in the working tree's own git dir; every file under
     /// the hooks of the common git dir. The ".git" of the working tree itself is watched too: the
     /// file (or the directory) that says which git dir the working tree belongs to. The common git
@@ -199,6 +201,17 @@ internal static class GitMetadata
         Dictionary<string, string> files = new(StringComparer.Ordinal);
         string common = dirs.Common;
         await SnapshotCommonConfigAsync(files, Path.Combine(common, "config"), labelBase, dirs.Branch, pin).ConfigureAwait(false);
+        // The global git config the working tree's git calls read as well (issue #121c): ~/.gitconfig and
+        // $XDG_CONFIG_HOME/git/config (the default ~/.config/git/config when the variable is unset), each watched
+        // by its entries with the same snapshot the shared config gets — the same call, the same entry filter,
+        // the same refusal markers — so the labels and the unverified path are the ones the rest of the watch
+        // uses. A file that is not there is not watched: one that appears during the run is a change the two
+        // passes see. GIT_CONFIG_GLOBAL (an explicit override naming one file instead of these) is not watched.
+        foreach (string global in GlobalConfigs())
+        {
+            await SnapshotCommonConfigAsync(files, global, labelBase, dirs.Branch, pin).ConfigureAwait(false);
+        }
+
         // The attributes file of the common git dir: it names the filters a checkout runs.
         await AddFileAsync(files, Path.Combine(common, "info", "attributes"), labelBase).ConfigureAwait(false);
         // The per-worktree config of the common git dir (the main worktree's own config).
@@ -228,11 +241,11 @@ internal static class GitMetadata
     }
 
     /// <summary>
-    /// The shared config of the common git dir, watched by its entries instead of as a whole file
-    /// (issue #200): the config is the one watched file that every worktree of the repository
-    /// shares, and the ordinary git calls of another worktree change it while this run's worker did
-    /// not — a push -u, a branch --set-upstream-to or a worktree add writes a per-branch section, a
-    /// branch delete or a worktree remove removes one. So the state recorded here is the hash of
+    /// One git config watched by its entries instead of as a whole file (issue #200): the common
+    /// git dir's config — the one watched file that every worktree of the repository shares, whose
+    /// ordinary sibling calls change it while this run's worker did not (#200) — and the global
+    /// config files the working tree's git calls read as well (issue #121c,
+    /// <see cref="GlobalConfigs"/>). The state recorded here is the hash of
     /// the entries git reads from the file that this run's watch covers
     /// (<see cref="WatchedSnapshotAsync"/> with <see cref="WatchedConfigEntry"/>): a change that
     /// only touches the per-branch entries of branches other than the run's own
@@ -241,7 +254,8 @@ internal static class GitMetadata
     /// not part of the watch, because git never executes its config. A link is hashed as the link
     /// it is (following it would read a file the worker controls, as with the hooks); a file that
     /// cannot be read, and a config git refuses to parse, is recorded by a marker that differs from
-    /// every hash and from a file that is not there at all.
+    /// every hash and from a file that is not there at all — so a file unreadable in both passes
+    /// over the same state is unverified, never silently clean (#121c).
     /// </summary>
     private static async Task SnapshotCommonConfigAsync(Dictionary<string, string> files, string path, string labelBase, string? ownBranch, Git.Pin pin)
     {
@@ -257,6 +271,26 @@ internal static class GitMetadata
         }
 
         files[Label(path, labelBase)] = await WatchedSnapshotAsync(path, ownBranch, pin).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The global git config files (issue #121c): <c>~/.gitconfig</c> and the git config of
+    /// <c>$XDG_CONFIG_HOME</c> (its default <c>~/.config</c> when the variable is unset or empty).
+    /// Empty when HOME is not told: nothing is watched then, as before this watch. Windows keeps
+    /// the same rule over <c>HOME</c>, which git does not use there — the global watch is unset
+    /// rather than guessed.
+    /// </summary>
+    private static IEnumerable<string> GlobalConfigs()
+    {
+        string? home = Environment.GetEnvironmentVariable("HOME");
+        if (string.IsNullOrEmpty(home))
+        {
+            yield break;
+        }
+
+        yield return Path.Combine(home, ".gitconfig");
+        string? xdg = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
+        yield return Path.Combine(string.IsNullOrEmpty(xdg) ? Path.Combine(home, ".config") : xdg, "git", "config");
     }
 
     /// <summary>
