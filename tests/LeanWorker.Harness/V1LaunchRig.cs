@@ -69,10 +69,11 @@ internal sealed class V1LaunchRig : IAsyncDisposable
         Home.WriteV1Config(Stub.BaseUrl, []);
 
         // #347, by design: the rig runs offline. 1.19.6 installs its plugin package from the network into the
-        // launcher's fresh config folder, and such a launch took ~100 s longer (MEASURED.md; not all of it explained).
-        // The rig cannot fill that folder (the launcher names it anew for each run), so npm in the rig's HOME is
-        // offline: the install fails at once, and the launcher's plugin, which is self-contained (it imports only
-        // node's own modules), loads without it.
+        // launcher's fresh config folder, and with the rig's empty ~/.npm such a launch took ~90-110 s longer, nearly
+        // all of it npm's audit computing on the CPU (MEASURED.md). The rig cannot fill that folder (the launcher names
+        // it anew for each run), so npm in the rig's HOME is offline: the install fails at once, and the launcher's
+        // plugin, which is self-contained (it imports only node's own modules), loads without it. So the rig's cases
+        // time a launch without the install, not a user's first launch.
         File.WriteAllText(Path.Combine(Home.Home, ".npmrc"), "offline=true\n");
         _config = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-config")).FullName;
         State = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-state")).FullName;
