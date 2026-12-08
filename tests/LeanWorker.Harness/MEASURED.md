@@ -215,14 +215,42 @@ permissions allow for `Read`; `SLOW=2` keeps the answer step at the stub when th
 `no_usage_steps_max` 3, the evidence line `- no-usage: 3 steps in a row without token numbers`, cost $0. The run took
 1m31s to 2m33s across runs for about 8 s of stub time.
 
-**Where that time went (#347, 2026-12-07):** 1.19.6 installs `@opencode-ai/plugin` from the npm registry into its
-config folder, which the launcher makes anew for every run. Launch time: 110 s and 107 s as built; 9.1 s with the
-installed tree moved into the config folder; 9.3 s with `offline=true` in the rig HOME's `.npmrc` (the install fails at
-once, `background dependency install failed` in opencode's log). As built, the install was complete after about 10 s;
-the ~90 s that follow it are **unexplained**. `V1LaunchRig` writes that `.npmrc` by design: the rig runs offline, and
-the launcher's plugin is self-contained (it imports only node's own modules), so it loads without the package
-(HX-C6-no-usage-launch asserts that its tool hook wrote `hook.log`). Whether a real first v1 launch pays the same time
-was not measured: issue #392.
+**Where that time went (#347, 2026-12-07 and 2026-12-08):** 1.19.6 installs `@opencode-ai/plugin` from the npm registry
+into its config folder, which the launcher makes anew for every run, and it makes no model call until that install
+ends. The long part is **npm's audit** inside the install, computed on the CPU: not the download.
+
+| Launch (2026-12-08) | Wall |
+|---|---|
+| empty `~/.npm` (four launches) | 97.4 s, 104.9 s, 110.8 s (through a logging registry), 122.5 s |
+| empty `~/.npm`, `audit=false` in `.npmrc` (two) | 13.7 s, 19.5 s |
+| second launch in the same HOME, new config folder (one) | 12.3 s |
+| `offline=true` in `.npmrc`, the rig as built (one) | 9.9 s |
+
+Phases of the 97.4 s launch and of the 9.9 s one, from opencode's log, the run's `stream.jsonl` (step timestamps) and
+the clock around `Launcher.RunAsync`:
+
+| Phase (from, to) | empty `~/.npm` | offline |
+|---|---|---|
+| launch call to `creating instance` | 1.24 s | 1.41 s |
+| config load (to the last `loading path=`) | 0.04 s | 0.04 s |
+| dependency install and audit (to `all LSPs are disabled`) | 88.36 s | 0.27 s |
+| to the first `message=stream` (first model call) | 0.97 s | 1.25 s |
+| stub exchange (to the last `step_finish`) | 6.44 s | 6.56 s |
+| teardown (to the launcher's return) | 0.37 s | 0.34 s |
+
+`run` listened on no TCP port (no listening socket in 500 ms samples), so there is no server-listen phase. In the
+122.5 s launch the process used about 110 s of CPU while it waited. Through the logging registry, the one
+`POST /-/npm/v1/security/advisories/bulk` answered in 0.2 s, the packuments it led to (12 MB for `@opencode-ai/plugin`,
+10 MB for `@opencode-ai/sdk`) were in by 4 s later, and then no request came for over 80 s. npm keeps the audit's
+results in `~/.npm/_cacache` (keys `security-advisory:*`), which is read as the reason the second launch is fast.
+
+So a real v1 launch on a machine whose `~/.npm` has no such results pays this once, although the config folder is new
+every time (#392). Not measured: the operator's own HOME, and how long the kept results stay good once the packages
+or the advisories change.
+
+`V1LaunchRig` writes `offline=true` by design: the launcher's plugin is self-contained (it imports only node's own
+modules), so it loads without the package (HX-C6-no-usage-launch asserts that its tool hook wrote `hook.log`). No case
+takes the install path: its time is npm's and the registry's, and it needs the network.
 
 The five HX-M7 cases (phase 3, P3-00) are in `SessionConfigCases.cs` and `PluginLoadCases.cs`, with helpers in
 `M7Probe.cs` and probe plugins in `fixtures/2.4.2/plugins/`. Unlike the sections above, they do **not** assert their
