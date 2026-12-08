@@ -20,8 +20,9 @@
 //     #354: it may be live), a record file whose content could not be read or that is no regular file with one link (a
 //     FIFO, a folder; #354: its content is unknown), or a live opencode
 //     orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to OpencodeWait and
-//     asked under the lock; a server that does not answer is a note in the session's context, not a refusal), takes the
-//     track. The lock is waited for up to OrchestratorFiles.LockWait; not had, the session is told in its context that
+//     asked under the lock; #388: a server that does not answer within that bound — or cannot be checked at all —
+//     refuses, so no record is written: fail closed, the check is the last route to two orchestrators on one track),
+//     takes the track. The lock is waited for up to OrchestratorFiles.LockWait; not had, the session is told in its context that
 //     it is not recorded, and nothing is written. The lock covers the server check, the reads, the removals and the
 //     writes; it is one flock, released by the kernel when its holder dies.
 //     A refused session gets no record: the refusal goes into its context (hookSpecificOutput.additionalContext) and to
@@ -419,8 +420,11 @@ internal static class SessionStartHook
     }
 
     /// <summary>
-    /// The live opencode orchestrator session of <paramref name="track"/> (I3), or null: none, no v2 server configured, or
-    /// the server could not be checked within <see cref="OpencodeWait"/> (a note in the context then).
+    /// The live opencode orchestrator session of <paramref name="track"/> (I3), or null: none, or no v2 server
+    /// configured. #388 (fail closed): a server that does not answer within <see cref="OpencodeWait"/> — or that
+    /// cannot be checked at all — refuses the session: the <see cref="LaunchException"/> goes to the caller, which
+    /// writes no record and notes the reason in the session's context and on stderr. Today's note-only behaviour is
+    /// the last route to two orchestrators on one track.
     /// </summary>
     private static async Task<string?> OpencodeHolderAsync(Host host, string track, List<string> context)
     {
@@ -440,9 +444,8 @@ internal static class SessionStartHook
             string why = ex is OperationCanceledException or TimeoutException
                 ? string.Create(CultureInfo.InvariantCulture, $"no answer within {OpencodeWait.TotalSeconds:0} s")
                 : ServerSource.Problem(ex);
-            context.Add($"lean-worker: could not check the opencode server for a live orchestrator of track {track}");
-            Note(host, $"could not check the opencode server ({why})");
-            return null;
+            context.Add($"lean-worker: could not check the opencode server for a live orchestrator of track {track} ({why}), so the track was not checked and this session is not recorded as its orchestrator");
+            throw new LaunchException($"no record: the opencode server could not be checked for a live orchestrator of track {track} ({why}); this session is not recorded as its orchestrator (fail closed)");
         }
     }
 

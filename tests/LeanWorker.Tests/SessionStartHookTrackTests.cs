@@ -232,8 +232,20 @@ public sealed class SessionStartHookTrackTests : IDisposable
         Assert.Empty(result.Output);
     }
 
+    private const string NoAnswer = "no answer within 3 s";
+
+    /// <summary>
+    /// #388: the refusal of a server that could not be checked: the context line and the one stderr line.
+    /// </summary>
+    private static void AssertNotChecked(SessionStartRig.Result result, string why)
+    {
+        Assert.Equal($"lean-worker: could not check the opencode server for a live orchestrator of track repo ({why}), so the track was not checked and this session is not recorded as its orchestrator", result.Context);
+        Assert.Equal(SessionStartRig.Prefix + $"no record: the opencode server could not be checked for a live orchestrator of track repo ({why}); this session is not recorded as its orchestrator (fail closed)",
+            Assert.Single(result.ErrorLines));
+    }
+
     [Fact]
-    public async Task A_server_that_does_not_answer_within_3_s_is_a_context_line_not_a_refusalAsync()
+    public async Task A_server_that_does_not_answer_within_3_s_refuses_and_writes_no_recordAsync()
     {
         TimerClock clock = new();
         TimeSpan? waitMade = null;
@@ -254,21 +266,88 @@ public sealed class SessionStartHookTrackTests : IDisposable
         // clock's final time marks the 3 s.
         Assert.Equal(SessionStartHook.OpencodeWait, Assert.NotNull(cancelledAt) - Assert.NotNull(waitMade));
         Assert.Equal(TimeSpan.FromSeconds(3), SessionStartHook.OpencodeWait);
-        AssertOwnRecord();
-        Assert.Equal("lean-worker: could not check the opencode server for a live orchestrator of track repo", result!.Context);
-        Assert.Contains(SessionStartRig.Prefix + "could not check the opencode server (no answer within 3 s)", result.ErrorLines, StringComparer.Ordinal);
+        Assert.False(File.Exists(_rig.RecordFile()));
+        Assert.False(File.Exists(_rig.TakenFile(SessionStartRig.Session)));
+        AssertNotChecked(result!, NoAnswer);
     }
 
     [Fact]
-    public async Task A_failing_server_is_a_context_line_and_never_shows_the_passwordAsync()
+    public async Task A_check_that_ignores_its_cancellation_is_bounded_and_refused_the_same_wayAsync()
     {
-        _rig.Opencode = (_, _) => throw new HttpRequestException("http://lw:" + SessionStartRig.Password + "@127.0.0.1:4296 refused");
+        // The other timeout shape: the token is not honoured, so the hook's own WaitAsync bound ends the wait.
+        TimerClock clock = new();
+        _rig.Clock = clock;
+        bool answered = false;
+        _rig.Opencode = async (_, _) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, clock, CancellationToken.None);
+            answered = true;
+            return [];
+        };
+        SessionStartRig.Result? result = null;
+
+        await clock.RunAsync(async () => result = await _rig.RunAsync());
+
+        Assert.False(answered);
+        Assert.False(File.Exists(_rig.RecordFile()));
+        Assert.False(File.Exists(_rig.TakenFile(SessionStartRig.Session)));
+        AssertNotChecked(result!, NoAnswer);
+    }
+
+    [Fact]
+    public async Task An_unchecked_server_appends_nothing_and_removes_nothingAsync()
+    {
+        // An earlier start of this session held the track and was refused once; a dead session's .taken. file lies there
+        // too. #388 refuses before Decide, so each stays byte for byte and the env file is not touched.
+        _rig.WriteRecord(_rig.RecordFile(), SessionStartRig.Session, SessionStartRig.Claude, SessionStartRig.ClaudeTicks);
+        _rig.WriteRecord(_rig.TakenFile(SessionStartRig.Session), SessionStartRig.Session, SessionStartRig.Claude, SessionStartRig.ClaudeTicks, takenBy: Other);
+        _rig.WriteRecord(_rig.TakenFile(Other), Other, OtherPid, OtherTicks, takenBy: "sess-gone");
+        string[] files = [_rig.RecordFile(), _rig.TakenFile(SessionStartRig.Session), _rig.TakenFile(Other)];
+        List<string> before = [];
+        foreach (string file in files)
+        {
+            before.Add(await File.ReadAllTextAsync(file, Token));
+        }
+
+        await File.WriteAllTextAsync(EnvFile, "export A=1\n", Token);
+        _rig.Env[SessionStartHook.EnvFileVariable] = EnvFile;
+        _rig.Opencode = (_, _) => Task.FromException<IReadOnlyList<string>>(new TimeoutException());
+
+        SessionStartRig.Result result = await _rig.RunAsync(SessionStartRig.Input(source: "resume"));
+
+        AssertNotChecked(result, NoAnswer);
+        for (int i = 0; i < files.Length; i++)
+        {
+            Assert.Equal(before[i], await File.ReadAllTextAsync(files[i], Token));
+        }
+
+        Assert.Equal(2, Directory.GetFiles(_rig.Folder, "*taken.*").Length);
+        Assert.Equal("export A=1\n", await File.ReadAllTextAsync(EnvFile, Token));
+    }
+
+    [Theory]
+    [InlineData("http", "the opencode 2 server's answer could not be used")]
+    [InlineData("other", "the opencode 2 server's answer could not be used")]
+    [InlineData("cancelled", NoAnswer)]
+    [InlineData("timeout", NoAnswer)]
+    public async Task A_failing_server_refuses_and_the_reason_carries_no_exception_detailAsync(string kind, string why)
+    {
+        const string detail = "detail-5c2 http://lw:" + SessionStartRig.Password + "@127.0.0.1:4296";
+        Exception thrown = kind switch
+        {
+            "http" => new HttpRequestException(detail),
+            "other" => new InvalidOperationException(detail),
+            "cancelled" => new OperationCanceledException(detail),
+            _ => new TimeoutException(detail),
+        };
+        _rig.Opencode = (_, _) => throw thrown;
 
         SessionStartRig.Result result = await _rig.RunAsync();
 
-        AssertOwnRecord();
-        Assert.Equal("lean-worker: could not check the opencode server for a live orchestrator of track repo", result.Context);
-        Assert.Contains(SessionStartRig.Prefix + "could not check the opencode server (the opencode 2 server's answer could not be used)", result.ErrorLines, StringComparer.Ordinal);
+        Assert.False(File.Exists(_rig.RecordFile()));
+        Assert.False(File.Exists(_rig.TakenFile(SessionStartRig.Session)));
+        AssertNotChecked(result, why);
+        Assert.DoesNotContain("detail-5c2", result.Output + result.Error, StringComparison.Ordinal);
     }
 
     // ---- CLAUDE_ENV_FILE (I5)
