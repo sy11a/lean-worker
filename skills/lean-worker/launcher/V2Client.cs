@@ -404,10 +404,10 @@ internal sealed class V2Client
         await CreateSessionAsync().ConfigureAwait(false);
 
         // M1: the guard must be active for the session's own location, not only the server's default one; before the
-        // client starts, so a refusal runs no tool.
-        if (_home is { } home && _entry is { } entry)
+        // client starts, so a refusal runs no tool. #350: a null version entry is refused, never skipped silently.
+        if (_home is { } home)
         {
-            await V2WorkerChecks.CheckPluginsAtAsync(_server, home, entry, _workingDirectory, CancellationToken.None).ConfigureAwait(false);
+            await V2WorkerChecks.CheckPluginsAtAsync(_server, home, EntryOrRefuse(), _workingDirectory, CancellationToken.None).ConfigureAwait(false);
         }
 
         notes.Add(SessionNote());
@@ -456,6 +456,13 @@ internal sealed class V2Client
             await AfterRunAsync(follower, stop, outcome, live).ConfigureAwait(false);
         }
     }
+
+    /// <summary>
+    /// #350: the version entry the guard-active check before the run client starts needs; a missing one (production
+    /// <see cref="Options"/> always sets it) is refused, naming what could not be checked — never a silent skip.
+    /// </summary>
+    private OpencodeVersion EntryOrRefuse() =>
+        _entry ?? throw new LaunchException("the guard-active check before the run client starts has no opencode 2 version entry, so whether the guard is active for " + ContextLine.Escape(_workingDirectory) + " cannot be checked (M1, spec P2)");
 
     /// <summary>
     /// The run's follower, with the cap's final turn (W2: the budget wrapup.json written on the follower's thread, the
