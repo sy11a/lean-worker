@@ -608,10 +608,15 @@ public sealed class V2HomeLinkWalkTests : IDisposable
 
     // ---- M1: a link outside node_modules may not lead into it or to a hard-linked file ----
 
+    /// <summary>
+    /// The <c>package.json</c> makes <c>node_modules</c> a real zone (issue #225), so the walk passes the hard-linked
+    /// file in either enumeration order and only the link's own rule can refuse.
+    /// </summary>
     [Fact]
     public void A_link_at_the_cache_top_to_a_hard_linked_file_in_node_modules_is_refused()
     {
         LinuxOnly();
+        _ = Write(Path.Combine(Cache, "package.json"));
         string store = Write(Path.Combine(_base, "store", "file"));
         string target = InNewFolder(Path.Combine(Cache, "node_modules", "pkg", "f"));
         HardLink(store, target);
@@ -619,6 +624,23 @@ public sealed class V2HomeLinkWalkTests : IDisposable
         _ = File.CreateSymbolicLink(link, target);
 
         Assert.Contains(IntoZone(link, target), Refused().Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Issue #225: with no <c>package.json</c> beside it, <c>node_modules</c> is no exempt zone, so the walk refuses the
+    /// hard-linked file itself. The link sits in <c>plugins</c>, walked after the cache: a link in the cache would
+    /// refuse on its own rule whenever the enumeration reached it first.
+    /// </summary>
+    [Fact]
+    public void A_hard_linked_file_in_a_node_modules_without_a_package_layout_is_refused_by_the_walk_though_linked_to()
+    {
+        LinuxOnly();
+        string store = Write(Path.Combine(_base, "store", "file"));
+        string target = InNewFolder(Path.Combine(Cache, "node_modules", "pkg", "f"));
+        HardLink(store, target);
+        _ = File.CreateSymbolicLink(Path.Combine(Plugins, "models.json"), target);
+
+        Assert.Contains("has a file with 2 hard links at " + target + ": ", Refused().Message, StringComparison.Ordinal);
     }
 
     [Theory]
