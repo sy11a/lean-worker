@@ -95,6 +95,24 @@ internal static class StatusFile
     }
 
     /// <summary>
+    /// Whether a regular file sits at <paramref name="path"/>, told from the entry itself without
+    /// opening it (an lstat that never follows a link: a link, a FIFO, a socket, a device or a
+    /// folder is not one). True only on Linux, the platform that can tell; off Linux it is null
+    /// and the caller keeps its own check. Null also when there is no entry (the caller treats
+    /// that as it treats a missing file); an lstat that fails otherwise throws, and the caller
+    /// refuses the read as one it cannot judge. #341: the read sites of the wake log and a
+    /// transcript check this before the <c>new FileStream</c>, because the open of a FIFO nobody
+    /// writes to blocks until a writer comes — the read budget gives up but the thread stays
+    /// blocked, one leaked thread per <c>status --watch</c> refresh. What the race between this
+    /// check and the open leaves: an entry replaced in between is opened as it then is — a regular
+    /// file swapped in is read (it is the operator's own state), a FIFO swapped in blocks that one
+    /// open as before; closing it would need the open itself to carry the check, so the standing
+    /// FIFO the issue is about is refused while the swapped-in one stays the accepted race.
+    /// </summary>
+    internal static bool? IsRegularFile(string path) =>
+        OperatingSystem.IsLinux() ? NativeMethods.EntryOf(path) is { Type: EntryType.Regular } : null;
+
+    /// <summary>
     /// The bytes of the regular file at <paramref name="path"/>, or why it is not read, with a
     /// budget of its own (<see cref="ReadBudget.Default"/>).
     /// </summary>

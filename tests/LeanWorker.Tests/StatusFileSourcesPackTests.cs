@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
 using System.Text;
@@ -217,6 +218,149 @@ public sealed class StatusFileSourcesPackTests : IDisposable
 
         Assert.Equal(("25%", "25%", "90%!", "90%!"), (first, kept, uncached, changed));
         Assert.Equal(1, cache.Count);
+    }
+
+    // ---- #341: only a regular file is opened. A FIFO nobody writes to blocks its open, so each row tells a refusal
+    // from a blocked open abandoned by the budget (by the problem's text, or by the time the read took).
+    //
+    // No row for an entry replaced between the check and the open: that needs a race rig. The documented behaviour
+    // (StatusFile.IsRegularFile) is that the entry is opened as it then is — a regular file swapped in is read, a FIFO
+    // swapped in blocks that one open until the budget abandons it. The race is accepted.
+
+    private const string NotRegular = "undelivered.jsonl is not a regular file; not read";
+
+    private const string LinkedLog = "undelivered.jsonl (or its folder) is a symbolic link; not read";
+
+    private static void RequireLstat() => Assert.SkipUnless(OperatingSystem.IsLinux(), "the type is told before the open on Linux only");
+
+    [Fact]
+    public async Task A_FIFO_at_the_wake_log_is_refused_as_not_regular_without_waiting_for_a_writerAsync()
+    {
+        RequireLstat();
+        (string state, string log) = NewLog(string.Empty);
+        File.Delete(log);
+        await Fifo.MakeAsync(log);
+        using FakeProcRoot proc = new();
+
+        UndeliveredWakes wakes = Read(state, proc).Wakes;
+
+        // A blocked open would give "undelivered.jsonl did not answer in time" and Failed.
+        Assert.Equal(NotRegular, wakes.Problem);
+        Assert.False(wakes.Failed);
+        Assert.Empty(wakes.Open);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_symlink_at_the_wake_log_is_refused_whatever_it_leads_toAsync(bool toFifo)
+    {
+        RequireLstat();
+        (string state, string log) = NewLog(WakeOf(1) + "\n");
+        string target = log + ".target";
+        if (toFifo)
+        {
+            File.Delete(log);
+            await Fifo.MakeAsync(target);
+        }
+        else
+        {
+            File.Move(log, target);
+        }
+
+        Fs.FileLink(log, target);
+        using FakeProcRoot proc = new();
+
+        UndeliveredWakes wakes = Read(state, proc).Wakes;
+
+        Assert.Equal(LinkedLog, wakes.Problem);
+        Assert.False(wakes.Failed);
+        Assert.Empty(wakes.Open);
+    }
+
+    [Fact]
+    public async Task Only_a_regular_file_reached_without_a_link_passes_the_type_checkAsync()
+    {
+        RequireLstat();
+        string root = _dirs.Create("lw-pack-type");
+        string regular = Path.Combine(root, "regular");
+        await File.WriteAllTextAsync(regular, "x", TestContext.Current.CancellationToken);
+        string fifo = Path.Combine(root, "fifo");
+        await Fifo.MakeAsync(fifo);
+        string link = Path.Combine(root, "link");
+        Fs.FileLink(link, regular);
+
+        Assert.True(StatusFile.IsRegularFile(regular));
+        Assert.False(StatusFile.IsRegularFile(fifo));
+        // The lstat does not follow: a link to a regular file is not one.
+        Assert.False(StatusFile.IsRegularFile(link));
+        Assert.False(StatusFile.IsRegularFile(root));
+        // No entry: the callers only ask "is it true".
+        Assert.NotEqual(true, StatusFile.IsRegularFile(Path.Combine(root, "none")));
+    }
+
+    private static (string? Fill, TimeSpan Took) FillWithin2s(string state, FakeProcRoot proc, ContextLineFiles lines)
+    {
+        ReadBudget budget = new(TimeSpan.FromSeconds(2), ReadBudget.DefaultFloor);
+        Stopwatch watch = Stopwatch.StartNew();
+        (List<ClaudeRecordSource.Record> records, _, _) = ClaudeRecordSource.Read(state, Reader(proc), budget, () => lines.Load());
+        watch.Stop();
+        return (Assert.Single(records).Fill, watch.Elapsed);
+    }
+
+    [Fact]
+    public void A_regular_transcript_still_gives_its_fill()
+    {
+        (string state, _, ContextLineFiles lines) = RunningRecord(250);
+        using ContextLineFiles owned = lines;
+        using FakeProcRoot proc = LiveProc();
+
+        Assert.Equal("25%", FillWithin2s(state, proc, lines).Fill);
+    }
+
+    [Fact]
+    public async Task A_FIFO_at_the_transcript_gives_no_fill_without_waiting_for_a_writerAsync()
+    {
+        RequireLstat();
+        (string state, string transcript, ContextLineFiles lines) = RunningRecord(250);
+        using ContextLineFiles owned = lines;
+        File.Delete(transcript);
+        await Fifo.MakeAsync(transcript);
+        using FakeProcRoot proc = LiveProc();
+
+        (string? fill, TimeSpan took) = FillWithin2s(state, proc, lines);
+
+        Assert.Null(fill);
+        // A blocked open would burn the whole 2 s budget.
+        Assert.True(took < TimeSpan.FromSeconds(1), "the read took " + took.ToString("c", CultureInfo.InvariantCulture));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_symlink_at_the_transcript_gives_no_fill_whatever_it_leads_toAsync(bool toFifo)
+    {
+        RequireLstat();
+        (string state, string transcript, ContextLineFiles lines) = RunningRecord(250);
+        using ContextLineFiles owned = lines;
+        string target = transcript + ".target";
+        if (toFifo)
+        {
+            File.Delete(transcript);
+            await Fifo.MakeAsync(target);
+        }
+        else
+        {
+            File.Move(transcript, target);
+        }
+
+        Fs.FileLink(transcript, target);
+        using FakeProcRoot proc = LiveProc();
+
+        (string? fill, TimeSpan took) = FillWithin2s(state, proc, lines);
+
+        Assert.Null(fill);
+        Assert.True(took < TimeSpan.FromSeconds(1), "the read took " + took.ToString("c", CultureInfo.InvariantCulture));
     }
 
     [Fact]

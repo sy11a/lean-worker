@@ -83,7 +83,14 @@
   refuses it. A unit name already loaded (`systemctl --user list-units 'lw-*.service'`) or already stamped is a
   collision: exit 2 naming the unit. `unit`
 - **U4** The launch is one `systemd-run --user` call (argv, no shell): `systemd-run --user --unit=<unit> --collect
-  -p Description=lw <track> <run> -p ExecStopPost=<state>/sessionctl/bin/lw-edge <unit> -- <command> [args…]`.
+  -p Description=lw <track> <run> -p ExecStopPost=<state>/sessionctl/bin/lw-edge <unit> [-p
+  Environment=LEAN_WORKER_STATE_DIR=<state>] -- <command> [args…]`, the Environment property present exactly when the
+  caller set `LEAN_WORKER_STATE_DIR` to an absolute path (its only effective form): the ExecStopPost hook inherits the
+  unit's environment, not the caller's session, so without the pin a store at a non-default state directory loses
+  every edge wake to the hook's default-store resolution (#382). The pinned value must be a plain absolute path of a
+  unit line (the sweep timer's rule: `A-Z a-z 0-9 / . _ @ + -`, no `.` or `..` part); anything wilder is refused
+  (exit 2) before the stamp, after the edge hook's own path check, whose rule the wilder characters fail first. A
+  relative or unset value pins nothing, and the unit stays as the default-store deployments know it.
   `--collect` always: the unit garbage-collects after its end, and the edge precedes the GC often enough that the
   tick heals the rest (G3, S5 verdict 4). The deadline of U2 is never passed to systemd (0.4). Hard rule of the
   verb: `lw run` refuses any argument containing `$` (exit 2, naming the argument) — systemd unescapes `$$` in

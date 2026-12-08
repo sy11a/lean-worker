@@ -7,7 +7,9 @@
 //
 // The file is the launcher's but in the user's state directory, so it is read like a run's file: not through a link,
 // a regular seekable file only, the last ReadLimit bytes at most (the log is never swept; its tail holds the newest
-// wakes, and a delivered line always follows its undelivered one), each step under the scan's budget. A tail cut at
+// wakes, and a delivered line always follows its undelivered one), each step under the scan's budget. On Linux the
+// regular file is told before the open (an lstat, #341): a FIFO at the path would block the open until a writer
+// comes, and the watch would leak one blocked thread per refresh. A tail cut at
 // ReadLimit, or open wakes dropped past MaxOpen, is a header problem (#265 m6); an open refused while an append holds
 // the file is tried again up to OpenRetries times, 25 ms apart (#265 m7).
 
@@ -94,6 +96,15 @@ internal sealed record UndeliveredWakes(IReadOnlyList<UndeliveredWakes.Wake> Ope
         if (StatusFile.IsLink(folder) || StatusFile.IsLink(path))
         {
             return new UndeliveredWakes([], "undelivered.jsonl (or its folder) is a symbolic link; not read");
+        }
+
+        // #341: the type is told before the open (the lstat of StatusFile.IsRegularFile), so a FIFO at the
+        // path is refused without opening it — the open would block until a writer comes, the budget would
+        // give up on the read and the thread would stay blocked, one more per `status --watch` refresh.
+        // Off Linux the type cannot be told this way and the open's own check below stays the backstop.
+        if (OperatingSystem.IsLinux() && StatusFile.IsRegularFile(path) is not true)
+        {
+            return new UndeliveredWakes([], "undelivered.jsonl is not a regular file; not read");
         }
 
         using FileStream fs = OpenLog(path);

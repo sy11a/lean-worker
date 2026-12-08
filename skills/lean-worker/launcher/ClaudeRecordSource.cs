@@ -432,7 +432,10 @@ internal static class ClaudeRecordSource
 
     /// <summary>
     /// The transcript read once (<see cref="ClaudeTranscriptFill.Read"/>), only when it is a regular file reached without
-    /// a link; null when it is not or cannot be read.
+    /// a link; null when it is not or cannot be read. On Linux the type is told before the open
+    /// (<see cref="StatusFile.IsRegularFile"/>, the same helper the wake log reads through, #341): a FIFO at the path
+    /// would block the open until a writer comes, one leaked thread per `status --watch` refresh. Off Linux only a
+    /// missing file is refused here and the open's own check stays the backstop.
     /// </summary>
     private static TranscriptFill? Transcript(string path, FillCache? cache)
     {
@@ -443,14 +446,7 @@ internal static class ClaudeRecordSource
                 return null;
             }
 
-            if (OperatingSystem.IsLinux())
-            {
-                if (NativeMethods.EntryOf(path) is not { Type: EntryType.Regular })
-                {
-                    return null;
-                }
-            }
-            else if (!File.Exists(path))
+            if (OperatingSystem.IsLinux() ? StatusFile.IsRegularFile(path) is not true : !File.Exists(path))
             {
                 return null;
             }
