@@ -113,12 +113,18 @@ const FORGES_343: Array<[string, string, string]> = [
   ["another setpriv path", " -- /usr/bin/setpriv ", " -- /bin/setpriv "],
   ["an extra setpriv option", " --pdeathsig KILL ", " --pdeathsig KILL --reset-env "],
 ]
-// The floor's sandbox prefix: its shell rule's text up to and including the script's name (`lean-worker-shell`), before
-// the rule's own quoted pattern.
+// #238: every sandbox prefix starts with `env -i`; #334: it ends, after the script's name, with the redirection that
+// opens the seccomp filter on bwrap's --seccomp fd.
+const ENV_HEAD = "/usr/bin/env -i "
+const SECCOMP_TAIL = " 35< " + fx.runDir + "/sandbox/seccomp.bpf"
+// The floor's sandbox prefix: its shell rule's text up to and including the seccomp redirection, before the rule's own
+// quoted pattern.
 const wrapOf = (floor: string): string => {
-  const r = fx.floors[floor].find((x: any) => x.action === "shell" && x.resource.startsWith("/usr/bin/bwrap "))
-  const at = r.resource.indexOf(" lean-worker-shell '")
-  return r.resource.slice(0, at + " lean-worker-shell".length)
+  const r = fx.floors[floor].find((x: any) => x.action === "shell" && x.resource.startsWith(ENV_HEAD))
+  const end = " lean-worker-shell" + SECCOMP_TAIL
+  const at = r.resource.indexOf(end + " '")
+  expect(at > 0, "no sandboxed shell rule ends in " + end)
+  return r.resource.slice(0, at + end.length)
 }
 const quote = (s: string): string => "'" + s.replace(/'/g, "'\\''") + "'"
 const throws = async (fn: () => Promise<unknown>, part: string): Promise<string> => {
@@ -399,20 +405,28 @@ test("shell env: a SHELL that is not an absolute bash or sh refuses every shell 
 
 // ---- the shape check (m9) ----
 
-// #335: the forges of the two new --unsetenv pairs (BASH_ENV and ENV, right after DBUS_SESSION_BUS_ADDRESS, right before
-// HOME); each must be refused by the shape check.
-const BUS = " --unsetenv DBUS_SESSION_BUS_ADDRESS"
+// #335/#238: BASH_ENV and ENV (and every other variable of the server) are kept out by the cleared head, so each forge
+// that lets one back in, widens the allow-list or drops a git pin must be refused by the shape check.
 const FORGES_335: Array<[string, string | RegExp, string]> = [
-  ["BASH_ENV kept (its --unsetenv pair removed)", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv ENV "],
-  ["ENV kept (its --unsetenv pair removed)", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv BASH_ENV "],
-  ["both kept (the pre-#335 prefix)", " --unsetenv BASH_ENV --unsetenv ENV ", " "],
-  ["the two pairs swapped", " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv ENV --unsetenv BASH_ENV "],
-  ["the two pairs before the user bus address", BUS + " --unsetenv BASH_ENV --unsetenv ENV ", " --unsetenv BASH_ENV --unsetenv ENV" + BUS + " "],
-  ["the two pairs after HOME", / --unsetenv BASH_ENV --unsetenv ENV( --setenv HOME \S+)/, "$1 --unsetenv BASH_ENV --unsetenv ENV"],
+  ["BASH_ENV put on the allow-list", ENV_HEAD, ENV_HEAD + "BASH_ENV=/tmp/x "],
+  ["ENV put on the allow-list", " SHELL=/bin/bash ", " SHELL=/bin/bash ENV=/tmp/x "],
+  ["a provider key put on the allow-list", " /usr/bin/bwrap ", " ANTHROPIC_API_KEY=k /usr/bin/bwrap "],
+  ["BASH_ENV set in bwrap's --setenv section", " --setenv TMPDIR /tmp", " --setenv TMPDIR /tmp --setenv BASH_ENV /tmp/x"],
+  ["the core.hooksPath pin dropped", " GIT_CONFIG_KEY_4=core.hooksPath GIT_CONFIG_VALUE_4=/dev/null", ""],
+  ["GIT_CONFIG_NOSYSTEM dropped", " GIT_CONFIG_NOSYSTEM=1", ""],
+  ["the pre-#238 --unsetenv pairs back", " --setenv HOME ", " --unsetenv BASH_ENV --unsetenv ENV --setenv HOME "],
+]
+// #334: the seccomp filter's fd and file, token by token.
+const FORGES_334: Array<[string, string, string]> = [
+  ["no --seccomp", " --seccomp 35", ""],
+  ["--seccomp on another fd", " --seccomp 35", " --seccomp 36"],
+  ["no redirection of the filter", SECCOMP_TAIL, ""],
+  ["another filter file", "/sandbox/seccomp.bpf", "/sandbox/tmp/seccomp.bpf"],
+  ["the filter on another fd", " 35< ", " 36< "],
 ]
 
 const forge = (floor: any[], from: string | RegExp, to: string): any[] =>
-  floor.map((r: any) => ({ ...r, resource: r.resource.startsWith("/usr/bin/bwrap ") ? r.resource.replace(from, to) : r.resource }))
+  floor.map((r: any) => ({ ...r, resource: r.resource.startsWith(ENV_HEAD) ? r.resource.replace(from, to) : r.resource }))
 
 test("shape: the real prefix passes the token-by-token match", async () => {
   const g = await makeGuard("bash")
@@ -422,18 +436,19 @@ test("shape: the real prefix passes the token-by-token match", async () => {
 test("shape: a forged prefix is refused (every tool, as the session cannot be read)", async () => {
   const wrap = wrapOf("bash")
   const bad: Array<[string, any[]]> = [
-    ["a writable bind of / after the hiding", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", " --bind / / --unsetenv OPENCODE_PASSWORD")],
+    ["a writable bind of / after the hiding", forge(fx.floors.bash, " --setenv HOME ", " --bind / / --setenv HOME ")],
     ["the v2 home not hidden", forge(fx.floors.bash, "--tmpfs " + fx.home + " ", "--tmpfs /nonexistent ")],
     ["a writable bind of the v2 home", forge(fx.floors.bash, "--bind " + fx.runDir + "/sandbox/tmp /tmp", "--bind " + fx.home + " " + fx.home + " --bind " + fx.runDir + "/sandbox/tmp /tmp")],
     ["no --unshare-pid", forge(fx.floors.bash, " --unshare-pid", "")],
-    ["a password variable kept", forge(fx.floors.bash, " --unsetenv OPENCODE_PASSWORD", "")],
+    ["a password variable on the allow-list", forge(fx.floors.bash, ENV_HEAD, ENV_HEAD + "OPENCODE_PASSWORD=p ")],
+    ...FORGES_334.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
     ["an extra token after -c", forge(fx.floors.bash, " KILL /bin/bash -c '", " KILL /bin/bash -c -x '")],
     // #331: the outer script as the namespace's pid 1 and its epilogue, token by token.
     ["no --as-pid-1", forge(fx.floors.bash, " --as-pid-1", "")],
     ["the tail without its script (-- setpriv ... /bin/bash -c '<cmd>')", forge(fx.floors.bash, " '" + SHELL_SCRIPT + "' lean-worker-shell", "")],
     // #343: setpriv right after --, exactly its three tokens, and no --die-with-parent.
     ...FORGES_343.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
-    // #335: BASH_ENV and ENV unset, exactly these two pairs in this place.
+    // #335/#238: the cleared head's allow-list, exactly.
     ...FORGES_335.map(([why, from, to]): [string, any[]] => [why, forge(fx.floors.bash, from, to)]),
     ["a changed script", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "")],
     ["the epilogue's stderr sent to /dev/null (the pre-review script)", forge(fx.floors.bash, "kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; ")],
@@ -454,13 +469,13 @@ test("shape (#331): the prefix has --as-pid-1 after --unshare-pid and ends with 
   const wrap = wrapOf("bash")
   const t = wrap.split(" ")
   expect(t.indexOf("--as-pid-1") === t.indexOf("--unshare-pid") + 1, "--as-pid-1 is not right after --unshare-pid: " + wrap)
-  expect(wrap.endsWith(WRAP_TAIL), "the prefix does not end with the epilogue: " + wrap)
+  expect(wrap.endsWith(WRAP_TAIL + SECCOMP_TAIL), "the prefix does not end with the epilogue: " + wrap)
   for (const c of ["'", "?", "*", "\\"]) expect(!SHELL_SCRIPT.includes(c), "the script holds " + c)
   // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
   for (const [from, to] of [[" --as-pid-1", ""], [" '" + SHELL_SCRIPT + "' lean-worker-shell", ""], ["kill -KILL -1 2>&-; ", ""],
     ["kill -KILL -1 2>&-; ", "kill -KILL -1 2>/dev/null; "], [" KILL /bin/bash -c '", " KILL /bin/bash -c -x '"],
     ["' lean-worker-shell", "' lw-shell"], ["' lean-worker-shell", "' lean-worker-shell -x"],
-    ...FORGES_343.map(([, from, to]) => [from, to])]) {
+    ...FORGES_343.map(([, from, to]) => [from, to]), ...FORGES_334.map(([, from, to]) => [from, to])]) {
     expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge of " + JSON.stringify(from) + " changed nothing")
   }
 })
@@ -469,8 +484,8 @@ test("shape (#343): the prefix holds no --die-with-parent and its tail is exactl
   const wrap = wrapOf("bash")
   const t = wrap.split(" ")
   expect(!wrap.includes("die-with-parent"), "the prefix holds --die-with-parent: " + wrap)
-  expect(wrap.startsWith("/usr/bin/bwrap --new-session --unshare-pid --as-pid-1 --unshare-ipc "), "the head: " + wrap)
-  expect(wrap.endsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell"), "the tail: " + wrap)
+  expect(wrap.startsWith(ENV_HEAD + "PATH=") && wrap.includes(" /usr/bin/bwrap --new-session --unshare-pid --as-pid-1 --unshare-ipc --seccomp 35 "), "the head: " + wrap)
+  expect(wrap.endsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell" + SECCOMP_TAIL), "the tail: " + wrap)
   expect(t.indexOf("/usr/bin/setpriv") === t.indexOf("--") + 1 && t.lastIndexOf("/usr/bin/setpriv") === t.indexOf("/usr/bin/setpriv"), "setpriv is not once, right after --: " + wrap)
   // The guard's own copy: its tail is the setpriv tail, its head and its bwrap probe carry no --die-with-parent.
   const text = readFileSync(fx.guard, "utf8")
@@ -487,7 +502,8 @@ test("bwrap probe (#343): checkBwrap runs pid 1 through setpriv, with the prefix
     "checkBwrap's probe: " + probe![1])
   // The probe's flags are the real prefix's pid head (without --unshare-ipc), so the guard accepts no bwrap the prefix cannot run.
   const t = wrapOf("bash").split(" ")
-  expect(JSON.stringify(t.slice(1, 4)) === JSON.stringify(["--new-session", "--unshare-pid", "--as-pid-1"]), "the prefix's pid head: " + t.slice(1, 4).join(" "))
+  const head = t.slice(t.indexOf("/usr/bin/bwrap") + 1).slice(0, 3)
+  expect(JSON.stringify(head) === JSON.stringify(["--new-session", "--unshare-pid", "--as-pid-1"]), "the prefix's pid head: " + head.join(" "))
 })
 
 test("shape (#331): a command holding the epilogue's text is still one quoted word, and no other text is raised", async () => {
@@ -499,13 +515,15 @@ test("shape (#331): a command holding the epilogue's text is still one quoted wo
   const text = wrap + " " + quote(cmd)
   const others = [
     wrap + " " + quote("echo x"),
-    wrap.slice(0, wrap.length - WRAP_TAIL.length) + " -- /bin/bash -c " + quote(cmd),
+    wrap.slice(0, wrap.length - (WRAP_TAIL + SECCOMP_TAIL).length) + " -- /bin/bash -c " + quote(cmd),
     // #343: the #331 tail without setpriv, and --die-with-parent back in the head.
-    wrap.slice(0, wrap.length - WRAP_TAIL.length) + " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell " + quote(cmd),
+    wrap.slice(0, wrap.length - (WRAP_TAIL + SECCOMP_TAIL).length) + " -- /bin/bash -c '" + SHELL_SCRIPT + "' lean-worker-shell" + SECCOMP_TAIL + " " + quote(cmd),
+    // #334: the same call without the filter's redirection.
+    text.replace(SECCOMP_TAIL, ""),
     text.replace("/usr/bin/bwrap --new-session ", "/usr/bin/bwrap --die-with-parent --new-session "),
     text + " lean-worker-shell",
     text.replace(" --as-pid-1", ""),
-    text.replace(" lean-worker-shell '", " lean-worker-shell x '"),
+    text.replace(" lean-worker-shell ", " lean-worker-shell x "),
   ]
   // A deny releases the call (M3), so each other text is tried on a call of its own, the issued text last.
   let n = 0
@@ -519,16 +537,48 @@ test("shape (#331): a command holding the epilogue's text is still one quoted wo
   }
 })
 
-test("shape (#335): the prefix unsets BASH_ENV and ENV right after the user bus address and before HOME, every forge changes it", async () => {
+test("shape (#238): the prefix starts from a cleared environment that names no BASH_ENV or ENV, every forge changes it", async () => {
   const wrap = wrapOf("bash")
-  expect(wrap.includes(BUS + " --unsetenv BASH_ENV --unsetenv ENV --setenv HOME "), "the prefix does not unset BASH_ENV and ENV in place: " + wrap)
+  const head = wrap.slice(0, wrap.indexOf(" /usr/bin/bwrap ")).split(" ").slice(2)
+  const names = head.map((p) => p.slice(0, p.indexOf("=")))
+  expect(names.every((n) => /^(PATH|SHELL|GIT_CONFIG_(NOSYSTEM|COUNT|GLOBAL|KEY_\d+|VALUE_\d+))$/.test(n)), "the allow-list: " + names.join(","))
+  expect(head.includes("GIT_CONFIG_GLOBAL=" + fx.home + "/.gitconfig"), "GIT_CONFIG_GLOBAL is not the v2 home's: " + head.join(" "))
+  expect(!wrap.includes("--unsetenv"), "the prefix still unsets by name: " + wrap)
   // Each forge of the refusal case above changes the floor (a forge that matched nothing would prove nothing).
   for (const [why, from, to] of FORGES_335) {
     expect(JSON.stringify(forge(fx.floors.bash, from, to)) !== JSON.stringify(fx.floors.bash), "the forge " + why + " changed nothing")
   }
 })
 
-test("shape (#335): a prefix with either --unsetenv pair removed, or the pairs reordered, refuses every shell call", async () => {
+test("shape (#234): a git-writing floor binds the private git dir copy and its forges are refused", async () => {
+  const wrap = wrapOf("bypass")
+  const copy = fx.runDir + "/sandbox/git"
+  expect(wrap.includes(" --bind " + copy + " " + copy + " "), "no git-copy bind: " + wrap)
+  expect(wrap.includes(" --setenv GIT_DIR " + copy + " --setenv GIT_WORK_TREE " + fx.worktree + " "), "no git environment: " + wrap)
+  await allowed(await makeGuard("bypass"), "true", "gc0")
+  const real = fx.worktree + "/.git"
+  const forges: Array<[string, string, string]> = [
+    ["the real objects bound writable too", " --bind " + copy + " " + copy, " --bind " + copy + " " + copy + " --bind " + real + "/objects " + real + "/objects"],
+    ["the real git dir bound in the copy's place", " --bind " + copy + " " + copy, " --bind " + real + " " + real],
+    ["GIT_DIR at the real git dir", " --setenv GIT_DIR " + copy, " --setenv GIT_DIR " + real],
+    ["GIT_OBJECT_DIRECTORY at the real objects", " --setenv GIT_OBJECT_DIRECTORY " + copy + "/objects", " --setenv GIT_OBJECT_DIRECTORY " + real + "/objects"],
+    ["no alternates", " --setenv GIT_ALTERNATE_OBJECT_DIRECTORIES " + real + "/objects", ""],
+    ["the copy bound without its environment", " --setenv GIT_DIR " + copy + " --setenv GIT_WORK_TREE " + fx.worktree, ""],
+  ]
+  let n = 0
+  for (const [why, from, to] of forges) {
+    const floor = forge(fx.floors.bypass, from, to)
+    expect(JSON.stringify(floor) !== JSON.stringify(fx.floors.bypass), "the forge " + why + " changed nothing")
+    const g = await makeGuard(floor)
+    try {
+      await throws(() => g.call("shell", { command: "echo a" }, "gc" + ++n), "cannot be read")
+    } catch (e) {
+      fail(why + ": " + String((e as any)?.message ?? e))
+    }
+  }
+})
+
+test("shape (#335/#238): a prefix with a widened or weakened cleared head refuses every shell call", async () => {
   const wrap = wrapOf("bash")
   let n = 0
   for (const [why, from, to] of FORGES_335) {
@@ -570,8 +620,12 @@ test("shape: a floor built for another worktree is refused", async () => {
 })
 
 test("shape: the guard's own v2 home must be the one the floor hides", async () => {
+  // #238: the cleared head names the home's .gitconfig, so another home's guard refuses there already.
   const g = await makeGuard("bash", { module: otherGuard })
-  await throws(() => g.call("shell", { command: "echo a" }, "h1"), "the v2 home is not hidden")
+  await throws(() => g.call("shell", { command: "echo a" }, "h1"), "GIT_CONFIG_GLOBAL=")
+  // A floor with the right head that hides something else is still refused for the home itself.
+  const forged = await makeGuard(forge(fx.floors.bash, "--tmpfs " + fx.home + " ", "--tmpfs /nonexistent "))
+  await throws(() => forged.call("shell", { command: "echo a" }, "h2"), "the v2 home is not hidden")
 })
 
 test("shape: a floor without shell rules runs no shell", async () => {

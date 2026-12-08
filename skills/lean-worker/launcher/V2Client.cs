@@ -27,6 +27,14 @@ internal sealed class V2Client
     /// </summary>
     public static readonly TimeSpan SweepStep = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// #351, round 3: how many consecutive sweep ticks without an answer the run rides out before it is stopped with
+    /// the sweep's verdict — four ticks, about two minutes of <see cref="SweepStep"/>. A shorter outage rides out to
+    /// the next tick (the server restarting under the run); an outage this long cannot vouch for the guard, and the
+    /// post-run check still decides.
+    /// </summary>
+    public const int MaxBlindTicks = 4;
+
     private readonly V2Connection _server;
     private readonly string _ownerTrack;
     private readonly string _sessionId;
@@ -228,10 +236,18 @@ internal sealed class V2Client
     /// #351, the sweep: every <see cref="SweepStep"/> while the run client works, ONE
     /// <c>GET /api/plugin?location[directory]=&lt;the session's directory&gt;</c> (<see cref="V2WorkerChecks.SweepTickAsync"/>):
     /// the guard must still be active for the session's location, the answer still be for it, and the list still hold
-    /// only the pinned plugins. A definitive failure (a <see cref="LaunchException"/>) notes
-    /// <see cref="GuardLost"/> — the run is never a success — and asks the stop, so a lost guard stops the run the
-    /// way the post-run check fails it (V2Client.PluginsAfterRunAsync, m8). A transport failure (the server did not
-    /// answer) is ridden out: the next tick reads again. Ends with <paramref name="cancellationToken"/>.
+    /// only the pinned plugins. A definitive failure (a <see cref="LaunchException"/> that is neither the exit-8
+    /// refusal the transport wraps nor a 5xx answer) notes <see cref="GuardLost"/> — the run is never a success — and
+    /// asks the stop, so a lost guard stops the run the way the post-run check fails it (V2Client.PluginsAfterRunAsync,
+    /// m8). A transport failure is ridden out: the next tick reads again, and the post-run check decides. These are
+    /// (a) a socket error (<see cref="HttpRequestException"/> or <see cref="IOException"/>), (b) the exit-8 refusal
+    /// <see cref="V2Call"/> wraps every timeout, socket failure and refused password in
+    /// (<see cref="LaunchRefusedException"/> with <see cref="LaunchRefused.ServerDown"/>), and (c) a 5xx answer (an
+    /// HTTP status of 500 or more, a <see cref="LaunchException"/> with its <see cref="LaunchException.HttpStatus"/>:
+    /// the server restarting under the run, as L3 reads it). The ride-out is bounded (<see cref="MaxBlindTicks"/>):
+    /// a run of consecutive ticks with no answer stops the run with the same verdict — a server that cannot be read
+    /// that long cannot vouch for the guard — and the post-run check still decides. Ends with
+    /// <paramref name="cancellationToken"/>.
     /// </summary>
     private async Task SweepAsync(Action<WorkerStop> requestStop, CancellationToken cancellationToken)
     {
@@ -240,6 +256,7 @@ internal sealed class V2Client
             return;
         }
 
+        int blind = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -254,15 +271,26 @@ internal sealed class V2Client
             try
             {
                 await V2WorkerChecks.SweepTickAsync(_server, home, entry, _workingDirectory, cancellationToken).ConfigureAwait(false);
+                blind = 0;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException
+                || (ex is LaunchRefusedException refused && refused.ExitCode is LaunchRefused.ServerDown)
+                || ex is LaunchException { HttpStatus: >= 500 })
             {
-                // Not a verdict: the server did not answer. The next tick reads again; the post-run check decides.
-                Log("the guard re-check could not read the plugin list this tick: " + ex.Message);
+                // Not a verdict: the server did not answer (a socket error, or the exit-8 refusal V2Call wraps every
+                // timeout and socket failure in, #351 round 2) or is restarting under the run (a 5xx, as L3 reads
+                // it). The next tick reads again; the post-run check decides — until the ride-out limit.
+                blind++;
+                Log($"the guard re-check could not read the plugin list this tick ({blind.ToString(CultureInfo.InvariantCulture)} without an answer, {MaxBlindTicks.ToString(CultureInfo.InvariantCulture)} is the limit): " + LaunchException.ShownOf(ex));
+                if (blind >= MaxBlindTicks)
+                {
+                    LostGuard($"the guard re-check got no answer from the opencode 2 server for {blind.ToString(CultureInfo.InvariantCulture)} consecutive ticks, so whether the guard is still active cannot be read any more (D16, spec P2); the run is stopped and the plugin check after the run decides", requestStop);
+                    return;
+                }
             }
             catch (Exception ex) when (ex is LaunchException)
             {
@@ -328,26 +356,29 @@ internal sealed class V2Client
 
     /// <summary>
     /// #234: the private git dir copy of this run's git-writing profile imported into the real git dir (its new
-    /// objects and its branch ref; <see cref="GitImport.ImportAsync"/>, pinned config); a note when the copy held
-    /// nothing the import takes. Called by LaunchRun's after-worker pass with <paramref name="trusted"/> = no git
-    /// metadata tampering found: an untrusted repository takes nothing.
+    /// objects and its branch ref; <see cref="GitImport.ImportAsync"/>, pinned config). Called by LaunchRun's
+    /// after-worker pass with <paramref name="trusted"/> = no git metadata tampering found: an untrusted repository
+    /// takes nothing (a note, not a failure — the run is already out of scope). Returns why the import refused or
+    /// failed, or null when nothing is wrong (nothing to import, or the commit landed): the caller fails the run
+    /// with a non-null answer (#234 round 2 — the worker's report may name a commit that did not land, so the run
+    /// must not stay a success), and the notes carry the same why.
     /// </summary>
-    internal async Task<bool> ImportGitCopyAsync(bool trusted, List<string> notes)
+    internal async Task<string?> ImportGitCopyAsync(bool trusted, List<string> notes)
     {
         ArgumentNullException.ThrowIfNull(notes);
         if (ImportPlan is not { } plan)
         {
-            return false;
+            return null;
         }
 
         if (!trusted)
         {
             notes.Add("git-copy: the private git dir copy is not imported: the run's git metadata changed, so the repository is out of scope (git-metadata)");
-            return false;
+            return null;
         }
 
-        await GitImport.ImportAsync(plan, notes).ConfigureAwait(false);
-        return true;
+        string? failed = await GitImport.ImportAsync(plan, notes).ConfigureAwait(false);
+        return failed;
     }
 
     /// <summary>

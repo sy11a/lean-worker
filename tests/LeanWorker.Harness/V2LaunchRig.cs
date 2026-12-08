@@ -39,10 +39,18 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// A fresh temp home whose config points at a fresh stub model, and the launcher's folders in its root.
     /// </summary>
     public V2LaunchRig()
+        : this(parent: null)
+    {
+    }
+
+    /// <summary>
+    /// The rig with its temp home made in <paramref name="parent"/> (<see cref="HarnessHome.CreateUnder"/>).
+    /// </summary>
+    public V2LaunchRig(string? parent)
     {
         InProcessLaunch.RequireAlone(nameof(V2LaunchRig));
         _sentinel = new V1Sentinel();
-        Home = HarnessHome.Create();
+        Home = HarnessHome.CreateUnder(parent);
         Stub = StubModel.Start();
         PinPlugin(V2WorkerChecks.GuardName, V2GuardSetup.GuardFiles());
         _config = Directory.CreateDirectory(Path.Combine(Home.Root, "lw-config")).FullName;

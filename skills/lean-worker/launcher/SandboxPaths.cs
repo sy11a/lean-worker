@@ -33,4 +33,11 @@ internal sealed record SandboxPaths(string Worktree, string V2Home, string Passw
     /// <c>&lt;runDir&gt;/sandbox/git</c>. The launcher imports it into the real git dir after the run (GitImport).
     /// </summary>
     public string GitCopy => Path.Combine(Root, "git");
+
+    /// <summary>
+    /// #234: where the import stages the copy's objects while git and the content check verify them (nothing
+    /// unverified reaches the real store; deleted after the import, rejected files included):
+    /// <c>&lt;runDir&gt;/sandbox/git-import</c>.
+    /// </summary>
+    public string GitImportStage => Path.Combine(Root, "git-import");
 }

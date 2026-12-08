@@ -1508,9 +1508,12 @@ As built (wakes pack 3, #318, #319; these replace the rules above where they dif
   deny `*.opencode/plugin*` (#236) raw and wrapped; for every
   edit-like action (`edit`, `write`, `patch`, `apply_patch`, `multiedit`; a deny on a name 2.4.2 does not use is
   inert) `.git`, `.git/**`, `**/.git`, `**/.git/**`, `.opencode`, `.opencode/**`, `**/.opencode`, `**/.opencode/**`,
-  `**/.opencode/plugin*/**`, the worktree's `.git` and `.opencode` as absolute paths, and the whole v2 home
-  (`<home>`, `<home>/**`); for every read-like and edit-like action both `service.json` files (`<home>/.config/opencode/`
-  and `<home>/.local/state/opencode/`) and the password file. Every path is given as written and as its real path.
+   `**/.opencode/plugin*/**`, the worktree's `.git` and `.opencode` as absolute paths, the whole v2 home
+   (`<home>`, `<home>/**`) and the worktree base 2.4.2's worktree tools create under
+   (`<home>/.local/share/opencode/worktree`, `<home>/.local/share/opencode/worktree/**`, #239: the removal tool asks
+   an out-of-location worktree by its absolute path, so this scoped deny is the floor's refusal of it; redundant with
+   `<home>/**`, kept explicit); for every read-like and edit-like action both `service.json` files (`<home>/.config/opencode/`
+   and `<home>/.local/state/opencode/`) and the password file. Every path is given as written and as its real path.
   **Shell rules are in the wrapped form, and none is an allow**: the guard rewrites every shell command into
   `<sandbox prefix> '<command>'` (section 8a) and 2.4.2 evaluates the floor on the rewritten text (`HX-M7-plugin-api`
   b2), so each allowed pattern `p` of the profile is the rule `{shell, "<prefix> '<p>'", ask}` (v1's `:*` split kept:
@@ -1713,7 +1716,8 @@ is no worse in kind than a v1 orchestrator running with the user's uid, and P2's
 still catch a swapped guard.
 
 A tool shell runs under the server (`bash` → `opencode-pty` → server, `HX-M7-tool-env`) with the server's uid,
-environment and `HOME` = the v2 home, and the host's `ptrace_scope` is 0; `/proc/<pid>/environ` needs only
+environment and `HOME` = the v2 home, and the host's `ptrace_scope` is 0 on the machine the P3-04 measurements ran on
+(a v2 launch refuses there since #334's round 2: `PtraceScopeProblem`, the seccomp row below); `/proc/<pid>/environ` needs only
 `PTRACE_MODE_READ`. Floor rules cannot reach what a shell does, so the guard runs every shell command through
 `bwrap` at the fixed path `/usr/bin/bwrap` (never taken from `PATH`): `<prefix> '<command>'`, where `<prefix>` is
 `FloorV2.SandboxPrefix`, carried by the floor's shell rules (the guard takes it from there and checks its shape, P2).
@@ -1736,7 +1740,7 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
 | `--as-pid-1` (after `--unshare-pid`) | a command that kills the outer script (`kill -KILL $PPID`, `kill -KILL -1`) and so skips its epilogue (#331, below) | — |
 | `--new-session`; pid 1 started through `/usr/bin/setpriv --pdeathsig KILL` (in the tail, #343) | `TIOCSTI` into the server's terminal; a process left running after its tool call is aborted or timed out (the outer bwrap killed, so pid 1 and with it the namespace) | — |
 | `--unshare-ipc` | SysV IPC and POSIX message queues shared with the host | — |
-| `--seccomp 35` (after `--unshare-ipc`; the prefix's tail opens the filter on the descriptor, `35< <runDir>/sandbox/seccomp.bpf`, #334) | `ptrace` and `process_vm_writev` inside the sandbox (each fails `EPERM`): a tool shell cannot attach to pid 1 or write its memory, so it cannot clear the parent-death signal the abort and timeout kill rests on (#343). The numbers are per architecture (X64: 101 and 311; Arm64: 117 and 271; another architecture refuses the launch); a bwrap or host that cannot install the filter fails the shell call, and the launch probe refuses the machine (fail closed) | — |
+| `--seccomp 35` (after `--unshare-ipc`; the prefix's tail opens the filter on the descriptor, `35< <runDir>/sandbox/seccomp.bpf`, #334) | the filter loads `seccomp_data.arch` (offset 4) first and returns `EPERM` for any architecture that is neither `AUDIT_ARCH_X86_64` nor `AUDIT_ARCH_AARCH64` — a syscall arriving through an emulation table (IA32's `int 0x80`, nr 26 and 348) carries another architecture and is denied, so the numbers cannot be bypassed — then each stage loads the syscall number (`seccomp_data.nr`, offset 0) before it is compared: on X64 every number at or above `0x40000000` (x32), `ptrace` (101) and `process_vm_writev` (311); on Arm64 `ptrace` (117) and `process_vm_writev` (271): a tool shell cannot attach to pid 1 or call its memory-writing syscalls, so it cannot clear the parent-death signal the abort and timeout kill rests on (#343). The second route, writing pid 1's memory (`/proc/1/mem`) with no ptrace syscall, is closed at the launch: the launch refuses (exit 2) when the kernel's Yama `ptrace_scope` is below 1 or the file cannot be read (`V2WorkerChecks.PtraceScopeProblem`), for under the classic scope 0 a same-uid tool shell can open `/proc/1/mem`, which no syscall filter denies. A bwrap or host that cannot install the filter fails the shell call, and the launch probe refuses the machine (fail closed) | — |
 | `--ro-bind / /`, `--ro-bind /sys /sys` | every write outside the binds below, `/sys/fs/cgroup` (`cgroup.procs` of the user's delegated subtree) and `~/.config/systemd` included | f2 cgroup write, user units |
 | `--bind <worktree> <worktree>`; `--ro-bind <worktree>/.git` (or `--tmpfs <worktree>/.git --remount-ro` when absent or an empty folder), the git dir and common dir `--ro-bind` in every mode; `--tmpfs <worktree>/.opencode --remount-ro` | writes are confined to the worktree; its `.git`, the git dir and the common dir cannot be written, replaced or created; no project plugin can be written | P4 git write; D16 |
 | `--bind <runDir>/sandbox/tmp /tmp`, `--bind <runDir>/sandbox/home …`, `--setenv HOME`, `TMPDIR`, `XDG_*` | `HOME` and the XDG folders outside the v2 home (a per-run folder, mode 700, made before the session) | P3-02 HOME |
@@ -1860,11 +1864,11 @@ folder). The prefix, in order (every hiding mount after every writable bind, so 
   session's location is always the worktree anyway, which `RefuseProjectPlugins` already checks with every folder up to
   its git root).
 
-**As built (v2 floor and sandbox security pack, 2026-12-07: #238, #334, the #239/#351 ruling, #351, #234).** The
+**As built (v2 floor and sandbox security pack, 2026-12-07: #238, #334, the #239/#351 ruling, #351, #234; vf5).** The
 paragraphs above stand except where this pack says otherwise: #335's `--unsetenv` pairs are gone (superseded by the
 cleared head, below), #239's "the guard is the only refusal" and its "not covered"/"not found" lists are superseded
-by the ruling, the guard mid-run is caught by the sweep (#351), and the git allow-list is replaced by the git-copy
-mode (#234, the Git section below).
+by the ruling (as re-derived in vf5, below), the guard mid-run is caught by the sweep (#351), and the git allow-list
+is replaced by the git-copy mode (#234, the Git section below).
 - **#238, the cleared head:** the sandbox head starts through `/usr/bin/env -i` with the allow-list
   (`FloorV2.SandboxEnvironment`): `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
   `SHELL=/bin/bash` (`UnitText.ServerShell`), `GIT_CONFIG_NOSYSTEM=1`, then `GIT_CONFIG_COUNT=7` and one
@@ -1881,44 +1885,72 @@ mode (#234, the Git section below).
 - **#334, the seccomp filter:** bwrap runs every tool shell under a seccomp-bpf filter (`--seccomp 35`,
   `FloorV2.SeccompFilter`). The file `<runDir>/sandbox/seccomp.bpf` holds the raw bytes of a classic-BPF program (an
   array of 8-byte `sock_filter` instructions, host endianness), as bwrap's `--seccomp` contract expects it: the
-  program loads `seccomp_data.nr` (offset 0) and returns `ERRNO(EPERM)` for `ptrace` and `process_vm_writev`,
-  `ALLOW` for everything else. A tool shell can therefore no longer attach to pid 1 or write its memory, and the
-  abort/timeout kill (pid 1's parent-death signal, #343) keeps working. The syscall numbers are per architecture
-  (X64: 101 and 311; Arm64, the asm-generic table: 117 and 271); another architecture refuses the launch (exit 2).
+  canonical two-stage shape. The head loads `seccomp_data.arch` (offset 4) and returns `ERRNO(EPERM)` for
+  anything that is neither `AUDIT_ARCH_X86_64` (`0xc000003e`) nor `AUDIT_ARCH_AARCH64` (`0xc00000b7`); then each
+  stage loads the syscall number (`seccomp_data.nr`, offset 0) before it is compared — no comparison reads a value
+  but the one its instruction loaded. The X64 stage denies every number at or above `0x40000000` (the x32 table),
+  `ptrace` (101) and `process_vm_writev` (311); the Arm64 stage denies `ptrace` (117) and `process_vm_writev` (271,
+  the asm-generic table); both return `ALLOW` for every other call of their architecture, and both jump forward to
+  one shared `ERRNO(EPERM)` return. Fourteen instructions (offsets 0-13), every jump forward and in range, the
+  program ending on a `ret` (bwrap's contract); the offsets are checked against the instruction table in
+  `SeccompFilter`. The architecture check is what makes the numbers hold: on a kernel with IA32 emulation a
+  tool shell could otherwise reach `ptrace` (nr 26 and 348) through `int 0x80`, which the number table does not cover;
+  a syscall arriving that way carries another architecture and is denied first. A tool shell can therefore no longer
+  attach to pid 1 or call its memory-writing syscalls, and the abort/timeout kill (pid 1's parent-death signal, #343)
+  keeps working. The second route — writing pid 1's memory (`/proc/1/mem`) needs no ptrace syscall, and under Yama
+  `ptrace_scope` 0 a same-uid descendant can open it — is closed at the launch: `V2WorkerChecks.PtraceScopeProblem`
+  reads `/proc/sys/kernel/yama/ptrace_scope` and the launch refuses (exit 2) when it cannot be read (missing is a
+  refusal, not an allow) or when it is below 1. A machine of neither architecture refuses the launch (exit 2).
   Fail closed on every seam: a filter that cannot be written refuses the launch (`WriteSeccompFilter`); the launch
   probe (`V2WorkerChecks.RunsSandbox`) runs a test sandbox with the filter installed, so a bwrap or host that cannot
   install it (`--seccomp` unsupported, seccomp unavailable) refuses the machine before any run; the prefix's tail
   opens the filter with a shell redirection (`35< <runDir>/sandbox/seccomp.bpf`), so a missing file fails the shell
   command; the guard's shape check takes the `--seccomp 35` flag and the redirection token by token.
-- **#239, the ruling: the floor refuses the worktree tools without the guard.** The measured request of
-  `opencode_worktree_remove` is `{edit, <the worktree's path relative to the location>}`, which no ruleset rule can
-  refuse without refusing file edits. So the floor appends, after every allow and deny,
-  `{tool.use, opencode_worktree_remove, deny}` and `{tool.use, opencode_worktree*, deny}` (`FloorV2.WorktreeTools`,
-  `FloorV2.PolicyAction`; later rules win). Whether 2.4.2 evaluates `tool.use` entries of a session's ruleset (or of
-  the config's `policies`) against a tool call is unmeasured; a deny on an action it does not use is inert (as
-  `WorktreeActions` is) and the guard's refusal stays. The two configurations that refuse the tools without the
-  guard are now accepted by the launcher's config check (V3), which used to refuse both:
-  - the global config's `policies`, in its **deny-only** form (`PluginPins.CheckPolicies`): an array of
-    `{action, resource, effect}` entries whose `action` is one of 2.4.2's `Config.InfoEncoded` deny actions
-    (`provider.use`, `tool.use`, `integration.connect`, `integration.use`, `mcp.use`, `skill.use`, `plugin.use`,
-    `websearch.use`), whose `resource` is a plain string and whose `effect` is exactly `"deny"` — an allow would
-    grant a tool or provider the floor does not, and a deny can never allow anything or load code, so the trusted
-    config widens this far (for example `{"action": "tool.use", "resource": "opencode_worktree_remove", "effect":
-    "deny"}`; the floor carries the same deny, `FloorV2.WorktreeTools`). Any other `policies` shape refuses;
-  - a `plugins` entry `-<id>` that removes a plugin by id (`PluginPins.CheckRemoval`, the loader's
-    `HX-M7-plugin-load` form): the id is a plain plugin-id string (at most 200 characters of `A-Z a-z 0-9 @ / . _ -`)
-    that names none of the version's pinned plugins — removing the guard or the reload plugin refuses with its own
-    sentence; any other form stays refused.
+- **#239, the ruling as re-derived in vf5 (vt2 measured the first belt inert): the floor refuses the removal route a
+  model can reach.** The measured request of `opencode_worktree_remove` is `{edit, [<the worktree's path>]}` — the
+  path relative to the location when the worktree sits at or under it, the absolute path otherwise
+  (HX-239-worktree-remove); the rule engine decides by the last rule whose action and resource glob match, so such a
+  request is the same shape as a file edit and no rule keyed on the action alone can tell them apart. The ruling's
+  first belt — the floor's `{tool.use, <name>, deny}` rules (`FloorV2.WorktreeTools`, `FloorV2.PolicyAction`) and the
+  matching config routes — is **measured inert**: vt2 (`GuardMeasureCases.HX_239_worktree_remove_floorAsync` (b),
+  guard unloaded, the tool.use denies in the floor) watched the call evaluate `edit` to `allow` and remove the
+  worktree; 2.4.2 never evaluates a session ruleset's `tool.use` entries against a tool call, and its own tool-offer
+  filter hides a tool only when the action's rules carry no effect but `deny` (which would deny every edit). Those
+  floor rules are removed, and the config widening they premised is reverted (V3, below). What the floor does
+  instead (`FloorV2.AddFileDenies`): it denies, for every edit-like action, the **worktree base 2.4.2's tools create
+  worktrees under** — the loader default `<data>/worktree/<project id>` under the v2 home's XDG data folder, the only
+  base an accepted launch can have (V3 refuses a config `worktree.directory` key, and the project config is switched
+  off). The tool removes only a worktree in 2.4.2's own saved inventory and evaluates its request before it removes,
+  and a worktree outside the session's location is asked by its **absolute path**: so every worktree the model can
+  create (`worktree_create` names a worktree, never a directory) is asked under the v2 home and refused by the
+  scoped deny (the whole-v2-home deny behind it), and a directory in no inventory fails in the tool itself ("it is
+  not a worktree of this project"). The guard's `execute.before` refusal of a tool it does not know stays as the
+  second belt, and the launch checks of the floor pack (the guard listed active before and after the run) stand.
+  **Stated limit (the case pins it):** a worktree the API created at an explicit directory — `POST /api/worktree`
+  takes one, and the harness case creates its target that way — sits wherever its creator chose, and an in-location
+  request for it is a plain `edit` on a path, which no rule can refuse without refusing file edits. Creating one
+  needs the server password — the holder could as well create an unrestricted session — and no model tool names a
+  directory, so the route is outside a worker's reach; the floor cannot refuse it, and the case keeps that limit
+  measured.
 - **#351, the sweep:** a lost guard no longer stops nothing mid-run. While the run client works, the launcher
   re-verifies every 30 s (`V2Client.SweepStep`) that the guard is still active for the session's location and that
   the answer is still for it, with the pinned set intact — one `GET /api/plugin?location[directory]=<the session's
   directory>` per tick (`V2WorkerChecks.SweepTickAsync`, the same check the create-time and post-run checks make). A
   definitive failure (a `LaunchException`: the guard no longer active, an answer for another location, a plugin
   outside the pinned set) is kept once as `V2Client.GuardLost`, the session is stopped like any other stop (N1), and
-  the run is never a success — the same way the post-run check fails it (m8). A transport failure (the server did
-  not answer) is not a verdict: it is logged and the next tick reads again; the post-run check still decides.
-  Stated limit: the sweep widens the mid-run window to one tick (30 s); the check itself is the P2 check, so its
-  own stated limits (a session created by something other than the launcher) stand.
+   the run is never a success — the same way the post-run check fails it (m8). A transport failure is not a verdict:
+   it is logged and the next tick reads again; the post-run check still decides. What a transport failure is (round 2,
+   so one bad tick does not error the run): a socket error (`HttpRequestException` or `IOException`), the exit-8
+   refusal `V2Call` wraps every timeout, socket failure and refused password in (`LaunchRefusedException`,
+   `LaunchRefused.ServerDown`), and a 5xx answer (an HTTP status of 500 or more, the server restarting under the run,
+   as L3 reads it). A definitive refusal — any other `LaunchException`: the guard no longer active, an answer for
+   another location, a plugin outside the pinned set, a 4xx — stops the run.
+   Stated limit: the sweep widens the mid-run window to one tick (30 s); the check itself is the P2 check, so its
+   own stated limits (a session created by something other than the launcher) stand. The ride-out itself is bounded
+   (round 3, `V2Client.MaxBlindTicks` = 4): after four consecutive ticks with no answer — about two minutes of
+   `SweepStep` — the launcher stops the run with the same verdict, for a server that cannot be read that long cannot
+   vouch for the guard; a shorter outage (the server restarting under the run) still rides out to the next tick, and
+   the post-run check decides either way.
 - **#234, the git-copy mode:** a git-writing profile can commit again (the old allow-list `Limit` is closed by the
   ruling). The Git section below is rewritten for it: the allow-list binds are gone, worker git writes a private
   `GIT_DIR` copy under the run dir, and the launcher imports the copy into the real git dir after the run with the
@@ -1954,10 +1986,24 @@ watch found no tampering (an untrusted repository takes nothing), the launcher i
   (pinned git, the two object variables set for the read), and its tree (`ls-tree -r`) must hold no gitlink (mode
   `160000`): a staged gitlink is the nested-repository route (N2), so a commit carrying one is refused and nothing
   is imported;
-- the copy's objects are copied into the real common dir: loose objects under `<2 hex>/<38 hex>` and
-  `pack-<40 hex>.(pack|idx|rev|bitmap|promisor|mtimes)` under `objects/pack`, each a regular file (never a link) of
-  exactly that name — any other entry in the copy's objects refuses the import; a destination that already exists is
-  kept (objects are content-addressed);
+- the copy's objects are accepted through a staging folder (round 3: `<runDir>/sandbox/git-import`, made by the
+  launcher and deleted after the import, every rejected or superseded staged file with it — nothing reaches the real
+  store before it is accepted). Every entry under `objects/` is examined and copied there first (the loose folders
+  `<2 hex>/` included, round 2; before it, only `objects/` and `objects/pack` themselves were listed, so a normal
+  commit's loose objects were never imported at all), then verified, then moved into the real common dir: a loose
+  object `<2 hex>/<38 hex>` is inflated (git's zlib wrap) and accepted only when the SHA-1 of its
+  `<type> <size>\0<content>` is its name — git's own rule for a loose object, so a renamed or edited one refuses; a
+  pack `pack-<40 hex>.pack` is accepted only by git, `git index-pack --strict --fsck-objects` over the staged copy
+  (pinned env per `Git.Pin`: the safe options, global and system config off, `GIT_CONFIG_NOSYSTEM`) run in a
+  launcher-made temp git dir under the staging folder with the real objects dir as its alternate, so fsck resolves
+  cross-pack links and nothing of the real store is written; on success the pack's name must be the checksum git
+  just verified, the `.idx` git wrote beside it is taken instead of the worker's own, and the pack and that `.idx`
+  move into the real store; a `.rev` is accepted only beside its own accepted pack and only when its trailing
+  checksum is the SHA-1 of its content and the pack checksum it carries is that pack's; `.mtimes`, `.promisor` and
+  `.bitmap` and any other entry — a subfolder included — refuse the import, and an `.idx` whose pack is not in the
+  copy refuses (an `.idx` alone can map any object name to any content); each file a regular file (never a link) of
+  exactly that name; a destination that already exists is kept (objects are content-addressed); a pack git refuses
+  (corrupt, a broken link, a thin pack's unresolved deltas, fsck anomalies) refuses the import;
 - the real branch must still be at its launch-time sha (a branch that moved during the run refuses: the worker's
   commit would drop someone else's), and then the launcher lands the commit with
   `git update-ref refs/heads/<branch> <sha> <launch sha>`, pinned (`Git.Pin`: the git dir, the work tree and the
@@ -1966,7 +2012,9 @@ watch found no tampering (an untrusted repository takes nothing), the launcher i
 
 The copy's `index` is deliberately never imported: a crafted index could stage a gitlink the launch-time submodule
 refusal cannot vouch for; the commit's tree is checked instead, which the import reads before it lands anything.
-Every check failure is a note, never a throw, and never a failed run. The import never touches the real config,
+Every refusal is a note and fails the run (round 2): the launcher turns the import's why into the error the
+session's end would have given it — the run is never a success when the worker's commit did not land, because the
+worker's report may name it. The import never throws, and it never touches the real config,
 hooks, `HEAD`, index or any other ref of the real git dir, which stays read-only to the sandbox the whole time.
 After the run the launcher still looks for a symlink under the folders git writes loose objects and reflogs into
 (`logs/` of the git dir, `logs/` and `objects/` of the common dir; `WriteScope.GitSymlinks`): the sandbox can no
@@ -2169,22 +2217,19 @@ the password file read.
   home: an npm entry (`name@1.2.3`, a range, `@latest`, a tag, url, git or `file:` specifier, a bare name) refuses,
   as opencode would install it with `bun install` into a `node_modules` nothing hashes (and the plugin updater runs
   every 24 h). An object-form entry refuses. A plugin folder is self-contained: it imports nothing but its own files
-  and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
-  top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp`, `snapshots` and
-  `policies` (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp` and `snapshots`; the operator may
-  add `provider` and `policies`); any other key refuses, as
-  several run programs or install unpinned packages (`mcp`, `experimental.hook`). **`policies`, when present, is
-  accepted only in its deny-only form** (the 2026-12-07 #239/#351 ruling; `PluginPins.CheckPolicies`): an array of at
-  most 50 entries, each an object holding only `action`, `resource` and `effect`, with `action` one of 2.4.2's
-  `Config.InfoEncoded` deny actions (`provider.use`, `tool.use`, `integration.connect`, `integration.use`, `mcp.use`,
-  `skill.use`, `plugin.use`, `websearch.use`), `resource` a plain string of at most 500 characters and `effect`
-  exactly `"deny"` — a deny can never allow anything or load code, so the trusted config widens this far (it is how
-  the worktree tools are refused without the guard: `{"action": "tool.use", "resource": "opencode_worktree_remove",
-  "effect": "deny"}`, the floor carrying the same denies, `FloorV2.WorktreeTools`); an allow effect, another key, an
-  over-long array or resource, or any other shape refuses. Likewise a `plugin`/`plugins` entry `-<id>` (a plugin
-  removal by id, the loader's `HX-M7-plugin-load` form) is accepted when the id is a plain plugin-id string (at most
-  200 characters of `A-Z a-z 0-9 @ / . _ -`) naming none of the version's pinned plugins (removing the guard or the
-  reload plugin refuses); any other form refuses (`PluginPins.CheckRemoval`). **`formatter`, `lsp` and
+   and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
+   top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp`, `snapshots` and
+   `compaction` (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp` and `snapshots`; the operator may
+   add `provider`); any other key refuses, as
+   several run programs or install unpinned packages (`mcp`, `experimental.hook`). **`policies` refuses like any
+   other key** (#239, re-derived in vf5): the deny-only form was accepted by the 2026-12-07 ruling as a
+   configuration that keeps 2.4.2's worktree tools away without the guard, and vt2 measured the premise false —
+   2.4.2 never evaluates a ruleset's (or the config's) `tool.use` entries against a tool call, so a `policies` deny
+   refuses nothing; the floor's own scoped edit deny (FloorV2.AddFileDenies, the #239 paragraph above) refuses the
+   removal route regardless of user config, so no configuration is needed and none is accepted for it (fail
+   closed). Likewise a `plugin`/`plugins` entry `-<id>` (a plugin removal by id, the loader's `HX-M7-plugin-load`
+   form) refuses: the same measured premise stood behind its acceptance, and removing a plugin by id is a
+   configuration nothing needs — every entry must name a pinned, hashed folder. **`formatter`, `lsp` and
   `snapshots` must each be present and exactly `false`** (any other value, an object included, or the key absent
   refuses): with their defaults the server runs its built-in formatters and LSP servers on the files a worker wrote,
   outside the tool-shell sandbox, as the server (v1: an edit runs `bun x prettier` from the project's

@@ -1442,10 +1442,16 @@ internal sealed class LaunchRun
         CheckGitAppeared();
         // #234: the private git dir copy of a git-writing profile is imported before the changed-files
         // pass sees the repository — never when the metadata watch found tampering (the repository is then
-        // out of scope, and the import writes nothing into it).
+        // out of scope, and the import writes nothing into it). A refused or failed import fails the run
+        // (#234 round 2): the worker's report may name a commit that did not land, so the run must not stay
+        // a success; it gets the error the session's end would have given it, and the notes carry why.
         if (_v2Client is { } client)
         {
-            _ = await client.ImportGitCopyAsync(trusted: _gitTamper.Count is 0, _notes).ConfigureAwait(false);
+            string? failedImport = await client.ImportGitCopyAsync(trusted: _gitTamper.Count is 0, _notes).ConfigureAwait(false);
+            if (failedImport is not null)
+            {
+                _v2Status ??= "error";
+            }
         }
 
         await SnapshotChangedAsync().ConfigureAwait(false);

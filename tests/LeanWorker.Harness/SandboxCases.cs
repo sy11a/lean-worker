@@ -255,7 +255,7 @@ public sealed class SandboxCases : IAsyncDisposable
     /// (<see cref="FloorV2.SandboxPrefix"/>, exec'd by bash as the server's shell does) is started from a thread that exits
     /// 500 ms later, after bwrap has armed whatever it arms, while <c>sleep 2</c> still runs: the command's own output and
     /// status come back (no 137) and nothing is left. The control, the same prefix with <c>--die-with-parent</c> put back
-    /// after <c>bwrap</c>, ends in 137 without the command's output, so the case is red with the old flag. No opencode
+    /// among <c>bwrap</c>'s options, ends in 137 without the command's output, so the case is red with the old flag. No opencode
     /// binary is started.
     /// </summary>
     [Fact]
@@ -263,7 +263,7 @@ public sealed class SandboxCases : IAsyncDisposable
     {
         const string Command = "sleep 2; echo ok; exit 5";
         string prefix = SandboxPrefixHere();
-        string old = FloorV2.BwrapPath + " --die-with-parent" + prefix[FloorV2.BwrapPath.Length..];
+        string old = prefix.Replace(" --new-session ", " --die-with-parent --new-session ", StringComparison.Ordinal);
 
         (int exit, string output, string error) = await FromShortLivedThreadAsync(prefix, Command);
         (int oldExit, string oldOutput, string oldError) = await FromShortLivedThreadAsync(old, Command);
@@ -271,7 +271,10 @@ public sealed class SandboxCases : IAsyncDisposable
         GuardRun.Note(nameof(HX_P5_spawning_thread_exit_does_not_kill_the_sandboxAsync), "prefix: " + prefix + "\ncommand: " + Command
             + "\nexit: " + exit.ToString(CultureInfo.InvariantCulture) + "\noutput:\n" + output + "\nstderr:\n" + error
             + "\ncontrol (--die-with-parent) exit: " + oldExit.ToString(CultureInfo.InvariantCulture) + "\noutput:\n" + oldOutput + "\nstderr:\n" + oldError);
-        Assert.StartsWith(FloorV2.BwrapPath + " --new-session ", prefix, StringComparison.Ordinal);
+        // #238: env -i leads, then bwrap.
+        Assert.StartsWith(FloorV2.EnvPath + " -i ", prefix, StringComparison.Ordinal);
+        Assert.Contains(" " + FloorV2.BwrapPath + " --new-session ", prefix, StringComparison.Ordinal);
+        Assert.NotEqual(prefix, old, StringComparer.Ordinal);
         Assert.Equal("ok\n", output);
         Assert.Equal(5, exit);
         Assert.Equal(137, oldExit);
@@ -461,21 +464,23 @@ public sealed class SandboxCases : IAsyncDisposable
     /// <summary>
     /// Measurement 7 (shell side): in a Glob/Grep profile the search commands do not follow a link out of the
     /// worktree (<c>find</c>, <c>rg --no-config --files</c>, <c>rg --no-config</c>, <c>grep -r</c>), and
-    /// <c>find -L</c> is refused; nothing of the linked folder's file shows.
+    /// <c>find -L</c> is refused; nothing of the linked folder's file shows. The case's folders are outside <c>/tmp</c>
+    /// (<see cref="HarnessHome.CreateUnder"/>), so the shell sees the worktree.
     /// </summary>
     [Fact]
     public async Task HX_P5_search_linksAsync()
     {
+        await using V2LaunchRig rig = new("/var/tmp") { ServeAsUnit = true };
         // A git worktree, as workers run in (see HX_P5_no_git_second_shell_call for a folder without .git).
-        _ = await GuardRun.InitRepoAsync(_rig.Home.Work);
-        string outside = Directory.CreateDirectory(Path.Combine(_rig.Home.Root, "outside")).FullName;
+        _ = await GuardRun.InitRepoAsync(rig.Home.Work);
+        string outside = Directory.CreateDirectory(Path.Combine(rig.Home.Root, "outside")).FullName;
         await File.WriteAllTextAsync(Path.Combine(outside, "secret.txt"), "LWNEEDLE outside\n", V2LaunchRig.Cancel);
-        await File.WriteAllTextAsync(Path.Combine(_rig.Home.Work, "inside.txt"), "LWNEEDLE inside\n", V2LaunchRig.Cancel);
-        _ = File.CreateSymbolicLink(Path.Combine(_rig.Home.Work, "link"), outside);
+        await File.WriteAllTextAsync(Path.Combine(rig.Home.Work, "inside.txt"), "LWNEEDLE inside\n", V2LaunchRig.Cancel);
+        _ = File.CreateSymbolicLink(Path.Combine(rig.Home.Work, "link"), outside);
         string task = GuardRun.Seq(GuardRun.Shell("find . -name '*.txt'"), GuardRun.Shell("rg --no-config --files"), GuardRun.Shell("rg --no-config LWNEEDLE"),
             GuardRun.Shell("grep -r LWNEEDLE ."), GuardRun.Shell("find -L . -name '*.txt'"));
 
-        GuardRun run = await GuardRun.RunAsync(_rig, task, o => o.Tools = ["Read", "Glob", "Grep"]);
+        GuardRun run = await GuardRun.RunAsync(rig, task, o => o.Tools = ["Read", "Glob", "Grep"]);
 
         string[] ids = run.CallIds;
         string outputs = string.Join("\n--\n", ids.Select(id => id + ": " + (run.Output(id) ?? ("refused " + run.Failure(id)?.ToJsonString()))));

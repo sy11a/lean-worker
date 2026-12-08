@@ -94,6 +94,12 @@ public sealed class FloorV2Tests : IDisposable
 
     private static int LastWritableBind(string[] tokens) => Array.LastIndexOf(tokens, "--bind");
 
+    private static string[] WritableSources(string[] tokens) =>
+        [.. Enumerable.Range(0, tokens.Length - 1).Where(i => tokens[i] is "--bind").Select(i => tokens[i + 1])];
+
+    private static string Tail(SandboxPaths paths) =>
+        " -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell 35< " + paths.Seccomp;
+
     // ---- the floor's order ----
 
     [Fact]
@@ -288,6 +294,29 @@ public sealed class FloorV2Tests : IDisposable
         Assert.True(rules.IndexOf((action, _home + "/**", "deny")) > lastGrant);
     }
 
+    /// <summary>
+    /// #239: the worktree base of 2.4.2's worktree tools is denied by name, with and without <c>/**</c>, for every form
+    /// of the v2 home (as written and resolved), after the last grant. The v2 home's own <c>/**</c> deny covers the same
+    /// paths, so only this test turns red when these two resources go.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(EditActions))]
+    public void Every_write_action_is_denied_the_worktree_base_under_every_form_of_the_v2_home(string action)
+    {
+        string link = Path.Combine(_dirs.Create("lw-fv2-wtlink"), "home");
+        _ = Directory.CreateSymbolicLink(link, _home);
+
+        List<(string Action, string Resource, string Effect)> rules = Rules(FloorV2.Build(Spec(["Read", "Edit", "Write", "Bash"]), Paths(home: link)));
+
+        int lastGrant = rules.FindLastIndex(r => r.Effect is not "deny");
+        Assert.All(new[] { link, _home }, home =>
+        {
+            string baseFolder = home + "/.local/share/opencode/worktree";
+            Assert.True(rules.IndexOf((action, baseFolder, "deny")) > lastGrant, baseFolder);
+            Assert.True(rules.IndexOf((action, baseFolder + "/**", "deny")) > lastGrant, baseFolder + "/**");
+        });
+    }
+
     [Fact]
     public void The_write_actions_are_every_candidate_name_and_the_read_actions_include_the_walking_ones()
     {
@@ -340,9 +369,10 @@ public sealed class FloorV2Tests : IDisposable
     //
     // These check that FloorV2.WorktreeActions is emitted as the floor says, not that it protects anything. HX-239
     // (tests/LeanWorker.Harness/MEASURED.md) measured that 2.4.2's opencode_worktree_remove asks `edit` on the
-    // worktree's relative path, which none of these actions match: the denies are inert. A floor cannot refuse the
-    // removal without refusing file edits; the guard's execute.before refusal of a tool it does not know is the only
-    // refusal (the guard runner's #239 case, GuardMeasureCases.HX_239_worktree_remove_guardedAsync).
+    // worktree's path, which none of these actions match: the denies are inert. The floor refuses the removal of a
+    // worktree under the v2 home by its file denies (the worktree base test above); for one inside the session's
+    // location it cannot without refusing file edits, and the guard's execute.before refusal of a tool it does not know
+    // is the only refusal (the guard runner's #239 case, GuardMeasureCases.HX_239_worktree_remove_guardedAsync).
 
     /// <summary>
     /// The redundant belt (#239): the worktree actions name the tool and are distinct, and none is the star.
@@ -454,17 +484,31 @@ public sealed class FloorV2Tests : IDisposable
     // ---- the sandbox prefix: its fixed head and tail ----
 
     [Fact]
-    public void The_prefix_starts_with_the_fixed_head_and_ends_with_bash_c()
+    public void The_prefix_starts_from_a_cleared_environment_and_ends_with_bash_c_and_the_seccomp_redirection()
     {
-        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), Paths()));
+        SandboxPaths paths = Paths();
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), paths));
         string[] script = Tokens("'" + FloorV2.ShellScript + "'");
 
         Assert.Equal(
-            [FloorV2.BwrapPath, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys"],
-            t.Take(15), StringComparer.Ordinal);
-        Assert.Equal(["--", "/usr/bin/setpriv", "--pdeathsig", "KILL", "/bin/bash", "-c", .. script, "lean-worker-shell"], t[^(script.Length + 7)..], StringComparer.Ordinal);
+            [
+                "/usr/bin/env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "SHELL=/bin/bash",
+                "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_COUNT=7",
+                "GIT_CONFIG_KEY_0=submodule.recurse", "GIT_CONFIG_VALUE_0=false",
+                "GIT_CONFIG_KEY_1=diff.ignoreSubmodules", "GIT_CONFIG_VALUE_1=all",
+                "GIT_CONFIG_KEY_2=status.submoduleSummary", "GIT_CONFIG_VALUE_2=false",
+                "GIT_CONFIG_KEY_3=core.fsmonitor", "GIT_CONFIG_VALUE_3=",
+                "GIT_CONFIG_KEY_4=core.hooksPath", "GIT_CONFIG_VALUE_4=/dev/null",
+                "GIT_CONFIG_KEY_5=protocol.file.allow", "GIT_CONFIG_VALUE_5=never",
+                "GIT_CONFIG_KEY_6=core.untrackedCache", "GIT_CONFIG_VALUE_6=false",
+                "GIT_CONFIG_GLOBAL=" + _home + "/.gitconfig",
+                FloorV2.BwrapPath, "--new-session", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--seccomp", "35",
+                "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--ro-bind", "/sys", "/sys",
+            ],
+            t.Take(38), StringComparer.Ordinal);
+        Assert.Equal(["--", "/usr/bin/setpriv", "--pdeathsig", "KILL", "/bin/bash", "-c", .. script, "lean-worker-shell", "35<", paths.Seccomp], t[^(script.Length + 9)..], StringComparer.Ordinal);
         Assert.Equal("/usr/bin/bwrap", FloorV2.BwrapPath);
-        Assert.Equal(FloorV2.InnerShell, t[^(script.Length + 3)]);
+        Assert.Equal(FloorV2.InnerShell, t[^(script.Length + 5)]);
     }
 
     /// <summary>
@@ -481,7 +525,7 @@ public sealed class FloorV2Tests : IDisposable
         Assert.DoesNotContain("--die-with-parent", prefix, StringComparison.Ordinal);
         Assert.DoesNotContain("die-with-parent", t, StringComparer.Ordinal);
         Assert.Equal(["/usr/bin/setpriv", "--pdeathsig", "KILL"], FloorV2.PidOneDeathSignal, StringComparer.Ordinal);
-        Assert.EndsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
+        Assert.EndsWith(Tail(Paths()), prefix, StringComparison.Ordinal);
         _ = Assert.Single(t, x => x is "/usr/bin/setpriv");
         _ = Assert.Single(t, x => x is "--pdeathsig");
         Assert.Equal(Array.IndexOf(t, "--") + 1, Array.IndexOf(t, "/usr/bin/setpriv"));
@@ -503,7 +547,7 @@ public sealed class FloorV2Tests : IDisposable
         Assert.Equal("/bin/bash -c \"$1\"; s=${PIPESTATUS[0]}; kill -KILL -1 2>&-; exit $s", FloorV2.ShellScript);
         Assert.DoesNotContain("/dev/null", FloorV2.ShellScript, StringComparison.Ordinal);
         Assert.Equal("lean-worker-shell", FloorV2.ShellScriptName);
-        Assert.EndsWith(" -- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c '" + FloorV2.ShellScript + "' lean-worker-shell", prefix, StringComparison.Ordinal);
+        Assert.EndsWith(Tail(Paths()), prefix, StringComparison.Ordinal);
         Assert.Equal(1, prefix.Split(" -- ").Length - 1);
     }
 
@@ -520,13 +564,15 @@ public sealed class FloorV2Tests : IDisposable
         Assert.DoesNotContain(c, FloorV2.ShellScript, StringComparison.Ordinal);
 
     [Fact]
-    public void A_command_is_the_outer_scripts_one_quoted_argument_after_its_name()
+    public void A_command_is_the_one_quoted_word_after_the_seccomp_redirection_so_the_scripts_first_argument()
     {
-        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), Paths());
+        SandboxPaths paths = Paths();
+        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), paths);
         const string command = "echo '" + FloorV2.ShellScript + "' lean-worker-shell; exit 3";
 
         Assert.Equal(prefix + " " + FloorV2.Quote(command), FloorV2.Wrapped(prefix, command));
-        Assert.EndsWith(" lean-worker-shell " + FloorV2.Quote(command), FloorV2.Wrapped(prefix, command), StringComparison.Ordinal);
+        // bash takes the redirection out of the argument list, so the quoted word follows the script's name as $1.
+        Assert.EndsWith(" lean-worker-shell 35< " + paths.Seccomp + " " + FloorV2.Quote(command), FloorV2.Wrapped(prefix, command), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -545,13 +591,17 @@ public sealed class FloorV2Tests : IDisposable
         }
 
         string checks = File.ReadAllText(Path.Combine(dir!.FullName, "skills", "lean-worker", "launcher", "V2WorkerChecks.cs"));
-        string[] probe = [.. t[1..4], .. t[5..12], "--"];
+        string[] head = t[(Array.IndexOf(t, FloorV2.BwrapPath) + 1)..];
 
-        Assert.Equal(["--new-session", "--unshare-pid", "--as-pid-1"], t[1..4], StringComparer.Ordinal);
-        Assert.Equal("--unshare-ipc", t[4]);
-        Assert.Equal(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"], t[5..12], StringComparer.Ordinal);
-        // #343: the probe starts pid 1 through the prefix's setpriv (FloorV2.PidOneDeathSignal), so a host without it fails.
-        Assert.Contains("[" + string.Join(", ", probe.Select(x => "\"" + x + "\"")) + ", .. FloorV2.PidOneDeathSignal, \"/bin/true\"]", checks, StringComparison.Ordinal);
+        Assert.Equal(["--new-session", "--unshare-pid", "--as-pid-1"], head[..3], StringComparer.Ordinal);
+        Assert.Equal(["--unshare-ipc", "--seccomp", "35"], head[3..6], StringComparer.Ordinal);
+        Assert.Equal(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"], head[6..13], StringComparer.Ordinal);
+        // #334: the probe installs the filter too; #343: it starts pid 1 through the prefix's setpriv
+        // (FloorV2.PidOneDeathSignal), so a host without either fails.
+        string probe = string.Join(", ", head[..3].Select(x => "\"" + x + "\""))
+            + ", \"--seccomp\", FloorV2.SeccompFd.ToString(CultureInfo.InvariantCulture), "
+            + string.Join(", ", head[6..13].Select(x => "\"" + x + "\""));
+        Assert.Contains("[" + probe + ", \"--\", .. FloorV2.PidOneDeathSignal, \"/bin/true\"]", checks, StringComparison.Ordinal);
         Assert.DoesNotContain("die-with-parent", checks, StringComparison.Ordinal);
     }
 
@@ -571,11 +621,10 @@ public sealed class FloorV2Tests : IDisposable
         { "the sandbox dies with the outer bwrap (pid 1's parent-death signal, #343)", "-- /usr/bin/setpriv --pdeathsig KILL /bin/bash -c" },
         { "a background process does not outlive its call (the outer script is the namespace's pid 1, #331)", "--unshare-pid --as-pid-1" },
         { "no System V IPC with the server", "--unshare-ipc" },
-        { "no password variable", "--unsetenv OPENCODE_PASSWORD --unsetenv OPENCODE_SERVER_PASSWORD" },
-        { "no user bus address", "--unsetenv XDG_RUNTIME_DIR --unsetenv DBUS_SESSION_BUS_ADDRESS" },
-        // #335: a non-interactive bash sources the file BASH_ENV (ENV in sh mode) names; both unset, right after the
-        // user bus address and right before HOME (the guard's checkShape takes exactly this order).
-        { "no startup file for a non-interactive shell (#335)", "--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv BASH_ENV --unsetenv ENV --setenv HOME <sh>" },
+        // #238: no password variable, user bus address, BASH_ENV or ENV (#335) as none of the server's environment is
+        // inherited (The_cleared_head_never_names_the_variable).
+        { "none of the server's environment (#238)", "/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin SHELL=/bin/bash" },
+        { "no ptrace or process_vm_writev inside the sandbox (#334)", "--unshare-ipc --seccomp 35" },
         { "the worktree writable", "--bind <wt> <wt>" },
         { "its .opencode an empty read-only folder", "--tmpfs <wt>/.opencode --remount-ro <wt>/.opencode" },
         { "a per-run /tmp", "--bind <tmp> /tmp" },
@@ -604,9 +653,11 @@ public sealed class FloorV2Tests : IDisposable
     [Fact]
     public void Every_hiding_mount_comes_after_the_last_writable_bind()
     {
-        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), Paths()));
+        SandboxPaths paths = Paths();
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), paths));
         int lastBind = LastWritableBind(t);
 
+        Assert.InRange(IndexOf(t, "--bind", paths.GitCopy, paths.GitCopy), 0, lastBind);
         Assert.True(IndexOf(t, "--tmpfs", _home) > lastBind);
         Assert.True(IndexOf(t, "--tmpfs", Path.GetDirectoryName(_passwordFile)!) > lastBind);
         string runtime = "/run/user/" + NativeMethods.EffectiveUid().ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -615,7 +666,7 @@ public sealed class FloorV2Tests : IDisposable
             Assert.True(IndexOf(t, "--tmpfs", runtime, "--remount-ro", runtime) > lastBind, "the user bus folder is not hidden after the binds");
         }
 
-        Assert.True(Array.IndexOf(t, "--unsetenv") > lastBind);
+        Assert.True(Array.IndexOf(t, "--setenv") > lastBind);
     }
 
     [Fact]
@@ -637,12 +688,39 @@ public sealed class FloorV2Tests : IDisposable
     }
 
     [Fact]
-    public void The_git_pins_are_kept_neither_set_nor_unset()
+    public void The_git_pins_are_set_back_in_the_cleared_environment()
     {
-        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"]), Paths());
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"]), Paths()));
+        string[] head = t[2..Array.IndexOf(t, FloorV2.BwrapPath)];
 
-        Assert.DoesNotContain("GIT_CONFIG", prefix, StringComparison.Ordinal);
-        Assert.DoesNotContain("SHELL", prefix, StringComparison.Ordinal);
+        Assert.Contains("GIT_CONFIG_NOSYSTEM=1", head, StringComparer.Ordinal);
+        Assert.Contains("GIT_CONFIG_GLOBAL=" + _home + "/.gitconfig", head, StringComparer.Ordinal);
+        Assert.Contains("GIT_CONFIG_COUNT=" + V2Home.ServerGitPins.Count.ToString(System.Globalization.CultureInfo.InvariantCulture), head, StringComparer.Ordinal);
+        for (int n = 0; n < V2Home.ServerGitPins.Count; n++)
+        {
+            string i = n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Assert.Contains("GIT_CONFIG_KEY_" + i + "=" + V2Home.ServerGitPins[n].Key, head, StringComparer.Ordinal);
+            Assert.Contains("GIT_CONFIG_VALUE_" + i + "=" + V2Home.ServerGitPins[n].Value, head, StringComparer.Ordinal);
+        }
+
+        // No git variable after the head: a profile that does not write git gets no GIT_DIR.
+        Assert.DoesNotContain(t[Array.IndexOf(t, FloorV2.BwrapPath)..], x => x.StartsWith("GIT_", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("OPENCODE_PASSWORD")]
+    [InlineData("OPENCODE_SERVER_PASSWORD")]
+    [InlineData("XDG_RUNTIME_DIR")]
+    [InlineData("DBUS_SESSION_BUS_ADDRESS")]
+    [InlineData("BASH_ENV")]
+    [InlineData("ENV")]
+    [InlineData("ANTHROPIC_API_KEY")]
+    public void The_cleared_head_never_names_the_variable(string name)
+    {
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), Paths()));
+
+        Assert.Equal([FloorV2.EnvPath, "-i"], t[..2], StringComparer.Ordinal);
+        Assert.DoesNotContain(t, x => x == name || x.StartsWith(name + "=", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -720,18 +798,19 @@ public sealed class FloorV2Tests : IDisposable
     }
 
     [Fact]
-    public void A_git_writing_profile_binds_only_the_allow_list_writable_never_head_or_index()
+    public void A_git_writing_profile_binds_only_the_private_copy_writable_never_the_real_git_dir()
     {
         string dotGit = Path.Combine(_worktree, ".git");
-        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), Paths()));
+        SandboxPaths paths = Paths();
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git commit:*)"]), paths));
 
-        string[] bound = [.. Enumerable.Range(0, t.Length - 1).Where(i => t[i] is "--bind" && t[i + 1].StartsWith(dotGit + "/", StringComparison.Ordinal)).Select(i => t[i + 1][(dotGit.Length + 1)..])];
-        Assert.Equal(["ORIG_HEAD", "COMMIT_EDITMSG", "logs", "objects", "packed-refs", "refs/heads/main"], bound, StringComparer.Ordinal);
-        Assert.All(bound, b => Assert.True(IndexOf(t, "--bind", dotGit + "/" + b, dotGit + "/" + b) > IndexOf(t, "--ro-bind", dotGit, dotGit)));
-        foreach (string never in (string[])["HEAD", "index", "config", "hooks", "info", "refs", "refs/tags"])
-        {
-            Assert.DoesNotContain(never, bound, StringComparer.Ordinal);
-        }
+        Assert.Equal([_worktree, paths.GitCopy, paths.Tmp, paths.Home], WritableSources(t), StringComparer.Ordinal);
+        Assert.True(IndexOf(t, "--bind", paths.GitCopy, paths.GitCopy) > IndexOf(t, "--ro-bind", dotGit, dotGit));
+        Assert.True(IndexOf(t,
+            "--setenv", "GIT_DIR", paths.GitCopy, "--setenv", "GIT_WORK_TREE", _worktree,
+            "--setenv", "GIT_OBJECT_DIRECTORY", paths.GitCopy + "/objects",
+            "--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", dotGit + "/objects",
+            "--") > 0, "the git environment is not the last thing before --");
     }
 
     [Fact]
@@ -757,10 +836,14 @@ public sealed class FloorV2Tests : IDisposable
         string dotGit = Path.Combine(_worktree, ".git");
         File.WriteAllText(Path.Combine(dotGit, "HEAD"), head + "\n");
 
-        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), Paths());
+        SandboxPaths paths = Paths();
+        string prefix = FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), paths);
 
         Assert.DoesNotContain(dotGit + "/refs/", prefix, StringComparison.Ordinal);
         Assert.DoesNotContain(dotGit + "/config", prefix, StringComparison.Ordinal);
+        // #234: no branch to land a commit on, so no private copy either.
+        Assert.DoesNotContain(paths.GitCopy, prefix, StringComparison.Ordinal);
+        Assert.DoesNotContain("GIT_DIR", prefix, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -897,7 +980,7 @@ public sealed class FloorV2Tests : IDisposable
     }
 
     [Fact]
-    public void A_linked_worktree_binds_its_git_dir_and_the_common_dir_read_only_and_the_shared_allow_list_from_the_common_dir()
+    public void A_linked_worktree_binds_its_git_dir_and_the_common_dir_read_only_and_writes_only_the_private_copy()
     {
         string common = Path.Combine(_worktree, ".git");
         string own = Path.Combine(common, "worktrees", "w1");
@@ -908,17 +991,156 @@ public sealed class FloorV2Tests : IDisposable
         string linked = ResolvedPath.Of(_dirs.Create("lw-fv2-linked"));
         File.WriteAllText(Path.Combine(linked, ".git"), "gitdir: " + own + "\n");
 
-        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), Paths(worktree: linked)));
+        SandboxPaths paths = Paths(worktree: linked);
+        string[] t = Tokens(FloorV2.SandboxPrefix(Spec(["Bash"], ["Bash(git:*)"]), paths));
 
         string dotGit = Path.Combine(linked, ".git");
         Assert.True(IndexOf(t, "--ro-bind", dotGit, dotGit) >= 0);
         Assert.True(IndexOf(t, "--ro-bind", own, own) >= 0);
         Assert.True(IndexOf(t, "--ro-bind", common, common) >= 0);
-        Assert.True(IndexOf(t, "--bind", own + "/logs", own + "/logs") >= 0);
-        Assert.True(IndexOf(t, "--bind", common + "/objects", common + "/objects") >= 0);
-        Assert.True(IndexOf(t, "--bind", common + "/refs/heads/run", common + "/refs/heads/run") >= 0);
-        Assert.True(IndexOf(t, "--bind", common + "/refs/heads/main", common + "/refs/heads/main") < 0);
-        Assert.True(IndexOf(t, "--bind", common + "/worktrees", common + "/worktrees") < 0);
+        Assert.Equal([linked, paths.GitCopy, paths.Tmp, paths.Home], WritableSources(t), StringComparer.Ordinal);
+        Assert.True(IndexOf(t, "--setenv", "GIT_DIR", paths.GitCopy, "--setenv", "GIT_WORK_TREE", linked) >= 0);
+        Assert.True(IndexOf(t, "--setenv", "GIT_ALTERNATE_OBJECT_DIRECTORIES", common + "/objects") >= 0);
+    }
+
+    // ---- the private git dir copy (#234) ----
+
+    [Fact]
+    public void The_private_copy_carries_head_index_and_refs_and_never_config_hooks_or_info()
+    {
+        string dotGit = Path.Combine(_worktree, ".git");
+        File.WriteAllText(Path.Combine(dotGit, "hooks", "pre-commit"), "x\n");
+        File.WriteAllText(Path.Combine(dotGit, "info", "exclude"), "x\n");
+        SandboxPaths paths = Paths();
+
+        FloorV2.GitCopySource? source = FloorV2.CreateGitCopy(paths);
+
+        Assert.Equal("main", source?.Branch);
+        IEnumerable<string> files = Directory.EnumerateFiles(paths.GitCopy, "*", SearchOption.AllDirectories);
+        string[] copied = [.. files.Select(f => Path.GetRelativePath(paths.GitCopy, f)).Order(StringComparer.Ordinal)];
+        Assert.Equal(["HEAD", "index", "packed-refs", "refs/heads/main"], copied, StringComparer.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(paths.GitCopy, "objects")));
+    }
+
+    [Fact]
+    public void A_linked_ref_refuses_the_private_copy()
+    {
+        _ = File.CreateSymbolicLink(Path.Combine(_worktree, ".git", "refs", "heads", "planted"), _passwordFile);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => FloorV2.CreateGitCopy(Paths()));
+
+        Assert.Contains("is not a regular file", ex.Message, StringComparison.Ordinal);
+    }
+
+    // ---- the seccomp filter (#334): its bytes, run the way the kernel runs a classic-BPF program ----
+
+    private const uint X64 = 0xC000003Eu;
+    private const uint Arm64 = 0xC00000B7u;
+    private const uint Ia32 = 0x40000003u;
+    private const uint Allow = 0x7fff0000u;
+    private const uint Eperm = 0x00050001u;
+
+    private static uint Verdict(byte[] filter, uint arch, uint nr)
+    {
+        uint a = 0;
+        for (int i = 0; i < filter.Length / 8;)
+        {
+            ushort code = BitConverter.ToUInt16(filter, i * 8);
+            byte jt = filter[(i * 8) + 2];
+            byte jf = filter[(i * 8) + 3];
+            uint k = BitConverter.ToUInt32(filter, (i * 8) + 4);
+            switch (code)
+            {
+                case 0x20:
+                    {
+                        a = k switch { 0 => nr, 4 => arch, _ => throw new InvalidOperationException("a load of offset " + k.ToString(System.Globalization.CultureInfo.InvariantCulture)) };
+                        i++;
+                        break;
+                    }
+
+                case 0x15:
+                    {
+                        i += 1 + (a == k ? jt : jf);
+                        break;
+                    }
+
+                case 0x35:
+                    {
+                        i += 1 + (a >= k ? jt : jf);
+                        break;
+                    }
+
+                case 0x06:
+                    return k;
+                default:
+                    throw new InvalidOperationException("an unknown opcode " + code);
+            }
+        }
+
+        throw new InvalidOperationException("the program ran off its end");
+    }
+
+    [Theory]
+    [InlineData(X64, 101u, Eperm)]            // ptrace
+    [InlineData(X64, 311u, Eperm)]            // process_vm_writev
+    [InlineData(X64, 0x40000000u, Eperm)]     // x32: the first number
+    [InlineData(X64, 0x40000209u, Eperm)]     // x32 ptrace (521)
+    [InlineData(X64, 0x3FFFFFFFu, Allow)]
+    [InlineData(X64, 0u, Allow)]
+    [InlineData(X64, 117u, Allow)]            // Arm64's ptrace number is another call here
+    [InlineData(Ia32, 26u, Eperm)]            // int 0x80 ptrace
+    [InlineData(Ia32, 348u, Eperm)]           // int 0x80 process_vm_writev
+    [InlineData(Ia32, 0u, Eperm)]             // every call of an emulation table
+    [InlineData(Arm64, 117u, Eperm)]
+    [InlineData(Arm64, 271u, Eperm)]
+    [InlineData(Arm64, 101u, Allow)]
+    [InlineData(Arm64, 0u, Allow)]
+    public void The_seccomp_filter_decides_by_architecture_first_and_then_by_number(uint arch, uint nr, uint verdict) =>
+        Assert.Equal(verdict, Verdict(FloorV2.SeccompFilter(), arch, nr));
+
+    [Fact]
+    public void The_seccomp_filter_is_fourteen_instructions_that_load_the_architecture_first()
+    {
+        byte[] filter = FloorV2.SeccompFilter();
+
+        Assert.Equal(14 * 8, filter.Length);
+        Assert.Equal([0x20, 0, 0, 0, 4, 0, 0, 0], filter[..8]);
+        Assert.Equal(0x06, filter[^8]);
+    }
+
+    [Fact]
+    public void The_sandbox_folders_hold_the_seccomp_filter_written_over_a_planted_link_without_following_it()
+    {
+        SandboxPaths paths = Paths();
+        _ = Directory.CreateDirectory(paths.Root);
+        _ = File.CreateSymbolicLink(paths.Seccomp, _passwordFile);
+
+        FloorV2.CreateSandboxFolders(paths);
+
+        Assert.Equal(FloorV2.SeccompFilter(), File.ReadAllBytes(paths.Seccomp));
+        Assert.Null(new FileInfo(paths.Seccomp).LinkTarget);
+        Assert.Equal("pw\n", File.ReadAllText(_passwordFile));
+    }
+
+    /// <summary>
+    /// #334: the one <c>ptrace_scope</c> row that has a seam, this host's: refused below 1, accepted from 1.
+    /// </summary>
+    [Fact]
+    public void The_ptrace_scope_check_answers_for_this_hosts_value()
+    {
+        const string file = "/proc/sys/kernel/yama/ptrace_scope";
+        int? scope = File.Exists(file) ? int.Parse(File.ReadAllText(file).Trim(), System.Globalization.CultureInfo.InvariantCulture) : null;
+
+        string? problem = V2WorkerChecks.PtraceScopeProblem();
+
+        if (scope >= 1)
+        {
+            Assert.Null(problem);
+        }
+        else
+        {
+            Assert.Contains("(#334)", problem, StringComparison.Ordinal);
+        }
     }
 
     // ---- RefuseOverlaps (m3) and the paths the prefix takes ----

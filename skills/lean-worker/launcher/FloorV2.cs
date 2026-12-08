@@ -16,22 +16,32 @@
 // `*.opencode/plugin*` included (#236).
 //
 // Worktree tools (#239): 2.4.2 offers `opencode_worktree_remove` to the model, and its permission request is
-// `{edit, [<the worktree's path relative to the location>]}` (HX-239-worktree-remove), the same action and resource
-// shape as a file edit. The floor cannot tell a worktree removal from an edit, so a profile that allows `edit` lets the
-// floor allow it: the guard's execute.before refusal of a tool it does not know is the only refusal, and the launcher
-// runs a worker only after GET /api/plugin lists the guard active for the session's location (V2WorkerChecks,
-// V2Client.RunAsync). WorktreeActions is a redundant belt: the `*` deny already denies those names, and 2.4.2 uses none.
-// The 2026-12-07 ruling adds the policy-level belt: the floor denies the tools themselves (`{tool.use, <name>, deny}`,
-// WorktreeTools) after every allow, and the operator's global config may carry the same refusal (`policies`, accepted
-// by PluginPins) or remove the built-in provider (`-<id>`), so the floor alone keeps the tool away without the guard.
+// `{edit, [<the worktree's path>]}` — the path relative to the location when the worktree sits at or under it, the
+// absolute path otherwise (HX-239-worktree-remove; vt2 measured both the key and the inertness of a `tool.use` deny).
+// The tool removes only a worktree in 2.4.2's own saved inventory, and the only base its tools create worktrees under
+// is the loader default `<data>/worktree/<project id>` under the v2 home (a config `worktree.directory` would move it:
+// V3 refuses that key, and the project config is switched off), so every worktree the model can create and remove
+// (`worktree_create` names a worktree, never a directory) sits there, and the removal's out-of-location request
+// carries the absolute path as its resource: the floor denies that base for every edit-like action (AddFileDenies) and
+// so refuses it alone. The `{tool.use, <name>, deny}` rules the 2026-12-07 ruling added were measured inert (vt2:
+// 2.4.2 never evaluates a session ruleset's `tool.use` entries against a tool call) and stay only as a harmless belt;
+// WorktreeActions stays as a redundant belt. A worktree the API created at an explicit directory — a route only a
+// holder of the
+// server password can create, which a model does not hold — is not refusable by any rule: an in-location request is a
+// plain `edit` on a path, the same shape as a file edit (HX-239-worktree-remove pins this limit). The guard's
+// execute.before refusal of a tool it does not know is the second belt, and the launcher runs a worker only after
+// GET /api/plugin lists the guard active for the session's location (V2WorkerChecks, V2Client.RunAsync).
 //
 // #238: the sandbox head is started from a cleared environment (`env -i` with SandboxEnvironment's allow-list), so
 // neither a tool shell nor bwrap's pid 1 holds the provider keys or the unit's other variables; the server's git pins
 // are set back explicitly.
 //
 // #334: bwrap runs every tool shell under a seccomp-bpf filter (SandboxPaths.Seccomp, `--seccomp 35` and the tail's
-// shell redirection) that denies `ptrace` and `process_vm_writev`, so a tool shell cannot clear pid 1's parent-death
-// signal and the abort/timeout kill keeps working.
+// shell redirection) that checks the architecture first (anything but AUDIT_ARCH_X86_64/AUDIT_ARCH_AARCH64 gets
+// EPERM, so an emulation table cannot bypass the numbers; on x86_64 the x32 numbers are denied too) and then denies
+// `ptrace` and `process_vm_writev`, so a tool shell cannot clear pid 1's parent-death signal and the abort/timeout
+// kill keeps working. The launch also refuses when the kernel's Yama ptrace_scope is below 1 or missing
+// (V2WorkerChecks.PtraceScopeProblem): the route that writes pid 1's memory (/proc/1/mem) without any ptrace syscall.
 //
 // #234: a profile whose git is writable no longer binds an allow-list writable; worker git writes a private GIT_DIR
 // copy under the run dir (SandboxPaths.GitCopy, CreateGitCopy), reading the real objects through
@@ -131,30 +141,61 @@ internal static class FloorV2
     /// <summary>
     /// #334: the seccomp-bpf filter every tool shell runs under (bwrap <c>--seccomp <see cref="SeccompFd"/></c>), as
     /// bwrap expects it: the raw bytes of a classic-BPF program (an array of 8-byte <c>sock_filter</c> instructions,
-    /// host endianness), which bwrap reads whole from the descriptor and installs over the sandbox's processes. It
-    /// loads the syscall number (<c>seccomp_data.nr</c>, offset 0) and returns <c>ERRNO(EPERM)</c> for
+    /// host endianness), which bwrap reads whole from the descriptor and installs over the sandbox's processes. The
+    /// program is the canonical two-stage shape: it loads <c>seccomp_data.arch</c> (offset 4) and returns
+    /// <c>ERRNO(EPERM)</c> for anything that is neither <c>AUDIT_ARCH_X86_64</c> nor <c>AUDIT_ARCH_AARCH64</c> — a
+    /// syscall that arrives through an emulation table (IA32's <c>int 0x80</c>, nr 26 and 348) carries another
+    /// architecture and is denied before any number is compared, so the number tables cannot be bypassed — then
+    /// each stage loads the syscall number (<c>seccomp_data.nr</c>, offset 0) and denies
     /// <c>ptrace</c> (the abort/timeout route rests on pid 1's parent-death signal, which a tool shell could clear:
-    /// #334) and <c>process_vm_writev</c> (the same-memory writes ptrace would allow), and <c>ALLOW</c> for every
-    /// other call. The numbers are per architecture (X64: 101 and 311; Arm64, the asm-generic table: 117 and 271);
-    /// another architecture refuses the launch (fail closed). A host that cannot install the filter
-    /// (no seccomp, an old bwrap) fails the bwrap call itself, so the launch probe
-    /// (<see cref="V2WorkerChecks.RunsSandbox"/>) refuses and every tool shell fails: closed.
+    /// #334) and <c>process_vm_writev</c> (the same-memory writes ptrace would allow) with <c>ERRNO(EPERM)</c> — the
+    /// X64 stage also every number at or above <c>0x40000000</c> (the x32 table): 101 and 311 on X64, 117 and 271 on
+    /// Arm64 (the asm-generic table) — and returns <c>ALLOW</c> for every other call of the branch's architecture.
+    /// Fourteen instructions (offsets 0-13), every jump forward and in range, the program ending on a <c>ret</c>
+    /// (bwrap's contract). A machine of neither architecture refuses the launch (fail closed, <see cref="SeccompMachine"/>).
+    /// A host that cannot install the filter (no seccomp, an old bwrap) fails the bwrap call itself, so the launch
+    /// probe (<see cref="V2WorkerChecks.RunsSandbox"/>) refuses and every tool shell fails: closed. The second route,
+    /// writing pid 1's memory (<c>/proc/1/mem</c>) without a ptrace syscall, is closed by the kernel's Yama
+    /// <c>ptrace_scope</c>: the launch refuses when it is below 1 or the file is missing
+    /// (<see cref="V2WorkerChecks.PtraceScopeProblem"/>).
     /// </summary>
     public static byte[] SeccompFilter()
     {
-        (uint ptrace, uint writev) = SeccompNumbers();
-        const ushort load = 0x20;
-        const ushort jeq = 0x15;
-        const ushort ret = 0x06;
+        SeccompMachine();
+        // AUDIT_ARCH_X86_64 and AUDIT_ARCH_AARCH64 (linux/audit.h): the elf machine id | 64BIT | LE.
+        const uint x64 = 0xC000003Eu;
+        const uint arm64 = 0xC00000B7u;
+        const uint x32 = 0x40000000u;  // X32_SYSCALL_BIT: the x32 table's numbers begin here (X64 branch only).
+        const ushort ld = 0x20;        // BPF_LD | BPF_W | BPF_ABS
+        const ushort jeq = 0x15;       // BPF_JMP | BPF_JEQ | BPF_K
+        const ushort jge = 0x35;       // BPF_JMP | BPF_JGE | BPF_K
+        const ushort ret = 0x06;       // BPF_RET | BPF_K
         const uint allow = 0x7fff0000;
         const uint errnoEperm = 0x00050001;
+        const uint x64Ptrace = 101u;
+        const uint x64Writev = 311u;
+        const uint arm64Ptrace = 117u;
+        const uint arm64Writev = 271u;
         (ushort code, byte jt, byte jf, uint k)[] program =
         [
-            (load, 0, 0, 0),          // A = seccomp_data.nr
-            (jeq, 2, 0, ptrace),      // nr == ptrace  -> deny
-            (jeq, 1, 0, writev),      // nr == process_vm_writev -> deny
-            (ret, 0, 0, allow),       // everything else: allow
-            (ret, 0, 0, errnoEperm),  // deny: EPERM
+            // Head: the architecture decides the number table; nothing else passes. (jt/jf are relative to the
+            // instruction after the jump: target = index + 1 + offset.)
+            (ld, 0, 0, 4),                 // 0: A = seccomp_data.arch (offset 4)
+            (jeq, 2, 0, x64),              // 1: AUDIT_ARCH_X86_64? yes -> 4 (the X64 stage), no -> 2
+            (jeq, 6, 0, arm64),            // 2: AUDIT_ARCH_AARCH64? yes -> 9 (the Arm64 stage), no -> 3
+            (ret, 0, 0, errnoEperm),       // 3: another architecture: EPERM (no emulation table bypasses the denies)
+            // The X64 stage: the syscall number is loaded here, before it is compared.
+            (ld, 0, 0, 0),                 // 4: A = seccomp_data.nr (offset 0)
+            (jge, 7, 0, x32),              // 5: nr >= 0x40000000 (x32) -> 13: EPERM
+            (jeq, 6, 0, x64Ptrace),        // 6: ptrace -> 13: EPERM
+            (jeq, 5, 0, x64Writev),        // 7: process_vm_writev -> 13: EPERM
+            (ret, 0, 0, allow),            // 8: every other call of the X64 architecture: allow
+            // The Arm64 stage: its own table (the asm-generic numbers).
+            (ld, 0, 0, 0),                 // 9: A = seccomp_data.nr
+            (jeq, 2, 0, arm64Ptrace),      // 10: ptrace -> 13: EPERM
+            (jeq, 1, 0, arm64Writev),      // 11: process_vm_writev -> 13: EPERM
+            (ret, 0, 0, allow),            // 12: every other call of the Arm64 architecture: allow
+            (ret, 0, 0, errnoEperm),       // 13: deny: EPERM (both stages' shared target)
         ];
         byte[] bytes = new byte[program.Length * 8];
         for (int i = 0; i < program.Length; i++)
@@ -175,16 +216,15 @@ internal static class FloorV2
     }
 
     /// <summary>
-    /// The <c>ptrace</c> and <c>process_vm_writev</c> syscall numbers of this machine's architecture
-    /// (<see cref="SeccompFilter"/>); a <see cref="LaunchException"/> on an architecture no number is known for.
+    /// The filter is written for X64 and Arm64 sandboxes; any other machine's architecture refuses the launch (fail
+    /// closed, <see cref="SeccompFilter"/>), as before.
     /// </summary>
-    private static (uint Ptrace, uint Writev) SeccompNumbers()
+    private static void SeccompMachine()
     {
-        return System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+        _ = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
         {
-            System.Runtime.InteropServices.Architecture.X64 => (101u, 311u),
-            System.Runtime.InteropServices.Architecture.Arm64 => (117u, 271u),
-            _ => throw new LaunchException($"no seccomp syscall numbers are known for {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, so the tool-shell sandbox cannot deny ptrace (#334)"),
+            System.Runtime.InteropServices.Architecture.X64 or System.Runtime.InteropServices.Architecture.Arm64 => true,
+            _ => throw new LaunchException($"no seccomp filter is known for {System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture}, so the tool-shell sandbox cannot deny ptrace (#334)"),
         };
     }
 
@@ -271,33 +311,32 @@ internal static class FloorV2
     public static readonly string[] WalkingActions = ["list", "glob", "grep"];
 
     /// <summary>
-    /// #239, a redundant belt that changes no decision: action names guessed for 2.4.2's worktree tools before the key
-    /// was measured, each denied for every resource after every allow. 2.4.2 uses none of them: its
-    /// <c>opencode_worktree_remove</c> asks <c>edit</c> on the worktree's path relative to the location
-    /// (HX-239-worktree-remove), so these denies match nothing. No allow or ask names any of them either, so the floor's
-    /// first rule <c>{*, *, deny}</c> already denies them. The floor cannot refuse a worktree removal without refusing
-    /// file edits too (same action, a path resource). The only refusal is the guard's <c>execute.before</c> refusal of a
-    /// tool it does not know (<c>KNOWN_TOOLS</c> in lean-worker-guard/index.ts).
+    /// #239, a redundant belt that changes no decision: action names guessed for 2.4.2's worktree tools, each denied
+    /// for every resource after every allow. Measured (HX-239-worktree-remove): 2.4.2's
+    /// <c>opencode_worktree_remove</c> asks <c>edit</c> on the worktree's path, so these denies match nothing; no allow
+    /// or ask names any of them either, so the floor's first rule <c>{*, *, deny}</c> already denies them. Kept as a
+    /// belt. The floor's refusal of the removal route a model can reach is the scoped edit deny of
+    /// <see cref="AddFileDenies"/> (the worktree base under the v2 home); the guard's <c>execute.before</c> refusal of
+    /// a tool it does not know is the second.
     /// </summary>
     public static readonly string[] WorktreeActions = ["worktree", "worktree*", "opencode_worktree_remove", "opencode_worktree*"];
 
     /// <summary>
-    /// #239 (the 2026-12-07 ruling): the worktree tools 2.4.2 offers the model, denied at the level a rule names a
-    /// tool itself (<see cref="PolicyAction"/>): the measured request of <c>opencode_worktree_remove</c>
-    /// (<c>{edit, &lt;the worktree's path relative to the location&gt;}</c>, HX-239-worktree-remove) cannot be refused
-    /// by a ruleset rule without refusing file edits, so the explicit deny is written as
-    /// <c>{tool.use, &lt;the tool's name&gt;, deny}</c>, appended after every allow (later rules win). The
-    /// <c>policies</c> route of the same shape is an accepted global configuration (<see cref="PluginPins"/>), and the
-    /// wildcard form covers the tools not measured. Whether 2.4.2 evaluates <c>tool.use</c> entries of a session's
-    /// ruleset (or of the config's <c>policies</c>) against a tool call is unmeasured; a deny on an action it does not
-    /// use is inert, as <see cref="WorktreeActions"/> is, and the guard's refusal stays (a harness case of the floor
-    /// pack's verify run measures it).
+    /// #239: the worktree tools 2.4.2 offers the model, denied at the level a rule names a tool itself
+    /// (<see cref="PolicyAction"/>). <b>Measured inert</b> (vt2, GuardMeasureCases.HX_239_worktree_remove_floorAsync
+    /// (b), guard unloaded: the call still evaluated <c>edit</c> to <c>allow</c> and removed the worktree): 2.4.2 never
+    /// evaluates a session ruleset's <c>tool.use</c> entries against a tool call, and its tool-offer filter hides a
+    /// tool only when the action's rules carry no effect but <c>deny</c>, which would deny every edit. The 2026-12-07
+    /// ruling added these rules as the floor's refusal; they refuse nothing and are kept only as a harmless belt (the
+    /// measuring case names them). What the floor does instead is the scoped edit deny of <see cref="AddFileDenies"/>
+    /// (the worktree base under the v2 home).
     /// </summary>
     public static readonly string[] WorktreeTools = ["opencode_worktree_remove", "opencode_worktree*"];
 
     /// <summary>
     /// #239: the policy action a rule names a tool by (the <c>policies</c> entry's <c>action: "tool.use"</c>,
-    /// Config.InfoEncoded of 2.4.2's openapi.json).
+    /// Config.InfoEncoded of 2.4.2's openapi.json). Measured inert against a tool call, as <see cref="WorktreeTools"/>
+    /// is; the config's <c>policies</c> key refuses again since vf5 (V3).
     /// </summary>
     public const string PolicyAction = "tool.use";
 
@@ -432,10 +471,10 @@ internal static class FloorV2
 
     /// <summary>
     /// The floor's action denies, appended after every allow (later rules win): the walking server-side actions (spec
-    /// P1), the worktree action names (a redundant belt, #239) and — the 2026-12-07 ruling — the worktree tools at the
-    /// policy level (<see cref="PolicyAction"/>), so a floor without the guard refuses a worktree tool wherever 2.4.2
-    /// evaluates the ruleset's tool.use entries; inert where it does not (measured: the request itself is
-    /// <c>edit</c>, HX-239-worktree-remove).
+    /// P1), the worktree action names (a redundant belt, #239) and the worktree tools at the policy level
+    /// (<see cref="PolicyAction"/>) — the ruling's belt, <b>measured inert</b> (vt2: 2.4.2 never evaluates a session
+    /// ruleset's <c>tool.use</c> entries against a tool call) and kept as a harmless belt only; the floor's refusal of
+    /// the removal route a model can reach is the scoped edit deny in <see cref="AddFileDenies"/>.
     /// </summary>
     private static void AddActionDenies(JsonArray rules)
     {
@@ -489,8 +528,8 @@ internal static class FloorV2
     /// with its own /proc (no other process's environ, cmdline or mem, nothing outside to ptrace or pidfd_getfd) whose
     /// pid 1 is the outer script (<c>--as-pid-1</c>, #331) and dies with the outer bwrap (no <c>--die-with-parent</c>,
     /// #343), and a new IPC namespace; <c>--seccomp <see cref="SeccompFd"/></c> (#334: the filter the tail's shell
-    /// redirection opens on <see cref="SandboxPaths.Seccomp"/>, denying <c>ptrace</c> and <c>process_vm_writev</c>
-    /// inside the sandbox); a
+    /// redirection opens on <see cref="SandboxPaths.Seccomp"/>, the architecture check first and then
+    /// <c>ptrace</c> and <c>process_vm_writev</c> denied inside the sandbox); a
     /// read-only root and /sys; then the writable binds: the worktree (its <c>.git</c> read-only, or an empty read-only
     /// folder when absent; its git dir and common dir read-only but for the git-copy bind when
     /// <see cref="GitWritable"/> and the copy was made (<see cref="GitCopySource"/>, #234); its <c>.opencode</c> an
@@ -683,6 +722,14 @@ internal static class FloorV2
         foreach (string root in Distinct(home, ResolvedPath.Of(home)))
         {
             edits.AddRange([root, root + "/**"]);
+            // #239: the worktree base of 2.4.2's worktree tools — the loader default `<data>/worktree/<project id>`
+            // under the v2 home's XDG data folder (a config `worktree.directory` would move it: V3 refuses that key,
+            // and the project config is switched off). Every worktree the model can create (`worktree_create` names
+            // only a worktree) sits here, and the removal tool's request for a worktree outside the session's location
+            // carries this absolute path as its resource, so this scoped deny is the floor's own refusal of it.
+            // Redundant with `root` + `/**`, kept explicit: it names the measured route.
+            string baseFolder = Path.Combine(root, ".local", "share", "opencode", "worktree");
+            edits.AddRange([baseFolder, baseFolder + "/**"]);
         }
 
         List<string> secrets = [];
