@@ -156,9 +156,11 @@ internal sealed class WorktreeRun
     }
 
     /// <summary>
-    /// The parent folder of the repository and the repository's own folder name.
+    /// The parent folder of the repository and the repository's own folder name. Internal so the
+    /// lane view (<see cref="StatusLanes"/>) derives the same layout folder for a repository
+    /// without a copy of the derivation.
     /// </summary>
-    private static (string Parent, string Repo) RepoPlace(string repoRoot)
+    internal static (string Parent, string Repo) RepoPlace(string repoRoot)
     {
         string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repoRoot));
         string repo = Path.GetFileName(full);

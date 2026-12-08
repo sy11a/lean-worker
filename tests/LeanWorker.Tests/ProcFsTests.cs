@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Xunit;
 
 namespace LeanWorker.Tests;
@@ -116,6 +117,57 @@ public sealed class ProcFsTests : IDisposable
         _ = Directory.CreateDirectory(Path.Combine(_proc.Root, "self"));
 
         Assert.False(_proc.Fs.HasGroupMember(300, 300));
+    }
+
+    [Fact]
+    public void The_cwd_of_a_process_is_the_target_of_its_link_not_followed_further()
+    {
+        _proc.Add(70, 1);
+        string target = Path.Combine(_proc.Root, "no-such-directory");
+        _ = Directory.CreateSymbolicLink(Path.Combine(_proc.Root, "70", "cwd"), target);
+
+        Assert.Equal(target, _proc.Fs.Cwd(70));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-4)]
+    [InlineData(71)]
+    public void No_pid_or_no_entry_has_no_cwd(int pid) => Assert.Null(_proc.Fs.Cwd(pid));
+
+    [Fact]
+    public void A_process_without_a_readable_cwd_link_has_no_cwd()
+    {
+        _proc.Add(72, 1);
+        _proc.Add(73, 1);
+        _ = Directory.CreateDirectory(Path.Combine(_proc.Root, "73", "cwd"));
+
+        Assert.Null(_proc.Fs.Cwd(72));
+        Assert.Null(_proc.Fs.Cwd(73));
+    }
+
+    [Fact]
+    public void The_cwd_of_a_real_process_is_read_while_it_lives_and_is_null_once_it_is_reaped()
+    {
+        string made = Directory.CreateTempSubdirectory("lw-cwd").FullName;
+        try
+        {
+            string dir = new DirectoryInfo(made).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? made;
+            using Process child = Process.Start(new ProcessStartInfo("sleep", "60") { WorkingDirectory = dir, UseShellExecute = false })!;
+            ProcFs real = new("/proc");
+            int pid = child.Id;
+
+            string? alive = real.Cwd(pid);
+            child.Kill();
+            child.WaitForExit();
+
+            Assert.Equal(dir, alive);
+            Assert.Null(real.Cwd(pid));
+        }
+        finally
+        {
+            Directory.Delete(made, recursive: true);
+        }
     }
 
     [Fact]

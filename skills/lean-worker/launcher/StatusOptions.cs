@@ -24,7 +24,7 @@ internal static class StatusOptions
         StatusCommand.StatusArgs a = new(Run: null, Here: false, RunsRoot: null, Since: null, Json: false);
         ArgReader.Read(args, (arg, next) =>
         {
-            if ((Flag(a, arg) ?? Valued(a, arg, next) ?? Timed(a, arg, next)) is not { } parsed)
+            if ((LanesFlag(a, arg) ?? Flag(a, arg) ?? Valued(a, arg, next) ?? Timed(a, arg, next)) is not { } parsed)
             {
                 return false;
             }
@@ -32,7 +32,65 @@ internal static class StatusOptions
             a = parsed;
             return true;
         });
-        return CheckWaitOptions(CheckWaitsOnly(CheckModes(CheckScopes(a))));
+        return CheckWaitOptions(CheckWaitsOnly(CheckModes(CheckScopes(CheckLanes(a)))));
+    }
+
+    /// <summary>
+    /// --lanes: the lane view over the whole run index (issue #344) — no scope, one-shot, and no
+    /// option but --json and --decisions. --decisions never rides without it.
+    /// </summary>
+    private static StatusCommand.StatusArgs CheckLanes(StatusCommand.StatusArgs a)
+    {
+        if (!a.Lanes)
+        {
+            return a.Decisions ? throw new LaunchException("--decisions goes with --lanes") : a;
+        }
+
+        if (a.Run is not null || a.Here || a.All || a.Owner is not null)
+        {
+            throw new LaunchException("--lanes takes no scope: the lane view reads the whole run index");
+        }
+
+        if (RefusedLaneOption(a))
+        {
+            throw new LaunchException("--lanes takes no option but --json and --decisions");
+        }
+
+        return a;
+    }
+
+    /// <summary>
+    /// Whether the option is one the lane view refuses.
+    /// </summary>
+    private static bool RefusedLaneOption(StatusCommand.StatusArgs a) => ModeOrIdentity(a) || Windowed(a) || Timed(a);
+
+    /// <summary>
+    /// The modes and identity options a lane view never takes.
+    /// </summary>
+    private static bool ModeOrIdentity(StatusCommand.StatusArgs a) => a.Whoami || a.Key || a.Wait || a.Watch || a.WaitsOnly;
+
+    /// <summary>
+    /// The scope options a lane view never takes.
+    /// </summary>
+    private static bool Windowed(StatusCommand.StatusArgs a) => a.RunsRoot is not null || a.Since is not null || a.StartedAfter is not null;
+
+    /// <summary>
+    /// The time options of --wait and --watch a lane view never takes.
+    /// </summary>
+    private static bool Timed(StatusCommand.StatusArgs a) => a.Interval is not null || a.Timeout is not null || a.Grace is not null || a.Expect is not null || a.Any || a.Bell;
+
+    /// <summary>
+    /// The lane view's own flags (issue #344): --lanes turns the view on, --decisions adds its
+    /// decisions queue. Null for any other argument.
+    /// </summary>
+    private static StatusCommand.StatusArgs? LanesFlag(StatusCommand.StatusArgs a, string arg)
+    {
+        return arg switch
+        {
+            "--lanes" => a with { Lanes = true },
+            "--decisions" => a with { Decisions = true },
+            _ => null,
+        };
     }
 
     private static StatusCommand.StatusArgs? Flag(StatusCommand.StatusArgs a, string arg)

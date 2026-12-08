@@ -9,6 +9,9 @@
 // runs that provably ended long ago (StatusIndexScan), on its first read only, and nothing else.
 // The WAITS section of sessionctl's snapshot (docs/spec/lw-runs-waits.md, N1-N5) rides the default
 // machine scope of the one-shot listing and of --watch, and is all `--waits` shows (N5).
+// --lanes (issue #344, StatusLanes) is its own one-shot view instead of the run listing: one row
+// per lane (a repository checkout with its branch, run chain, owner record and handoff claim),
+// with --json gaining the same rows and --decisions adding the per-repository decisions queue.
 
 using System.Text.Json.Nodes;
 
@@ -75,6 +78,16 @@ internal static class StatusCommand
         public int? Expect { get; init; }
 
         public DateTimeOffset? StartedAfter { get; init; }
+
+        /// <summary>
+        /// --lanes: the lane view (issue #344, StatusLanes) instead of the run listing.
+        /// </summary>
+        public bool Lanes { get; init; }
+
+        /// <summary>
+        /// --decisions: the lanes view's decisions queue (a `gh` call per repository).
+        /// </summary>
+        public bool Decisions { get; init; }
     }
 
     /// <summary>
@@ -108,6 +121,11 @@ internal static class StatusCommand
         if (a.Whoami)
         {
             return await WhoamiAsync(output, a.Key, OwnerKeys.CallerOf(env.Variable, reader.Proc)).ConfigureAwait(false);
+        }
+
+        if (a.Lanes)
+        {
+            return await StatusLanes.RunAsync(a, output, reader, cwd, env).ConfigureAwait(false);
         }
 
         if ((a.Wait || a.Watch) && host is null)
