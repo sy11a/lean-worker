@@ -24,6 +24,14 @@ internal sealed class Outcome
 
     public bool HasResult;
     public bool IsError;
+
+    /// <summary>
+    /// The worker harness's own error report — claude's result line with <c>is_error</c> true, an opencode
+    /// error event — never the exit-code-derived <see cref="IsError"/>, which a non-zero exit sets on the
+    /// v1 opencode runtime even when the run carried a result. The cap gate
+    /// (<see cref="LaunchRun.UpstreamRefusalEnd"/>) reads this, not <see cref="IsError"/>.
+    /// </summary>
+    public bool UpstreamErrorReported;
     public string Report = string.Empty;
     public string? SessionId;
     public string? Subtype;

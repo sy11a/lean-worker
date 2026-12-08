@@ -149,6 +149,37 @@ internal static class Launcher
         return i >= 0 && i + 1 < chain.Count ? chain[i + 1] : null;
     }
 
+    /// <summary>
+    /// The cap-correct next of a chain: the first entry after <paramref name="provider"/>/<paramref name="model"/>
+    /// whose provider is not <paramref name="cappedProvider"/>. On a cap-classified end the entries of the provider
+    /// whose window capped would die the same death, so they are skipped (issue #401). Null when no entry is left,
+    /// or when the run's own entry is not in the chain (as <see cref="NextInChain"/> reads it).
+    /// </summary>
+    internal static string? NextInChainSkippingProvider(List<string> chain, string provider, string model, string cappedProvider)
+    {
+        int i = chain.FindIndex(c => PriceBook.Split(c) == (provider, model));
+        return i < 0 ? null : chain.Skip(i + 1).FirstOrDefault(c => PriceBook.Split(c).Provider != cappedProvider);
+    }
+
+    /// <summary>
+    /// The command that runs this launcher again with <paramref name="args"/> (the cap handoff's
+    /// resume-after-reset line is print only — the launcher never relaunches itself — so the line
+    /// carries a command the operator can hand to systemd): the same self-reference
+    /// Runtimes.HookCommand builds — this process's own path, or dotnet with this app's
+    /// LeanWorker.dll.
+    /// </summary>
+    internal static string RelaunchCommand(string args)
+    {
+        string self = Environment.ProcessPath ?? throw new LaunchException("cannot locate the launcher executable");
+        string dll = Path.Combine(AppContext.BaseDirectory, "LeanWorker.dll");
+        string exe = Path.GetFileNameWithoutExtension(self).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            ? $"{Q(self)} {Q(dll)}"
+            : Q(self);
+        return $"{exe} {args}";
+    }
+
+    private static string Q(string s) => "\"" + s.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
+
     internal static JsonObject? QuotaDelta(QuotaReading? before, QuotaReading? after)
     {
         if (before is null || after is null)

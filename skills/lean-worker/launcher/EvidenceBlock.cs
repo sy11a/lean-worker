@@ -49,6 +49,8 @@ internal static class EvidenceBlock
         ];
         lines.AddRange(NoUsageLines(summary, status));
         lines.AddRange(GateLines(summary["gate"] as JsonObject));
+        lines.AddRange(QuotaCapLines(summary));
+        lines.AddRange(BaseLines(summary));
         lines.AddRange(ChangedLines(summary));
         lines.AddRange(UnverifiedLines(unverified));
         lines.AddRange(GitTamperLines(gitTamper));
@@ -79,6 +81,71 @@ internal static class EvidenceBlock
     /// </summary>
     private static List<string> GitTamperLines(IReadOnlyList<string>? gitTamper) =>
         PathLines(gitTamper, "git-tamper");
+
+    /// <summary>
+    /// The cap line (issue #401): a run the launcher classified as a pool-cap death names the window
+    /// that capped, its percent, and the adapter's reset time when it has one. A run with no
+    /// <c>quota_cap</c> in its summary (no re-read, no reading, the end shape not a cap death) has no line.
+    /// </summary>
+    private static List<string> QuotaCapLines(JsonObject summary)
+    {
+        if (summary["quota_cap"] is not JsonObject cap)
+        {
+            return [];
+        }
+
+        string window = OneLine(Json.Str(cap, "window") ?? "(none)");
+        string percent = Json.Dec(cap, "percent")?.ToString("0.#", CultureInfo.InvariantCulture) ?? "(none)";
+        string reset = Json.Str(cap, "resets_at") is { } r ? $" (resets {ResetText(r)})" : string.Empty;
+        return [$"- quota cap: {window} at {percent}%{reset}"];
+    }
+
+    /// <summary>
+    /// A reset time as the block shows it: the summary's ISO stamp in local wall-clock form, or the
+    /// raw value when it does not parse.
+    /// </summary>
+    internal static string ResetText(string iso)
+    {
+        return DateTimeOffset.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset t)
+            ? t.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+            : iso;
+    }
+
+    /// <summary>
+    /// The base lines: the commit the workspace's HEAD named when the run started, then the diff
+    /// against it as <c>git diff --stat</c> printed it — one line per stat line (its indent trimmed),
+    /// <c>none</c> when the diff was empty. No lines when the run has no base commit (the workspace
+    /// was not a git tree), and no diff line when the stat was not read (the changed-files pass was
+    /// skipped on a tampered or unverifiable git metadata, or the diff call failed).
+    /// </summary>
+    private static List<string> BaseLines(JsonObject summary)
+    {
+        List<string> lines = [];
+        if (Json.Str(summary, "base_commit") is not { Length: > 0 } baseCommit)
+        {
+            return lines;
+        }
+
+        lines.Add($"- base commit: {OneLine(baseCommit)}");
+        string? stat = Json.Str(summary, "base_diff_stat");
+        if (stat is null)
+        {
+            return lines;
+        }
+
+        if (stat.Length is 0)
+        {
+            // A clean tree against the base.
+            lines.Add("- base diff: none");
+            return lines;
+        }
+
+        lines.AddRange(stat.Split('\n')
+            .Select(l => l.TrimEnd('\r').TrimStart())
+            .Where(l => l.Length > 0)
+            .Select(l => $"- base diff: {OneLine(l)}"));
+        return lines;
+    }
 
     /// <summary>
     /// The leftovers line: how many processes of the worker's own group were still alive when the
@@ -124,15 +191,22 @@ internal static class EvidenceBlock
     }
 
     /// <summary>
-    /// The worker's own text of a report file: everything before the launcher's evidence block. A
-    /// handoff to the next worker carries the previous worker's report, not the launcher's evidence
-    /// about it. The cut is at the last heading that starts a line (the launcher's own trailing
-    /// block), so a worker text that mentions the heading inside a line keeps all of its own words.
+    /// The worker's own text of a report file: everything before the launcher's evidence block.
+    /// (<see cref="Split"/> gives the block itself too, for the continuation's pass-through.)
     /// </summary>
-    public static string WorkerText(string report)
+    public static string WorkerText(string report) => Split(report).Worker;
+
+    /// <summary>
+    /// The two parts of a report file: the worker's own text and, when the report carries one, the
+    /// launcher's evidence block after it (from its heading to the end, verbatim). The cut is at the
+    /// last heading that starts a line (the launcher's own trailing block), so a worker text that
+    /// mentions the heading inside a line keeps all of its own words. A report without the block
+    /// gives the whole text and a null block.
+    /// </summary>
+    public static (string Worker, string? Block) Split(string report)
     {
         int cut = LastBlockStart(report);
-        return cut < 0 ? report : report[..cut];
+        return cut < 0 ? (report, null) : (report[..cut], report[cut..]);
     }
 
     /// <summary>

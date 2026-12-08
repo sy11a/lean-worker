@@ -190,6 +190,60 @@ public class EvidenceBlockTests
     }
 
     [Fact]
+    public void Split_gives_the_workers_text_and_the_last_block_verbatim()
+    {
+        string report = EvidenceBlock.Render("worker words", EvidenceBlock.Build(Summary()));
+
+        (string worker, string? block) = EvidenceBlock.Split(report);
+
+        Assert.StartsWith(EvidenceBlock.Heading, block, StringComparison.Ordinal);
+        Assert.Equal(report, worker + block);
+        (string whole, string? none) = EvidenceBlock.Split("no block here");
+        Assert.Equal("no block here", whole);
+        Assert.Null(none);
+    }
+
+    [Theory]
+    [InlineData(92.0, "2026-12-08T19:00:00.0000000+02:00", "- quota cap: 5h at 92% (resets 2026-12-08 19:00)")]
+    [InlineData(92.54, null, "- quota cap: 5h at 92.5%")]
+    [InlineData(100.0, "soon", "- quota cap: 5h at 100% (resets soon)")]
+    public void A_quota_cap_in_the_summary_is_one_line(double percent, string? resets, string expected)
+    {
+        JsonObject summary = Summary();
+        JsonObject cap = new() { ["window"] = "5h", ["percent"] = (decimal)percent };
+        if (resets is not null)
+        {
+            cap["resets_at"] = resets;
+        }
+
+        summary["quota_cap"] = cap;
+
+        List<string> lines = EvidenceBlock.Build(summary);
+
+        Assert.Equal(expected, Assert.Single(lines, l => l.StartsWith("- quota cap:", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    // expected: the base lines joined with ';'.
+    [InlineData(null, null, "")]
+    [InlineData(null, " a | 1 +", "")]
+    [InlineData("abc", null, "- base commit: abc")]
+    [InlineData("abc", "", "- base commit: abc;- base diff: none")]
+    [InlineData("abc", " a.cs | 2 +-\r\n b.cs | 1 +\n 2 files changed\n",
+        "- base commit: abc;- base diff: a.cs | 2 +-;- base diff: b.cs | 1 +;- base diff: 2 files changed")]
+    public void The_base_lines_follow_the_summarys_base_fields(string? commit, string? stat, string expected)
+    {
+        JsonObject summary = Summary();
+        summary["base_commit"] = commit;
+        summary["base_diff_stat"] = stat;
+
+        List<string> lines = EvidenceBlock.Build(summary);
+
+        Assert.Equal(expected, string.Join(';', lines.Where(l => l.StartsWith("- base", StringComparison.Ordinal))));
+        Assert.DoesNotContain(lines, l => l.StartsWith("- quota cap:", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Empty_worker_text_gives_the_block_alone()
     {
         List<string> lines = EvidenceBlock.Build(Summary());

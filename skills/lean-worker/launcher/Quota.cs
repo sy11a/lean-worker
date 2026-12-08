@@ -34,15 +34,25 @@ internal static class Quota
     }
 
     /// <summary>
+    /// The percent a window caps at: the provider's quota config entry for it
+    /// (<c>quota.maxPercent.&lt;window&gt;</c>), with the rule <see cref="Headroom"/> applies — a
+    /// provider that names no maxPercent at all gives every window 95, and a window its maxPercent
+    /// object does not name is never capped.
+    /// </summary>
+    public static decimal? MaxPercent(Provider p, QuotaWindow w)
+    {
+        JsonObject? limits = p.Quota?["maxPercent"] as JsonObject;
+        return Json.Dec(limits, w.Name) ?? (limits is null ? 95 : null);
+    }
+
+    /// <summary>
     /// A model has headroom while every window is below its maxPercent (defaults: all windows below 95%).
     /// </summary>
     public static (bool Ok, string Why) Headroom(Provider p, QuotaReading q)
     {
-        JsonObject? limits = p.Quota?["maxPercent"] as JsonObject;
         foreach (QuotaWindow w in q.Windows)
         {
-            decimal? max = Json.Dec(limits, w.Name) ?? (limits is null ? 95 : null);
-            if (max is { } m && w.Percent >= m)
+            if (MaxPercent(p, w) is { } m && w.Percent >= m)
             {
                 return (false, string.Create(CultureInfo.InvariantCulture, $"{p.Name} {w.Name} {w.Percent:0.#}% >= {m:0.#}%"));
             }
