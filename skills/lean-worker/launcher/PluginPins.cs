@@ -1,8 +1,9 @@
 // Spec V3: the plugins of the v2 home's global config are pinned. Every entry of `plugin` and `plugins` (2.4.2 reads
 // both) is a local plugin folder <home>/plugins/<name> whose content hash is listed for the server's version in
-// opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode would
-// install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed top-level
-// keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the home root
+// opencode-versions.json; an npm plugin (name@version) is refused (D16: no npm plugin in the v2 home, as opencode
+// would install it with bun into unhashed node_modules). The config has "update": "disable" and only the allowed
+// top-level keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the
+// home root
 // holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
 // lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
@@ -132,7 +133,12 @@ internal static class PluginPins
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
     /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>experimental.hook</c>). <c>formatter</c>,
     /// <c>lsp</c> and <c>snapshots</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
-    /// <c>opencode2 install</c> writes no other key.
+    /// <c>opencode2 install</c> writes no other key. #239: a <c>policies</c> key refuses like any other — the
+    /// deny-only form was accepted by the 2026-12-07 ruling as a configuration that keeps 2.4.2's worktree tools away
+    /// without the guard, and that premise is measured false (vt2: 2.4.2 never evaluates a session ruleset's
+    /// <c>tool.use</c> entries, and a config <c>policies</c> deny is inert with them); the floor's own scoped edit
+    /// deny (FloorV2.AddFileDenies) refuses the removal route regardless of user config, so no configuration is needed
+    /// and none is accepted for it (fail closed).
     /// </summary>
     public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "compaction"];
 

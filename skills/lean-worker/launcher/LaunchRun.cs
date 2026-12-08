@@ -168,6 +168,9 @@ internal sealed class LaunchRun
     // A v2 run's status when its session decides it (crashed, error), else null (V2Client.Finish).
     private string? _v2Status;
 
+    // The v2 client of this round's run (null: not a v2 run); its #234 import plan runs in AfterWorkerAsync.
+    private V2Client? _v2Client;
+
     // The snapshots taken before the worker, compared with the ones taken after it.
     private WriteScope.Snapshot? _treeBefore;
     private WriteScope.Snapshot? _invokingBefore;
@@ -1464,6 +1467,7 @@ internal sealed class LaunchRun
         live?.Track(meter, outcome, runtime);
         // A v2 run (spec L1-L4): the session is created and followed through the API, the client's stdout is run.log only.
         V2Client? v2 = V2Client.For(_o, spec, _workspaceRoot, _stderrPath);
+        _v2Client = v2;
         Prepared prepared = v2?.Prepared ?? runtime.Prepare(spec);
         string streamPath = Path.Combine(RunDir, v2 is null ? "stream.jsonl" : "run.log");
         int exitCode;
@@ -1526,6 +1530,20 @@ internal sealed class LaunchRun
         // pass) would run it. The metadata pass runs no git, so it sees the tampering as it is.
         await SnapshotGitMetadataAsync().ConfigureAwait(false);
         CheckGitAppeared();
+        // #234: the private git dir copy of a git-writing profile is imported before the changed-files
+        // pass sees the repository — never when the metadata watch found tampering (the repository is then
+        // out of scope, and the import writes nothing into it). A refused or failed import fails the run
+        // (#234 round 2): the worker's report may name a commit that did not land, so the run must not stay
+        // a success; it gets the error the session's end would have given it, and the notes carry why.
+        if (_v2Client is { } client)
+        {
+            string? failedImport = await client.ImportGitCopyAsync(trusted: _gitTamper.Count is 0, _notes).ConfigureAwait(false);
+            if (failedImport is not null)
+            {
+                _v2Status ??= "error";
+            }
+        }
+
         await SnapshotChangedAsync().ConfigureAwait(false);
         _notes.AddRange(NonNull(_meter).Notes);
 
@@ -1747,9 +1765,10 @@ internal sealed class LaunchRun
 
         AddGitUnverified(before, after);
 
-        // A symlink under the git folders a v2 sandbox may write (logs/, objects/): git outside the sandbox would follow
-        // it when it writes a reflog line or a loose object. Each one is an error note and a tamper finding, so the
-        // git-status pass is skipped (spec 8a).
+        // A symlink under the git folders git writes loose objects and reflogs into (logs/, objects/): git outside the
+        // sandbox would follow it. The sandbox cannot write the real git dir in any mode (the git-copy mode writes the
+        // copy, #234), so a link here predates the run or was planted another way — still a finding: an error note and
+        // a tamper finding, so the git-status pass is skipped (spec 8a).
         foreach (string link in WriteScope.GitSymlinks(before, GitLabelBase()))
         {
             _notes.Add($"error: a symlink under the git dir's writable folders: {EvidenceBlock.OneLine(link)}");

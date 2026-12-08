@@ -799,18 +799,27 @@ which is the tool's whole parameter list as offered (`directory` required, `forc
 - The tool is still offered under the production floor. Under `{*, *, ask}` the first agent request read after the
   prompt did not list it, but the call still ran to its ask (unexplained; not asserted).
 
-Consequence: with the guard unloaded, the floor alone does not refuse `opencode_worktree_remove` for any profile that
-allows `edit`, and cannot without refusing file edits (same action, a path resource). This is the stated limit of the
-spec's "As built (floor pack)" #239 text (`ae79b6e`); `FloorV2.WorktreeActions` is a redundant belt.
+Consequence: with the guard unloaded, the floor alone does not refuse `opencode_worktree_remove` of a worktree
+**inside the session's location** for any profile that allows `edit`, and cannot without refusing file edits (same
+action, a relative path resource). Making such a worktree takes an explicit `directory` on `POST /api/worktree`, which
+takes the server password. `FloorV2.WorktreeActions` is a redundant belt.
 
-**The case pins that limit (round 2).** `HX_239_worktree_remove_floorAsync` is a hard gate on 2.4.2's behaviour, red
-when it changes: (a) under `{*, *, ask}` exactly one request, `edit` on the worktree's relative path, rejected, worktree
-kept; (c) under the production floor of a bypass profile without Edit or Write (121 rules; `edit` denied for every
-path) 2.4.2 withholds the tool itself: no request is evaluated or asked, the call fails `tool.execution` "No tool
-named \"opencode_worktree_remove\" is currently available", and the worktree stays (measured in round 2; so for a
-profile without Edit the floor does keep the tool away, through 2.4.2's tool filter, not a deny it matches); (b) under the production
-floor of a bypass profile (Read, Edit, Write, Bash) `edit` is evaluated `allow`, nothing is asked, the call succeeds
-("Removed worktree <dir>.") and the worktree is gone. (c) runs before (b) on the same target.
+**The default route is refused by the floor (2026-12-07).** A worktree made without `directory` (name only, as
+`worktree_create` does) lands at `<v2 home>/.local/share/opencode/worktree/<first 6 of the project id>/<name>`. Under
+the production floor of a bypass profile (136 rules), the guard unloaded, `{directory, force: true}` on it fails
+`permission.rejected` "Permission denied: edit"; nothing is evaluated by the hook or asked, and the worktree and its
+untracked file stay. The floor denies that path twice (`<v2 home>/**` and the explicit worktree base), so the live case
+does not tell the two apart; `FloorV2Tests` pins the explicit base resources.
+
+**What the case pins.** `HX_239_worktree_remove_floorAsync` is a hard gate on 2.4.2's behaviour, red when it changes:
+(a) in-location worktree, `{*, *, ask}`: exactly one request, `edit` on the worktree's relative path, rejected,
+worktree kept; (c) the same under the production floor of a bypass profile without Edit or Write (`edit` denied for
+every path): 2.4.2 withholds the tool itself, no request is evaluated or asked, the call fails `tool.execution` "No
+tool named \"opencode_worktree_remove\" is currently available", and the worktree stays (so for a profile without Edit
+the floor keeps the tool away through 2.4.2's tool filter, not a deny it matches); (b) the default-route worktree
+under the bypass floor: refused as above; (d) the limit, the in-location worktree under the same floor: `edit` is
+evaluated `allow`, nothing is asked, the call succeeds ("Removed worktree <dir>.") and the worktree is gone. (d) runs
+last on the target of (a) and (c). The class has no expected-red case.
 
 **The real protection.** `HX_239_worktree_remove_guardedAsync`: the same target (a 2.4.2-made worktree inside the
 location, holding `keep.txt`) and call `{directory, force: true}`, through a full bypass launch with the guard loaded.

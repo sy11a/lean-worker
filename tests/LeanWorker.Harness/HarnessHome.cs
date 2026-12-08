@@ -116,11 +116,20 @@ internal sealed class HarnessHome : IDisposable
     /// real home's v1 folders to be read-only (<see cref="V1ReadOnlyBelt"/>, issue #181); when one is writable it
     /// throws and nothing is made or started.
     /// </summary>
-    public static HarnessHome Create()
+    public static HarnessHome Create() => CreateUnder(parent: null);
+
+    /// <summary>
+    /// <see cref="Create"/> with the directory made in <paramref name="parent"/> (null: the temp folder). A case whose
+    /// sandboxed shell reads the worktree or the private git copy needs a parent outside <c>/tmp</c>: the sandbox binds
+    /// the run's own folder over <c>/tmp</c> after those binds, so under <c>/tmp</c> neither is visible to the shell.
+    /// </summary>
+    public static HarnessHome CreateUnder(string? parent)
     {
         string realHome = RealHomeOf();
         V1ReadOnlyBelt.Require(realHome);
-        string root = Directory.CreateTempSubdirectory("lw-harness-").FullName;
+        string root = parent is null
+            ? Directory.CreateTempSubdirectory("lw-harness-").FullName
+            : Directory.CreateDirectory(Path.Combine(parent, "lw-harness-" + Path.GetRandomFileName())).FullName;
         HarnessHome home = new(root, realHome);
         Guard(home._environment, root, realHome);
         return home;
