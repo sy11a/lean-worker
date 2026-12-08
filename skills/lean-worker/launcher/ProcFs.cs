@@ -129,7 +129,19 @@ internal sealed class ProcFs(string root)
     /// #274: the executable of a process (the target of <c>&lt;root&gt;/&lt;pid&gt;/exe</c>, not followed further);
     /// null when it cannot be read (gone, another user's process, a kernel thread).
     /// </summary>
-    public string? Exe(int pid)
+    public string? Exe(int pid) => LinkTarget(pid, "exe");
+
+    /// <summary>
+    /// The current directory of a process (the target of <c>&lt;root&gt;/&lt;pid&gt;/cwd</c>, not followed further);
+    /// null when it cannot be read (gone, another user's process, a kernel thread).
+    /// </summary>
+    public string? Cwd(int pid) => LinkTarget(pid, "cwd");
+
+    /// <summary>
+    /// The target of the process's link <c>&lt;root&gt;/&lt;pid&gt;/&lt;name&gt;</c>, not followed further; null when the
+    /// pid is not positive or the link cannot be read (gone, another user's process, a kernel thread).
+    /// </summary>
+    private string? LinkTarget(int pid, string name)
     {
         if (pid <= 0)
         {
@@ -138,7 +150,7 @@ internal sealed class ProcFs(string root)
 
         try
         {
-            return new FileInfo(Path.Combine(Root, pid.ToString(CultureInfo.InvariantCulture), "exe")).LinkTarget;
+            return new FileInfo(Path.Combine(Root, pid.ToString(CultureInfo.InvariantCulture), name)).LinkTarget;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
