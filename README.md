@@ -699,10 +699,16 @@ leaves behind stays behind, and the run says so (`note: process-group: unavailab
 that calls `setsid`/`setpgid` itself, or double-forks into a new session, leaves the group: the
 kill covers the children that stay in it (lean-worker#121 tracks a cgroup). Members that are still
 there after the SIGKILL are reported too (`note: process-group: N processes survived SIGKILL`). The
-SIGKILL is sent only when the group can be proven the worker's (the group id's holder is gone or older
-than the SIGTERM, and every member is in the worker's session); otherwise it is withheld and the run
+SIGKILL is sent when the group can be proven the worker's (the group id's holder is gone or older
+than the SIGTERM, and every member is in the worker's session) — also when the scan then sees no
+member left, so a fork-and-exit chain that slips the listing is swept all the same (#368; a SIGKILL
+to an empty group is ESRCH, harmless); otherwise it is withheld and the run
 says so (`note: process-group: N processes left after SIGTERM, SIGKILL withheld (the group could not
-be proven the worker's)`).
+be proven the worker's)`) — that withheld record also covers members that turn up only after a scan
+that could not prove the kill safe, so they never read as `survived SIGKILL` (#368). When the
+survivors themselves cannot be counted (the process listing unreadable), the note says so:
+`note: process-group: processes left after SIGTERM, SIGKILL withheld (the process listing could not
+be read)` (#368).
 
 ## Cost notes from real runs
 

@@ -50,8 +50,9 @@ public sealed class WakeRelayPack3Tests : IDisposable
     /// <summary>
     /// #318 m5: a relay that left a member in its group (its own pid, setsid in place) and exited before its group was
     /// read (the read answers 0) has that group finished whether its exit was seen by the wait or first seen at the time
-    /// limit or on a stop (the wait throws after the exit): SIGTERM to the relay's pid; the member goes on it, so no
-    /// SIGKILL. A member started after the exit, or the moment of the exit unreadable, finishes nothing.
+    /// limit or on a stop (the wait throws after the exit): SIGTERM to the relay's pid; the member goes on it, and the
+    /// SIGKILL still follows the empty scan (#368 n1). A member started after the exit, or the moment of the exit
+    /// unreadable, finishes nothing.
     /// </summary>
     [Theory]
     [InlineData("seen by the wait", Early, true)]
@@ -100,7 +101,7 @@ public sealed class WakeRelayPack3Tests : IDisposable
         RelayRun run = await RunAsync(runner, clock, "/bin/true", [], stop.Token);
 
         Assert.Equal(RelayRun.Exited(0), run);
-        string[] signals = finished ? [Signal("TERM", relay)] : [];
+        string[] signals = finished ? [Signal("TERM", relay), Signal("KILL", relay)] : [];
         Assert.Equal(signals, table.Signals);
     }
 
@@ -217,6 +218,91 @@ public sealed class WakeRelayPack3Tests : IDisposable
         {
             KillLeft(relay);
         }
+    }
+
+    /// <summary>
+    /// #368 n3: a failure after the end started its own finish of the group does not finish it a second time. The member
+    /// outlives every signal, so a second finish would signal again. Cases: the finish after an exit seen by the wait
+    /// fails after its SIGTERM (the SIGKILL throws); the exit code cannot be read after that finish (the wait returns
+    /// while the relay still runs); the kill's finish at the time limit or on a stop fails (the SIGTERM or the SIGKILL
+    /// throws). The relay is killed.
+    /// </summary>
+    [Theory]
+    [InlineData("after the exit, the sigkill throws", "/bin/true", "TERM,KILL")]
+    [InlineData("after the exit, the exit code throws", "/bin/sleep", "TERM,KILL")]
+    [InlineData("at the time limit, the sigterm throws", "/bin/sleep", "TERM")]
+    [InlineData("at the time limit, the sigkill throws", "/bin/sleep", "TERM,KILL")]
+    [InlineData("on a stop, the sigterm throws", "/bin/sleep", "TERM")]
+    public async Task Issue_368_n3_a_failure_after_the_ends_own_finish_started_does_not_finish_the_group_againAsync(string how, string command, string sent)
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux() && ProcessGroup.Available, "needs Linux with setsid and /proc");
+        TimerClock clock = new();
+        FakeGroupTable table = new() { Uptime = Moment };
+        table.Entries[FakeGroup + 1] = FakeGroupTable.Proc(FakeGroup, FakeGroup, Early);
+        table.SignalFails = signal => how.Contains("the sig" + signal.ToLowerInvariant() + " throws", StringComparison.OrdinalIgnoreCase)
+            ? new InvalidOperationException("the kill program failed")
+            : null;
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        bool onStop = how.StartsWith("on a stop", StringComparison.Ordinal);
+        int relay = 0;
+        WakeRelay runner = new(
+            table.Host(clock),
+            group: process =>
+            {
+                relay = process.Id;
+                return Task.FromResult(FakeGroup);
+            },
+            wait: async (process, token) =>
+            {
+                if (how.EndsWith("the exit code throws", StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                if (how.StartsWith("after the exit", StringComparison.Ordinal))
+                {
+                    await process.WaitForExitAsync(Token).WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, Token);
+                    return;
+                }
+
+                if (onStop)
+                {
+                    await stop.CancelAsync();
+                }
+
+                throw new OperationCanceledException(token);
+            });
+        try
+        {
+            RelayRun run = await RunAsync(runner, clock, command, command is "/bin/sleep" ? ["30"] : [], stop.Token);
+
+            Assert.Equal(onStop ? RelayRun.KilledOnStop : RelayRun.Faulted, run);
+            string[] signals = [.. sent.Split(',').Select(signal => Signal(signal, FakeGroup))];
+            Assert.Equal(signals, table.Signals);
+            Assert.True(await GoneAsync(relay), "the relay outlived its kill");
+        }
+        finally
+        {
+            KillLeft(relay);
+        }
+    }
+
+    /// <summary>
+    /// #368 n3, the positive: with no failure, the end's own finish of the told group runs in full, once.
+    /// </summary>
+    [Fact]
+    public async Task Issue_368_n3_an_exit_with_no_failure_finishes_the_told_group_onceAsync()
+    {
+        Assert.SkipUnless(OperatingSystem.IsLinux() && ProcessGroup.Available, "needs Linux with setsid and /proc");
+        TimerClock clock = new();
+        FakeGroupTable table = new() { Uptime = Moment };
+        table.Entries[FakeGroup + 1] = FakeGroupTable.Proc(FakeGroup, FakeGroup, Early);
+        WakeRelay runner = new(table.Host(clock), group: _ => Task.FromResult(FakeGroup), wait: null);
+
+        RelayRun run = await RunAsync(runner, clock, "/bin/true", [], Token);
+
+        Assert.Equal(RelayRun.Exited(0), run);
+        Assert.Equal([Signal("TERM", FakeGroup), Signal("KILL", FakeGroup)], table.Signals);
     }
 
     /// <summary>
