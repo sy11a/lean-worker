@@ -1,0 +1,2 @@
+8b6d6e43e26a36f1d31058efc509ffdd7ede03aa
+no-idle fabric selftest OK
