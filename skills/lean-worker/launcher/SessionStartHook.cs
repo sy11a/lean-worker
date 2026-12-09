@@ -18,7 +18,8 @@
 //     (ClaudeRecordSource.Check: lost, or a regular file whose content was read and holds no usable record), is
 //     replaced; a running record of another session, a whole record of the track whose pid cannot be checked (stale,
 //     #354: it may be live), a record file whose content could not be read or that is no regular file with one link (a
-//     FIFO, a folder; #354: its content is unknown), or a live opencode
+//     FIFO, a folder; #354: its content is unknown), a record that reads as not there but is not provably gone (#366:
+//     a failed stat is no gone answer, the content was never read), or a live opencode
 //     orchestrator session of the track (TrackSessions, only when a v2 server is configured, bounded to OpencodeWait and
 //     asked under the lock; #388: a server that does not answer within that bound — or cannot be checked at all —
 //     refuses, so no record is written: fail closed, the check is the last route to two orchestrators on one track),
@@ -55,9 +56,17 @@ internal static class SessionStartHook
     private const string EndIt = "end it or start it with another track";
 
     /// <summary>
-    /// The advice of a refusal by a record file that cannot be judged or read (<see cref="RefusalOf"/>, #354).
+    /// The advice of a refusal by a whole record whose pid cannot be checked (<see cref="RefusalOf"/>, #354): the
+    /// record names the session to check.
     /// </summary>
     private const string RemoveIt = "if that session is gone, remove the file and start this session again, or start it with another track";
+
+    /// <summary>
+    /// The advice of a refusal by a record entry whose content is unknown and that no session names (<see
+    /// cref="RefusalOf"/>, #354, #366): a folder, a FIFO, a device, a second hard link, or a read that answered
+    /// nothing — whether a session stands behind it cannot be told here, so the entry is checked and removed by hand.
+    /// </summary>
+    private const string CheckIt = "check the entry by hand, remove it when no live session holds the track, then start this session again, or start it with another track";
 
     /// <summary>
     /// How long the opencode 2 check (I3) may take; it runs under the track's lock, so it is also the longest another
@@ -276,44 +285,102 @@ internal static class SessionStartHook
     }
 
     /// <summary>
-    /// I3: the refusal of this session (its <c>takenBy</c> set in the plan's record), or null when it takes the track: a
-    /// running record of another session, a whole record of the track of another session that cannot be judged (#354),
-    /// a record file whose content could not be read or that is no regular file (#354), or a live opencode orchestrator
-    /// session.
+    /// I3: the refusal of this session (its <c>takenBy</c> set in the plan's record), or null when it takes the track:
+    /// the record of another session at the track's path (<see cref="RecordRefusal"/>: #354, #366), or a live opencode
+    /// orchestrator session.
     /// </summary>
     private static string? RefusalOf(Plan plan, ClaudeRecordSource.Record? existing, string? opencodeHolder)
     {
-        if (existing is not null && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal))
+        if (existing is not null && !string.Equals(existing.SessionId, plan.Input.SessionId, StringComparison.Ordinal)
+            && RecordRefusal(plan, existing) is { } refusal)
         {
-            string holder = existing.SessionId ?? "unknown";
-            if (existing is { State: StatusStates.Running, TakenBy: null })
-            {
-                return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
-                    $"already has a live orchestrator (Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), EndIt);
-            }
-
-            // #354: a whole record of this track whose pid cannot be checked (stale) may be a live holder: it takes the
-            // track (fails closed), as it refuses `opencode2 orchestrator`.
-            if (Unjudged(existing, plan.Track))
-            {
-                return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
-                    $"has an orchestrator record that cannot be judged ({plan.RecordFile}: {existing.Problem ?? "its state cannot be told"}; Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), RemoveIt);
-            }
-
-            // #354: a file whose content could not be read (no access, an I/O error, no answer in time, changed while
-            // read), or that is no regular file with one link (a FIFO, a folder), may hold a live holder's record: it
-            // takes the track too. Only content that was read and is no record (Unparseable) names no holder and is
-            // replaced, so one damaged file does not block every later session.
-            if (existing.ReadFailed || (existing.Unparseable && !RegularFile(plan.RecordFile)))
-            {
-                string problem = existing.ReadFailed ? existing.Problem ?? "the record cannot be read" : "it is not a regular file with one link";
-                return Refused(plan, holder, $"has an orchestrator record file that cannot be read ({plan.RecordFile}: {problem})", RemoveIt);
-            }
+            return refusal;
         }
 
         return opencodeHolder is null
             ? null
             : Refused(plan, opencodeHolder, $"already has a live orchestrator (opencode session {opencodeHolder})", EndIt);
+    }
+
+    /// <summary>
+    /// The refusal by the record of another session at the track's path, or null when it names no holder and the hook
+    /// may replace it: a running record, a whole record whose pid cannot be checked (#354), a record file whose
+    /// content did not come or that is no regular file with one link (<see cref="UnreadableRefusal"/>, #354), or a
+    /// record that reads as not there but is not provably gone (<see cref="GoneRefusal"/>, #366).
+    /// </summary>
+    private static string? RecordRefusal(Plan plan, ClaudeRecordSource.Record existing)
+    {
+        string holder = existing.SessionId ?? "unknown";
+        if (existing is { State: StatusStates.Running, TakenBy: null })
+        {
+            return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
+                $"already has a live orchestrator (Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), EndIt);
+        }
+
+        // #354: a whole record of this track whose pid cannot be checked (stale) may be a live holder: it takes the
+        // track (fails closed), as it refuses `opencode2 orchestrator`.
+        if (Unjudged(existing, plan.Track))
+        {
+            return Refused(plan, holder, string.Create(CultureInfo.InvariantCulture,
+                $"has an orchestrator record that cannot be judged ({plan.RecordFile}: {existing.Problem ?? "its state cannot be told"}; Claude session {existing.SessionId ?? "(unknown)"}, pid {existing.Pid})"), RemoveIt);
+        }
+
+        return UnreadableRefusal(plan, existing, holder) ?? GoneRefusal(plan, existing, holder);
+    }
+
+    /// <summary>
+    /// #354, #366: the refusal by a record file whose content did not come (no access, an I/O error, no answer in
+    /// time, changed while read, a link or a folder in its place), or that was read and is no record but is no regular
+    /// file with one link (a FIFO, a device, a second hard link): a live holder's record may sit behind any of these
+    /// shapes, and the refusal names the shape (<see cref="ShapeOf"/>). Null when the entry is a single-link regular
+    /// file whose content was read and is no record (Unparseable): it names no holder and is replaced, so one damaged
+    /// file does not block every later session.
+    /// </summary>
+    private static string? UnreadableRefusal(Plan plan, ClaudeRecordSource.Record existing, string holder)
+    {
+        if (!existing.ReadFailed && (!existing.Unparseable || RegularFile(plan.RecordFile)))
+        {
+            return null;
+        }
+
+        string problem = existing.Problem ?? (existing.ReadFailed ? "the record cannot be read" : "it is not a regular file with one link");
+        return Refused(plan, holder, $"has an orchestrator record file {ShapeOf(existing)} ({plan.RecordFile}: {problem})", CheckIt);
+    }
+
+    /// <summary>
+    /// The shape of the record file behind <see cref="UnreadableRefusal"/>'s refusal, as the read and the entry check
+    /// saw it: the content did not come (or is over the read limit) and cannot be read; a length-less entry is empty
+    /// or not a regular file (a FIFO, a device); content that came while the entry is no single-link regular file was
+    /// read, and the shape is what differs.
+    /// </summary>
+    private static string ShapeOf(ClaudeRecordSource.Record existing)
+    {
+        if (existing.ReadFailed || existing.Problem is "the record " + StatusFile.LargeProblem)
+        {
+            return "that cannot be read";
+        }
+
+        return existing.Problem is "the record " + StatusFile.EmptyProblem
+            ? "that is empty or not a regular file"
+            : "that was read, but is not a regular file with one link";
+    }
+
+    /// <summary>
+    /// #366: the refusal by a record that reads as not there (no pid, not unparseable, not read-failed) but is not
+    /// provably gone: that answer is <c>FileInfo.Exists</c>, false for every failed stat (EIO, ESTALE), so between the
+    /// hook's own check and the read's lstat the entry may only have pretended to vanish, and the hook would replace a
+    /// record it never read. The reader's own recheck (ClaudeRecordSource.TrackHolder): gone only when a real stat
+    /// answers no; a yes or an unanswered stat refuses, for the content was never read. Null when the path provably
+    /// names nothing: the hook may replace.
+    /// </summary>
+    private static string? GoneRefusal(Plan plan, ClaudeRecordSource.Record existing, string holder)
+    {
+        if (existing.Pid is not null || existing.Unparseable || existing.ReadFailed || StatusFile.Exists(plan.RecordFile) is false)
+        {
+            return null;
+        }
+
+        return Refused(plan, holder, $"has an orchestrator record file that read as not there but is not provably gone ({plan.RecordFile}: {existing.Problem ?? "the record is not there"}; its content was never read)", CheckIt);
     }
 
     /// <summary>

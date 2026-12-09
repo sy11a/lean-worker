@@ -262,7 +262,9 @@ public sealed class OrchestratorResidueTests : IDisposable
         Assert.DoesNotContain(_rig.Server.Requests, r => r.Method is "PATCH");
         Assert.DoesNotContain(_rig.Calls(), c => c.EndsWith("/api/session/" + other, StringComparison.Ordinal));
         Assert.Null(server.Find(other)!["time"]!["archived"]);
-        Assert.Contains($"the opencode 2 server created session {other} instead of {id}; the orchestrator session {other} the server answered the create with is not archived: not this start's session, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        Assert.Contains($"the opencode 2 server created session {other} instead of {id}; the orchestrator session {other} the server answered the create with is not archived: whether the session asked for ({id}) is this start's own, mangled by the server, or another session's cannot be told; check it and archive it by hand, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        // #366: the code does not know whose session it is, so it no longer says.
+        Assert.DoesNotContain("not this start's session", stderr, StringComparison.Ordinal);
         Assert.DoesNotContain("is archived", stderr, StringComparison.Ordinal);
         await _rig.AssertLockFreeAsync();
     }
@@ -300,7 +302,8 @@ public sealed class OrchestratorResidueTests : IDisposable
         Assert.Equal(["POST /api/session", "GET /api/session/" + id], _rig.Calls()[^2..], StringComparer.Ordinal);
         Assert.DoesNotContain(_rig.Server.Requests, r => r.Method is "PATCH");
         Assert.Contains($"the opencode 2 session {id} is not the one the launcher asked for (", stderr, StringComparison.Ordinal);
-        Assert.Contains($"; an existing session with this id is answered unchanged; the orchestrator session {id} the server answered the create with is not archived: not this start's session, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        Assert.Contains($"; an existing session with this id is answered unchanged; the orchestrator session {id} the server answered the create with is not archived: whether the session asked for ({id}) is this start's own, mangled by the server, or another session's cannot be told; check it and archive it by hand, and no orchestrator was started", stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain("not this start's session", stderr, StringComparison.Ordinal);
         await _rig.AssertLockFreeAsync();
     }
 

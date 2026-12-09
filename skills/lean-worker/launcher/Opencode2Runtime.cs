@@ -76,22 +76,8 @@ internal static class Opencode2Runtime
         string id = meta.SessionId();
         string directory = Path.GetFullPath(worktree);
         SessionInfo created = await api.CreateSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
-        SessionInfo session;
-        try
-        {
-            session = await api.ConfirmAsync(created, id, meta, directory, cancellationToken, worker?.Permissions).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (SessionSteps.Failure(ex))
-        {
-            string answer = $"the worker session {ContextLine.Escape(created.Id)} the server answered the create with";
-            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
-            {
-                throw SessionSteps.Refusal(ex, $"{answer} is not archived: not this run's session, and no worker session was started");
-            }
-
-            string archived = await SessionSteps.ArchiveAsync(api, created.Id).ConfigureAwait(false);
-            throw SessionSteps.Refusal(ex, $"{answer} {archived}, and no worker session was started");
-        }
+        SessionInfo session = await SessionSteps.ConfirmOrArchiveAsync(api, created, id, meta, directory,
+            "not this run's session", "and no worker session was started", cancellationToken, worker?.Permissions).ConfigureAwait(false);
 
         if (instructions is { Length: > 0 })
         {

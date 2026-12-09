@@ -12,7 +12,9 @@
 // git root (location.directory), confirmed with a get, the git root's plugin list checked again, and its id and the TUI
 // line are printed. A failure after the create (the confirm's GET failing or finding nothing, #355; the plugin check;
 // the second list) archives the start's own session, confirmed by reading it back (#285; else "archive it by hand"),
-// and refuses; a confirm that finds a session not this start's archives nothing ("not this start's session"): exit
+// and refuses; a confirm that finds a session not this start's archives nothing (whether the session asked for is
+// this start's own, mangled by the server, or another session's cannot be told: "check it and archive it by hand"):
+// exit
 // 8 or 9 with the server check's detail when that is the failure (#285), else exit 2. 2.4.2 has no `attach`, the TUI
 // is `<v2 home>/bin/opencode --server <url> -s <id>` (MEASURED.md HX-M7-attach; -s creates a session for an unknown id,
 // so only the confirmed id is printed).
@@ -143,7 +145,14 @@ internal static class OrchestratorCommand
     /// <summary>
     /// #273, #228: under the track's lock (<see cref="TrackLockAsync"/>, the one the session-start hook holds), both I3
     /// checks, the create and the checks after it, so neither another start nor a Claude session's hook can pass I3
-    /// between them. The confirmed session; a refusal throws.
+    /// between them. The confirmed session (<see cref="SessionSteps.ConfirmOrArchiveAsync"/>, #355: a confirm whose GET
+    /// fails or finds nothing archives the answered session, its id the one the start asked for, and refuses, as the
+    /// steps after it do: no orphan orchestrator session is left holding the track); a refusal throws. #366: a session
+    /// that is not this start's (the create answered another id, or an existing session with this id unchanged:
+    /// <see cref="LaunchException.NotAskedFor"/>) is not archived (it may be a live one) and the start is refused;
+    /// whether the session asked for is this start's own, mangled by the server, or another session's cannot be told (a
+    /// mismatch under the start's own random id may be its own session), so the refusal says so and to check it and
+    /// archive it by hand, instead of stating "not this start's session".
     /// </summary>
     private static async Task<SessionInfo> CreateHeldAsync(Host host, Opencode2Api api, Checked at, string track, string handoff)
     {
@@ -153,8 +162,11 @@ internal static class OrchestratorCommand
             RefuseClaudeHolder(host, track);
             await RefuseOpencodeHolderAsync(api, track).ConfigureAwait(false);
             SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
-            SessionInfo created = await api.CreateSessionAsync(meta.SessionId(), meta, at.Root, CancellationToken.None).ConfigureAwait(false);
-            SessionInfo session = await ConfirmOrArchiveAsync(api, created, meta, at.Root).ConfigureAwait(false);
+            string id = meta.SessionId();
+            SessionInfo created = await api.CreateSessionAsync(id, meta, at.Root, CancellationToken.None).ConfigureAwait(false);
+            SessionInfo session = await SessionSteps.ConfirmOrArchiveAsync(api, created, id, meta, at.Root,
+                $"whether the session asked for ({ContextLine.Escape(id)}) is this start's own, mangled by the server, or another session's cannot be told; check it and archive it by hand",
+                "and no orchestrator was started", CancellationToken.None).ConfigureAwait(false);
             await CheckAfterCreateAsync(api, at.Server, at.Home, at.Entry, at.Root, session.Id).ConfigureAwait(false);
             await RefuseOlderHolderAsync(api, track, session).ConfigureAwait(false);
             return session;
@@ -213,33 +225,6 @@ internal static class OrchestratorCommand
         catch (Exception ex) when (SessionSteps.Failure(ex))
         {
             throw await ArchivedRefusalAsync(api, ex, sessionId, archived => $"the new orchestrator session {ContextLine.Escape(sessionId)} {archived}").ConfigureAwait(false);
-        }
-    }
-
-    /// <summary>
-    /// #355: the confirmation of the create (L1, <see cref="Opencode2Api.ConfirmAsync"/>). The server answered the
-    /// create with <paramref name="created"/>; a confirmation whose GET fails or finds nothing archives that session (its
-    /// id is the one the start asked for) and refuses, as the steps after it do: no orphan orchestrator session is left
-    /// holding the track. A session that is not this start's (the create answered another id, or an existing session
-    /// with this id unchanged: <see cref="LaunchException.NotAskedFor"/>) is not archived (it may be a live one), and the start
-    /// is refused.
-    /// </summary>
-    private static async Task<SessionInfo> ConfirmOrArchiveAsync(Opencode2Api api, SessionInfo created, SessionMeta meta, string root)
-    {
-        string id = meta.SessionId();
-        try
-        {
-            return await api.ConfirmAsync(created, id, meta, root, CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (SessionSteps.Failure(ex))
-        {
-            string session = $"the orchestrator session {ContextLine.Escape(created.Id)} the server answered the create with";
-            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
-            {
-                throw SessionSteps.Refusal(ex, $"{session} is not archived: not this start's session, and no orchestrator was started");
-            }
-
-            throw await ArchivedRefusalAsync(api, ex, created.Id, archived => $"{session} {archived}").ConfigureAwait(false);
         }
     }
 

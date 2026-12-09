@@ -227,7 +227,7 @@ public sealed class SessionStartHookPackTests : IDisposable
         // #354 (round 2): a folder at the record path is a read that failed (its content unknown): it refuses the session
         // before the opencode holder is looked at, and names the file; the holder it names is unknown.
         (string refusal, string takenBy) = how is "a directory"
-            ? ($"track repo has an orchestrator record file that cannot be read ({record}: the record is not a regular file); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track", "unknown")
+            ? ($"track repo has an orchestrator record file that cannot be read ({record}: the record is not a regular file); this session is not that track's orchestrator: check the entry by hand, remove it when no live session holds the track, then start this session again, or start it with another track", "unknown")
             : (RefusalOf("opencode session " + Holder), Holder);
         Assert.Equal(refusal, result.Context);
         Assert.Equal(takenBy, _rig.ReadRecord(_rig.TakenFile(SessionStartRig.Session))["takenBy"]!.GetValue<string>());
