@@ -49,9 +49,19 @@ internal static class ProcessGroup
         "process-group: " + left.ToString(CultureInfo.InvariantCulture) + " processes left after SIGTERM, SIGKILL withheld (the group could not be proven the worker's)";
 
     /// <summary>
+    /// #368 n2: the note of a run whose SIGKILL was withheld and whose survivors could not be counted (the process
+    /// listing could not be read, so the count reads 0 without meaning none are left): how many are left is not known,
+    /// and none of them got the SIGKILL.
+    /// </summary>
+    public static string WithheldUnreadableNote() =>
+        "process-group: processes left after SIGTERM, SIGKILL withheld (the process listing could not be read)";
+
+    /// <summary>
     /// What <see cref="FinishAsync"/> did to a group: <see cref="Leftovers"/> the live members when it began (-1: the
-    /// group not known, or the launcher's own: nothing signalled), <see cref="KillWithheld"/> whether members were left
-    /// after the SIGTERM and the SIGKILL was not sent because the group could not be proven still the same one.
+    /// group not known, or the launcher's own: nothing signalled), <see cref="KillWithheld"/> whether the SIGKILL was
+    /// not sent while members were left after the SIGTERM — the group could not be proven still the same one (#318),
+    /// or the scan saw no member it could prove it with (#368: members that turn up later got the SIGTERM only, and
+    /// are never reported as having survived a SIGKILL none got).
     /// </summary>
     internal readonly record struct GroupEnd(int Leftovers, bool KillWithheld);
 
@@ -137,16 +147,21 @@ internal static class ProcessGroup
     /// still there afterwards (read with <see cref="Alive"/>) are the ones the kill could not end.
     ///
     /// #318 M1/M2: the SIGKILL goes only to a group still provably the one the SIGTERM went to (<see cref="Killable"/>):
-    /// the moment of the SIGTERM is read before it is sent, and the SIGKILL is sent when (1) at least one live member is
-    /// left, (2) the process holding the group's id (<c>/proc/&lt;pgid&gt;</c>) is absent or gone, or started not later
-    /// than that moment, and (3) every live member is in session <paramref name="pgid"/>. A member started after the
+    /// the moment of the SIGTERM is read before it is sent, and the SIGKILL is sent when (1) a live member is left — or
+    /// none is (#368 n1: a tight fork-and-exit chain slips the listing, a listed parent a zombie or gone when its stat
+    /// is read and its child not yet in it, so an empty scan no longer holds the kill back; a SIGKILL to an empty group
+    /// is ESRCH, harmless), (2) the process holding the group's id (<c>/proc/&lt;pgid&gt;</c>) is absent or gone, or started
+    /// not later than that moment, and (3) every live member is in session <paramref name="pgid"/>. A member started after the
     /// SIGTERM does not withhold the kill (a worker that forks on SIGTERM is killed all the same): the worker's group is
     /// made by setsid in place (pgid == sid), a pid number is not handed out again while it is a live session's or group's
     /// id, and a group can only be joined from its own session, so a member in session <paramref name="pgid"/> is this
     /// group's. A /proc entry that cannot be read (another user's under <c>hidepid</c>) is no member and withholds
     /// nothing, as the pre-#318 rule had it; the holder's entry unreadable withholds the kill unless a member started not
-    /// later than the moment is alive (it has kept the id reserved since then, so the holder is not a reuse). The moment
-    /// unreadable: the holder must be absent. The listing unreadable: no SIGKILL.
+    /// later than the moment is alive (it has kept the id reserved since then, so the holder is not a reuse) — with no
+    /// member left there is no such member, so an unreadable holder still does (#368). The moment
+    /// unreadable: the holder must be absent. The listing unreadable: no SIGKILL. A scan that sees no member while the
+    /// holder is late or unreadable sends none either (#368), and its end reads as withheld (<see cref="GroupEnd"/>:
+    /// members seen later are never reported as having survived a SIGKILL none got).
     /// Remaining window (accepted, not provable from /proc): the whole session dies inside the five seconds, the pid
     /// allocator wraps all the way round to the id, and a new process takes it, calls setsid, forks and exits, all before
     /// the SIGKILL: that foreign group gets it. Only the worker could arrange that, and it can signal those itself.
@@ -189,7 +204,9 @@ internal static class ProcessGroup
             }
         }
 
-        return new GroupEnd(alive, KillWithheld: call is KillCall.Withheld);
+        // #368 n1: a scan that saw no member (Nothing) withheld the kill all the same — the group could not be proven
+        // the worker's (the holder late or unreadable) — so members seen later are not read as survivors of a kill.
+        return new GroupEnd(alive, KillWithheld: call is not KillCall.Kill);
     }
 
     /// <summary>
@@ -217,9 +234,12 @@ internal static class ProcessGroup
     /// <summary>
     /// #318 M1/M2: whether group <paramref name="pgid"/>, signalled at <paramref name="termedTicks"/> (clock ticks since
     /// boot), gets the SIGKILL (the rule: <see cref="FinishAsync"/>). <see cref="KillCall.Nothing"/> when no live member
-    /// is left; <see cref="KillCall.Withheld"/> when members are left but the listing cannot be read, a member is in
-    /// another session, the holder of the id started after the moment, or the holder's entry cannot be read while no
-    /// member started not later than the moment is alive.
+    /// is left and the kill is not provably safe (the holder of the id started after the moment, or its entry cannot be
+    /// read: the id may have been reused, so the group the kill would reach may be a foreign one); <see cref="KillCall.Withheld"/>
+    /// when members are left but the listing cannot be read, a member is in another session, the holder started after the
+    /// moment, or the holder's entry cannot be read while no member started not later than the moment is alive.
+    /// #368 n1: an empty scan no longer holds the kill back by itself (a fork-and-exit chain can slip the listing);
+    /// the holder proof decides.
     /// </summary>
     private static KillCall Killable(GroupHost host, int pgid, long termedTicks)
     {
@@ -230,12 +250,20 @@ internal static class ProcessGroup
             return KillCall.Withheld;
         }
 
+        // The holder proof: absent or gone, or present, readable and started not later than the moment. Unreadable: it
+        // can only be vouched for by an early member (one alive now that started not later than the moment kept the id
+        // reserved since then, so the holder is not a reuse).
+        bool holderOk = !census.HolderLate && (!census.HolderUnreadable || census.EarlyMember);
         if (census.Members is 0)
         {
-            return KillCall.Nothing;
+            // #368 n1: a tight fork-and-exit chain slips the listing (a listed parent a zombie or gone when its stat is
+            // read, its child not yet in it), so an empty scan is no proof the group is done: the SIGKILL goes out all
+            // the same while the holder proof holds — to an empty group it is ESRCH, harmless, and a member that turned
+            // up between the scan and the kill gets it. A foreign member cannot have been seen (there is no member);
+            // a late or unreadable holder is the pid-reuse window, and that stays kill-free.
+            return holderOk ? KillCall.Kill : KillCall.Nothing;
         }
 
-        bool holderOk = !census.HolderLate && (!census.HolderUnreadable || census.EarlyMember);
         return holderOk && !census.ForeignMember ? KillCall.Kill : KillCall.Withheld;
     }
 
@@ -425,7 +453,9 @@ internal static class ProcessGroup
         bool Unreadable);
 
     /// <summary>
-    /// The SIGKILL decision of <see cref="Killable"/>: no live member left, the kill, or members left but not proven.
+    /// The SIGKILL decision of <see cref="Killable"/>: <see cref="Nothing"/> no live member left and the kill not
+    /// provably safe (#368: the holder late or unreadable — members may still turn up, so the end reads as withheld);
+    /// <see cref="Kill"/> the kill; <see cref="Withheld"/> members left but not proven.
     /// </summary>
     private enum KillCall
     {

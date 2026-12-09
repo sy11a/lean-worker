@@ -5,7 +5,9 @@
 // Its process group (#256) is told once, right after the start (m2), and finished after a kill and after a normal exit;
 // a relay that exited before its group was told has its group (its own pid, setsid in place) finished only while members
 // started before its exit are left in it (#313), also when that exit is first seen at the time limit or on a stop
-// (#318 m5). Once it started it never throws: a failure after the start is an unknown ending (#319 m4).
+// (#318 m5). Once it started it never throws: a failure after the start is an unknown ending (#319 m4), and a failure
+// after the group's finish was started does not finish the group a second time (#368 n3: the faulted kill then covers
+// the tree only).
 
 using System.ComponentModel;
 using System.Diagnostics;
@@ -83,36 +85,45 @@ internal sealed class WakeRelay : IWakeRelay
             return RelayRun.NotStarted;
         }
 
-        // #319 m-d: the group, once told (EndAsync), is known here too, so a failure after that finishes it.
+        // #319 m-d: the group, once told (EndAsync), is known here too, so a failure after that finishes it. #368 n3:
+        // whether EndAsync has started a finish of its own is known too, so a failure after that does not finish the
+        // group a second time.
         int group = 0;
+        bool finishedByEnd = false;
         try
         {
-            return await EndAsync(process, grouped, timeout, told => group = told, cancellationToken).ConfigureAwait(false);
+            return await EndAsync(process, grouped, timeout, told => group = told, () => finishedByEnd = true, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
             // #319 m4: started, then the end failed: whether it delivered is unknown (a retry could post the wake twice),
             // so it is never a throw the sender would retry. What is left of it is killed: its group when it was told at
             // the start (#319 m-d: FinishAsync, under the same SIGKILL rule as the other paths), then its tree; an
-            // unknown group, the tree only. A stop asked meanwhile ends it as one.
-            await FaultedKillAsync(process, group).ConfigureAwait(false);
+            // unknown group, the tree only. The group's finish is skipped when EndAsync has started one (#368 n3): the
+            // faulted kill then covers the tree only, never a second SIGTERM. A stop asked meanwhile ends it as one.
+            await FaultedKillAsync(process, group, finishedByEnd).ConfigureAwait(false);
             return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.Faulted;
         }
     }
 
     /// <summary>
     /// #319 m-d: the kill after a failure of the end: <see cref="KillAsync"/> (the group told at the start, if any, then
-    /// the tree). A failure of the group's finish itself leaves the tree kill, and never escapes: the run ends faulted.
+    /// the tree). #368 n3: a group whose finish <see cref="EndAsync"/> has already started is not finished again — the
+    /// faulted kill covers the tree only. A failure of the group's finish itself leaves the tree kill, and never
+    /// escapes: the run ends faulted.
     /// </summary>
-    private async Task FaultedKillAsync(Process process, int group)
+    private async Task FaultedKillAsync(Process process, int group, bool finishedByEnd)
     {
-        try
+        if (!finishedByEnd)
         {
-            await FinishGroupAsync(group).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
-        {
-            // The group could not be finished: the tree kill below is all there is.
+            try
+            {
+                await FinishGroupAsync(group).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            {
+                // The group could not be finished: the tree kill below is all there is.
+            }
         }
 
         Kill(process);
@@ -121,9 +132,11 @@ internal sealed class WakeRelay : IWakeRelay
     /// <summary>
     /// The started relay's end: its output drained, its group told (m2; handed to <paramref name="told"/> as soon as it
     /// is known), waited for up to <paramref name="timeout"/>, killed (its group, then its tree) on the time limit or a
-    /// stop, its group finished after its own exit too.
+    /// stop, its group finished after its own exit too. #368 n3: <paramref name="finished"/> is called the moment a
+    /// finish of the group is started here (on the kill, and after the exit), so the faulted end never starts a second
+    /// one.
     /// </summary>
-    private async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, Action<int> told, CancellationToken cancellationToken)
+    private async Task<RelayRun> EndAsync(Process process, bool grouped, TimeSpan timeout, Action<int> told, Action finished, CancellationToken cancellationToken)
     {
         process.StandardInput.Close();
         _ = DrainAsync(process.StandardOutput.BaseStream);
@@ -145,6 +158,8 @@ internal sealed class WakeRelay : IWakeRelay
             // is ended below as an exit seen by the wait (#318 m5: its group finished also when the read above missed).
             if (!Exited(process))
             {
+                // #368 n3: the kill's finish is the end's own: from here on, a faulted end adds the tree kill only.
+                finished();
                 await KillAsync(process, group).ConfigureAwait(false);
                 // #256, m3: started, then killed: whether it delivered is unknown, on the time limit and on a stop alike.
                 return cancellationToken.IsCancellationRequested ? RelayRun.KilledOnStop : RelayRun.KilledOnTimeLimit;
@@ -155,6 +170,7 @@ internal sealed class WakeRelay : IWakeRelay
         // gone); then what the relay left in its group is finished (bounded, as on a kill): the group told at the start,
         // else its started pid's group while only members started before that moment are left in it (LeftGroup).
         long? ended = grouped && group is 0 ? _host.UptimeTicks() : null;
+        finished();
         await FinishGroupAsync(group > 1 ? group : LeftGroup(process, ended)).ConfigureAwait(false);
         return RelayRun.Exited(process.ExitCode);
     }

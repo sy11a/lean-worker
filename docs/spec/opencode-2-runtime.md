@@ -1470,32 +1470,48 @@ As built (wakes pack 3, #318, #319; these replace the rules above where they dif
   group's id blocks a left-behind finish whatever its group, a zombie too (#318 m3).
 - `FinishAsync` reads the moment of the SIGTERM (`/proc/uptime` in clock ticks) before it sends it, and after the
   wait sends the SIGKILL when all of these hold (#318 M1, M2; the worker's group, the relay's kill and the relay's
-  finish alike, m-c): (1) at least one live member is left; (2) the process holding the group's id
+  finish alike, m-c): (1) a live member is left — or none is: #368, a tight fork-and-exit chain can slip the listing
+  (a listed parent a zombie or gone by the time its stat is read, its child not yet in the listing), so an empty scan
+  no longer holds the kill back; a SIGKILL to an empty group is ESRCH, harmless, and a member that turned up between
+  the scan and the kill gets it; (2) the process holding the group's id
   (`/proc/<pgid>/stat`) is absent or gone, or started not later than the moment; (3) every live member is in session
   `pgid` (`ProcStat.Session`). A member started after the SIGTERM no longer withholds the kill, so a group that forks
   on SIGTERM (or forks a replacement and exits) is killed: the group is made by setsid in place (pgid == sid), a pid
   number is not handed out again while it is a live group's or session's id, and a group can only be joined from its
   own session. An entry that cannot be read while its `/proc/<pid>` is still there (another user's under `hidepid`)
   is no member and withholds nothing, as before #318; the holder's entry unreadable withholds the kill unless a member
-  started not later than the moment is alive (that member kept the id reserved since then). The moment unreadable:
-  only an absent holder passes (2). The listing unreadable: no SIGKILL. Remaining window, accepted and not provable
+  started not later than the moment is alive (that member kept the id reserved since then) — with no member left there
+  is no such member, so it still withholds (#368). The moment unreadable:
+  only an absent holder passes (2). The listing unreadable: no SIGKILL. An empty scan with a late or unreadable holder
+  sends none either (#368): the id may have been reused, so the group the kill would reach may be a foreign one, and
+  that window still needs the pid-wrap proof. Remaining window, accepted and not provable
   from /proc: the whole session dies inside the five seconds, the pid allocator wraps all the way round to the id, and
   a new process takes it, calls setsid, forks and exits before the SIGKILL, which then reaches that foreign group (only
   the worker could arrange it, and it can signal those processes itself). The left-behind check (#313) keeps its rule.
 - A withheld SIGKILL (members left after the SIGTERM, the rule not met) is recorded as such: the run's note is
   `process-group: N processes left after SIGTERM, SIGKILL withheld (the group could not be proven the worker's)`, not
-  `N processes survived SIGKILL` (#318 m-b; `ProcessGroup.GroupEnd.KillWithheld`).
+  `N processes survived SIGKILL` (#318 m-b; `ProcessGroup.GroupEnd.KillWithheld`). The same withheld record covers an
+  empty scan that could not prove the kill safe (the holder late or unreadable), so members seen only after the scan
+  are never read as having survived a SIGKILL none got (#368). And when the survivor count itself cannot be read (the
+  process listing fails), the note is `process-group: processes left after SIGTERM, SIGKILL withheld (the process
+  listing could not be read)` — how many are left is not known (#368; `WorkerGroup` counts its survivors on its own
+  `GroupHost`, and records when the listing failed).
+- Recorded, no fix (#368): under `hidepid=1` a holder whose entry cannot be read withholds the kill — a group leader
+  can make itself non-dumpable and fork readable late members on the SIGTERM. This gives a worker nothing new (under
+  `hidepid` it could already make every member unreadable); the withheld note is honest about it.
 - A runner throws only before the relay started (a plain failure, retried); once started, a failure of the real
   runner kills what is left of the relay (its group when it was told at the start, finished under the rule above, then
   its tree; an unknown group, the tree only: #319 m-d) and ends `Faulted` (`RelayRun`): `unknown: true`, final, never run
   again, with the error `unknown: msg-relay (<cmd>) started and its end could not be followed (the runner failed); it
-  may have delivered, so it is not run again` (#319 m4). On a 409 that ends archived after the post, the attempt's
+  may have delivered, so it is not run again` (#319 m4). A failure after the group's finish was started does not
+  finish the group a second time (#368: no second SIGTERM and rule; the faulted kill then covers the tree only).
+  On a 409 that ends archived after the post, the attempt's
   `Posted` is about the session the post went to while its target is the archived earlier holder; the attempt is final
   and never read again (#319 m6).
 - Seams: `ProcessGroup`'s finish, left-behind check and member count take a `GroupHost` (the process table: listing,
   stat probe, gone check; the uptime in ticks; the group signal; the clock of the waits; the launcher's own group);
   `WakeRelay` has an internal constructor taking a `GroupHost`, the group read after the start and the wait for the
-  exit.
+  exit; `WorkerGroup` counts its survivors on a `GroupHost` of its own (#368).
 
 ## 8. Permissions (P)
 

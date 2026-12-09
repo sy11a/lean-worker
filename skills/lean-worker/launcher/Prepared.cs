@@ -42,8 +42,8 @@ internal sealed record Prepared(
 
     /// <summary>
     /// The note of a run whose worker had no process group of its own (or whose group could not
-    /// be read), or whose group still had members after the SIGKILL (or after the SIGTERM, the SIGKILL withheld): null
-    /// when the group worked.
+    /// be read), or whose group still had members after the SIGKILL (or after the SIGTERM, the SIGKILL withheld, or
+    /// the survivors unreadable: #368 n2): null when the group worked.
     /// </summary>
     public string? GroupNote()
     {
@@ -55,6 +55,13 @@ internal sealed record Prepared(
         if (Group.Leftovers < 0)
         {
             return ProcessGroup.UnknownNote;
+        }
+
+        // #368 n2: a withheld SIGKILL whose survivors could not be counted (the listing unreadable) is said as such —
+        // never read silently as none left, and never as processes the kill could not end (none was sent).
+        if (Group.KillWithheld && Group.SurvivorsUnreadable && Group.Leftovers > 0)
+        {
+            return ProcessGroup.WithheldUnreadableNote();
         }
 
         if (Group.Survivors <= 0)
@@ -99,7 +106,8 @@ internal sealed record Prepared(
     /// <summary>
     /// The end of the group after the worker exited: the members that are still alive are counted,
     /// the group is signalled, and the ones that survive five seconds are killed. Without a group of
-    /// its own nothing is signalled.
+    /// its own nothing is signalled. The finish and the survivor count run on the group's own
+    /// <see cref="WorkerGroup.Host"/> (#368 n2).
     /// </summary>
     public async Task FinishGroupAsync()
     {
@@ -108,7 +116,7 @@ internal sealed record Prepared(
             return;
         }
 
-        Group.Finished(await ProcessGroup.FinishAsync(Group.GroupId).ConfigureAwait(false));
+        Group.Finished(await ProcessGroup.FinishAsync(Group.GroupId, Group.Host).ConfigureAwait(false));
     }
 
     /// <summary>
