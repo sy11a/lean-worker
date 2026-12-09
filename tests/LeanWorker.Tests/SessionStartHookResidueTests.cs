@@ -134,18 +134,33 @@ public sealed class SessionStartHookResidueTests : IDisposable
         Assert.Empty(TakenNames());
     }
 
+    private static string TwoLinkContent(string how)
+    {
+        return how switch
+        {
+            "two links, empty" => string.Empty,
+            "two links, no pid" => new JsonObject { ["schema"] = 1, ["track"] = SessionStartRig.Track }.ToJsonString(),
+            "two links, over the limit" => new string(' ', (1024 * 1024) + 1),
+            _ => "{ not json",
+        };
+    }
+
     /// <summary>
     /// #354 round 2: a record file whose content could not be read (no access, a folder: <c>ReadFailed</c>), or whose
     /// content reads as no record but that is no regular file with one link (a FIFO, a second hard link:
     /// <c>Unparseable</c>), may be a live holder's record: the session is refused, the refusal names the file, and the
-    /// entry is left as it was (nothing written to it; only the session's own refused file is written).
+    /// entry is left as it was (nothing written to it; only the session's own refused file is written). #366: the refusal
+    /// names the shape, and its advice is to check the entry, not "if that session is gone" (no session names it).
     /// </summary>
     [Theory]
-    [InlineData("unreadable", "the record cannot be read")]
-    [InlineData("a folder", "the record is not a regular file")]
-    [InlineData("a FIFO", "it is not a regular file with one link")]
-    [InlineData("two links, no record", "it is not a regular file with one link")]
-    public async Task A_record_file_whose_read_failed_or_that_is_no_regular_single_link_file_refuses_the_sessionAsync(string how, string problem)
+    [InlineData("unreadable", "that cannot be read", "the record cannot be read")]
+    [InlineData("a folder", "that cannot be read", "the record is not a regular file")]
+    [InlineData("a FIFO", "that is empty or not a regular file", "the record is empty or not a regular file")]
+    [InlineData("two links, empty", "that is empty or not a regular file", "the record is empty or not a regular file")]
+    [InlineData("two links, no record", "that was read, but is not a regular file with one link", "the record is not a JSON object")]
+    [InlineData("two links, no pid", "that was read, but is not a regular file with one link", "the record has no schema 1, track or pid")]
+    [InlineData("two links, over the limit", "that cannot be read", "the record is larger than 1 MiB")]
+    public async Task A_record_file_whose_read_failed_or_that_is_no_regular_single_link_file_refuses_the_sessionAsync(string how, string shape, string problem)
     {
         string file = _rig.RecordFile();
         _ = Directory.CreateDirectory(_rig.Folder);
@@ -168,7 +183,7 @@ public sealed class SessionStartHookResidueTests : IDisposable
         }
         else
         {
-            content = "{ not json";
+            content = TwoLinkContent(how);
             await File.WriteAllTextAsync(file, content, Token);
             SessionStartHookPackTests.HardLink(file, elsewhere);
         }
@@ -179,8 +194,9 @@ public sealed class SessionStartHookResidueTests : IDisposable
 
         SessionStartRig.Result result = await _rig.RunAsync();
 
-        string refusal = $"track repo has an orchestrator record file that cannot be read ({file}: {problem}); this session is not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it with another track";
+        string refusal = $"track repo has an orchestrator record file {shape} ({file}: {problem}); this session is not that track's orchestrator: check the entry by hand, remove it when no live session holds the track, then start this session again, or start it with another track";
         Assert.Equal(refusal, result.Context);
+        Assert.DoesNotContain("if that session is gone", result.Context, StringComparison.Ordinal);
         Assert.Equal(SessionStartRig.Prefix + refusal, Assert.Single(result.ErrorLines));
         // The entry is as it was.
         Assert.Equal(entry, PluginPins.Entry(file));

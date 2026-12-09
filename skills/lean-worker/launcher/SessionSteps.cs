@@ -1,7 +1,8 @@
 // The steps a create's caller shares once the server answered its create (#355 for `opencode2 orchestrator`, #364 for
-// a v2 worker session): the failure set of a server step after the create (the same set for the archive itself, so a
-// failed archive never replaces the step's reason), the archive of the new session (PATCH {archived: true}, confirmed
-// by reading it back, #285), and the refusal of the step with a note of what became of the session (a
+// a v2 worker session): the confirm of the create with the archive-or-refuse of a step that fails (#366's orchestrator
+// wording among the callers'), the failure set of a server step after the create (the same set for the archive itself,
+// so a failed archive never replaces the step's reason), the archive of the new session (PATCH {archived: true},
+// confirmed by reading it back, #285), and the refusal of the step with a note of what became of the session (a
 // LaunchRefusedException keeps its exit code, the note added to its detail; #285).
 
 using System.Text.Json.Nodes;
@@ -10,6 +11,38 @@ namespace LeanWorker;
 
 internal static class SessionSteps
 {
+    /// <summary>
+    /// The confirm of a create (L1, <see cref="Opencode2Api.ConfirmAsync"/>), the #355/#364 step the two creators share:
+    /// the session the create answered with (<paramref name="created"/> is its answer) is confirmed against the asked-for
+    /// <paramref name="id"/>, <paramref name="meta"/> and <paramref name="directory"/>, and returned. A confirm that fails
+    /// (<see cref="Failure"/>) archives the answered session (its id is the one the create asked for;
+    /// <see cref="ArchiveAsync"/>, read back) and refuses (<see cref="Refusal"/>), the archive's outcome noted after the
+    /// reason; a session that is not this create's (<see cref="LaunchException.NotAskedFor"/>, or the create answered
+    /// another id) is not archived (it may be a live one) and refuses. The messages name the metadata's role (worker
+    /// session, orchestrator session) and end with the caller's wording (<paramref name="notAskedNote"/> in the
+    /// not-archived refusal, <paramref name="unstartedNote"/> in both refusals).
+    /// </summary>
+    internal static async Task<SessionInfo> ConfirmOrArchiveAsync(Opencode2Api api, SessionInfo created, string id, SessionMeta meta, string directory,
+                                                                  string notAskedNote, string unstartedNote, CancellationToken cancellationToken,
+                                                                  JsonArray? floor = null)
+    {
+        try
+        {
+            return await api.ConfirmAsync(created, id, meta, directory, cancellationToken, floor).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (Failure(ex))
+        {
+            string answer = $"the {meta.Role} session {ContextLine.Escape(created.Id)} the server answered the create with";
+            if (ex is LaunchException { NotAskedFor: true } || !string.Equals(created.Id, id, StringComparison.Ordinal))
+            {
+                throw Refusal(ex, $"{answer} is not archived: {notAskedNote}, {unstartedNote}");
+            }
+
+            string archived = await ArchiveAsync(api, created.Id).ConfigureAwait(false);
+            throw Refusal(ex, $"{answer} {archived}, {unstartedNote}");
+        }
+    }
+
     /// <summary>
     /// The failures of a server step after the create (#228) that archive the new session and refuse; the same set for
     /// the archive itself, so a failed archive never replaces the step's reason.

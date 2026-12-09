@@ -212,7 +212,9 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   session before refusing: the confirming `GET /api/session/<id>` (fails or finds nothing; #355), the plugin check
   after the create and the second list. A confirmation that finds a session that is not this start's (the create
   answered another id than the one asked for, or an existing session with this id unchanged) archives nothing (it may
-  be a live one) and refuses with "... is not archived: not this start's session". The archive (`PATCH {archived: true}`) is
+  be a live one) and refuses with "... is not archived: whether the session asked for (<id>) is this start's own,
+  mangled by the server, or another session's cannot be told; check it and archive it by hand" (#366: a mismatch under
+  the start's own random id may be its own session, so the refusal no longer states "not this start's session"). The archive (`PATCH {archived: true}`) is
   confirmed by reading the session back; a PATCH that fails, a read back that fails or finds nothing, or a session that
   reads back not archived is reported as not archived, "archive it by hand". A server check refused there (exit 8,
   `LaunchRefusedException`, e.g. the server stops answering) keeps its exit code, its fixed message and its detail,
@@ -350,9 +352,17 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
     another track`, plus the `.taken.` file and the unset above. A file at the record path whose content could not be
     read (no access, an I/O error, no answer within the 2 s read budget, changed while it was read, a folder) or that
     is no regular file with one link (a FIFO, a hard link) may hold a live holder's record, so it takes the track too
-    (fails closed): `track <t> has an orchestrator record file that cannot be read (<file>: <reason>); this session is
-    not that track's orchestrator: if that session is gone, remove the file and start this session again, or start it
-    with another track` (`ClaudeRecordSource.Record.ReadFailed`). Only a regular file whose content was read and holds
+    (fails closed), the shape named (#366): `track <t> has an orchestrator record file that cannot be read (<file>:
+    <reason>)` when the content did not come, `... that is empty or not a regular file (<file>: the record is empty or
+    not a regular file)` for the length-less entry (a FIFO, a device), and `... that was read, but is not a regular
+    file with one link (<file>: <reason>)` for a hard link whose content came and is no record — each `; this session
+    is not that track's orchestrator: check the entry by hand, remove it when no live session holds the track, then
+    start this session again, or start it with another track` (`ClaudeRecordSource.Record.ReadFailed`; the advice no
+    longer says "if that session is gone", which a folder or FIFO names no session for). #366: a record whose read
+    answered "not there" is not replaced either — that answer is `FileInfo.Exists`, false for every failed stat (EIO,
+    ESTALE) — the hook rechecks with `StatusFile.Exists` as `TrackHolder` does, and only a real no (the path provably
+    names nothing) lets it replace; a yes or an unanswered stat refuses with `... that read as not there but is not
+    provably gone (<file>: the record is not there; its content was never read)`. Only a regular file whose content was read and holds
     no usable record (empty, not JSON, no schema 1, track or pid: `Record.Unparseable`) names no holder and is still
     replaced by the new record, as before: the hook cleans it up rather than refusing every later session over it.
   - *The hook and the opencode start judge some files differently (#354):* `opencode2 orchestrator` refuses (I3 as
