@@ -27,4 +27,12 @@ internal sealed record RunStatusSpec(
     /// The run's generation (W4): the continued run's + 1, else 1.
     /// </summary>
     public int Generation { get; init; } = ContinueFrom.FirstGeneration;
+
+    /// <summary>
+    /// Z2: the SHA-256 of the repository's config.json the run read (null: the repository has none) and the digest of its
+    /// code-class values (null: none).
+    /// </summary>
+    public string? ConfigSha256 { get; init; }
+
+    public string? ConfigDigest { get; init; }
 }

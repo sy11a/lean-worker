@@ -21,6 +21,11 @@ internal sealed class Options
                                      <runs-root>/inbox/<name>/previous-report.md; refused (exit 2) without a report
                                      (replaces --task; profile defaults to that run's; model/runtime can be overridden)
           --profile <name>           profile from <runs-root>/profiles.json (default: its defaultProfile)
+          --role <name>              the role of a launch in a repository with .lean-worker/config.json (default code):
+                                     code | tests | review | research, or one the operator's roles.json adds; its tools,
+                                     command patterns, permission mode and budget ceiling come from roles.json. With that
+                                     file --profile is refused (exit 2), and --max-budget-usd, --allow, --tools,
+                                     --permission-mode and --no-gate that would loosen the role are refused too
           --system <file>            per-task notes, appended after <runs-root>/project.md
           --name <name>              run name (default: the task file's folder name)
           --runtime <claude|opencode> worker runtime (default claude; profile key "runtime")
@@ -80,6 +85,15 @@ internal sealed class Options
                                      for an opencode v2 run
 
         Other commands:
+          repo add [--name <n>] [<path>]
+                                     register the repository (its git common directory) in the operator's repositories.json
+                                     of the config directory
+          repo trust [<path>]        print each code-class value of the repository's .lean-worker/config.json (an explicit
+                                     step's command, an explicit command pattern) and the forge write target it names, and
+                                     pin the SHA-256 of the canonical JSON of the code-class values in the registry entry
+          config check [<path>]      per key of the repository's config.json (and the operator's tiers): the effective value,
+                                     its tier (cli|override|repository|machine|built-in), the trust class it was honoured under
+                                     or why it was refused, and the digest; exit 0, or 2 when anything is refused
           hook --run-dir <dir>       the worker's pre-tool hook (installed by the launcher)
           hook session-start [--track <repo>[/<name>]]
                                      the Claude Code SessionStart hook of an orchestrator session: records it as its
@@ -163,6 +177,25 @@ internal sealed class Options
 
     public string? TaskFile;
     public string? Profile;
+
+    /// <summary>
+    /// <c>--role</c> (Z1, Z15): the role of a launch in a repository that configures roles; null is <c>code</c>. Only the role's
+    /// ceilings (tools, command patterns, permission mode, budget) are read from it in this slice; the chain, the write scope
+    /// and the run record's <c>role</c> are the role slice's (Z50).
+    /// </summary>
+    public string? Role;
+
+    /// <summary>
+    /// Z2: the repository's <c>.lean-worker/config.json</c>, read once by round 1 of a chain (<see cref="RepoConfigRead"/>) from
+    /// the placed workspace root; a later gate round reuses the frozen read. Null: the repository has none.
+    /// </summary>
+    internal RepoConfig? RepoConfig;
+
+    /// <summary>
+    /// Whether round 1 has read <see cref="RepoConfig"/> (null after a read is a repository without the file).
+    /// </summary>
+    internal bool RepoConfigRead;
+
     public string? SystemFile;
     public string? Name;
     public string? Model;
@@ -753,6 +786,7 @@ internal sealed class Options
         switch (arg)
         {
             case "--tools": { Tools = [.. next().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)]; return true; }
+            case "--role": { Role = next(); return true; }
             case "--allow": { AllowedTools.Add(next()); return true; }
             case "--write-scope": { WriteScope.Add(next()); return true; }
             case "--max-budget-usd": { MaxBudgetUsd = decimal.Parse(next(), CultureInfo.InvariantCulture); return true; }

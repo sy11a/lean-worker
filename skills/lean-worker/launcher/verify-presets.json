@@ -1,0 +1,89 @@
+{
+  "schema": 1,
+  "locks": {
+    "dotnet": { "scope": "machine" },
+    "cargo": { "scope": "machine" }
+  },
+  "families": {
+    "dotnet": {
+      "required": ["dotnet-build", "dotnet-test", "dotnet-format"],
+      "presets": {
+        "dotnet-build": {
+          "argv": ["dotnet", "build", "--nologo"],
+          "tiers": ["fast", "full"],
+          "affected": null,
+          "failure": "blocking",
+          "report": "exit-code",
+          "commands": ["Bash(dotnet build:*)"],
+          "lock": "dotnet",
+          "sandbox": { "network": "registry", "writes": ["bin/**", "obj/**"] }
+        },
+        "dotnet-test": {
+          "argv": ["dotnet", "test", "--nologo", "--no-build"],
+          "tiers": ["fast", "full"],
+          "affected": null,
+          "failure": "blocking",
+          "report": "trx",
+          "commands": ["Bash(dotnet test:*)"],
+          "lock": "dotnet",
+          "sandbox": { "network": "none", "writes": ["bin/**", "obj/**", "TestResults/**"] }
+        },
+        "dotnet-format": {
+          "argv": ["dotnet", "format", "--verify-no-changes"],
+          "tiers": ["fast", "full"],
+          "affected": { "argv": ["dotnet", "format", "--verify-no-changes", "--include", "{files}"] },
+          "failure": "blocking",
+          "report": "exit-code",
+          "commands": ["Bash(dotnet format:*)"],
+          "lock": "dotnet",
+          "sandbox": { "network": "none", "writes": [] }
+        }
+      }
+    },
+    "rust": {
+      "required": ["rust-fmt", "rust-clippy", "rust-test"],
+      "presets": {
+        "rust-fmt": {
+          "argv": ["cargo", "fmt", "--check"],
+          "tiers": ["fast", "full"],
+          "affected": null,
+          "failure": "blocking",
+          "report": "exit-code",
+          "commands": ["Bash(cargo fmt:*)"],
+          "lock": "cargo",
+          "sandbox": { "network": "none", "writes": [] }
+        },
+        "rust-clippy": {
+          "argv": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+          "tiers": ["fast", "full"],
+          "affected": null,
+          "failure": "blocking",
+          "report": "exit-code",
+          "commands": ["Bash(cargo clippy:*)"],
+          "lock": "cargo",
+          "sandbox": { "network": "registry", "writes": ["target/**"] }
+        },
+        "rust-test": {
+          "argv": ["cargo", "test"],
+          "tiers": ["fast", "full"],
+          "affected": null,
+          "failure": "blocking",
+          "report": "exit-code",
+          "commands": ["Bash(cargo test:*)"],
+          "lock": "cargo",
+          "sandbox": { "network": "none", "writes": ["target/**"] }
+        },
+        "rust-deny": {
+          "argv": ["cargo", "deny", "check"],
+          "tiers": ["full"],
+          "affected": null,
+          "failure": "warning",
+          "report": "exit-code",
+          "commands": ["Bash(cargo deny:*)"],
+          "lock": "cargo",
+          "sandbox": { "network": "registry", "writes": [] }
+        }
+      }
+    }
+  }
+}

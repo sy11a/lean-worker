@@ -165,20 +165,23 @@ internal sealed class RunStatus
     /// </summary>
     public static RunStatus? Open(string runDir, string name, string chainId, int round, string? profile, string runtime,
         string provider, string model, decimal budgetUsd, decimal? wrapUpUsd, int timeoutMinutes, DateTimeOffset startedAt, string? worktree,
-        string? owner = null, string? ownerTrack = null, string? continuesFrom = null, int generation = ContinueFrom.FirstGeneration)
+        string? owner = null, string? ownerTrack = null, string? continuesFrom = null, int generation = ContinueFrom.FirstGeneration,
+        string? configSha256 = null, string? configDigest = null)
     {
         RunStatusSpec spec = new(runDir, name, chainId, round, profile, runtime, provider, model, budgetUsd, wrapUpUsd,
             timeoutMinutes, startedAt, worktree)
         {
             ContinuesFrom = continuesFrom,
             Generation = generation,
+            ConfigSha256 = configSha256,
+            ConfigDigest = configDigest,
         };
         return Open(spec, owner, variable => Environment.GetEnvironmentVariable(variable), ProcFs.Host, TimeProvider.System, Environment.ProcessId,
             handleSignals: true, ownerTrack);
     }
 
     /// <summary>
-    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?, string?, string?, int)"/>
+    /// <see cref="Open(string, string, string, int, string?, string, string, string, decimal, decimal?, int, DateTimeOffset, string?, string?, string?, string?, int, string?, string?)"/>
     /// with its inputs: the environment (the kill switch, the owner variables, the index folder),
     /// /proc, the clock, the launcher's pid and whether the signal handler is registered.
     /// </summary>
@@ -942,6 +945,7 @@ internal sealed class RunStatus
             ["live"] = live,
             ["end"] = (_signalEnd ?? _end)?.DeepClone(),
         };
+        AddConfig(status);
         if (_sessionId is not null)
         {
             status["session_id"] = _sessionId;
@@ -963,6 +967,21 @@ internal sealed class RunStatus
         }
 
         return status;
+    }
+
+    /// <summary>
+    /// Z2: the repository's config.json the run read (its SHA-256 and the digest of its code-class values); only a repository
+    /// that has one.
+    /// </summary>
+    private void AddConfig(JsonObject status)
+    {
+        if (_spec.ConfigSha256 is null)
+        {
+            return;
+        }
+
+        status["config_sha256"] = _spec.ConfigSha256;
+        status["config_digest"] = _spec.ConfigDigest;
     }
 
     /// <summary>

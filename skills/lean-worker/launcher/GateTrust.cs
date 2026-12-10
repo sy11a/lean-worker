@@ -148,6 +148,10 @@ internal static class GateTrust
         /// </summary>
         PricesFile,
         /// <summary>
+        /// The repository's <c>.lean-worker/config.json</c> (Z2), when the repository has one.
+        /// </summary>
+        RepoConfig,
+        /// <summary>
         /// A dotnet-tools.json / global.json / NuGet config candidate from the config walk.
         /// </summary>
         ConfigWalk,

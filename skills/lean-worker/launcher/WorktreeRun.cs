@@ -1292,7 +1292,8 @@ internal sealed class WorktreeRun
             return files;
         }
 
-        foreach (string name in new[] { "profiles.json", "project.md" })
+        // Z2: the repository's config.json is part of the setup (it is read from the workspace root the worktree becomes).
+        foreach (string name in new[] { "profiles.json", RepoConfig.FileName, "project.md" })
         {
             string from = Path.Combine(setup, name);
             if (File.Exists(from))

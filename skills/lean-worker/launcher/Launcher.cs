@@ -15,6 +15,7 @@
 // --continue-from <run>), 4 = a gate chain ended stuck, 5 = a gate chain ended in an error.
 
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json.Nodes;
 
 namespace LeanWorker;
@@ -337,6 +338,30 @@ internal static class Launcher
             catch (IOException) { /* lost the race; the other writer's content has the same hash */ }
         }
         finally { try { File.Delete(temp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+    }
+
+    /// <summary>
+    /// Prints the first <paramref name="lines"/> lines of the file at <paramref name="path"/> under a <paramref name="what"/>
+    /// heading; nothing when the file is missing or empty.
+    /// </summary>
+    internal static async Task PrintHeadAsync(string path, string what, int lines)
+    {
+        FileInfo info = new(path);
+        if (!info.Exists || info.Length is 0)
+        {
+            return;
+        }
+
+        await Console.Out.WriteLineAsync($"--- {what} (first {lines.ToString(CultureInfo.InvariantCulture)} lines) ---").ConfigureAwait(false);
+        int printed = 0;
+        await foreach (string line in File.ReadLinesAsync(path, Json.Utf8, CancellationToken.None).ConfigureAwait(false))
+        {
+            await Console.Out.WriteLineAsync(line).ConfigureAwait(false);
+            if (++printed >= lines)
+            {
+                break;
+            }
+        }
     }
 
     /// <summary>

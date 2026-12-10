@@ -131,6 +131,30 @@ never `Bash(sh …/dotnet-lock.sh:*)`.
 
 Then **read and edit both files by hand**. They are yours, and the skill never overwrites your edits.
 
+#### A repository that configures roles instead (`.lean-worker/config.json`)
+
+A repository may adopt one strict file, `.lean-worker/config.json` (spec section 16, decision 0002), with the optional
+sections `backlog`, `worktree`, `roles`, `verify` and `review`. It is read once, before anything else, from the workspace
+root the launcher placed (never the runs root as such, never through a link), by the same parser on every runtime: no
+comment, no trailing comma, no duplicate key, `schema: 1`, and an unknown key, a wrong type, an unknown role, stack,
+preset, model or lock, a number over its ceiling or a path that is not relative and plain refuses the launch (exit 2).
+With the file a `--profile` launch is refused (launch with `--role`), `profiles.json` is not read, and the
+repository's `prices.json` adds prices and model ids only. A role's tools, command patterns, permission mode and budget
+ceiling come from `roles.json` next to the launcher (the operator's copy in the config directory replaces a role); the
+verify presets come from `verify-presets.json` (the operator's copy adds families, presets and locks). The command line
+cannot loosen what the file and the operator allow (`--max-budget-usd` over the ceiling, an `--allow` outside the
+allowlist, wider `--tools`, `--permission-mode bypassPermissions`, `--no-gate` where steps are required: exit 2).
+A run that changes `config.json`, `profiles.json` or the repository's `prices.json` ends `out-of-scope`.
+
+Keys that write outside the working tree (`backlog.repository`) need this repository in the operator's registry, and keys
+that become code (an explicit step's `command`, an explicit command pattern) need their digest pinned there:
+
+```
+LeanWorker repo add [<path>]      # registers the repository (its git common directory) in repositories.json
+LeanWorker repo trust [<path>]    # prints each code-class value it covers and pins their SHA-256
+LeanWorker config check [<path>]  # per key: effective value, tier, trust class, why refused; exit 0 or 2
+```
+
 ### 3. Authentication and modes
 
 The launcher picks the mode itself (`--mode auto`, the default). The mode is shown in every result block.

@@ -45,6 +45,12 @@ worker.
 
 ## 0. Project setup (once per project, then maintained)
 
+If the project has `.lean-worker/config.json` (a repository that configures roles), run
+`lean-worker config check` in it first: it prints, per key, the effective value, its tier, its trust class and why a
+key is refused (exit 2). A key of the registered or pinned class needs the operator's registry: tell the operator to run
+`lean-worker repo add` and `lean-worker repo trust`; never run them yourself. With that file, launch with `--role`
+(default `code`), not `--profile`.
+
 The skill knows nothing about the project's stack. Two files in the project configure it.
 If the user ran the installer with a project (`install.sh --project`),
 both already exist as templates. Fill them in;

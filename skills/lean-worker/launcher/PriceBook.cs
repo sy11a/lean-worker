@@ -34,7 +34,27 @@ internal sealed class PriceBook
         return dropped.Count is 0 ? [] : [$"ignored in {file} (set them in {UserFile()}): {string.Join(", ", dropped)}"];
     }
 
+    /// <summary>
+    /// Z1: what a repository's prices.json may add once the repository adopts config.json: the prices and ids of
+    /// <c>models</c>. Every other key is removed from <paramref name="doc"/> and named in the one warning.
+    /// </summary>
+    private static IEnumerable<string> KeepModelsOnly(JsonObject doc, string file)
+    {
+        List<string> dropped = [.. doc.Select(kv => kv.Key).Where(k => k is not ("models" or "_comment"))];
+        foreach (string key in dropped)
+        {
+            _ = doc.Remove(key);
+        }
+
+        return dropped.Count is 0 ? [] : [$"ignored in {file} (this repository configures roles in .lean-worker/config.json; its prices.json adds prices and model ids only): {string.Join(", ", dropped)}"];
+    }
+
     private PriceBook(JsonObject doc) => _doc = doc;
+
+    /// <summary>
+    /// Whether the book names <paramref name="name"/> as a provider.
+    /// </summary>
+    public bool HasProvider(string name) => _doc["providers"]?[name] is JsonObject;
 
     public string? AsOf => Json.Str(_doc, "asOf");
     public string UnknownModel => Json.Str(_doc, "unknownModel") ?? "dearest";
@@ -42,7 +62,7 @@ internal sealed class PriceBook
     /// <summary>
     /// Shipped file, then the user's, then the project's (or --prices), each merged over the last.
     /// </summary>
-    public static PriceBook Load(string runsRoot, string? explicitFile = null)
+    public static PriceBook Load(string runsRoot, string? explicitFile = null, bool adopting = false)
     {
         List<string> files =
         [
@@ -71,7 +91,9 @@ internal sealed class PriceBook
             // variable holds one: those settings come only from the shipped and the personal file.
             if (i == files.Count - 1)
             {
-                book.Warnings.AddRange(StripKeyRouting(o, f));
+                // Z1 (D24): in a repository that adopts .lean-worker/config.json the project file adds prices and model ids
+                // only (the "models" table); every other key is dropped, so no second source widens anything.
+                book.Warnings.AddRange(adopting ? KeepModelsOnly(o, f) : StripKeyRouting(o, f));
             }
 
             Json.MergeInto(book._doc, o);
