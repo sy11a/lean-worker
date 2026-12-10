@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "roles": {
+    "code": {
+      "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+      "commands": ["Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(git show:*)"],
+      "permissionMode": "acceptEdits",
+      "maxBudgetUsd": 5
+    },
+    "tests": {
+      "tools": ["Read", "Edit", "Write", "Glob", "Grep", "Bash"],
+      "commands": ["Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(git show:*)"],
+      "permissionMode": "acceptEdits",
+      "maxBudgetUsd": 5
+    },
+    "review": {
+      "tools": ["Read", "Glob", "Grep", "Bash"],
+      "commands": ["Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(git show:*)"],
+      "permissionMode": "dontAsk",
+      "maxBudgetUsd": 3
+    },
+    "research": {
+      "tools": ["Read", "Glob", "Grep", "Bash"],
+      "commands": ["Bash(git diff:*)", "Bash(git status:*)", "Bash(git log:*)", "Bash(git show:*)"],
+      "permissionMode": "dontAsk",
+      "maxBudgetUsd": 2
+    }
+  }
+}

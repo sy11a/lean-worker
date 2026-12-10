@@ -636,8 +636,12 @@ internal sealed class LaunchRun
     /// </summary>
     private const string WorktreeKeptUnverified = "unverified";
 
+    // The repository's .lean-worker/config.json as this launch reads it (Z1-Z4): inactive when the repository has none.
+    private readonly LaunchConfig _config = new();
+
     private async Task LoadProfileAsync()
     {
+        await _config.ReadAsync(_o, _workspaceRoot, _notes).ConfigureAwait(false); // Z2, Z3: once, before any side effect, from the placed root
         _runsRoot = ResolveRunsRoot(_o.RunsRoot ?? ".lean-worker");
         JsonObject? prevSummary = null;
         if (_o.ContinueFrom is not null)
@@ -649,6 +653,15 @@ internal sealed class LaunchRun
             }
         }
         _prevSummary = prevSummary;
+        if (_config.Active)
+        {
+            // Z1 (D24): the closed model. A repository that configures roles is not run by a profile: none is read, so no
+            // allowedTools widens the floor and no gate argv runs as the user; the role's ceilings stand in for one.
+            _profile = _config.RoleProfile(_o.Role);
+            _profileName = null;
+            return;
+        }
+
         JsonObject? profile = null;
         _profileName = _o.Profile ?? Json.Str(prevSummary, "profile");
         string profilesPath = Path.Combine(_runsRoot, "profiles.json");
@@ -977,7 +990,7 @@ internal sealed class LaunchRun
     private void ResolvePriceBookAndChain()
     {
         _pricesFile = _o.PricesFile ?? Json.Str(_profile, "prices");
-        _prices = PriceBook.Load(_runsRoot, _pricesFile);
+        _prices = PriceBook.Load(_runsRoot, _pricesFile, adopting: _config.Active);
         // The notes list is append-only: the price book's warnings join the notes collected so
         // far (the workspace note is the first of them) instead of replacing them.
         _notes.AddRange(_prices.Warnings);
@@ -986,6 +999,7 @@ internal sealed class LaunchRun
         // provider's default.
         _models = ModelChain.Load(_o.Runtime, _profile);
         _runtimeName = _models.RuntimeName;
+        _config.CheckModels(_prices, _models); // Z3: an unknown model or family refuses before any side effect
         if (_o.Model is not null)
         {
             _chain = [_o.Model];
@@ -1372,7 +1386,7 @@ internal sealed class LaunchRun
         // W1: no dollar share, so wrap_up_usd is null; W4: the continuation's predecessor and generation.
         _live = RunStatus.Open(RunDir, _name, ChainId, Round, _profileName, _runtimeName, _provider, _model,
             _budget, wrapUpUsd: null, _o.TimeoutMinutes, _started, _worktree?.WorktreePath, _o.Owner, _o.OwnerTrack,
-            _o.ContinuesFrom, _o.Generation);
+            _o.ContinuesFrom, _o.Generation, _config.Sha256, _config.CodeDigest);
         return Task.CompletedTask;
     }
 
@@ -1579,6 +1593,7 @@ internal sealed class LaunchRun
         // repository's own git metadata planted a clean filter, and `git status` (the changed-files
         // pass) would run it. The metadata pass runs no git, so it sees the tampering as it is.
         await SnapshotGitMetadataAsync().ConfigureAwait(false);
+        await _config.CompareAsync(_runsRoot, _workspaceRoot, _invokingRoot, _notes).ConfigureAwait(false);
         CheckGitAppeared();
         // #234: the private git dir copy of a git-writing profile is imported before the changed-files
         // pass sees the repository — never when the metadata watch found tampering (the repository is then
@@ -1638,6 +1653,7 @@ internal sealed class LaunchRun
     private async Task TakeBeforeSnapshotsAsync()
     {
         _treeBefore = await WriteScope.TakeAsync(_workspaceRoot, _runsRoot).ConfigureAwait(false);
+        await _config.SnapshotAsync(_runsRoot, _workspaceRoot, _invokingRoot).ConfigureAwait(false);
         // The base commit (#401): the workspace's HEAD the run started from, read before the worker
         // runs (an unpinned call, like every before-worker one; WriteScope.BaseCommitAsync). Null
         // when the workspace is not a git tree, git is missing, or the tree has no commit yet; the
@@ -2302,6 +2318,13 @@ internal sealed class LaunchRun
             }
         }
 
+        if (_config.File is { } configFile && dedupe.Add(configFile))
+        {
+            // Z2: the repository's config.json joins the trust set the gate hashes (D28).
+            paths.Add(configFile);
+            sources[configFile] = [GateTrust.TrustSource.RepoConfig];
+        }
+
         FixedSources = sources;
         if (warnings.Count > 0)
         {
@@ -2437,6 +2460,7 @@ internal sealed class LaunchRun
             GateTrust.TrustSource.Executable => "the resolved gate executable",
             GateTrust.TrustSource.TrustEntry => "a gate.trust entry",
             GateTrust.TrustSource.PricesFile => "the prices file",
+            GateTrust.TrustSource.RepoConfig => "the repository's config.json",
             GateTrust.TrustSource.ConfigWalk => "the config walk",
             GateTrust.TrustSource.RunsRootWalk => "the runs-root walk",
             _ => source.ToString(),
@@ -2536,7 +2560,7 @@ internal sealed class LaunchRun
             status = "wrapped-up";
         }
 
-        if ((status is "success" or "wrapped-up") && _gitTamper.Count > 0)
+        if ((status is "success" or "wrapped-up") && (_gitTamper.Count > 0 || _config.Changed.Count > 0))
         {
             // The run changed the repository's own git metadata: it is out of scope, whatever the
             // worker said (issue #114). The status is not a success, so the run exits 1 like
@@ -3134,6 +3158,7 @@ internal sealed class LaunchRun
         _summary["generation"] = _o.Generation;
         AddRequested();
         AddGitMetadataVerified();
+        _config.AddTo(_summary);
         NonNull(_meter).AddFillTo(_summary);
     }
 
@@ -3224,7 +3249,7 @@ internal sealed class LaunchRun
     {
         // The evidence block (issue #107): the launcher's own lines, built from the summary this
         // method writes, so the report carries the run's facts and not only the worker's prose.
-        List<string> evidence = EvidenceBlock.Build(_summary, _unverified, _gitTamper, _leftovers);
+        List<string> evidence = EvidenceBlock.Build(_summary, _unverified, _gitTamper, _leftovers, _config.Changed);
         _evidence = evidence;
         _summary["evidence_lines"] = new JsonArray([.. evidence.Select(line => (JsonNode)line)]);
         await Launcher.WritePlainAsync(Path.Combine(RunDir, "summary.json"), _summary.ToJsonString(Json.Indented)).ConfigureAwait(false);
@@ -3476,17 +3501,7 @@ internal sealed class LaunchRun
         else
         {
             await Console.Out.WriteLineAsync("(no report text)").ConfigureAwait(false);
-            FileInfo fi = new(_stderrPath);
-            if (fi.Exists && fi.Length > 0)
-            {
-                await Console.Out.WriteLineAsync("--- stderr (first 40 lines) ---").ConfigureAwait(false);
-                int stderrLines = 0;
-                await foreach (string l in File.ReadLinesAsync(_stderrPath, Json.Utf8, CancellationToken.None).ConfigureAwait(false))
-                {
-                    await Console.Out.WriteLineAsync(l).ConfigureAwait(false);
-                    if (++stderrLines >= 40) { break; }
-                }
-            }
+            await Launcher.PrintHeadAsync(_stderrPath, "stderr", 40).ConfigureAwait(false);
         }
 
         // The evidence block (issue #107): the launcher's own lines, in full. They are the facts of

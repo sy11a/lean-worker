@@ -27,6 +27,18 @@ internal sealed class ModelChain
     public static ModelChain Load(string? runtimeOption, JsonObject? profile) =>
         new(ContextLine.Load(ConfigDir.FromEnvironment()), RuntimePolicy.Load(runtimeOption, profile));
 
+    /// <summary>
+    /// Z3: whether <paramref name="model"/> (<c>provider/model</c>, or a bare id of Anthropic, an alias resolved) is a model this
+    /// machine knows with a context limit (C5), under <paramref name="runtime"/> or, when none is named, the runtime the policy
+    /// picks for the model's provider.
+    /// </summary>
+    public bool KnowsModel(string model, string? runtime, PriceBook prices)
+    {
+        (string prov, string mdl) = PriceBook.Split(model);
+        string runtimeName = runtime ?? _policy.For(prices.Provider(prov)).Name;
+        return FillGauge.LimitFor(_line, runtimeName, prov, prices.ResolveAlias(prov, mdl)).IsKnown;
+    }
+
     public string Provider { get; private set; } = string.Empty;
 
     public string Model { get; private set; } = string.Empty;

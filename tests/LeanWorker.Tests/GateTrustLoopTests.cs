@@ -1737,10 +1737,21 @@ public sealed class GateTrustLoopTests : IDisposable
         await tamperer;
 
         Assert.True(File.Exists(tampered), "the test never tampered");
-        Assert.Equal(5, code);
         Assert.Equal("1", (await File.ReadAllTextAsync(Path.Combine(scratch, "n"), TestContext.Current.CancellationToken)).Trim());
         string[] names = GateLoopTests.RunDirNames(root);
         Assert.Equal(2, names.Length);
+        if (target is "profiles.json")
+        {
+            // Z4 (slice 2): profiles.json is a watched config file; the change ends round 2 out-of-scope (exit 1)
+            // before its gate runs, with the file named.
+            Assert.Equal(1, code);
+            JsonObject round2 = RunAsyncGolden.Summary(Path.Combine(root, "runs", names[1]));
+            Assert.Equal("out-of-scope", round2["status"]!.GetValue<string>());
+            Assert.Contains("- config-changed: " + Path.Combine(root, "profiles.json"), round2["evidence_lines"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);
+            return;
+        }
+
+        Assert.Equal(5, code);
         JsonObject gate = RunAsyncGolden.Summary(Path.Combine(root, "runs", names[1]))["gate"]!.AsObject();
         Assert.Equal(2, gate["round"]!.GetValue<int>());
         Assert.Equal("error", gate["decision"]!.GetValue<string>());

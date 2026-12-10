@@ -33,7 +33,7 @@ internal static class EvidenceBlock
     /// of its own.
     /// </summary>
     public static List<string> Build(JsonObject summary, IReadOnlyList<string>? unverified = null,
-        IReadOnlyList<string>? gitTamper = null, int leftovers = -1)
+        IReadOnlyList<string>? gitTamper = null, int leftovers = -1, IReadOnlyList<string>? configChanged = null)
     {
         string status = OneLine(Json.Str(summary, "status") ?? "(none)");
         string terminalReason = OneLine(Json.Str(summary, "terminal_reason") ?? "(none)");
@@ -54,6 +54,8 @@ internal static class EvidenceBlock
         lines.AddRange(ChangedLines(summary));
         lines.AddRange(UnverifiedLines(unverified));
         lines.AddRange(GitTamperLines(gitTamper));
+        // Z4 (D29): the launcher's own configuration files the run changed (config.json, profiles.json, prices.json).
+        lines.AddRange(PathLines(configChanged, "config-changed"));
         lines.AddRange(WorktreeLines(summary["worktree"] as JsonObject));
         lines.AddRange(LeftoverLines(leftovers));
         return lines;

@@ -242,8 +242,10 @@ public sealed class GateLoopTests : IDisposable
     }
 
     [Fact]
-    public async Task A_worker_that_rewrites_profiles_json_trips_the_trust_checkAsync()
+    public async Task A_worker_that_rewrites_profiles_json_ends_out_of_scope_before_the_gate_runsAsync()
     {
+        // Z4 (slice 2): profiles.json is hashed before and after the worker, gate or no gate; a difference ends the run
+        // out-of-scope (exit 1) with the file named, before the gate's trust check is reached.
         string root = RunAsyncGolden.NewRoot();
         string scratch = NewScratch();
         string marker = Path.Combine(scratch, "gate-ran");
@@ -255,20 +257,14 @@ public sealed class GateLoopTests : IDisposable
 
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, worker);
 
-        Assert.Equal(5, code);
-        Assert.False(File.Exists(marker));
-        Assert.Contains("gate:     ERROR:", stdout, StringComparison.Ordinal);
-        Assert.Contains("profiles.json", stdout, StringComparison.Ordinal);
+        Assert.Equal(1, code);
+        Assert.False(File.Exists(marker), "the gate must not run after an out-of-scope end");
+        Assert.Contains("status:   out-of-scope", stdout, StringComparison.Ordinal);
+        Assert.Contains("config-changed: " + profilesPath, stdout, StringComparison.Ordinal);
 
-        string runDir = RunAsyncGolden.RunDirFrom(stdout);
-        JsonObject s = RunAsyncGolden.Summary(runDir);
-        string error = s["gate"]!["error"]!.GetValue<string>();
-        Assert.Contains("profiles.json", error, StringComparison.Ordinal);
-
-        // No gate process ran, so the record carries -1, not the launcher's own exit code 5.
-        Assert.Equal(-1, s["gate"]!["exit_code"]!.GetValue<int>());
-        JsonObject gateJson = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runDir, "gate.json"), TestContext.Current.CancellationToken))!.AsObject();
-        Assert.Equal(-1, gateJson["exit_code"]!.GetValue<int>());
+        JsonObject s = RunAsyncGolden.Summary(RunAsyncGolden.RunDirFrom(stdout));
+        Assert.Equal("out-of-scope", s["status"]!.GetValue<string>());
+        Assert.Contains("- config-changed: " + profilesPath, s["evidence_lines"]!.AsArray().Select(n => n!.GetValue<string>()), StringComparer.Ordinal);
     }
 
     [Fact]

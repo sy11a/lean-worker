@@ -13,7 +13,7 @@ internal sealed class EnvScope : IDisposable
     public static readonly string[] OwnerVariables =
     [
         "LEAN_WORKER_OWNER", "LEAN_WORKER_RUN_ID", "LEAN_WORKER_RUN_DIR", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID",
-        "OPENCODE_SESSION_ID", "OPENCODE_PID", "MSG_RELAY_NAME", "LEAN_WORKER_STATUS",
+        "OPENCODE_SESSION_ID", "OPENCODE_PID", "MSG_RELAY_NAME", "LEAN_WORKER_STATUS", "LEAN_WORKER_TRACK",
     ];
 
     private readonly Dictionary<string, string?> _old = new(StringComparer.Ordinal);

@@ -27,6 +27,10 @@
     <!-- Spec V3 (#231): the origins a provider's options.baseURL may name; the operator's provider-origins.json in
          the lean-worker config directory replaces a provider's list. -->
     <None Include="provider-origins.json" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Spec Z15 (#326): the built-in roles and the verify presets; the operator's copies in the lean-worker config
+         directory replace a role wholesale and add families, presets and named locks. -->
+    <None Include="roles.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="verify-presets.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="opencode-plugin.ts" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
