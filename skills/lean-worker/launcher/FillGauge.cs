@@ -27,8 +27,9 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     /// The gauge of a launch of "<paramref name="provider"/>/<paramref name="model"/>" (the model id, an alias
     /// already resolved), its limit resolved once before the worker starts (spec C1): for the opencode runtime the
     /// <c>limit</c> of the model's entry in the user's opencode provider block, then the <c>window</c> of its
-    /// <c>context-line.json</c> entry; for claude the window only. Throws <see cref="LaunchException"/> (exit 2)
-    /// for an invalid <c>context-line.json</c> (C3) and for an unknown limit (C5).
+    /// <c>context-line.json</c> entry, then the context window the shipped price book declares for it
+    /// (<see cref="PriceBook.ShippedWindows"/>); for claude the window only. Throws <see cref="LaunchException"/>
+    /// (exit 2) for an invalid <c>context-line.json</c> (C3) and for an unknown limit (C5).
     /// </summary>
     public static FillGauge ForLaunch(string runtimeName, string provider, string model) =>
         ForLaunch(ContextLine.Load(ConfigDir.FromEnvironment()), runtimeName, provider, model);
@@ -69,10 +70,17 @@ internal sealed class FillGauge(ModelLimit limit, string model, double line)
     public static LaunchException UnknownLimit(string key) =>
         new($"{ContextFill.UnknownLimitMessage(key)}: add a window entry to {ContextLine.FileName} (see lean-worker context-line)");
 
+    /// <summary>
+    /// The precedence: the runtime's limit (the server's or the opencode config's), then the model's
+    /// context-line.json window, then the context window the shipped price book declares for the model
+    /// (a pay-per-token provider's entry carries the upstream limits it preserves), then unknown.
+    /// </summary>
     private static ModelLimit LimitFor(ContextLineResolution resolved, string runtimeName, string provider, string model)
     {
         ModelLimit? runtimeLimit = runtimeName is "opencode" ? ModelLimits.FromV1ProviderBlock(OpencodeRuntime.UserModelEntry(provider, model)) : null;
-        return ModelLimits.Resolve(runtimeLimit, resolved);
+        ModelLimit limit = ModelLimits.Resolve(runtimeLimit, resolved);
+        return limit.IsKnown || !PriceBook.ShippedWindows().TryGetValue(Key(provider, model), out long window) ? limit
+            : new ModelLimit(Input: null, window, "prices.json window (shipped)");
     }
 
     public ModelLimit Limit { get; } = limit;
