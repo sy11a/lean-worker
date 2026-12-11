@@ -251,6 +251,24 @@ internal sealed class RepoConfig
         return string.Equals(Entry.Backlog, target, StringComparison.Ordinal) ? null : $"the registry entry \"{Entry.Name}\" approves {Entry.Backlog}, not {target}";
     }
 
+    /// <summary>
+    /// Z16, Z20-Z24: the backlog source's verdict, resolved as a filing would resolve it (the adapter of the
+    /// section). <c>github</c> refuses as not-yet-supported (slice 6, named — never silently ignored); an unknown
+    /// provider refuses naming what is supported (the parse refuses it first; this fails closed).
+    /// </summary>
+    private string SourceVerdict()
+    {
+        try
+        {
+            IBacklog adapter = Backlog.For(this);
+            return adapter is FilesBacklog files ? $"honoured (files under {ContextLine.Escape(files.Root)})" : "honoured";
+        }
+        catch (LaunchException ex)
+        {
+            return "refused: " + ex.Message;
+        }
+    }
+
     private string? PinRefusal()
     {
         if (Entry is null)
@@ -412,6 +430,11 @@ internal sealed class RepoConfig
     {
         List<KeyLine> lines = [];
         Dictionary<string, string> classes = Classes().ToDictionary(c => c.Key, c => c.Refusal is null ? "honoured" : "refused: " + c.Refusal, StringComparer.Ordinal);
+        if (Repo.Backlog is not null)
+        {
+            classes["backlog.source"] = SourceVerdict();
+        }
+
         foreach (string role in RoleNames())
         {
             Role b = Roles.Get(role);
@@ -476,6 +499,7 @@ internal sealed class RepoConfig
 
     private static void AddBacklog(List<KeyLine> lines, BacklogSetting backlog, string name, Dictionary<string, string> classes)
     {
+        lines.Add(Line("backlog.source", backlog.Provider, name, classes));
         lines.Add(Line("backlog.provider", backlog.Provider, name, classes));
         AddIfSet(lines, "backlog.repository", backlog.Repository, name, classes);
         AddIfSet(lines, "backlog.root", backlog.Root, name, classes);
