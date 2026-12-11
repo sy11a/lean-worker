@@ -22,6 +22,15 @@
       "anthropicBaseUrl": "https://api.minimax.io/anthropic",
       "keyEnv": "MINIMAX_CODING_PLAN_API_KEY",
       "quota": { "adapter": "minimax", "maxPercent": { "5h": 90, "weekly": 85 } }
+    },
+    "openrouter-relay": {
+      "billing": "metered",
+      "note": "pay-per-token relay over the operator's OpenRouter account: no subscription quota windows; windows are the upstream context limits it preserves",
+      "windows": {
+        "google/gemini-3.1-pro-preview": 1048576,
+        "anthropic/claude-opus-5.5": 1000000,
+        "anthropic/claude-sonnet-5.5": 1000000
+      }
     }
   },
   "models": {

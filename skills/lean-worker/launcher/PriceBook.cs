@@ -118,6 +118,67 @@ internal sealed class PriceBook
         return Path.Combine(root, "lean-worker", "prices.json");
     }
 
+    /// <summary>
+    /// The shipped file next to the launcher, read directly (no user or project overlay): the context
+    /// windows a provider entry declares are shipped operator data, so an override file cannot add or
+    /// change them.
+    /// </summary>
+    internal static string ShippedPath() => Path.Combine(AppContext.BaseDirectory, "prices.json");
+
+    private static readonly object _shippedWindowsGate = new();
+    private static IReadOnlyDictionary<string, long>? _shippedWindows;
+
+    /// <summary>
+    /// The context windows the shipped book's provider entries declare, "provider/model" → tokens, read
+    /// once. A pay-per-token provider has no quota windows, so its entry says so with
+    /// <c>billing: "metered"</c> and no <c>quota</c>, and declares under <c>windows</c> the upstream
+    /// context limits it preserves; a launch's limit resolution falls back to them after the runtime's
+    /// limit and the model's context-line.json entry. Empty when the shipped file is missing or
+    /// unreadable: a broken install fails loudly at <see cref="Load"/> anyway.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, long> ShippedWindows()
+    {
+        if (_shippedWindows is { } once)
+        {
+            return once;
+        }
+
+        lock (_shippedWindowsGate)
+        {
+            if (_shippedWindows is { } again)
+            {
+                return again;
+            }
+
+            Dictionary<string, long> windows = new(StringComparer.Ordinal);
+            try
+            {
+                if (Json.ParseLenient(File.ReadAllText(ShippedPath())).AsObject()["providers"] is JsonObject providers)
+                {
+                    foreach ((string? name, JsonNode? node) in providers)
+                    {
+                        if (node is not JsonObject { } p || p["windows"] is not JsonObject declared)
+                        {
+                            continue;
+                        }
+
+                        foreach ((string? model, JsonNode? w) in declared)
+                        {
+                            if (w is JsonValue v && v.TryGetValue(out long n) && n > 0)
+                            {
+                                windows[name + "/" + model] = n;
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException) { }
+
+            _shippedWindows = windows;
+            return windows;
+        }
+    }
+
     public Provider Provider(string name) => new(name, _doc["providers"]?[name] as JsonObject);
 
     /// <summary>
