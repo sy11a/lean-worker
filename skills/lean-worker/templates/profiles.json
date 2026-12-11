@@ -25,7 +25,7 @@
       "maxBudgetUsd": 1
     },
     "code": {
-      "model": "sonnet",
+      "model": "zai-coding-plan/glm-5.3-flash",
       "effort": "medium",
       "tools": [
         "Read",

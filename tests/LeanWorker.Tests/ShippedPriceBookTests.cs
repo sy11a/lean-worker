@@ -283,6 +283,25 @@ public class ShippedPriceBookTests
         Assert.Equal("zai/glm-5.3", price.Key);
     }
 
+    // The relay ids carry dots (#425); the prices mirror the dash-id twins.
+    [Theory]
+    // Gemini has an above-200k tier (input 4, output 18), so its base tier is measured at 100k tokens.
+    [InlineData("anthropic/claude-sonnet-5.5", 1_000_000, 2, 10)]
+    [InlineData("anthropic/claude-opus-5.5", 1_000_000, 4, 20)]
+    [InlineData("google/gemini-3.1-pro-preview", 100_000, 2, 12)]
+    [InlineData("google/gemini-3.1-pro-preview", 1_000_000, 4, 18)]
+    public void The_openrouter_relay_models_resolve_to_their_own_entries_not_the_unknown_model_policy(string model, int tokens, int input, int output)
+    {
+        PriceBook book = Shipped();
+        ModelPrice price = book.Resolve("openrouter-relay", model, out string? note);
+        Assert.Null(note);
+        Assert.Equal("openrouter-relay/" + model, price.Key);
+        Assert.Equal(input * tokens / 1_000_000m, price.Cost(OnlyClass(model, "input", tokens)));
+        // The tier is chosen by prompt size, so the output row carries the same prompt: total minus input cost.
+        decimal both = price.Cost(Tokens(model, input: tokens, output: tokens));
+        Assert.Equal(output * tokens / 1_000_000m, both - price.Cost(OnlyClass(model, "input", tokens)));
+    }
+
     [Theory]
     [InlineData("haiku", "claude-haiku-5-5")]
     [InlineData("Haiku", "claude-haiku-5-5")]
