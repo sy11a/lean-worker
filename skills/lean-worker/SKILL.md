@@ -468,6 +468,8 @@ The launcher checks the end states in this order (the first that applies wins): 
   cannot read (no permission) is listed as `unverified: <path>`: it could not tell whether the run changed
   it. The status does not change: check those files (revert or accept them) before you accept the run. A
   continuation keeps the scope.
+- A `tests` role with no declared paths makes `--write-scope` hard `out-of-scope` — intended, fail-closed
+  (the operator's 2026-12-12 ruling of #434's M3-minor): declare the role's test paths or expect the refusal.
 
 ## Gate (optional): the run ends when a check passes
 
