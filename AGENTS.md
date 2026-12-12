@@ -44,7 +44,8 @@ Never commit to `master` directly and never force-push it.
   `https://nuget.pkg.github.com/sy11a/index.json`: a classic PAT with `read:packages`, stored in the
   user NuGet config as `NuGetPackageSourceCredentials_github="Username=<you>;Password=<token>"`,
   never in the repository. A policy finding fails the build: fix it, never suppress it.
-- Acceptance (while GLM is not in use): `LW_OPENCODE_MODEL=minimax-coding-plan/MiniMax-M3 tests/acceptance.sh --claude-only`.
+- Acceptance: `tests/acceptance.sh --claude-only` (the removed minimax override dropped by the operator's
+  2026-12-12 ruling of #415).
   `tests/acceptance.sh` points the run index at its scratch directory (`LEAN_WORKER_STATE_DIR`); the caller's index
   is not written.
 
@@ -56,6 +57,9 @@ Never commit to `master` directly and never force-push it.
   list goes to the review. The reviewer records SYA1201 misses and false hits under
   "Duplicate-detector evidence".
 - A handoff holds the position and the next step only; the history lives in git.
+- A docs PR that carries `docs/handoff/` files carries them sanitized: the third-party review lane's
+  names, balances and gate wording never enter a git-tracked file (the operator's 2026-12-12 ruling of
+  #440). `msg-relay` — the wake plane's notify helper — is a different mechanism and stays unmasked.
 - Remove your worktree when its branch is merged (`git worktree remove`, then `git worktree prune`);
   never remove one with uncommitted work.
 - Never remove `~/Repository_v2/.worktrees/lean-worker/pinned` (until 2026-11-17 `../lean-worker-pinned`): it is

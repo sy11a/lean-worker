@@ -2717,7 +2717,9 @@ is the top-level `defaults` of `repositories.json`.
 - **Z54** *(slice 3)* Never a fallback: a refused server or version check (exit 8, 9), a failed gate, a poor report, a permission
   denial, the budget cap, a wrap-up. A mid-run hand-over is #127's and reads this chain. (D34) `doc`
 - **Z55** *(slice 3)* A repository narrows a role's tools and budget; its command patterns are the role's plus the pipeline's
-  (Z62), derived by the launcher. (D34, D35) `unit`
+  (Z62), derived by the launcher. A repository-added role has nothing above it to narrow: the budget stays under
+  `RoleTable.BudgetLimit` and the PR-reviewed repository config is the operator's consent — no further tools ceiling
+  (the operator's 2026-12-12 ruling of #434's m2). (D34, D35) `unit`
 - **Z56** *(slice 3)* Enforced (exit 2): a run keeps its role (`--continue-from` across roles refuses); with test paths declared,
   a `tests` run writes only those and a `code` run none of them (`out-of-scope`); with `roles.tests.family` set the
   picked model's family must be it; with `review.crossFamily` set, `--review-of <run>` refuses the coder's family.
