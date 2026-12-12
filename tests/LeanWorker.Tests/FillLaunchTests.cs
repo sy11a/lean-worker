@@ -300,8 +300,8 @@ public sealed class FillLaunchTests : IDisposable
     [Fact]
     public void Every_model_of_the_repositorys_profiles_has_a_shipped_window_on_each_runtime_it_runs_on()
     {
-        string profiles = Path.Combine(RepoRoot(), ".lean-worker", "profiles.json");
-        Assert.SkipUnless(File.Exists(profiles), "no .lean-worker/profiles.json (the folder is not tracked)");
+        // The committed template, not the machine-local, git-ignored .lean-worker/profiles.json.
+        string profiles = Path.Combine(RepoRoot(), "skills", "lean-worker", "templates", "profiles.json");
         using EnvScope env = ShippedOnly();
         ContextLine line = ContextLine.Load(ConfigDir.FromEnvironment());
         PriceBook book = PriceBook.FromJson(ShippedBookJson());

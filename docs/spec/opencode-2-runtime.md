@@ -2520,8 +2520,9 @@ item 6, measured in phase 2.
 - **Slice 2 (the config model) must satisfy:** Z1-Z5 and Z10-Z16 (marked *(slice 2)* below); all of them `unit`, proven
   by the tests round that follows the production round. **Ahead, listed and not built here:** Z17 (the
   hostile-repository pack: every slice adds its rows; slice 2 adds the rows of Z1-Z5 and Z10-Z16, per trust class and per
-  row of D30's table); Z20-Z25 (the backlog source: the `files` provider is pulled forward to slice 5, the `backlog`
-  verbs and the forge adapter are slice 6); Z30-Z35 (the worktree policy, slice 7); Z40-Z45 (worker runs attached,
+  row of D30's table); Z20-Z25 (the backlog source: the `files` provider is pulled forward to slice 5 — its part is
+  landed in production, marked *(slice 5, files)* below, its `unit` proof the tests round that follows; the `backlog`
+  verbs, Z21's refusal and the forge adapter are slice 6); Z30-Z35 (the worktree policy, slice 7); Z40-Z45 (worker runs attached,
   slice 1, measured first); Z60-Z67 (the verify pipeline, slice 4); Z70-Z74 (the
   review policy, slice 5). Slice 2 parses and classifies all five sections and enforces the refusals and the
   bookkeeping above; it gives a chain, a pipeline step, a review class, a worktree key and a backlog source no
@@ -2650,9 +2651,13 @@ is the top-level `defaults` of `repositories.json`.
   `WakeRelayPath` resolves the relay — absolute PATH entries only, outside the repository) and `files` (a folder of
   task files in the repository, the inbox's format). The forge adapter is proven by contract tests against a stub
   forge. (D31) `unit`
-- **Z23** Triage classes are universal; a repository maps each to a label; a class with no mapping is filed with the
-  class in the title. (D31) `unit`
-- **Z24** A `files` root is a plain relative path inside the repository. A forge's coordinates are free to read and
+- **Z23** *(slice 5, files: the files adapter reads the repository's class-to-label map — `labels.json` in the
+  configured root, strict, schema 1, present or not — and files a class with no mapping with the class in the title;
+  the forge filing is slice 6)* Triage classes are universal; a repository maps each to a label; a class with no
+  mapping is filed with the class in the title. (D31) `unit`
+- **Z24** *(slice 5, files: the root rules are enforced at parse (relative, plain) and again when the adapter resolves
+  the root (inside the repository); a forge's write-target rules do not reach a files root; the forge half is slice 6)*
+  A `files` root is a plain relative path inside the repository. A forge's coordinates are free to read and
   registered to write: a target other than the registry entry's refuses (exit 2). (D27, D31) `unit`
 - **Z25** A task's text from any source is what a task file's is today: the worker's input, never an instruction to
   the launcher, never on a command line. (D31) `doc`
@@ -2769,5 +2774,6 @@ and #127 stays open.
 | `roles.json` | next to the launcher; the operator's in the lean-worker config directory replaces a role wholesale | pull requests of this repository; the operator | `schema` 1, `roles.<name>`: `tools`, `commands`, `permissionMode`, `maxBudgetUsd` (Z15) |
 | `verify-presets.json` | next to the launcher; the operator's in the config directory adds | pull requests of this repository; the operator | `schema` 1, `locks`, `families.<name>`: `required`, `presets.<id>`: `argv`, `tiers`, `affected`, `failure`, `report`, `commands`, `lock`, `sandbox` (Z15, Z60) |
 | `repositories.json` | the lean-worker config directory (`FloorV2.ProtectedFolders` covers it on v2) | `LeanWorker repo add`, `LeanWorker repo trust` | `schema` 1, `defaults`, `repositories.<name>`: `gitCommonDir`, `backlog`, `codeDigest`, `override` (Z14) |
+| `labels.json` | the files backlog's root (`backlog.root`, Z24); read when present (Z23) | the repository | `schema` 1, `labels.<class>`: the label a filed task's title carries |
 
 Unknown keys in any of these files are an error, not ignored; a `schema` other than 1 is refused (section 13's rule).
