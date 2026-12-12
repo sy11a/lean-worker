@@ -46,6 +46,12 @@ internal sealed class Outcome
     public Refusals? Refused;
 
     /// <summary>
+    /// Z53: the model line of the chain-end's wake — the model that ran and why
+    /// (<c>fallback: a -&gt; b: &lt;reason&gt;</c>); null when the chain's first entry ran.
+    /// </summary>
+    public string? ModelLine;
+
+    /// <summary>
     /// <see cref="Refused"/>'s items for summary.json's <c>refused</c>; null for a run that has none (not v2).
     /// </summary>
     public System.Text.Json.Nodes.JsonArray? RefusedItems() => Refused?.ToJson();

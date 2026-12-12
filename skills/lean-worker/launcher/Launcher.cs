@@ -100,7 +100,7 @@ internal static class Launcher
                 FixedSources: run.FixedSources ?? throw new LaunchException("gate chain has no trust path sources"),
                 GatePathNames: run.GatePathNames ?? throw new LaunchException("gate chain has no gate PATH name sets"),
                 PostGateOutputs: run.PostGateOutputs);
-            run = new LaunchRun(o, gateContext: nextContext);
+            run = new LaunchRun(o, gateContext: run.WithPick(nextContext)); // Z54: round 1's pick, never a fresh one
             started(run);
             code = await run.RunAsync().ConfigureAwait(false);
         }
@@ -151,6 +151,17 @@ internal static class Launcher
     }
 
     /// <summary>
+    /// The same next over the launch's chain entries (Z50: a role's chain): the entry after the one that ran, its
+    /// <see cref="ChainEntry.ToString"/> (a <c>{runtime, model}</c> entry shows its runtime, which an escalate's
+    /// <c>--model</c> cannot carry today — the mid-run hand-over that reads entries is #127's).
+    /// </summary>
+    internal static string? NextEntryInChain(IReadOnlyList<ChainEntry> chain, string provider, string model)
+    {
+        int i = FindInChain(chain, provider, model);
+        return i >= 0 && i + 1 < chain.Count ? chain[i + 1].ToString() : null;
+    }
+
+    /// <summary>
     /// The cap-correct next of a chain: the first entry after <paramref name="provider"/>/<paramref name="model"/>
     /// whose provider is not <paramref name="cappedProvider"/>. On a cap-classified end the entries of the provider
     /// whose window capped would die the same death, so they are skipped (issue #401). Null when no entry is left,
@@ -160,6 +171,28 @@ internal static class Launcher
     {
         int i = chain.FindIndex(c => PriceBook.Split(c) == (provider, model));
         return i < 0 ? null : chain.Skip(i + 1).FirstOrDefault(c => PriceBook.Split(c).Provider != cappedProvider);
+    }
+
+    /// <summary>
+    /// The cap-correct next over the launch's chain entries (Z50), as <see cref="NextEntryInChain"/> shows it.
+    /// </summary>
+    internal static string? NextEntryInChainSkippingProvider(IReadOnlyList<ChainEntry> chain, string provider, string model, string cappedProvider)
+    {
+        int i = FindInChain(chain, provider, model);
+        return i < 0 ? null : chain.Skip(i + 1).FirstOrDefault(c => PriceBook.Split(c.Model).Provider != cappedProvider)?.ToString();
+    }
+
+    private static int FindInChain(IReadOnlyList<ChainEntry> chain, string provider, string model)
+    {
+        for (int i = 0; i < chain.Count; i++)
+        {
+            if (PriceBook.Split(chain[i].Model) == (provider, model))
+            {
+                return i;
+            }
+        }
+
+        return -1;
     }
 
     /// <summary>

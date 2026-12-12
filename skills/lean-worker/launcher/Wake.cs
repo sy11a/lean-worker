@@ -12,7 +12,7 @@ using System.Text;
 
 namespace LeanWorker;
 
-internal sealed record Wake(string Id, string Track, string Run, string Status, int ExitCode, string ReportPath, IReadOnlyList<string> Refused)
+internal sealed record Wake(string Id, string Track, string Run, string Status, int ExitCode, string ReportPath, IReadOnlyList<string> Refused, string? ModelLine = null)
 {
     /// <summary>
     /// The longest text sent (characters): well under Linux's 128 KiB limit for one argument (msg-relay's
@@ -27,10 +27,10 @@ internal sealed record Wake(string Id, string Track, string Run, string Status, 
 
     /// <summary>
     /// The wake of the run in <paramref name="runDir"/> (its run id is the folder's name) owned by
-    /// <paramref name="track"/>: its status, the launcher's exit code and the refused actions' result-block lines
-    /// (<see cref="Outcome.RefusedLines"/>).
+    /// <paramref name="track"/>: its status, the launcher's exit code, the refused actions' result-block lines
+    /// (<see cref="Outcome.RefusedLines"/>) and, when the launch fell back down its chain, the model line (Z53).
     /// </summary>
-    public static Wake For(string track, string runDir, string status, int exitCode, IReadOnlyList<string> refused)
+    public static Wake For(string track, string runDir, string status, int exitCode, IReadOnlyList<string> refused, string? modelLine = null)
     {
         ArgumentNullException.ThrowIfNull(track);
         ArgumentNullException.ThrowIfNull(runDir);
@@ -38,7 +38,7 @@ internal sealed record Wake(string Id, string Track, string Run, string Status, 
         ArgumentNullException.ThrowIfNull(refused);
         string full = Path.GetFullPath(runDir);
         string run = Path.GetFileName(Path.TrimEndingDirectorySeparator(full));
-        return new Wake(IdOf(track, run), track, run, status, exitCode, Path.Combine(full, "report.md"), refused);
+        return new Wake(IdOf(track, run), track, run, status, exitCode, Path.Combine(full, "report.md"), refused, modelLine);
     }
 
     /// <summary>
@@ -57,6 +57,12 @@ internal sealed record Wake(string Id, string Track, string Run, string Status, 
         // neither can start a line of its own in the text (review P3-09 m8).
         _ = text.Append(CultureInfo.InvariantCulture, $"lean-worker run {Run} (track {ContextLine.Escape(Track)}) ended: {Status}, exit {ExitCode}\n");
         _ = text.Append(CultureInfo.InvariantCulture, $"report: {ContextLine.Escape(ReportPath)}\n");
+        if (ModelLine is { Length: > 0 } model)
+        {
+            // Z53: the model that ran and why, when the launch fell back down its chain.
+            _ = text.Append(CultureInfo.InvariantCulture, $"model: {ContextLine.Escape(model)}\n");
+        }
+
         if (Refused.Count > 0)
         {
             _ = text.Append("refused actions:\n");

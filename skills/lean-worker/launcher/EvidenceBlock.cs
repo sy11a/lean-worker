@@ -52,6 +52,7 @@ internal static class EvidenceBlock
         lines.AddRange(QuotaCapLines(summary));
         lines.AddRange(BaseLines(summary));
         lines.AddRange(ChangedLines(summary));
+        lines.AddRange(RoleScopeLines(summary));
         lines.AddRange(UnverifiedLines(unverified));
         lines.AddRange(GitTamperLines(gitTamper));
         // Z4 (D29): the launcher's own configuration files the run changed (config.json, profiles.json, prices.json).
@@ -335,6 +336,16 @@ internal static class EvidenceBlock
 
         lines.AddRange(outOfScope.Select(path => $"- OUT OF SCOPE: {OneLine(path)}"));
         return lines;
+    }
+
+    /// <summary>
+    /// The role-scope lines (Z56): one per declared test path a run whose role keeps none of them wrote — the run
+    /// ends out-of-scope over them, and each line names the file. A run with none has no line.
+    /// </summary>
+    private static List<string> RoleScopeLines(JsonObject summary)
+    {
+        List<string> roleOutOfScope = Json.StrList(summary, "role_out_of_scope") ?? [];
+        return [.. roleOutOfScope.Select(path => $"- OUT OF SCOPE (role {OneLine(Json.Str(summary, "role") ?? "code")} keeps no test paths): {OneLine(path)}")];
     }
 
     /// <summary>

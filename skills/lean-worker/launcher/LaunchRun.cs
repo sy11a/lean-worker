@@ -20,6 +20,10 @@ internal sealed class LaunchRun
     private string? _profileName;
     private JsonObject? _profile;
 
+    // The launch's role (Z50-Z53, Z56): the name the run record carries, the role as the tiers leave it (its
+    // chain, its family, its declared test paths), the run --review-of names, and the refusals a role decides.
+    private RoleLaunch _roles = RoleLaunch.Inactive;
+
     // The workspace root (Workspace.ResolveAsync): the git working tree of the task file or
     // continue-from run dir, else that directory itself. Every anchor that used to read the
     // launcher's own working directory reads this instead — the worker's cwd/PWD, the write-scope
@@ -44,7 +48,10 @@ internal sealed class LaunchRun
     private ModelChain? _models;
     private bool _runtimeDefaulted;
     private string _runtimeName = string.Empty;
-    private List<string> _chain = [];
+
+    // The launch's chain (Z50): the role's chain of entries in a repository that configures roles, else today's
+    // profile chain. The picked model and its fallback line come out of the pick (Z51-Z53).
+    private string _fallback = string.Empty;
 
     // ResolveSettings (options)
     private string _effort = string.Empty;
@@ -336,8 +343,7 @@ internal sealed class LaunchRun
             ResolvePriceBookAndChain(); // C3, then C5 and the model's refusals (#212): all before the worktree
             await ResolveRuntimeVersionAsync().ConfigureAwait(false); // 0.4, G11, I5, S4, V1: 2/8/9 before PickModel
             await ValidateInputsAsync().ConfigureAwait(false);
-            PickModel();
-            ResolveFillLimit();
+            await PickModelAsync().ConfigureAwait(false); // then ResolveFillLimit
             CheckModelRefusals();
             await PrepareWorktreeAsync().ConfigureAwait(false);
             ResolveSettings();
@@ -643,16 +649,19 @@ internal sealed class LaunchRun
     {
         await _config.ReadAsync(_o, _workspaceRoot, _notes).ConfigureAwait(false); // Z2, Z3: once, before any side effect, from the placed root
         _runsRoot = ResolveRunsRoot(_o.RunsRoot ?? ".lean-worker");
-        JsonObject? prevSummary = null;
         if (_o.ContinueFrom is not null)
         {
-            prevSummary = LoadPrevious(_o.ContinueFrom);
+            _prevSummary = LoadPrevious(_o.ContinueFrom);
             if (_continueRefusal is not null)
             {
                 return;
             }
         }
-        _prevSummary = prevSummary;
+
+        // The launch's role (Z50): its name, the role as the tiers leave it, the run it reviews (--review-of,
+        // Z56) — and the refusals a role decides: a continuation across roles (Z56), a review-of without the
+        // roles model, a review-of whose run has no readable summary.
+        _roles = await RoleLaunch.ForAsync(_o, _config, _prevSummary, _notes).ConfigureAwait(false);
         if (_config.Active)
         {
             // Z1 (D24): the closed model. A repository that configures roles is not run by a profile: none is read, so no
@@ -662,8 +671,8 @@ internal sealed class LaunchRun
             return;
         }
 
+        _profileName = _o.Profile ?? Json.Str(_prevSummary, "profile");
         JsonObject? profile = null;
-        _profileName = _o.Profile ?? Json.Str(prevSummary, "profile");
         string profilesPath = Path.Combine(_runsRoot, "profiles.json");
         string? stagedFrom = null;
         if (!File.Exists(profilesPath))
@@ -912,15 +921,38 @@ internal sealed class LaunchRun
     /// </summary>
     private async Task ResolveRuntimeVersionAsync()
     {
-        await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase(), WrapUpAtRefusal()).ConfigureAwait(false);
-        // #261: the round's own server, captured before anything else can change the shared options' one.
-        _outcome.CaptureRoundServer(_o);
+        await CheckRuntimeAsync().ConfigureAwait(false);
         if (GateContext is not null || WrapUpAtSource() is not { } source)
         {
             return;
         }
 
         await Console.Error.WriteLineAsync(Options.WrapUpAtWarning(source)).ConfigureAwait(false);
+    }
+
+    private string _checkedRuntime = string.Empty;
+
+    /// <summary>
+    /// The server/version check of the run's current runtime (exit 2, 8 or 9), and the round's own server captured
+    /// (#261). Run again after the pick when the picked entry's runtime is not the one checked (Z54): a refusal
+    /// there is final, never answered by another entry.
+    /// </summary>
+    private async Task CheckRuntimeAsync(bool afterPick = false)
+    {
+        if (afterPick && string.Equals(_runtimeName, _checkedRuntime, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _checkedRuntime = _runtimeName;
+        await _o.ResolveOpencodeAsync(_runtimeName, _notes, GitLabelBase(), WrapUpAtRefusal()).ConfigureAwait(false);
+        if (afterPick)
+        {
+            ResolveRecordsFolder(); // the check moved the run to or from v2 (T6): the records folder follows
+        }
+
+        // #261: the round's own server, captured before anything else can change the shared options' one.
+        _outcome.CaptureRoundServer(_o);
     }
 
     /// <summary>
@@ -996,22 +1028,11 @@ internal sealed class LaunchRun
         _notes.AddRange(_prices.Warnings);
         // context-line.json (an invalid file refuses the launch, C3) and the runtime policy: the runtime is
         // resolved per model, --runtime, then runtimeByProvider[provider], then the profile's runtime, then the
-        // provider's default.
+        // provider's default. A chain entry's own {runtime, model} is the entry's runtime instead (Z51).
         _models = ModelChain.Load(_o.Runtime, _profile);
         _runtimeName = _models.RuntimeName;
         _config.CheckModels(_prices, _models); // Z3: an unknown model or family refuses before any side effect
-        if (_o.Model is not null)
-        {
-            _chain = [_o.Model];
-        }
-        else if (_profile?["model"] is JsonArray arr)
-        {
-            _chain = new List<string>([.. arr.Select(x => x!.GetValue<string>())]);
-        }
-        else
-        {
-            _chain = [Json.Str(_profile, "model") ?? "sonnet"];
-        }
+        _roles.ResolveChain(_o.Model, _profile, GateContext); // Z50, Z51: the launch's chain (a role without one refuses, exit 2)
     }
 
     private void ResolveOptions()
@@ -1032,12 +1053,23 @@ internal sealed class LaunchRun
                 }
             }
         }
-        // The paths the task may write; a continuation keeps its original run's scope.
-        _writeScope = _o.WriteScope.Count > 0 ? _o.WriteScope
-            : Json.StrList(_profile, "writeScope") ?? Json.StrList(_prevSummary, "write_scope");
+        // The paths the task may write; a continuation keeps its original run's scope. In a repository that
+        // configures roles the declared test paths rule (Z56): a tests run writes only those, any other role none
+        // of them — the command line is a lookup tier, so a --write-scope that would loosen the role's rule refuses.
+        _writeScope = _roles.Scope(_o.WriteScope, CurrentScope()) ?? _writeScope;
         _budget = _o.MaxBudgetUsd ?? Json.Dec(_profile, "maxBudgetUsd") ?? 2m;
         // No wrap-up share: the run wraps up at the line (W1); a wrapUpAt was refused or warned about (G11).
         ResolveGate();
+    }
+
+    /// <summary>
+    /// The paths the options and the profile give a run to write: the command line's, else the profile's
+    /// <c>writeScope</c>, else the continued run's own (a continuation keeps its original run's scope).
+    /// </summary>
+    private List<string>? CurrentScope()
+    {
+        return _o.WriteScope.Count > 0 ? _o.WriteScope
+            : Json.StrList(_profile, "writeScope") ?? Json.StrList(_prevSummary, "write_scope");
     }
 
     private void ResolveGate()
@@ -1163,7 +1195,7 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// The launch's input files and its API key (<c>_hasKey</c>, which <see cref="PickModel"/> needs), checked
+    /// The launch's input files and its API key (<c>_hasKey</c>, which <see cref="SelectModel"/> needs), checked
     /// before the worktree, after the run's record folder (<see cref="ResolveRecordsFolder"/>: a v2 track that cannot
     /// name one is refused here, exit 2). The MCP config comes from the hook settings and is checked after them
     /// (<see cref="ValidateMcpConfig"/>).
@@ -1209,13 +1241,24 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// Picks the model (<see cref="ModelChain.Pick"/>): the first in the chain with a known context limit
-    /// (spec C5) and quota headroom; a chain in which no model has a limit is refused (exit 2).
+    /// Picks the model (<see cref="ModelChain.Pick"/>): the first available entry of the launch's chain (Z52 — a
+    /// known context limit, a key, a runtime that can run it, quota headroom; the two softenings stay and are
+    /// noted). Every skip is a note, and the pick's <c>fallback</c> line names the model that ran and why (Z53):
+    /// the result block's model line and the wake carry it. The role's two refusals over the pick (Z56, both exit 2,
+    /// before any side effect): a tests launch's model must be of <c>roles.tests.family</c>, and a
+    /// <c>--review-of</c> reviewer of the coder's family refuses while <c>review.crossFamily</c> is set.
     /// </summary>
-    private void PickModel()
+    private async Task PickModelAsync()
+    {
+        SelectModel();
+        await CheckRuntimeAsync(afterPick: true).ConfigureAwait(false);
+        ResolveFillLimit();
+    }
+
+    private void SelectModel()
     {
         ModelChain models = NonNull(_models);
-        models.Pick(_chain, NonNull(_prices), _hasKey, _notes);
+        _ = _roles.Pick(models, NonNull(_prices), _hasKey, _notes);
         _provider = models.Provider;
         _model = models.Model;
         _pickReason = models.Reason;
@@ -1223,7 +1266,16 @@ internal sealed class LaunchRun
         _runtimeName = models.RuntimeName;
         _runtime = models.Runtime;
         _runtimeDefaulted = models.RuntimeDefaulted;
+        _fallback = _roles.Fallback(GateContext, models.Fallback); // N3: round 1's text only under the pin
+        _roles.RecordPick(_provider, _model, _runtimeName);
+        _roles.RefuseCrossFamily(_provider, _model, _config.CrossFamily());
+        _outcome.ModelLine = RoleLaunch.ModelLine(_provider, _model, _fallback); // Z53: the wake names the model that ran and why
     }
+
+    /// <summary>
+    /// The context of the next gate round with round 1's pick (Z54): the chain's next round runs it again.
+    /// </summary>
+    internal GateContext WithPick(GateContext next) => _roles.Carry(next, GateContext, _fallback);
 
     /// <summary>
     /// The model's two refusals (exit 2), before the worktree exists (issue #212): an alias of an Anthropic-priced
@@ -1780,9 +1832,28 @@ internal sealed class LaunchRun
         _baseDiffStat = _baseCommit is null || treeBefore is null
             ? null
             : await WriteScope.BaseDiffStatAsync(treeBefore, _baseCommit).ConfigureAwait(false);
+        NoteRoleScope();
         foreach (string path in _unverified)
         {
             _notes.Add($"unverified: {EvidenceBlock.OneLine(path)}");
+        }
+    }
+
+    /// <summary>
+    /// Z56: a run whose role keeps none of the declared test paths ends out of scope over every one it wrote —
+    /// the file named in the note, the evidence block and the summary (<see cref="Status"/>'s out-of-scope rule).
+    /// </summary>
+    private void NoteRoleScope()
+    {
+        if (_changed is null || _roles.ForbiddenPaths.Count is 0)
+        {
+            return;
+        }
+
+        _roles.OutOfScope.AddRange(_changed.Where(f => WriteScope.InScope(f, _roles.ForbiddenPaths)));
+        foreach (string path in _roles.OutOfScope)
+        {
+            _notes.Add($"role-out-of-scope: {EvidenceBlock.OneLine(path)}");
         }
     }
 
@@ -2182,29 +2253,29 @@ internal sealed class LaunchRun
             return;
         }
 
-        foreach (KeyValuePair<string, GateTrust.PathNameListing> listing in GatePathNames.Directories)
+        foreach ((string directory, GateTrust.PathNameListing listing) in GatePathNames.Directories)
         {
-            if (!listing.Value.Readable && listing.Value.Reason is not "missing")
+            if (!listing.Readable && listing.Reason is not "missing")
             {
-                throw new LaunchException($"gate PATH directory '{listing.Key}' cannot be listed: {listing.Value.Reason}");
+                throw new LaunchException($"gate PATH directory '{directory}' cannot be listed: {listing.Reason}");
             }
 
-            if (!listing.Value.Readable)
+            if (!listing.Readable)
             {
                 continue;
             }
 
-            foreach (KeyValuePair<string, GateTrust.PathEntry> entry in listing.Value.Entries)
+            foreach ((string name, GateTrust.PathEntry entry) in listing.Entries)
             {
                 // A merely dangling link (its canonical path resolves, the target does not exist)
                 // stays recorded, not refused: a stale link in a system PATH directory is common,
                 // and a target appearing later is caught by the entry comparison.
-                if (entry.Value.FinalTarget is not { } target || target is "dangling")
+                if (entry.FinalTarget is not { } target || target is "dangling")
                 {
                     continue;
                 }
 
-                string entryPath = Path.Combine(listing.Key, entry.Key);
+                string entryPath = Path.Combine(directory, name);
                 GateTrust.CanonicalPath canonical = GateTrust.Canonical(entryPath);
                 if (!canonical.Resolved)
                 {
@@ -2351,9 +2422,9 @@ internal sealed class LaunchRun
         string cwd = _workspaceRoot;
         string root = await RepoToken.RootAsync(cwd).ConfigureAwait(false) ?? cwd;
         Dictionary<string, HashSet<GateTrust.TrustSource>> sources = new(GateTrust.PathComparer);
-        foreach (KeyValuePair<string, HashSet<GateTrust.TrustSource>> entry in NonNull(FixedSources))
+        foreach ((string path, HashSet<GateTrust.TrustSource> fixedSources) in NonNull(FixedSources))
         {
-            sources[entry.Key] = [.. entry.Value];
+            sources[path] = [.. fixedSources];
         }
 
         List<string> volatilePaths = GateTrust.CollectVolatilePaths(_runsRoot, cwd, root, sources);
@@ -2438,17 +2509,17 @@ internal sealed class LaunchRun
     /// </summary>
     private void RefuseBadSnapshotValues(IReadOnlyDictionary<string, HashSet<GateTrust.TrustSource>> sources)
     {
-        foreach (KeyValuePair<string, string> entry in NonNull(TrustSnapshot).Hashes)
+        foreach ((string path, string value) in NonNull(TrustSnapshot).Hashes)
         {
-            if (!GateTrust.IsBadValue(entry.Value))
+            if (!GateTrust.IsBadValue(value))
             {
                 continue;
             }
 
-            string source = sources.TryGetValue(entry.Key, out HashSet<GateTrust.TrustSource>? set) && set.Count > 0
+            string source = sources.TryGetValue(path, out HashSet<GateTrust.TrustSource>? set) && set.Count > 0
                 ? string.Join(", ", set.Order().Select(s => SourceName(s)))
                 : "unknown source";
-            throw new LaunchException($"trusted path '{entry.Key}' ({source}) is not a regular file: {entry.Value}");
+            throw new LaunchException($"trusted path '{path}' ({source}) is not a regular file: {value}");
         }
     }
 
@@ -2560,12 +2631,12 @@ internal sealed class LaunchRun
             status = "wrapped-up";
         }
 
-        if ((status is "success" or "wrapped-up") && (_gitTamper.Count > 0 || _config.Changed.Count > 0))
+        if ((status is "success" or "wrapped-up") && (_gitTamper.Count > 0 || _config.Changed.Count > 0 || _roles.OutOfScope.Count > 0 || TestsWroteOutside()))
         {
-            // The run changed the repository's own git metadata: it is out of scope, whatever the
-            // worker said (issue #114). The status is not a success, so the run exits 1 like
-            // every other non-success. A wrap-up counts too: it exits 3 and invites a
-            // continuation, and a tampered run must not be one of those.
+            // The run changed the repository's own git metadata (out of scope whatever the worker said, issue
+            // #114), one of the launcher's own configuration files (Z4), a declared test path its role keeps
+            // none of, or — a tests run — a path outside the declared ones (Z56). The status is not a success, so the run exits 1 like every other non-success. A
+            // wrap-up counts too: it exits 3 and invites a continuation, and such a run must not be one of those.
             status = "out-of-scope";
         }
 
@@ -2576,6 +2647,12 @@ internal sealed class LaunchRun
         return _outcome.RefusalStatus(status, gates: _gates is { Count: > 0 }, gatePending: !_gateDecided,
             gateClean: LastGate is { Decision: GateChain.Clean }, report: ReportBody());
     }
+
+    /// <summary>
+    /// Z56, the tests half: a <c>tests</c> run's write scope is the declared test paths, so a write outside them is
+    /// not a warning only — the run ends out-of-scope (the files stay named in the WARNING and the summary).
+    /// </summary>
+    private bool TestsWroteOutside() => _roles is { Active: true, Name: "tests" } && _outOfScope is { Count: > 0 };
 
     // Set once RunGateAsync returned: Status() then applies W3 in full.
     private bool _gateDecided;
@@ -2606,6 +2683,11 @@ internal sealed class LaunchRun
     /// The line of the run's fill as the result block shows it ("40%").
     /// </summary>
     private static string LinePercent(double line) => (line * 100).ToString("0.##", CultureInfo.InvariantCulture) + "%";
+
+    /// <summary>
+    /// The why of the model line (Z53): the fallback line when the launch fell back down its chain, else the pick's own reason.
+    /// </summary>
+    private string ModelWhy() => _fallback.Length > 0 ? _fallback : _pickReason;
 
     /// <summary>
     /// The status the worker step alone gives, before a wrap-up or git tampering changes it.
@@ -2919,9 +3001,9 @@ internal sealed class LaunchRun
     private static GateTrust.Snapshot MergePostGateOutputs(GateTrust.Snapshot baseline, GateTrust.Snapshot postGate)
     {
         Dictionary<string, string> merged = new(baseline.Hashes, GateTrust.PathComparer);
-        foreach (KeyValuePair<string, string> entry in postGate.Hashes)
+        foreach ((string path, string value) in postGate.Hashes)
         {
-            merged[entry.Key] = entry.Value;
+            merged[path] = value;
         }
 
         return new GateTrust.Snapshot(merged);
@@ -3035,9 +3117,7 @@ internal sealed class LaunchRun
         }
         else
         {
-            _next = QuotaCapped
-                ? Launcher.NextInChainSkippingProvider(_chain, _provider, _model, _provider)
-                : Launcher.NextInChain(_chain, _provider, _model);
+            _next = _roles.Next(QuotaCapped, _provider, _model);
         }
     }
 
@@ -3156,10 +3236,44 @@ internal sealed class LaunchRun
         // W4: the run this one continues (its run id, null when none) and the run's generation.
         _summary["continuesFrom"] = _o.ContinuesFrom;
         _summary["generation"] = _o.Generation;
+        AddRoleFields();
         AddRequested();
         AddGitMetadataVerified();
         _config.AddTo(_summary);
         NonNull(_meter).AddFillTo(_summary);
+    }
+
+    /// <summary>
+    /// The record's role fields (Z50-Z53, Z56), on a launch of the roles model only — a repository without the
+    /// file runs as today (Z1), its record untouched: the role the launch ran as, the fallback line of the pick
+    /// (Z53), the declared test paths the run wrote (each of them a finding; the run ends out-of-scope over them,
+    /// Z56), and the run this launch reviews. Additive fields, so the run schema version stays.
+    /// </summary>
+    private void AddRoleFields()
+    {
+        if (!_config.Active)
+        {
+            return;
+        }
+
+        _summary["role"] = _roles.Name;
+
+        if (_fallback.Length > 0)
+        {
+            _summary["model_fallback"] = _fallback;
+        }
+
+        if (_roles.OutOfScope.Count is not 0)
+        {
+            _summary["role_out_of_scope"] = new JsonArray([.. _roles.OutOfScope.Select(p => (JsonNode)p)]);
+        }
+
+        if (_roles.ReviewOfRun is not { } reviewOf)
+        {
+            return;
+        }
+
+        _summary["review_of"] = reviewOf;
     }
 
     /// <summary>
@@ -3308,7 +3422,9 @@ internal sealed class LaunchRun
         string modelRef = AliasResolved
             ? $"{_provider}/{_reportedModel} (alias {_model})"
             : $"{_provider}/{_model}";
-        await w.WriteLineAsync($"model:    {modelRef}{(_pickReason.Length > 0 ? $" ({_pickReason})" : string.Empty)}, {knob}, profile {_profileName ?? "(none)"}").ConfigureAwait(false);
+        // Z53: the why is the fallback line when the launch fell back down its chain (it names the model that ran
+        // and why), else the pick's own reason.
+        await w.WriteLineAsync($"model:    {modelRef}{(ModelWhy().Length > 0 ? $" ({ModelWhy()})" : string.Empty)}, {knob}, profile {_profileName ?? "(none)"}").ConfigureAwait(false);
         await w.WriteLineAsync(_runtimeName is "opencode"
             ? $"runtime:  opencode, {_summary["hooks"]}"
             : $"runtime:  claude, mode {_mode}, hooks {_summary["hooks"]}, cache {_cacheTtl}").ConfigureAwait(false);
@@ -3457,6 +3573,22 @@ internal sealed class LaunchRun
         // so the warning names them for what they are instead of "outside the write scope".
         string what = _writeScope is null ? "file(s) changed in the invoking repository" : "file(s) changed outside the write scope";
         await Console.Out.WriteLineAsync($"WARNING:  {_outOfScope.Count} {what}: {string.Join(", ", _outOfScope.Take(5))}{extras}. Check them before accepting the run.").ConfigureAwait(false);
+        WarnRoleScope();
+    }
+
+    /// <summary>
+    /// The loud warning for the declared test paths a run whose role keeps none of them wrote (Z56): the run ends
+    /// out-of-scope, and the files are named here, in the notes and in the evidence block.
+    /// </summary>
+    private void WarnRoleScope()
+    {
+        if (_roles.OutOfScope.Count is 0)
+        {
+            return;
+        }
+
+        string extras = _roles.OutOfScope.Count > 5 ? string.Create(CultureInfo.InvariantCulture, $" (+{_roles.OutOfScope.Count - 5} more, see summary.json)") : string.Empty;
+        _ = Console.Out.WriteLineAsync($"WARNING:  {_roles.OutOfScope.Count} declared test path(s) the run wrote, which role {_roles.Name} keeps none of: {string.Join(", ", _roles.OutOfScope.Take(5))}{extras}. The run is out of scope (Z56).").ConfigureAwait(false);
     }
 
     private async Task PrintEscalateAsync(string value)

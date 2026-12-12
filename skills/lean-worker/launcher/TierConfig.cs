@@ -123,14 +123,13 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
         foreach ((string name, JsonNode? value) in ConfigShape.Object(doc, "roles", file, string.Empty) ?? [])
         {
             string path = $"roles.{name}";
-            if (!table.Has(name))
-            {
-                throw new LaunchException($"{ContextLine.Escape(file)}: {ContextLine.Escape(path)}: unknown role (the roles: {string.Join(", ", table.Names)}); the operator adds one in {RoleTable.FileName} of the config directory");
-            }
-
+            // Z50: a tier may ADD a role (the repository's file too); the shape checks a definition must satisfy
+            // (the tools, commands and budget of one tier, as roles.json's are; permissionMode stays the operator's)
+            // are RepoConfig.ValidateRole's and RepoRegistry's, which see the tiers together.
+            bool builtin = table.Has(name);
             JsonObject r = value as JsonObject ?? throw ConfigShape.Wrong(file, path, "an object", value);
             ConfigShape.Keys(r, file, path, op ? ["chain", "effort", "tools", "maxBudgetUsd", "permissionMode", "family", "paths", "commands"] : ["chain", "effort", "tools", "maxBudgetUsd", "family", "paths", "commands"]);
-            Role role = table.Get(name);
+            Role role = builtin ? table.Get(name) : new Role(name, [], [], Launcher.PermissionModes[0], RoleTable.BudgetLimit);
             string where = $"{ContextLine.Escape(file)}: {path}";
             roles[name] = new RoleSetting(
                 Chain(r, file, path),

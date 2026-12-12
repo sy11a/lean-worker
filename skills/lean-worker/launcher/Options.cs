@@ -21,11 +21,18 @@ internal sealed class Options
                                      <runs-root>/inbox/<name>/previous-report.md; refused (exit 2) without a report
                                      (replaces --task; profile defaults to that run's; model/runtime can be overridden)
           --profile <name>           profile from <runs-root>/profiles.json (default: its defaultProfile)
-          --role <name>              the role of a launch in a repository with .lean-worker/config.json (default code):
-                                     code | tests | review | research, or one the operator's roles.json adds; its tools,
-                                     command patterns, permission mode and budget ceiling come from roles.json. With that
-                                     file --profile is refused (exit 2), and --max-budget-usd, --allow, --tools,
-                                     --permission-mode and --no-gate that would loosen the role are refused too
+          --role <name>              the role the whole launch runs as in a repository with .lean-worker/config.json
+                                      (default code): code | tests | review | research, or one a tier adds (Z50);
+                                      its tools, command patterns, permission mode, budget ceiling AND its chain come
+                                      from the role (no chain is built in: a launch of a role whose tiers set none
+                                      refuses, exit 2, naming the key to set). A run keeps its role (--continue-from
+                                      across roles refuses). With test paths declared a tests run writes only those
+                                      and any other role none of them (out-of-scope otherwise), and roles.tests.family
+                                      names the family the picked model must be. With that file --profile is refused
+                                      (exit 2), and --max-budget-usd, --allow, --tools, --permission-mode and
+                                      --no-gate that would loosen the role are refused too
+          --review-of <run>          the run this launch reviews (its run dir, or its run id through the run index):
+                                      with review.crossFamily set, a reviewer of the coder's family refuses (exit 2)
           --system <file>            per-task notes, appended after <runs-root>/project.md
           --name <name>              run name (default: the task file's folder name)
           --runtime <claude|opencode> worker runtime (default claude; profile key "runtime")
@@ -179,11 +186,46 @@ internal sealed class Options
     public string? Profile;
 
     /// <summary>
-    /// <c>--role</c> (Z1, Z15): the role of a launch in a repository that configures roles; null is <c>code</c>. Only the role's
-    /// ceilings (tools, command patterns, permission mode, budget) are read from it in this slice; the chain, the write scope
-    /// and the run record's <c>role</c> are the role slice's (Z50).
+    /// <c>--role</c> (Z50): the role the whole launch runs as in a repository that configures roles — its tools,
+    /// command patterns, permission mode, budget ceiling and its chain (no chain is built in, Z51). Null is
+    /// <c>code</c>. The role goes into the run record's <c>role</c>, never into the session's metadata.
     /// </summary>
     public string? Role;
+
+    /// <summary>
+    /// <c>--review-of &lt;run&gt;</c> (Z56): the run this launch reviews — its run dir as a path, or its run id
+    /// (no '/', through the run index). The refusal rule of this slice: with <c>review.crossFamily</c> set, a
+    /// reviewer of the reviewed run's (the coder's) family refuses (exit 2). The review rounds themselves are
+    /// slice 5's (Z70-Z74).
+    /// </summary>
+    public string? ReviewOf;
+
+    /// <summary>
+    /// The run dir <see cref="ResolveReviewOfAsync"/> accepted for <see cref="ReviewOf"/> (pinned like
+    /// <see cref="ContinueFromRun"/> when it was given as a run id); null for a run dir given as a path.
+    /// </summary>
+    internal Continuation.ValidatedRun? ReviewOfRun;
+
+    private bool _reviewOfResolved;
+
+    /// <summary>
+    /// Z56: resolves <see cref="ReviewOf"/> once (a run id through the run index, like
+    /// <see cref="ResolveContinueFromRunAsync"/>; a path as given, retried against the git root when relative and
+    /// missing).
+    /// </summary>
+    internal async Task ResolveReviewOfAsync()
+    {
+        if (ReviewOf is null || _reviewOfResolved)
+        {
+            return;
+        }
+
+        bool byId = Continuation.RunIdForm(ReviewOf) is not null;
+        Continuation.ValidatedRun resolved = await Continuation.ResolveGivenAsync(ReviewOf, RunsRoot, Directory.GetCurrentDirectory(), name => Environment.GetEnvironmentVariable(name)).ConfigureAwait(false);
+        ReviewOf = resolved.Path;
+        ReviewOfRun = byId ? resolved : null;
+        _reviewOfResolved = true;
+    }
 
     /// <summary>
     /// Z2: the repository's <c>.lean-worker/config.json</c>, read once by round 1 of a chain (<see cref="RepoConfigRead"/>) from
@@ -684,7 +726,7 @@ internal sealed class Options
     {
         Options o = new();
         ArgReader.Read(args, (arg, next) => o.TrySetText(arg, next) || o.TrySetWorktree(arg, next) || o.TrySetOwner(arg, next)
-                                            || o.TrySetOpencode(arg, next) || o.TrySetParsed(arg, next) || o.TrySetFlag(arg));
+                                            || o.TrySetOpencode(arg, next) || o.TrySetRoles(arg, next) || o.TrySetParsed(arg, next) || o.TrySetFlag(arg));
 
         return o;
     }
@@ -781,12 +823,25 @@ internal sealed class Options
         return false;
     }
 
+    /// <summary>
+    /// The role options (Z50, Z56): <c>--role</c> and <c>--review-of</c>, kept out of the text setter's switch.
+    /// </summary>
+    private bool TrySetRoles(string arg, Func<string> next)
+    {
+        switch (arg)
+        {
+            case "--role": { Role = next(); return true; }
+            case "--review-of": { ReviewOf = next(); return true; }
+        }
+
+        return false;
+    }
+
     private bool TrySetParsed(string arg, Func<string> next)
     {
         switch (arg)
         {
             case "--tools": { Tools = [.. next().Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)]; return true; }
-            case "--role": { Role = next(); return true; }
             case "--allow": { AllowedTools.Add(next()); return true; }
             case "--write-scope": { WriteScope.Add(next()); return true; }
             case "--max-budget-usd": { MaxBudgetUsd = decimal.Parse(next(), CultureInfo.InvariantCulture); return true; }

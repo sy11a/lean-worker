@@ -60,6 +60,36 @@ internal static class Runtimes
         throw new LaunchException($"no API key for provider '{p.Name}': set {p.KeyEnv ?? "its keyEnv variable"} or log in with `opencode auth login`");
     }
 
+    /// <summary>
+    /// Z52: whether the machine holds a key the entry's runtime would use, probed without reading it
+    /// (<see cref="ProviderKey"/>'s sources): the provider's keyEnv variable, else opencode's stored login. A
+    /// provider that names no keyEnv (anthropic) rides the launch's own key check or the operator's login — a
+    /// login cannot be probed, so such an entry is never called unavailable for its key.
+    /// </summary>
+    public static bool HasKey(Provider p)
+    {
+        return p.KeyEnv is null
+            || Environment.GetEnvironmentVariable(p.KeyEnv) is { Length: > 0 }
+            || HasStoredKey(p);
+    }
+
+    /// <summary>
+    /// The key <see cref="ProviderKey"/> finds in opencode's stored logins (auth.json), without throwing.
+    /// </summary>
+    public static bool HasStoredKey(Provider p)
+    {
+        try
+        {
+            string auth = Path.Combine(DataHome(), "opencode", "auth.json");
+            return File.Exists(auth) && Json.ParseLenient(File.ReadAllText(auth))[p.Name] is JsonObject entry
+                && Json.Str(entry, "key") is { Length: > 0 };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
     public static string DataHome()
     {
         return Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } x ? x

@@ -48,4 +48,15 @@ internal sealed record GateContext(
     IReadOnlyList<string>? TrustPaths = null,
     IReadOnlyDictionary<string, HashSet<GateTrust.TrustSource>>? FixedSources = null,
     GateTrust.PathNamesSnapshot? GatePathNames = null,
-    GateTrust.Snapshot? PostGateOutputs = null);
+    GateTrust.Snapshot? PostGateOutputs = null)
+{
+    /// <summary>
+    /// Round 1's model pick (Z54): a later round of the roles model runs it again, never a fresh pick.
+    /// </summary>
+    public ChainEntry? Picked { get; init; }
+
+    /// <summary>
+    /// Round 1's fallback text (Z53): the chain story the wake and the result block keep from round 2 on.
+    /// </summary>
+    public string Fallback { get; init; } = string.Empty;
+}
