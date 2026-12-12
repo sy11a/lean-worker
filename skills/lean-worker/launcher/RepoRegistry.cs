@@ -52,6 +52,13 @@ internal sealed partial class RepoRegistry
         byte[]? bytes = ConfigShape.ReadBytes(file, optional: true, FileName);
         JsonObject doc = bytes is null ? new JsonObject { ["schema"] = 1, ["repositories"] = new JsonObject() } : ConfigShape.Document(bytes, file, "defaults", "repositories");
         TierConfig? machine = ConfigShape.Object(doc, "defaults", file, string.Empty) is { } defaults ? TierConfig.Parse(defaults, file, TierConfig.MachineTier, roles, presets) : null;
+        // Z50: a role an operator tier adds must be defined completely at that tier (there is no tier above it to
+        // complete it): the same shape checks a roles.json role satisfies (RepoConfig.AddedLimits).
+        if (machine is not null)
+        {
+            CheckAddedRoles(machine, roles, file);
+        }
+
         Dictionary<string, RegistryEntry> entries = new(StringComparer.Ordinal);
         foreach ((string name, JsonNode? value) in ConfigShape.Object(doc, "repositories", file, string.Empty) ?? [])
         {
@@ -65,10 +72,29 @@ internal sealed partial class RepoRegistry
             string? digest = ConfigShape.Str(e, "codeDigest", file, path);
             _ = digest is null || Digest().IsMatch(digest) ? 0 : throw new LaunchException($"{ContextLine.Escape(file)}: {path}.codeDigest must be 64 lower-case hex characters");
             TierConfig? over = ConfigShape.Object(e, "override", file, path) is { } o ? TierConfig.Parse(o, file, TierConfig.OverrideTier, roles, presets) : null;
+            if (over is not null)
+            {
+                CheckAddedRoles(over, roles, file);
+            }
+
             entries[name] = new RegistryEntry(name, dir, backlog, digest, over);
         }
 
         return new RepoRegistry(file, doc, entries, machine);
+    }
+
+    /// <summary>
+    /// Z50: every role this operator tier adds must be a complete definition (<see cref="RepoConfig.AddedLimits"/>).
+    /// </summary>
+    private static void CheckAddedRoles(TierConfig tier, RoleTable roles, string file)
+    {
+        foreach ((string name, RoleSetting setting) in tier.Roles)
+        {
+            if (!roles.Has(name))
+            {
+                _ = RepoConfig.AddedLimits(name, setting, $"{ContextLine.Escape(file)}: roles.{name}");
+            }
+        }
     }
 
     /// <summary>

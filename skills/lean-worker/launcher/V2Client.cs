@@ -185,7 +185,7 @@ internal sealed class V2Client
             }
 
             notePath = (string.IsNullOrEmpty(round.StderrPath) ? Path.Combine(runDir, "stderr.txt") : round.StderrPath) + ".launcher";
-            RunWake.Ended ended = new(runDir, end.Status, end.ExitCode, refused, notePath, excluded ?? [runDir]);
+            RunWake.Ended ended = new(runDir, end.Status, end.ExitCode, refused, notePath, excluded ?? [runDir], outcome?.ModelLine);
             return await RunWake.SendAsync(o, server, live, ended, stop).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException or AccessViolationException))

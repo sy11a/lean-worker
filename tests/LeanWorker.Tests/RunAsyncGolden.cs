@@ -136,6 +136,8 @@ internal static partial class RunAsyncGolden
             Environment.SetEnvironmentVariable("ANTHROPIC_API_KEY", apiKey);
             Directory.SetCurrentDirectory(cleanCwd);
             Console.SetOut(outWriter);
+            // NOTE (s3fr3): this default Model (--model) is a chain of one and BYPASSES a role's chain (Z50); a row meant to
+            // exercise a role chain must clear it (o.Model = null) in its configure callback.
             Options o = new() { TaskFile = Path.Combine(root, "task.md"), RunsRoot = root, Model = "anthropic/claude-haiku-4-5", Mode = "bare", Name = "golden" };
             // P3-09: a v2 run's wake is sent once with no wait and never through a real msg-relay; a test may set its own.
             WakeSeams.NoWait(o);

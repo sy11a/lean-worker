@@ -65,10 +65,27 @@ internal sealed class LaunchConfig
         }
 
         _ = options.Profile is null ? 0 : throw new LaunchException("--profile refused: this repository configures roles (.lean-worker/config.json); launch with --role");
-        _ = _repo.Roles.Has(role) ? 0 : throw new LaunchException($"--role {ContextLine.Escape(role)}: unknown role (the roles: {string.Join(", ", _repo.Roles.Names)})");
+        _ = _repo.KnowsRole(role) ? 0 : throw new LaunchException($"--role {ContextLine.Escape(role)}: unknown role (the roles: {string.Join(", ", _repo.RoleNamesAll())}); the operator adds one in {RoleTable.FileName} of the config directory, a repository adds one in its config.json's roles section (Z50)");
         _repo.CheckCli(options, role);
         notes.Add($"config: {_repo.File} (sha256 {_repo.Sha256[..12]}, role {role})");
     }
+
+    /// <summary>
+    /// Z50: the role as the tiers leave it (its tools, command patterns, permission mode, budget — and its chain,
+    /// <see cref="EffectiveRole.Chain"/>, which no tier builds in: Z51's launch refusal names the way to set one).
+    /// Null when the repository has no config.json.
+    /// </summary>
+    public EffectiveRole? Role(string? name) => _repo?.Role(name ?? "code");
+
+    /// <summary>
+    /// The paths the repository's effective <c>tests</c> role declares (Z56), or null when it declares none.
+    /// </summary>
+    public IReadOnlyList<string>? TestsPaths() => Role("tests")?.Paths;
+
+    /// <summary>
+    /// The effective <c>review.crossFamily</c> (lookup, Z10: the first tier that sets it), or null.
+    /// </summary>
+    public bool? CrossFamily() => _repo?.CrossFamily();
 
     /// <summary>
     /// Z1 (D24): the role's ceilings as the profile the launch reads, so no <c>allowedTools</c> widens the floor and no gate argv

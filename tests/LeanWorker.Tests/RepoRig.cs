@@ -206,6 +206,10 @@ internal sealed class RepoRig : IDisposable
         _ = Directory.CreateDirectory(runs);
         await File.WriteAllTextAsync(Path.Combine(runs, "task.md"), "do nothing", TestContext.Current.CancellationToken);
         string where = cwd ?? Repo;
+        // MASKING, deliberate (s3fr3 rec. 2): RunAsyncGolden's default Model (--model anthropic/claude-haiku-4-5) is NOT cleared
+        // here, so these rows (Z50/Z55/Z56) run a one-entry --model chain, not a role's chain. Z56's family and cross-family
+        // rows act on that --model pick, and the success rows need a keyed first entry; clearing was not attempted.
+        // The role's chain is exercised by RoleRowsZ54Tests (cleared) and the RoleRowsChainCarryTests seams.
         return await RunAsyncGolden.RunAsync(runs, RunAsyncGolden.Worker(worker), o =>
         {
             Directory.SetCurrentDirectory(where);

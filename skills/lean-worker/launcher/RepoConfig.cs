@@ -72,6 +72,33 @@ internal sealed class RepoConfig
     public string? CodeDigest => Repo.CodeDigest();
 
     /// <summary>
+    /// Z50: whether a launch may name the role — a built-in one, or one a tier adds.
+    /// </summary>
+    internal bool KnowsRole(string name) => Roles.Has(name) || Authority().Any(t => t.Roles.ContainsKey(name));
+
+    /// <summary>
+    /// Every role a launch may name: the table's, then the tiers' additions, in name order.
+    /// </summary>
+    internal IReadOnlyList<string> RoleNamesAll() => [.. Roles.Names.Union(RoleNames(), StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+
+    /// <summary>
+    /// Z50: the shape checks a role a tier ADDS must satisfy at the tier that defines it — the keys of one tier,
+    /// as a roles.json role's are: tools, commands and maxBudgetUsd (the pull-request ceiling caps the number);
+    /// permissionMode stays the operator's key, and a chain is never built in (Z51: the launch refuses without one,
+    /// with the way to set it). The message keeps the "unknown role" wording of a role no tier defines completely.
+    /// </summary>
+    internal static RoleLimits AddedLimits(string role, RoleSetting s, string at)
+    {
+        List<string> missing = [];
+        if (s.Tools is null) { missing.Add("tools"); }
+        if (s.Commands is null) { missing.Add("commands"); }
+        if (s.MaxBudgetUsd is null) { missing.Add("maxBudgetUsd"); }
+        return missing.Count is 0
+            ? new RoleLimits([.. s.Tools!], s.MaxBudgetUsd!.Value, s.PermissionMode ?? Launcher.PermissionModes[0], chain: s.Chain)
+            : throw new LaunchException($"{at}: unknown role (Z50: a tier may add one, and the tier that names it must give it the shape of a roles.json role); {at} lacks {string.Join(", ", missing)} — set tools, commands and maxBudgetUsd there (a chain comes from a tier's roles.{role}.chain; no chain is built in)");
+    }
+
+    /// <summary>
     /// The path of the repository's file under <paramref name="root"/>: the placed workspace root's own
     /// <c>.lean-worker</c>, whatever the runs root is.
     /// </summary>
@@ -133,18 +160,33 @@ internal sealed class RepoConfig
     }
 
     /// <summary>
-    /// Z11 for one role: each tier, most authority first, may only narrow what the tiers above it left.
+    /// Z11 for one role: each tier, most authority first, may only narrow what the tiers above it left. A role a
+    /// tier adds (Z50) gets its limits from the first tier that names it — which must define it completely
+    /// (<see cref="AddedLimits"/>) — and the tiers below narrow it; no built-in role is shadowed: the four built-ins
+    /// keep the table as their ceiling.
     /// </summary>
     private void ValidateRole(string role)
     {
-        Role builtin = Roles.Get(role);
-        RoleLimits limits = new([.. builtin.Tools], builtin.MaxBudgetUsd, builtin.PermissionMode, chain: null);
+        bool builtin = Roles.Has(role);
+        RoleLimits? limits = null;
         foreach (TierConfig tier in Authority())
         {
-            if (tier.Roles.TryGetValue(role, out RoleSetting? setting))
+            if (!tier.Roles.TryGetValue(role, out RoleSetting? setting))
             {
-                Narrow(limits, setting, $"{ContextLine.Escape(tier.File)}: roles.{role}");
+                continue;
             }
+
+            string at = $"{ContextLine.Escape(tier.File)}: roles.{role}";
+            if (!builtin)
+            {
+                limits ??= AddedLimits(role, setting, at);
+            }
+            else
+            {
+                limits ??= new RoleLimits([.. Roles.Get(role).Tools], Roles.Get(role).MaxBudgetUsd, Roles.Get(role).PermissionMode, chain: null);
+            }
+
+            Narrow(limits, setting, at);
         }
     }
 
@@ -321,18 +363,21 @@ internal sealed class RepoConfig
 
     /// <summary>
     /// The role as the tiers leave it (Z11: the lowest tier that sets a narrowing key is the effective one, since none may
-    /// loosen the tier above; the other keys go by lookup, Z10).
+    /// loosen the tier above; the other keys go by lookup, Z10). A role a tier added (Z50) has no table entry: its
+    /// shape is what the tiers define (Validate holds them to it), its ceiling the pull-request limit, and its mode
+    /// the launcher's default until the operator narrows it.
     /// </summary>
     public EffectiveRole Role(string name)
     {
-        Role builtin = Roles.Get(name);
+        Role? builtin = Roles.Has(name) ? Roles.Get(name) : null;
         List<RoleSetting> settings = [.. Lookup().Select(t => t.Roles.GetValueOrDefault(name)).OfType<RoleSetting>()];
         RoleSetting[] narrowing = [.. Authority().Select(t => t.Roles.GetValueOrDefault(name)).OfType<RoleSetting>()];
-        IReadOnlyList<string> tools = narrowing.LastOrDefault(s => s.Tools is not null)?.Tools ?? builtin.Tools;
+        IReadOnlyList<string> tools = narrowing.LastOrDefault(s => s.Tools is not null)?.Tools ?? builtin?.Tools ?? [];
         decimal? budget = narrowing.Min(s => s.MaxBudgetUsd);
-        string mode = narrowing.Select(s => s.PermissionMode).OfType<string>().Append(builtin.PermissionMode).MinBy(m => Rank(m))!;
-        List<string> commands = [.. builtin.Commands, .. settings.SelectMany(s => s.Commands ?? []).Distinct(StringComparer.Ordinal).Except(builtin.Commands, StringComparer.Ordinal)];
-        return new EffectiveRole(name, tools, commands, mode, builtin.MaxBudgetUsd, budget, settings.Select(s => s.Effort).FirstOrDefault(e => e is not null),
+        string mode = narrowing.Select(s => s.PermissionMode).OfType<string>().Append(builtin?.PermissionMode ?? Launcher.PermissionModes[0]).MinBy(m => Rank(m))!;
+        IReadOnlyList<string> own = builtin?.Commands ?? [];
+        List<string> commands = [.. own, .. settings.SelectMany(s => s.Commands ?? []).Distinct(StringComparer.Ordinal).Except(own, StringComparer.Ordinal)];
+        return new EffectiveRole(name, tools, commands, mode, builtin?.MaxBudgetUsd ?? RoleTable.BudgetLimit, budget, settings.Select(s => s.Effort).FirstOrDefault(e => e is not null),
             narrowing.LastOrDefault(s => s.Chain is not null)?.Chain, settings.Select(s => s.Family).FirstOrDefault(f => f is not null),
             settings.Select(s => s.Paths).FirstOrDefault(p => p is not null));
     }
@@ -340,7 +385,9 @@ internal sealed class RepoConfig
     /// <summary>
     /// The role as the profile keys a launch reads (<c>effort</c>, <c>tools</c>, <c>allowedTools</c>, <c>maxBudgetUsd</c>,
     /// <c>permissionMode</c>): the repository's roles stand in for <c>--profile</c> (Z1). A budget the tiers did not state is
-    /// today's default when the role's ceiling allows it.
+    /// today's default when the role's ceiling allows it. The role's chain is NOT here (no chain is built in, Z51):
+    /// the launch resolves it from the effective role (<c>RepoConfig.Role(name).Chain</c>) — and Z62's seam: slice 4
+    /// adds the effective pipeline's implied patterns (<see cref="ImpliedPatterns"/>) to the role's own commands here.
     /// </summary>
     public JsonObject RoleProfile(string name)
     {
@@ -364,6 +411,11 @@ internal sealed class RepoConfig
     /// The effective stacks (lookup: override, repository, machine), or none.
     /// </summary>
     public IReadOnlyList<string> Stacks() => Lookup().Select(t => t.Stacks).FirstOrDefault(s => s is not null) ?? [];
+
+    /// <summary>
+    /// The effective <c>review.crossFamily</c> (lookup, Z10: the first tier that sets it), or null.
+    /// </summary>
+    public bool? CrossFamily() => Lookup().Select(t => t.Review?.CrossFamily).FirstOrDefault(v => v is not null);
 
     /// <summary>
     /// The ids of the effective pipeline's steps (Z61): the stacks' required presets, the operator's additions and the
@@ -397,6 +449,8 @@ internal sealed class RepoConfig
             throw new LaunchException($"--max-budget-usd {budget.ToString(CultureInfo.InvariantCulture)} is over the ceiling {ceiling.ToString(CultureInfo.InvariantCulture)} of role {roleName} in this repository (the command line is a lookup tier, not an authority; Z12)");
         }
 
+        // Z55's join point: the effective allowlist is the role's patterns plus the pipeline's (Z62's derivation,
+        // slice 4) — the worker's patterns will be derived by the launcher from the same two here.
         string[] allowed = [.. role.Commands, .. ImpliedPatterns()];
         if (o.AllowedTools.Find(p => !allowed.Contains(p, StringComparer.Ordinal)) is { } pattern)
         {
@@ -437,7 +491,8 @@ internal sealed class RepoConfig
 
         foreach (string role in RoleNames())
         {
-            Role b = Roles.Get(role);
+            // Z50: a role a tier added has no table entry; the tiers defined it (Validate holds them to it).
+            Role b = Roles.Has(role) ? Roles.Get(role) : new Role(role, [], [], Launcher.PermissionModes[0], RoleTable.BudgetLimit);
             EffectiveRole e = Role(role);
             lines.Add(Line($"roles.{role}.tools", string.Join(',', e.Tools), TierOf(role, s => s.Tools is not null, last: true), classes));
             lines.Add(Line($"roles.{role}.maxBudgetUsd", (e.Budget ?? b.MaxBudgetUsd).ToString(CultureInfo.InvariantCulture), TierOf(role, s => s.MaxBudgetUsd is not null, last: true), classes));

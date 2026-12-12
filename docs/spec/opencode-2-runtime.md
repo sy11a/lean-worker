@@ -1524,6 +1524,18 @@ As built (wakes pack 3, #318, #319; these replace the rules above where they dif
   `WakeRelay` has an internal constructor taking a `GroupHost`, the group read after the start and the wait for the
   exit; `WorkerGroup` counts its survivors on a `GroupHost` of its own (#368).
 
+As built (the m2 probe on 2.4.2, #322's measurement round, 2026-12-09; two shape quirks of the session API the wake
+path rides):
+- The single-session `GET /api/session/<id>` body never exposes the archive flag: `archived` is null even for a
+  session the server itself lists as archived. The flag is reliable only in the `GET /api/session?archived=…`
+  listings (I7's paging, #260's archived listing). A reader that judges the archive state from a body misjudges it:
+  the wake's re-reads (the read right before the post, the 409 re-reads, #255's read back) and the launcher's archive
+  confirmations (a `PATCH` then a read back, I3, #285, R3) all read bodies, so on 2.4.2 they do not see the flag
+  there; only a listing tells the archive state.
+- `PATCH /api/session/<id>` `{"archived": true}` is the archive route (204, and the effect shows in the listings, not
+  in the body): the launcher's archives — a failed step's new session (#285), a succession's predecessor (R3), a
+  swept successor, the probe's own archive of the parent — all ride it.
+
 ## 8. Permissions (P)
 
 - **P1** The launcher writes the floor as the ordered v2 `permissions` array of `{action, resource, effect}` (later
@@ -2511,10 +2523,15 @@ item 6, measured in phase 2.
   row of D30's table); Z20-Z25 (the backlog source: the `files` provider is pulled forward to slice 5 — its part is
   landed in production, marked *(slice 5, files)* below, its `unit` proof the tests round that follows; the `backlog`
   verbs, Z21's refusal and the forge adapter are slice 6); Z30-Z35 (the worktree policy, slice 7); Z40-Z45 (worker runs attached,
-  slice 1, measured first); Z50-Z56 (roles and chains, slice 3); Z60-Z67 (the verify pipeline, slice 4); Z70-Z74 (the
+  slice 1, measured first); Z60-Z67 (the verify pipeline, slice 4); Z70-Z74 (the
   review policy, slice 5). Slice 2 parses and classifies all five sections and enforces the refusals and the
   bookkeeping above; it gives a chain, a pipeline step, a review class, a worktree key and a backlog source no
   behaviour.
+- **Slice 3 (roles and chains) must satisfy:** Z50-Z56 (marked *(slice 3)* below); all of them `unit` but Z54's `doc`,
+  proven by the tests round that follows the production round. Slice 3 wires a launch to its role: the chain, the pick
+  and its fallback, the record's `role`, the scope and family rules of Z56; a repository without the file still runs as
+  today (Z1). The pipeline's implied patterns wait for Z62 (slice 4), the review rounds for slice 5 (`--review-of` is
+  the refusal rule only), and a mid-run hand-over stays #127's.
 - **Decisions:** 0002 (D23-D37). D1-D22 of 0001 stand unchanged; where this text and a decision disagree, the decision
   wins.
 - **Evidence:** 0002's evidence list; the launcher as slice 2 builds it (`RepoConfig`, `TierConfig`, `RepoRegistry`,
@@ -2686,22 +2703,22 @@ is the top-level `defaults` of `repositories.json`.
 
 ### 16.6 Roles and model chains (#323)
 
-- **Z50** `code`, `tests`, `review` and `research` are built in; a repository may add roles. `--role <name>` selects
+- **Z50** *(slice 3)* `code`, `tests`, `review` and `research` are built in; a repository may add roles. `--role <name>` selects
   one (else `code`). The role goes into the run record (`summary.json`'s `role`, the `runs.jsonl` row), never into the
   session's metadata. (D34) `unit`
-- **Z51** A chain entry is `provider/model` (the runtime by today's policy) or `{runtime, model}`. Every entry is a
+- **Z51** *(slice 3)* A chain entry is `provider/model` (the runtime by today's policy) or `{runtime, model}`. Every entry is a
   model the machine knows with a known limit (C5); any other is unavailable, and a chain with no entry refuses (exit
   2). No chain is built in. (D34) `unit`
-- **Z52** The launcher runs the first available entry. Unavailable: no known limit, no quota headroom
+- **Z52** *(slice 3)* The launcher runs the first available entry. Unavailable: no known limit, no quota headroom
   (`Quota.Headroom`), no key, a runtime that cannot run it. A quota read that fails assumes headroom (a note); a
   chain all of whose entries are over their threshold runs its last (a note). (D34) `unit`
-- **Z53** Each skip is a note; the result block's `model:` line and the wake name the model that ran and why
+- **Z53** *(slice 3)* Each skip is a note; the result block's `model:` line and the wake name the model that ran and why
   (`fallback: a -> b: <reason>`). (D34) `unit`
-- **Z54** Never a fallback: a refused server or version check (exit 8, 9), a failed gate, a poor report, a permission
+- **Z54** *(slice 3)* Never a fallback: a refused server or version check (exit 8, 9), a failed gate, a poor report, a permission
   denial, the budget cap, a wrap-up. A mid-run hand-over is #127's and reads this chain. (D34) `doc`
-- **Z55** A repository narrows a role's tools and budget; its command patterns are the role's plus the pipeline's
+- **Z55** *(slice 3)* A repository narrows a role's tools and budget; its command patterns are the role's plus the pipeline's
   (Z62), derived by the launcher. (D34, D35) `unit`
-- **Z56** Enforced (exit 2): a run keeps its role (`--continue-from` across roles refuses); with test paths declared,
+- **Z56** *(slice 3)* Enforced (exit 2): a run keeps its role (`--continue-from` across roles refuses); with test paths declared,
   a `tests` run writes only those and a `code` run none of them (`out-of-scope`); with `roles.tests.family` set the
   picked model's family must be it; with `review.crossFamily` set, `--review-of <run>` refuses the coder's family.
   `family` is a provider's key in the shipped and the operator's price book. (D34) `unit`
