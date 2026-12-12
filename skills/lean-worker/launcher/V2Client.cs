@@ -110,6 +110,7 @@ internal sealed class V2Client
             _sandbox = sandbox,
             _home = home,
             _entry = o.Opencode2Entry,
+            _stopClock = o.StopClock,
         };
     }
 
@@ -219,6 +220,9 @@ internal sealed class V2Client
     // location after the create and after the run (spec P2; null only in a unit test that builds no launch).
     private V2Home? _home;
     private OpencodeVersion? _entry;
+
+    // The stop's clock (<see cref="Options.StopClock"/>): null is V2Stop's own TimeProvider.System.
+    private TimeProvider? _stopClock;
 
     // The floor the worker session was created with: the cap's second lock keeps it ahead of its deny-all (W2).
     private System.Text.Json.Nodes.JsonArray? _floor;
@@ -416,11 +420,13 @@ internal sealed class V2Client
         V2Drive? drive = null;
         void RequestStop(WorkerStop reason) => drive?.Request(reason);
         SessionFollower follower = Follower(api, meter, outcome, live, reason => RequestStop(reason));
-        V2Stop stop = new(api, _sessionId, line => Log(line));
+        V2Stop stop = new(api, _sessionId, line => Log(line), _stopClock);
         drive = new V2Drive(async token => await follower.WaitEndedAsync(token).ConfigureAwait(false),
             async (target, why) =>
             {
-                await stop.StopAsync(target, async token => await WaitOwnEndAsync(follower, api, token).ConfigureAwait(false), why, CancellationToken.None).ConfigureAwait(false);
+                // #339: an end the follower recorded before the stop began (a steer's late turn) proves nothing: the stop must not trust it.
+                await stop.StopAsync(target, async token => await WaitOwnEndAsync(follower, api, token).ConfigureAwait(false), why,
+                    () => follower.End is { Outcome: not null and not SessionEnd.Crashed }, CancellationToken.None).ConfigureAwait(false);
                 if (stop.StillRunning is not { } running)
                 {
                     return;
