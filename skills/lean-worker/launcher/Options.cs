@@ -645,6 +645,7 @@ internal sealed class Options
 
     internal TimeSpan? WakeRetryWait;
     internal TimeProvider? WakeClock;
+    internal TimeProvider? StopClock;
     internal IWakeRelay? WakeRelayRunner;
     internal string? WakeLogPath;
     internal Func<IReadOnlyList<string>, string?>? WakeRelayLookup;

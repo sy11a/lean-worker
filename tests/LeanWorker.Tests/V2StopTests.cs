@@ -67,8 +67,33 @@ public sealed class V2StopTests
     /// <summary>
     /// The stop as the clock runs it, waiting on <paramref name="waitEnded"/> (null: the test's end).
     /// </summary>
-    private Func<Task> Stopping(IStopTarget? client, Func<CancellationToken, Task>? waitEnded = null) =>
-        async () => await _stop.StopAsync(client, waitEnded ?? (async token => await _ended.Task.WaitAsync(token)), "timeout", TestContext.Current.CancellationToken);
+    private Func<Task> Stopping(IStopTarget? client, Func<CancellationToken, Task>? waitEnded = null, Func<bool>? endSeenBeforeStop = null) =>
+        async () => await _stop.StopAsync(client, waitEnded ?? (async token => await _ended.Task.WaitAsync(token)), "timeout", endSeenBeforeStop, TestContext.Current.CancellationToken);
+
+    private const string InterruptLine = "stop (timeout): POST /api/session/ses_root/interrupt";
+    private const string NothingRunningLine = "interrupt: nothing was running (interrupted: false); waiting for the end";
+    private const string StaleLine = "the session's end was already recorded before the stop began; the stop confirms instead of trusting it";
+
+    /// <summary>
+    /// A wait that completes at once, as the follower's already-set end does (V2Client.WaitOwnEndAsync): the stale end
+    /// of #339. <paramref name="waits"/> counts how often the stop asked it.
+    /// </summary>
+    private static Func<CancellationToken, Task> AlreadyEnded(int[] waits)
+    {
+        return _ =>
+        {
+            waits[0]++;
+            return Task.CompletedTask;
+        };
+    }
+
+    private string[] LogLines()
+    {
+        lock (_log)
+        {
+            return [.. _log];
+        }
+    }
 
     /// <summary>
     /// An end <paramref name="seconds"/> after the stop began.
@@ -207,9 +232,163 @@ public sealed class V2StopTests
         V2Stop stop = new(_api, Id, _ => throw new IOException("disk full"), _clock);
         FakeClient client = new(_clock);
 
-        await _clock.RunAsync(async () => await stop.StopAsync(client, async token => await _ended.Task.WaitAsync(token), "metering failure", TestContext.Current.CancellationToken));
+        await _clock.RunAsync(async () => await stop.StopAsync(client, async token => await _ended.Task.WaitAsync(token), "metering failure", cancellationToken: TestContext.Current.CancellationToken));
 
         Assert.Equal(["TERM@30", "KILL@40"], client.Signals);
         Assert.NotNull(stop.StillRunning);
+    }
+
+    // ---- #339: the stop reports the session ended only for an end observed after the stop began ----
+
+    private static string StillRunningLine(string running) =>
+        $"the opencode 2 session ses_root was still running after the stop (timeout; interrupt): {running}";
+
+    [Fact]
+    public async Task A_session_end_recorded_before_the_stop_is_not_trusted_a_turn_that_starts_after_it_is_still_runningAsync()
+    {
+        // The #339 regression: the follower's end is already in hand (the wait would complete at once), the interrupt finds
+        // nothing running (the steered turn has not started), and the turn starts a moment after and runs on.
+        _api.Interrupted = _ => false;
+        _api.State = id => _clock.Now < TimeSpan.FromSeconds(3) ? FakeSessionApi.NotRunning(id) : FakeSessionApi.Busy(id);
+        int[] waits = [0];
+        FakeClient client = new(_clock);
+
+        await _clock.RunAsync(Stopping(client, AlreadyEnded(waits), endSeenBeforeStop: () => true));
+
+        Assert.Equal(0, waits[0]);
+        Assert.Empty(client.Signals);
+        Assert.Equal("interrupt", _stop.Reached);
+        Assert.Equal(StillRunningLine("it is busy without idle"), _stop.StillRunning);
+        Assert.Equal(["interrupt ses_root@0", "interrupt ses_root@0"], _api.CallsNamed("interrupt"));
+        Assert.Equal(TimeSpan.FromSeconds(10), _clock.Now);
+        Assert.Equal(
+            [InterruptLine, NothingRunningLine, StaleLine, "POST /api/session/ses_root/interrupt again", NothingRunningLine, StillRunningLine("it is busy without idle")],
+            LogLines());
+    }
+
+    [Theory]
+    [InlineData("busy", "it is busy without idle", 10)]
+    [InlineData("active", "it is active", 10)]
+    [InlineData("unreadable", "its state could not be read: the opencode 2 server answered GET /api/session/ses_root with HTTP 500", 0)]
+    public async Task A_stale_end_with_the_session_busy_active_or_unreadable_is_still_running_and_never_endedAsync(string session, string running, int seconds)
+    {
+        _api.State = session switch
+        {
+            "busy" => id => FakeSessionApi.Busy(id),
+            "unreadable" => _ => throw new LaunchException("the opencode 2 server answered GET /api/session/ses_root with HTTP 500"),
+            _ => id => FakeSessionApi.NotRunning(id),
+        };
+        _api.Active = _ => session is "active";
+        int[] waits = [0];
+
+        await _clock.RunAsync(Stopping(new FakeClient(_clock), AlreadyEnded(waits), endSeenBeforeStop: () => true));
+
+        Assert.Equal(0, waits[0]);
+        Assert.Equal(StillRunningLine(running), _stop.StillRunning);
+        Assert.Equal(TimeSpan.FromSeconds(seconds), _clock.Now);
+        Assert.DoesNotContain(LogLines(), l => l.StartsWith("session ended", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_stale_end_is_ended_only_by_a_turn_seen_running_after_the_stop_and_quiet_againAsync()
+    {
+        // The only end such a stop can prove came after it began: a turn seen running, then idle (here 1 s to 3 s).
+        _api.State = id => _clock.Now >= TimeSpan.FromSeconds(1) && _clock.Now < TimeSpan.FromSeconds(3) ? FakeSessionApi.Busy(id) : FakeSessionApi.NotRunning(id);
+        int[] waits = [0];
+
+        await _clock.RunAsync(Stopping(new FakeClient(_clock), AlreadyEnded(waits), endSeenBeforeStop: () => true));
+
+        Assert.Equal(0, waits[0]);
+        Assert.Null(_stop.StillRunning);
+        Assert.Equal("interrupt", _stop.Reached);
+        Assert.Equal(TimeSpan.FromSeconds(3), _clock.Now);
+        Assert.Equal(["interrupt ses_root@0", "interrupt ses_root@0"], _api.CallsNamed("interrupt"));
+        Assert.Contains(_log, l => l == StaleLine);
+        Assert.Equal("session ended after the second interrupt", LogLines()[^1]);
+    }
+
+    [Fact]
+    public async Task A_stale_end_with_the_session_quiet_the_whole_confirm_is_not_called_ended_the_read_decidesAsync()
+    {
+        _api.State = id => FakeSessionApi.NotRunning(id);
+        int[] waits = [0];
+
+        await _clock.RunAsync(Stopping(new FakeClient(_clock), AlreadyEnded(waits), endSeenBeforeStop: () => true));
+
+        Assert.Equal(0, waits[0]);
+        Assert.Null(_stop.StillRunning);
+        Assert.Equal(TimeSpan.FromSeconds(10), _clock.Now);
+        Assert.DoesNotContain(LogLines(), l => l.StartsWith("session ended", StringComparison.Ordinal));
+        Assert.Equal("the session is not running any more", LogLines()[^1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_end_that_comes_after_the_stop_began_ends_the_stop_as_before_and_the_mark_is_read_only_onceAsync(bool withMark)
+    {
+        // A turn is running when the stop begins and the interrupt ends it: no state read, the one wait, the same log.
+        int marks = 0;
+        Func<bool>? mark = withMark ? () => ++marks > 1 : null;
+        FakeClient client = new(_clock);
+
+        await _clock.RunAsync(Stopping(client, EndsAfter(5), mark));
+
+        Assert.Equal(withMark ? 1 : 0, marks);
+        Assert.Empty(client.Signals);
+        Assert.Equal("interrupt", _stop.Reached);
+        Assert.Null(_stop.StillRunning);
+        Assert.Equal(TimeSpan.FromSeconds(5), _clock.Now);
+        Assert.Equal(["interrupt ses_root@0"], _api.CallsNamed("interrupt"));
+        Assert.Empty(_api.CallsNamed("state"));
+        Assert.Empty(_api.CallsNamed("active"));
+        Assert.Equal([InterruptLine, "interrupt: interrupted", "session ended after the interrupt"], LogLines());
+    }
+
+    [Theory]
+    [InlineData("no client")]
+    [InlineData("term then end")]
+    [InlineData("kill")]
+    public async Task The_confirm_paths_are_unchanged_when_no_end_was_seen_before_the_stopAsync(string path)
+    {
+        // The three paths of the confirm, each with the mark saying no end was recorded: the existing rows' behaviour.
+        FakeClient? client = path is "no client" ? null : new FakeClient(_clock) { OnTerm = path is "term then end" ? () => _ = _ended.TrySetResult() : null };
+
+        await _clock.RunAsync(Stopping(client, endSeenBeforeStop: () => false));
+
+        switch (path)
+        {
+            case "no client":
+                {
+                    Assert.Equal(["interrupt ses_root@0", "interrupt ses_root@30"], _api.CallsNamed("interrupt"));
+                    Assert.Equal("interrupt", _stop.Reached);
+                    Assert.Equal(StillRunningLine("it is busy without idle"), _stop.StillRunning);
+                    Assert.Contains(_log, l => l.Contains("no client to signal", StringComparison.Ordinal));
+                    Assert.Equal(TimeSpan.FromSeconds(40), _clock.Now);
+                    break;
+                }
+
+            case "term then end":
+                {
+                    Assert.Equal(["interrupt ses_root@0"], _api.CallsNamed("interrupt"));
+                    Assert.Equal("term", _stop.Reached);
+                    Assert.Null(_stop.StillRunning);
+                    Assert.Contains(_log, l => l is "session ended after the SIGTERM");
+                    Assert.Equal(TimeSpan.FromSeconds(30), _clock.Now);
+                    break;
+                }
+
+            default:
+                {
+                    Assert.Equal(["interrupt ses_root@0", "interrupt ses_root@40"], _api.CallsNamed("interrupt"));
+                    Assert.Equal("kill", _stop.Reached);
+                    Assert.Equal(StillRunningLine("it is busy without idle").Replace("; interrupt)", "; kill)", StringComparison.Ordinal), _stop.StillRunning);
+                    Assert.Contains(_log, l => l.Contains("SIGKILL", StringComparison.Ordinal));
+                    Assert.Equal(TimeSpan.FromSeconds(50), _clock.Now);
+                    break;
+                }
+        }
+
+        Assert.DoesNotContain(LogLines(), l => l == StaleLine);
     }
 }

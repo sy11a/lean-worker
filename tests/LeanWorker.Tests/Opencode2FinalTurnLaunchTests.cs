@@ -61,7 +61,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         }
 
         return request.Method == HttpMethod.Post && path.EndsWith("/synthetic", StringComparison.Ordinal)
-            ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{}}")
+            ? FakeV2Server.Answer(HttpStatusCode.OK, /*lang=json,strict*/ "{\"data\":{}}")
             : null;
     }
 
@@ -303,7 +303,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         await using QuotaServer quota = new(QuotaServer.MinimaxUsed(99, 99));
         string xdg = _dirs.Create("lw-oc2-cap-xdg");
         _ = Directory.CreateDirectory(Path.Combine(xdg, "lean-worker"));
-        await File.WriteAllTextAsync(Path.Combine(xdg, "lean-worker", "prices.json"), """
+        await File.WriteAllTextAsync(Path.Combine(xdg, "lean-worker", "prices.json"), /*lang=json,strict*/ """
             {"rates":{"USD":1},
              "providers":{"mmx":{"billing":"subscription","keyEnv":"@KEY@","quota":{"adapter":"minimax","url":"@URL@"}}},
              "models":{"mmx/m1":{"input":1,"output":1}}}
@@ -461,7 +461,7 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     /// M2 (#249): <c>GET /api/session/active</c> answers no session active (idle at the re-read), set explicitly.
     /// </summary>
     private static HttpResponseMessage? IdleAnswer(HttpRequestMessage request) =>
-        IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{}}") : null;
+        IsActiveRead(request) ? FakeV2Server.Answer(HttpStatusCode.OK, /*lang=json,strict*/ "{\"data\":{}}") : null;
 
     /// <summary>
     /// A finished root assistant message of the re-read, priced as <see cref="ModelId"/>.
@@ -574,10 +574,11 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task W2_a_session_only_the_re_read_finds_running_is_still_running_in_the_notes_and_nothing_is_readAsync()
+    public async Task W2_a_state_read_that_fails_after_the_stop_is_still_running_in_the_notes_and_nothing_is_readAsync()
     {
-        // M2 (#249): the stop saw the session's end (no state read of its own); the re-read's state read fails, so the
-        // session is taken as still running: the run's StillRunning, a note, and no message read.
+        // M2 (#249) with #339: the stop began with the session's end already in hand, so it does not trust it; it
+        // confirms, its own state read fails (the 500), and the run's StillRunning is the stop's line — the re-read
+        // (still running too) adds none of its own, and no message is read.
         Launched run = await LaunchAsync((server, id, runDir, token) =>
         {
             server.Before = (request, _) => Task.FromResult(LockAnswer(request)
@@ -590,8 +591,120 @@ public sealed class Opencode2FinalTurnLaunchTests : IDisposable
         Assert.Contains(_seen, r => r.Method is "GET" && r.PathAndQuery.StartsWith("/api/session/active", StringComparison.Ordinal));
         Assert.DoesNotContain(_seen, r => IsMessageRead(r));
         string note = Assert.Single(Notes(run), n => n.Contains("was still running after the stop", StringComparison.Ordinal));
-        Assert.StartsWith($"the opencode 2 session {run.Id} was still running after the stop (the budget cap's final turn, before the re-read): its state could not be read: ", note, StringComparison.Ordinal);
-        Assert.EndsWith("; a turn the steer started is not metered", note, StringComparison.Ordinal);
+        // The line's author is the scheduling of the stop's start against the session's end and the cap's stop
+        // request: a stop that began with the end already recorded confirms and reads the 500 itself (#339, fail
+        // closed — either as the meter stop or as the end-driven stop of the final turn); a stop that saw the end
+        // arrive fresh leaves the 500 to the re-read (#249, M2). Either way one line, and no message is read.
+        string[] starts =
+        [
+            $"the opencode 2 session {run.Id} was still running after the stop (budget or no-usage; interrupt): its state could not be read: ",
+            $"the opencode 2 session {run.Id} was still running after the stop (the budget cap's final turn ended; interrupt): its state could not be read: ",
+            $"the opencode 2 session {run.Id} was still running after the stop (the budget cap's final turn, before the re-read): its state could not be read: ",
+        ];
+        Assert.Contains(starts, s => note.StartsWith(s, StringComparison.Ordinal));
+        Assert.Contains("the opencode 2 server answered GET /api/session/active with HTTP 500", note, StringComparison.Ordinal);
+    }
+
+    // ---- #339 through a launch: V2Client hands the stop the follower's end as its mark ----
+
+    private const string StaleEndLine = "the session's end was already recorded before the stop began; the stop confirms instead of trusting it";
+
+    private static bool IsInterruptRequest(HttpRequestMessage request) =>
+        request.Method == HttpMethod.Post && request.RequestUri!.AbsolutePath.EndsWith("/interrupt", StringComparison.Ordinal);
+
+    private static string LauncherLog(Launched run) =>
+        File.ReadAllText(Path.Combine(run.RunDir, "stderr.txt.launcher"));
+
+    [Fact]
+    public async Task N339_a_capped_run_whose_session_ended_before_its_stop_confirms_and_a_turn_still_running_is_still_running_not_endedAsync()
+    {
+        // The steered turn starts after the end the follower recorded: the session reads active at the stop's confirm.
+        // It goes idle only once the after-stop re-read interrupted it (the third interrupt).
+        int interrupts = 0;
+        string? id = null;
+        ScaledClock clock = new();
+        Launched run = await LaunchAsync((server, sessionId, runDir, token) =>
+        {
+            id = sessionId;
+            server.Before = (request, _) =>
+            {
+                if (IsInterruptRequest(request))
+                {
+                    interrupts = Interlocked.Increment(ref interrupts);
+                }
+
+                return Task.FromResult(LockAnswer(request)
+                    ?? (IsActiveRead(request) && Volatile.Read(ref interrupts) < 3
+                        ? FakeV2Server.Answer(HttpStatusCode.OK, "{\"data\":{\"" + sessionId + "\":{}}}")
+                        : null));
+            };
+            return CapAsync(server, sessionId, runDir, refusal: false, r => IsSteer(r), token);
+        }, o =>
+        {
+            o.MaxBudgetUsd = 0.01m;
+            o.StopClock = clock;
+        });
+
+        string log = LauncherLog(run);
+        Assert.True(run.Code is not 0, Why(run));
+        Assert.NotEqual(RunEnd.Success, run.Summary["status"]!.GetValue<string>(), StringComparer.Ordinal);
+
+        // The stop did not take the end it began with: it logged so, interrupted again, and never said the session ended.
+        // (The stop's reason is the end-driven one or the meter's, whichever asked first: the writer's own hedge, see W2_a_state_read_that_fails.)
+        Assert.Matches("stop \\((the budget cap's final turn ended|budget or no-usage)\\): POST /api/session/" + id + "/interrupt", log);
+        Assert.Contains(StaleEndLine, log, StringComparison.Ordinal);
+        Assert.Contains("POST /api/session/" + id + "/interrupt again", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("session ended after the interrupt", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("session ended after the second interrupt", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("no end within", log, StringComparison.Ordinal);
+
+        // V2Client.cs's StillRunning branch: the stop's line is the run's one note and the status shows it.
+        string note = Assert.Single(Notes(run), n => n.Contains("was still running after the stop", StringComparison.Ordinal));
+        Assert.Matches($"^the opencode 2 session {id} was still running after the stop \\((the budget cap's final turn ended|budget or no-usage); interrupt\\): it is active$", note);
+        Assert.Contains(note, log, StringComparison.Ordinal);
+
+        // The late-running meter path adds no second line (the stop's wins) and, the session going idle, still re-reads.
+        Assert.DoesNotContain("was still running after the stop (the budget cap's final turn, before the re-read)", log, StringComparison.Ordinal);
+        Assert.Contains("the session is still active after the stop; interrupting it again before the re-read", log, StringComparison.Ordinal);
+        Assert.True(Volatile.Read(ref interrupts) >= 3, "interrupts: " + Volatile.Read(ref interrupts).ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public async Task N339_a_capped_run_whose_session_ended_before_its_stop_and_stays_idle_confirms_and_is_not_still_runningAsync()
+    {
+        // The honest case of the same path (the common capped completion): the stop confirms, the session is idle all the
+        // way, so nothing is still running; the verdict is the cap's, as before the fix.
+        int interrupts = 0;
+        ScaledClock clock = new();
+        Launched run = await LaunchAsync((server, id, runDir, token) =>
+        {
+            server.Before = (request, _) =>
+            {
+                if (IsInterruptRequest(request))
+                {
+                    interrupts = Interlocked.Increment(ref interrupts);
+                }
+
+                return Task.FromResult(LockAnswer(request) ?? IdleAnswer(request));
+            };
+            return CapAsync(server, id, runDir, refusal: false, r => IsSteer(r), token);
+        }, o =>
+        {
+            o.MaxBudgetUsd = 0.01m;
+            o.StopClock = clock;
+        });
+
+        string log = LauncherLog(run);
+        Assert.True(run.Code is 1, Why(run));
+        Assert.Equal(RunEnd.BudgetExceeded, run.Summary["status"]!.GetValue<string>());
+        Assert.Contains(StaleEndLine, log, StringComparison.Ordinal);
+        Assert.Contains("the session is not running any more", log, StringComparison.Ordinal);
+        Assert.DoesNotContain("was still running after the stop", log, StringComparison.Ordinal);
+        Assert.DoesNotContain(Notes(run), n => n.Contains("was still running after the stop", StringComparison.Ordinal));
+
+        // The stop's two interrupts (the first, then the confirm's); the re-read found the session idle at once.
+        Assert.True(Volatile.Read(ref interrupts) >= 2, "interrupts: " + Volatile.Read(ref interrupts).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        _ = Assert.Single(_seen, r => IsMessageRead(r));
     }
 
     [Fact]
