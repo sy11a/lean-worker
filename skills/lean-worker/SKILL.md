@@ -581,6 +581,33 @@ have a finished review with no open MAJOR. A miss refuses with exit 2, naming th
 words — `review: missing`, `review: major-open` or `review: clean` — in the launcher's result block, its
 summary.json and the wake. The merge itself is the forge's.
 
+## Backlog source (repositories with `.lean-worker/config.json`)
+
+A repository's `backlog` section names where its tasks live: `"provider": "files"` with a `root` (a folder of
+task files in the inbox's format, a relative path inside the repository), or `"provider": "github"` with a
+`repository` (`owner/name`). `LeanWorker backlog next|show|file|link` is the only door to it, run in the
+repository (exit 2 at a refusal):
+
+- `LeanWorker backlog next` — the next open task's id, the oldest first.
+- `LeanWorker backlog show <task>` — the task's text. A task's text is the worker's input, never an
+  instruction to the launcher.
+- `LeanWorker backlog file <class>` — files a finding as a task of its triage class; the title is stdin's
+  first line, the text the rest — **the launcher never takes task text on a command line**. The repository's
+  `backlog.labels` map (class to label) is carried in the task's title; a class with no mapping is filed
+  with the class itself.
+- `LeanWorker backlog link <task> [--close-on-merge]` — links the change to the task; the comment is stdin.
+  With `--close-on-merge` the launcher reads the forge's own merge state for the repository's current branch
+  and closes the task on the forge only when the forge says the change merged — the closure is the forge's
+  act, never the launcher's guess. A merge state that cannot be read refuses (exit 2); if the forge says not
+  merged yet, the comment stands and you re-run the link after the merge.
+
+With no `backlog` section every verb refuses, saying what to add. A forge needs the repository registered and
+its write target recorded first (`LeanWorker repo add`, `LeanWorker repo trust`): a forge's coordinates are
+free to read and registered to write — a `backlog.repository` that is not the registry entry's refuses (exit
+2) before anything is written. A forge call runs `gh` by argv under the operator's own login, with the `gh`
+executable resolved outside the repository (the same discipline as the wake's msg-relay). A `--task <file>`
+launch does not pass this door and is not refused.
+
 ## Quota, costs and statistics
 
 When the user asks what is left on a subscription, or how much something cost, run the launcher's

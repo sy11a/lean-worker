@@ -103,6 +103,17 @@ internal sealed partial class RepoRegistry
     public RegistryEntry? Find(string gitCommonDir) => Entries.Values.FirstOrDefault(e => string.Equals(Path.TrimEndingDirectorySeparator(e.GitCommonDir), gitCommonDir, StringComparison.Ordinal));
 
     /// <summary>
+    /// Every entry whose identity is <paramref name="gitCommonDir"/>: one is this repository's, more make the
+    /// forge's coordinates ambiguous (Z24 refuses closed instead of an arbitrary pick).
+    /// </summary>
+    public IReadOnlyList<RegistryEntry> All(string? gitCommonDir)
+    {
+        return gitCommonDir is null
+            ? []
+            : [.. Entries.Values.Where(e => string.Equals(Path.TrimEndingDirectorySeparator(e.GitCommonDir), gitCommonDir, StringComparison.Ordinal))];
+    }
+
+    /// <summary>
     /// The repository's identity: the real path of its git common directory, asked of git from <paramref name="root"/>.
     /// Null when git cannot say (outside a repository, or git failing). Every linked worktree gives the same one.
     /// </summary>

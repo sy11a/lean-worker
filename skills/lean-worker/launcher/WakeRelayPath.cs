@@ -15,7 +15,15 @@ internal static class WakeRelayPath
     /// outside every one of <paramref name="excluded"/> (absolute folders; empty ones are skipped), or null when no
     /// absolute entry holds one. Never throws.
     /// </summary>
-    public static string? Find(string? path, IReadOnlyList<string> excluded)
+    public static string? Find(string? path, IReadOnlyList<string> excluded) => FindCommand(path, WakeSender.RelayCommand, excluded);
+
+    /// <summary>
+    /// The real path of <paramref name="command"/> on <paramref name="path"/> under <see cref="Find"/>'s exact
+    /// discipline — the forge's gh resolves here (Z22): absolute PATH entries only, the real path (every symlink
+    /// resolved) and every link on the way outside the excluded roots, a regular file with an execute bit. Never
+    /// throws.
+    /// </summary>
+    public static string? FindCommand(string? path, string command, IReadOnlyList<string> excluded)
     {
         ArgumentNullException.ThrowIfNull(excluded);
         if (string.IsNullOrEmpty(path))
@@ -26,7 +34,7 @@ internal static class WakeRelayPath
         List<string> roots = [.. excluded.Where(e => e.Length > 0 && Path.IsPathFullyQualified(e)).SelectMany(e => ResolvedPath.Spellings(e))];
         foreach (string entry in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
-            if (Candidate(entry, roots) is { } found)
+            if (Candidate(entry, roots, command) is { } found)
             {
                 return found;
             }
@@ -36,9 +44,9 @@ internal static class WakeRelayPath
     }
 
     /// <summary>
-    /// The real path of msg-relay in the PATH entry <paramref name="entry"/> when it qualifies, else null.
+    /// The real path of <paramref name="command"/> in the PATH entry <paramref name="entry"/> when it qualifies, else null.
     /// </summary>
-    private static string? Candidate(string entry, List<string> roots)
+    private static string? Candidate(string entry, List<string> roots, string command)
     {
         if (!Path.IsPathFullyQualified(entry))
         {
@@ -47,7 +55,7 @@ internal static class WakeRelayPath
 
         try
         {
-            string spelled = Path.GetFullPath(Path.Join(entry, WakeSender.RelayCommand));
+            string spelled = Path.GetFullPath(Path.Join(entry, command));
             if (Inside(spelled, roots))
             {
                 return null;
