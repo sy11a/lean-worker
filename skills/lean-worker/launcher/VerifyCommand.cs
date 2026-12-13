@@ -153,9 +153,10 @@ internal static class VerifyCommand
     /// The changed paths the tiers narrow by (Z64): with <paramref name="baseRef"/>, the paths <c>git diff</c> names
     /// against the ref plus the untracked files; without one, the work tree's uncommitted delta. Null when git cannot
     /// say (not a work tree) and no ref was named; a named ref that git refuses is a refusal (exit 2) — a narrow that
-    /// silently ran everything would lie about the fast tier.
+    /// silently ran everything would lie about the fast tier. pr-check reads the same set for the review policy's
+    /// class union (Z70) and its own tier (Z73); the one changed-set read of the launcher.
     /// </summary>
-    private static async Task<(List<string>? Changed, string Source)> ChangedFilesAsync(string root, string? baseRef)
+    internal static async Task<(List<string>? Changed, string Source)> ChangedFilesAsync(string root, string? baseRef)
     {
         Git.Result? status = await Git.RunUntranslatedResultAsync(root, "status", "--porcelain", "--untracked-files=all").ConfigureAwait(false);
         if (status is null || status.ExitCode is not 0)

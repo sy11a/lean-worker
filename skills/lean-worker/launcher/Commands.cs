@@ -176,6 +176,26 @@ internal static class Commands
     /// </summary>
     public static int Cost(string[] args) => CostCommand.Run(args);
 
+    /// <summary>
+    /// <c>pr-check [--base &lt;ref&gt;]</c> (Z73, PrCheckCommand): the review policy's pre-CI check — the full
+    /// verify tier, then each required review class a finished review of the change with no open MAJOR; exit 0
+    /// green, 2 at a miss or a refusal. The verb runs in SessionVerbAsync's discipline: a refusal is exit 2 with its
+    /// reason on the error stream, never the launch-failed banner.
+    /// </summary>
+    public static async Task<int> PrCheckAsync(string[] args)
+    {
+        try
+        {
+            await Console.Out.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            return await PrCheckCommand.RunAsync(args, Console.Out).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (VerbExit.Refusable(ex))
+        {
+            await Console.Error.WriteLineAsync(VerbExit.Refusal("pr-check", ex)).ConfigureAwait(false);
+            return 2;
+        }
+    }
+
     internal static List<StatsRow> StatsRows(IEnumerable<JsonObject> runs)
     {
         return [.. runs.GroupBy(r => (Json.Str(r, "profile") ?? "-", $"{Json.Str(r, "provider") ?? "anthropic"}/{Json.Str(r, "model")}"))

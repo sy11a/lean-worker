@@ -52,6 +52,12 @@ internal sealed class Outcome
     public string? ModelLine;
 
     /// <summary>
+    /// Z74: the review policy's verdict line of the chain-end's wake (<c>review: missing</c>,
+    /// <c>review: major-open</c>, <c>review: clean</c>); null for a launch that reviewed nothing.
+    /// </summary>
+    public string? ReviewLine;
+
+    /// <summary>
     /// <see cref="Refused"/>'s items for summary.json's <c>refused</c>; null for a run that has none (not v2).
     /// </summary>
     public System.Text.Json.Nodes.JsonArray? RefusedItems() => Refused?.ToJson();

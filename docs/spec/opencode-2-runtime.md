@@ -2539,6 +2539,13 @@ Phase 0-3 issues carry `backlog` and a type label and point to the requirement i
   (Z62's seam), the repository's path-to-unit map (Z64) and the presets' `sandboxed` field (Z66); `pr-check` is Z73
   (slice 5), which runs the full tier through this reader. Z63's enforcement is the slice-2 pin (Z13's table) — slice 4
   found it already wired and adds nothing to it.
+- **Slice 5 (the review policy) must satisfy:** Z70-Z74 (marked *(slice 5)* below); all of them `unit` but Z74's
+  `doc`; proven by the tests round that follows the production round. Slice 5 wires the review policy's doing: the
+  class union (Z70; the task's labels through the files provider's map, Z23's pulled-forward part), the strict
+  findings read, the rounds accounting and the stop (Z71 — the fix run and its follow-up are the orchestrator's
+  orders, off the skill text), the minors filed to the files backlog or kept (Z72), `pr-check` running the full tier
+  through slice 4's reader (Z73) and the verdict in the result block, the summary and the wake (Z74). The merge is
+  the forge's, the forge adapter slice 6.
 - **Decisions:** 0002 (D23-D37). D1-D22 of 0001 stand unchanged; where this text and a decision disagree, the decision
   wins.
 - **Evidence:** 0002's evidence list; the launcher as slice 2 builds it (`RepoConfig`, `TierConfig`, `RepoRegistry`,
@@ -2758,18 +2765,18 @@ map of Z64, the repository's file only) and the presets' `sandboxed` (Z66's meas
 
 ### 16.8 The review policy (#325)
 
-- **Z70** A change's class is the union of the task's labels, a `class:` line in the task file, and the run's paths
+- **Z70** *(slice 5)* A change's class is the union of the task's labels, a `class:` line in the task file, and the run's paths
   against the class globs. The operator's minimum classes cannot be `none`; the operator's override may fix a
   repository's globs. (D36) `unit`
-- **Z71** A review's findings section is read strictly; one that cannot be read counts as no review. A MAJOR leads to
+- **Z71** *(slice 5)* A review's findings section is read strictly; one that cannot be read counts as no review. A MAJOR leads to
   a fix run and one follow-up review of the fix's delta (`--review-of <fix run>`), up to `rounds.major` under the
   ceiling; past it the launcher stops and reports. (D36) `unit`
-- **Z72** A minor is filed as a task of class `minor` in the backlog source, never re-reviewed; with no source the
+- **Z72** *(slice 5)* A minor is filed as a task of class `minor` in the backlog source, never re-reviewed; with no source the
   report keeps it and the verdict says `minors: not filed`. (D36) `unit`
-- **Z73** `LeanWorker pr-check [--base <ref>]` runs the full verify tier, then checks each required class for a
+- **Z73** *(slice 5)* `LeanWorker pr-check [--base <ref>]` runs the full verify tier, then checks each required class for a
   finished review of the change's tip with no open MAJOR; a miss refuses (exit 2). The skill text forbids a pull
   request without a green check. (D36) `unit`, `doc`
-- **Z74** A change pushed by hand gets `review: missing` or `review: major-open` in the result block, the summary and
+- **Z74** *(slice 5)* A change pushed by hand gets `review: missing` or `review: major-open` in the result block, the summary and
   the wake. The merge is the forge's. (D36) `doc`
 
 ### 16.9 Harness cases, slices, issues

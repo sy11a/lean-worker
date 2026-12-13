@@ -92,6 +92,11 @@ internal sealed class Options
                                      for an opencode v2 run
 
         Other commands:
+          pr-check [--base <ref>]    the pre-CI check (Z73): the repository's full verify tier, then each required
+                                     review class (the operator's minimum ones plus the classes the change's delta
+                                     matches, Z70) must have a finished review with no open MAJOR (Z71); a miss
+                                     refuses exit 2 (`review: missing` / `review: major-open`). The skill text
+                                     forbids a pull request without a green check
           repo add [--name <n>] [<path>]
                                      register the repository (its git common directory) in the operator's repositories.json
                                      of the config directory

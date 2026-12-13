@@ -556,10 +556,30 @@ the user's authority, outside the worker's sandbox; the pinned step commands are
 pipeline only as far as you trust its owner, and read what a new `verify.steps` entry or an unfamiliar stack adds
 before `repo trust` pins it.
 
-## Review run (optional)
+## Review policy (repositories with `.lean-worker/config.json`)
 
-Run the `review` profile with the task "try to refute that the change meets <done-criterion>;
-list findings with file:line".
+The repository's `review` section decides which changes get a review. A change's class is the union of three
+sources, any one of which is enough: the task's labels, a `class:` line in the task file, and the run's own changed
+paths against the repository's `review.classes` globs. The operator's machine-wide minimum classes are always
+required; a repository cannot answer one with `none` (the config refuses at read, exit 2).
+
+Run the `review` role over a finished run: `--role review --review-of <run id>`. A review ends with a findings
+section the launcher reads strictly — a `## Findings` heading, then one line per finding,
+`- MAJOR <path>:<line>: <text>` or `- minor <path>:<line>: <text>`, nothing else between the heading and the next
+one. A section the launcher cannot read counts as no review (`review: missing`).
+
+- A **MAJOR** means you order a fix run and then one follow-up review of the fix's delta
+  (`--review-of <fix run id>`), and so on, up to the repository's `review.rounds.major` (the operator's ceiling
+  caps it); past it the launcher stops and says so in the verdict — order no further round.
+- A **minor** is filed, never re-reviewed: each becomes a task of class `minor` in the repository's backlog source.
+  With no source the report keeps them and the verdict says `minors: not filed`.
+
+`LeanWorker pr-check [--base <ref>]` (in the repository) is the pre-CI check: the repository's full verify tier
+first, then each required class — the operator's minimum ones plus the classes the change's delta matches — must
+have a finished review with no open MAJOR. A miss refuses with exit 2, naming the class and its verdict.
+**The skill text forbids opening a pull request without a green check.** A change pushed by hand carries the same
+words — `review: missing`, `review: major-open` or `review: clean` — in the launcher's result block, its
+summary.json and the wake. The merge itself is the forge's.
 
 ## Quota, costs and statistics
 

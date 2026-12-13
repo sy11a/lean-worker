@@ -25,10 +25,11 @@ internal static class RunWake
     /// <summary>
     /// What the wake of an ended run says and where its notes go: the run dir, the run's status, the launcher's exit
     /// code, the refused actions' result-block lines, the model line of a launch that fell back down its chain (Z53),
-    /// the launcher's log of the run (<c>stderr.txt.launcher</c>), and the folders a msg-relay found on PATH may not
-    /// lie in (the run's repository, worktree and run dir, M4).
+    /// the review policy's verdict line of a launch that reviewed a change (Z74), the launcher's log of the run
+    /// (<c>stderr.txt.launcher</c>), and the folders a msg-relay found on PATH may not lie in (the run's repository,
+    /// worktree and run dir, M4).
     /// </summary>
-    internal sealed record Ended(string RunDir, string Status, int ExitCode, IReadOnlyList<string> Refused, string NotePath, IReadOnlyList<string> Excluded, string? ModelLine = null);
+    internal sealed record Ended(string RunDir, string Status, int ExitCode, IReadOnlyList<string> Refused, string NotePath, IReadOnlyList<string> Excluded, string? ModelLine = null, string? ReviewLine = null);
 
     /// <summary>
     /// The wake's stop-signal handler and its token (m1). <see cref="Arm"/> never throws; a handler that cannot be
@@ -129,7 +130,7 @@ internal static class RunWake
                 Note(run.NotePath, "wake: stdout could not be flushed before the send: " + flush.Message);
             }
 
-            wake = Wake.For(track, run.RunDir, run.Status, run.ExitCode, run.Refused, run.ModelLine);
+            wake = Wake.For(track, run.RunDir, run.Status, run.ExitCode, run.Refused, run.ModelLine, run.ReviewLine);
             live?.Wake(WakeSender.Pending);
             log = o.WakeLogPath is { } path ? new UndeliveredLog(path, o.WakeClock) : UndeliveredLog.ForHost();
             (string? command, string? missing) = RelayCommand(o, run.Excluded);
