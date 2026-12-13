@@ -67,6 +67,140 @@ internal sealed class RoleLaunch
     public string? ReviewOf { get; }
 
     /// <summary>
+    /// Z71: the delta the reviewed run's own record carries (its summary's <c>changed_files</c>), null when it
+    /// recorded none — the change a review launch judges, and the paths its class union (Z70) reads. The scoping
+    /// of a follow-up review to the fix's delta (<c>--review-of &lt;fix run&gt;</c>) is this same field.
+    /// </summary>
+    public IReadOnlyList<string>? ReviewDelta { get; private set; }
+
+    // Z72: where the review's minors go (the repository's backlog adapter when review.minors says backlog), resolved
+    // before any side effect; null when they stay in the report.
+    private IBacklog? _minorsDoor;
+
+    // The repository's config the launch runs under (the read Options already carry): what the review policy reads
+    // its effective keys from (Z70-Z72). Null outside the roles model.
+    public RepoConfig? Repo { get; private init; }
+
+    // Z71-Z74: the review policy's verdict over this launch's own report, set once the worker ended
+    // (ApplyReviewPolicyAsync); null for a launch that reviewed nothing.
+    private ReviewPolicy.Outcome? _review;
+
+    /// <summary>
+    /// Z72, refuse-closed before the worker (ForAsync, before any side effect): a review launch whose repository
+    /// files its minors must name a usable backlog source at launch — a missing class source is a refusal, not a
+    /// silent pass. Where no tier set <c>review.minors</c> (or it says <c>report</c>) the door stays shut and the
+    /// verdict keeps the minors with <c>minors: not filed</c>.
+    /// </summary>
+    private void ResolveMinorsDoor()
+    {
+        if (!Active || Name is not "review" || Repo?.MinorsTarget() is not "backlog")
+        {
+            return;
+        }
+
+        _minorsDoor = Backlog.For(Repo);
+    }
+
+    /// <summary>
+    /// Z71-Z74: the review policy's doing over a finished review launch — the strict findings read of the worker's
+    /// report (one that cannot be read counts as no review), the class union (Z70) over the reviewed delta and the
+    /// task's own sources, the minors filed or kept (Z72), the rounds accounting over the runs ledger and the stop
+    /// when <c>review.rounds.major</c> is past. The verdict surfaces through <see cref="ReviewLine"/>,
+    /// <see cref="ReviewBlockLine"/> and <see cref="ReviewSection"/>. Whether a fix run and a follow-up review are
+    /// ordered is the orchestrator's, off the SKILL.md text. A launch that reviewed nothing adds nothing.
+    /// </summary>
+    public async Task ApplyReviewPolicyAsync(string report, string? taskText, string runsJsonl, List<string> notes)
+    {
+        if (!Active || Name is not "review" || Repo is not { } config)
+        {
+            return;
+        }
+
+        string reviewedRun = ReviewOfRun ?? string.Empty;
+        if (reviewedRun.Length is 0)
+        {
+            // A review launch without --review-of judges no run of the launcher's records: there is nothing whose
+            // findings could be read, and pr-check will say the class is missing its review.
+            return;
+        }
+
+        int limit = config.RoundsMajor();
+        (int round, bool exhausted, string? roundsNote) = await ReviewPolicy.RoundsAsync(runsJsonl, reviewedRun, limit).ConfigureAwait(false);
+        (string verdict, string? verdictNote, List<ReviewPolicy.Finding> majors, List<ReviewPolicy.Finding> minors) = Verdict(report, roundsNote);
+
+        List<string> classes = [.. ReviewPolicy.RequiredClasses(config, taskText, ReviewDelta)];
+        string? minorsState = null;
+        List<string> filed = [];
+        if (minors.Count is 0)
+        {
+            // Nothing to file: the counts say so.
+        }
+        else if (_minorsDoor is not null)
+        {
+            // Z72: a minor is filed, never re-reviewed — each becomes a task of class `minor` through the
+            // repository's backlog source (the seam's own door: no method outside the seam takes or returns an
+            // adapter, so the filing stands here, over the field, Z20's law).
+            foreach (ReviewPolicy.Finding minor in minors)
+            {
+                string where = $"{minor.Path}:{minor.Line.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                BacklogFinding finding = new("minor", $"{where} {MinorTitle(minor.Text)}",
+                    $"Filed by review run {reviewedRun} (Z72: a minor is filed, not re-reviewed).\n\n{where}: {minor.Text}\n");
+                filed.Add(await _minorsDoor.FileAsync(finding).ConfigureAwait(false));
+            }
+
+            minorsState = $"filed {filed.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)} task(s)";
+            notes.Add($"minors: filed task {string.Join(", ", filed)}");
+        }
+        else
+        {
+            // Z72: no backlog source for them — the report keeps them and the verdict says so.
+            minorsState = "not filed";
+        }
+
+        _review = new ReviewPolicy.Outcome(verdict, verdictNote, majors, minors, classes, round, limit, minorsState, filed, Exhausted: exhausted);
+    }
+
+    /// <summary>
+    /// Z71: the verdict over one review's report — the strict findings read (one that cannot be read counts as no
+    /// review: the verdict is <c>missing</c>), the findings split by severity, <c>major-open</c> while a MAJOR
+    /// stands, else <c>clean</c>. The rounds note rides on the verdict's note.
+    /// </summary>
+    private static (string Verdict, string? Note, List<ReviewPolicy.Finding> Majors, List<ReviewPolicy.Finding> Minors) Verdict(string report, string? roundsNote)
+    {
+        IReadOnlyList<ReviewPolicy.Finding>? findings = ReviewPolicy.ReadFindings(report);
+        List<ReviewPolicy.Finding> majors = [];
+        List<ReviewPolicy.Finding> minors = [];
+        if (findings is null)
+        {
+            return ("missing", "the findings section could not be read" + (roundsNote is null ? string.Empty : $"; {roundsNote}"), majors, minors);
+        }
+
+        majors.AddRange(findings.Where(f => f.Severity is "MAJOR"));
+        minors.AddRange(findings.Where(f => f.Severity is "minor"));
+        return (majors.Count > 0 ? "major-open" : "clean", roundsNote, majors, minors);
+    }
+
+    private static string MinorTitle(string text) => text.Length <= 80 ? text : text[..80].TrimEnd() + "…";
+
+    /// <summary>
+    /// Z74: the verdict line the wake carries (<c>review: missing</c>, <c>review: major-open</c>,
+    /// <c>review: clean</c>); null for a launch that reviewed nothing.
+    /// </summary>
+    public string? ReviewLine => _review is null ? null : "review: " + _review.Line();
+
+    /// <summary>
+    /// Z74: the verdict line the result block carries (after the <c>review:</c> label); null when nothing was
+    /// reviewed.
+    /// </summary>
+    public string? ReviewBlockLine => _review?.Line();
+
+    /// <summary>
+    /// Z71-Z74: the verdict as summary.json's <c>review</c> section (the runs ledger's rows carry it, pr-check
+    /// reads it); null when nothing was reviewed.
+    /// </summary>
+    public JsonObject? ReviewSection() => _review?.ToJson();
+
+    /// <summary>
     /// The run this launch reviews by its run id (the summary's <c>review_of</c>), or null.
     /// </summary>
     public string? ReviewOfRun => ReviewOf is null ? null : ContinueFrom.RunOf(ReviewOf);
@@ -131,13 +265,16 @@ internal sealed class RoleLaunch
         }
 
         RefuseRoleChange(o, prevSummary, name);
-        (string? coder, string? reviewOf) = await ReviewOfAsync(o, notes).ConfigureAwait(false);
-        return new RoleLaunch(name, role, config.File, [], coder, reviewOf, config.TestsPaths())
+        (string? coder, string? reviewOf, IReadOnlyList<string>? delta) = await ReviewOfAsync(o, notes).ConfigureAwait(false);
+        RoleLaunch launch = new(name, role, config.File, [], coder, reviewOf, config.TestsPaths())
         {
             Continued = ContinuedPick(o, prevSummary),
+            ReviewDelta = delta,
+            Repo = o.RepoConfig,
         };
+        launch.ResolveMinorsDoor();
+        return launch;
     }
-
     /// <summary>
     /// Z54: the model a continuation runs — the previous run's, as its summary names it. A continuation of a run that
     /// names none refuses unless <c>--model</c> is given (exit 2): the orchestrator's explicit act.
@@ -212,22 +349,25 @@ internal sealed class RoleLaunch
 
     /// <summary>
     /// Z56: the run <c>--review-of</c> names, resolved like a continuation (a run id through the run index), its
-    /// summary read once for the coder's family (the provider the record names).
+    /// summary read once for the coder's family (the provider the record names) and for the delta it recorded
+    /// (Z71: the change the review judges, its summary's <c>changed_files</c>).
     /// </summary>
-    private static async Task<(string? Coder, string? ReviewOf)> ReviewOfAsync(Options o, List<string> notes)
+    private static async Task<(string? Coder, string? ReviewOf, IReadOnlyList<string>? Delta)> ReviewOfAsync(Options o, List<string> notes)
     {
         await o.ResolveReviewOfAsync().ConfigureAwait(false);
         if (o.ReviewOf is null)
         {
-            return (null, null);
+            return (null, null, null);
         }
 
         string? text = ContinueFrom.RunFileText(o.ReviewOf, o.ReviewOfRun, ContinueFrom.SummaryFile)
             ?? throw new LaunchException($"--review-of needs a finished run dir (summary.json): {o.ReviewOf}");
-        string coder = Json.Str(Json.ParseLenient(text).AsObject(), "provider")
+        JsonObject summary = Json.ParseLenient(text).AsObject();
+        string coder = Json.Str(summary, "provider")
             ?? throw new LaunchException($"--review-of: the run at {o.ReviewOf} names no provider in its summary.json; the coder's family cannot be read");
-        notes.Add($"review-of {ContinueFrom.RunOf(o.ReviewOf)} (coder family {coder})");
-        return (coder, o.ReviewOf);
+        List<string>? delta = Json.StrList(summary, "changed_files");
+        notes.Add($"review-of {ContinueFrom.RunOf(o.ReviewOf)} (coder family {coder}{(delta is null ? "; no delta recorded" : $", delta {delta.Count} file(s)")})");
+        return (coder, o.ReviewOf, delta);
     }
 
     /// <summary>

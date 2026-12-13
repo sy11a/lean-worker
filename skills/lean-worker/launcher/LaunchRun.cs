@@ -22,6 +22,7 @@ internal sealed class LaunchRun
 
     // The launch's role (Z50-Z53, Z56): the name the run record carries, the role as the tiers leave it (its
     // chain, its family, its declared test paths), the run --review-of names, and the refusals a role decides.
+    // The review policy's doing (Z71-Z74) is the review role's doing and lives on RoleLaunch.
     private RoleLaunch _roles = RoleLaunch.Inactive;
 
     // The workspace root (Workspace.ResolveAsync): the git working tree of the task file or
@@ -3132,6 +3133,11 @@ internal sealed class LaunchRun
         {
             _next = _roles.Next(QuotaCapped, _provider, _model);
         }
+
+        // The review policy's doing over a launch that reviews a change of the roles model (Z71-Z74), the verdict
+        // landing in the summary's review section, the result block and the wake.
+        await _roles.ApplyReviewPolicyAsync(_report, _taskText, Path.Combine(_runsRoot, "runs.jsonl"), _notes).ConfigureAwait(false);
+        _outcome.ReviewLine = _roles.ReviewLine;
     }
 
     private void BuildSummary()
@@ -3287,6 +3293,10 @@ internal sealed class LaunchRun
         }
 
         _summary["review_of"] = reviewOf;
+        // Z71-Z74: the review policy's verdict over this launch's own report — readable findings or none, the
+        // classes the change carried, the minors' fate, the rounds. A change pushed by hand reads its state from
+        // here (`review: missing`, `review: major-open`), as the result block and the wake say it.
+        _summary["review"] = _roles.ReviewSection();
     }
 
     /// <summary>
@@ -3452,6 +3462,7 @@ internal sealed class LaunchRun
         {
             await w.WriteLineAsync(gateLine).ConfigureAwait(false);
         }
+
         await w.WriteLineAsync($"tokens:   input {N(_tok["input"])} | cache write {N(_tok["cache_write"])} | cache read {N(_tok["cache_read"])} | output {N(_tok["output"])} (thinking {N(_tok["thinking"])})").ConfigureAwait(false);
         string firstShareText = _firstCallCacheReadShare is { } s ? $" (cache read {Math.Round(s * 100, MidpointRounding.ToEven).ToString(ic)}%)" : string.Empty;
         await w.WriteLineAsync($"context:  first call {_first.ToString("N0", ic)}{firstShareText} | peak {_peak.ToString("N0", ic)}").ConfigureAwait(false);
@@ -3469,6 +3480,13 @@ internal sealed class LaunchRun
     /// </summary>
     private async Task PrintTailAsync(TextWriter w, CultureInfo ic)
     {
+        // Z74: the review policy's verdict in the result block — `review: missing`, `review: major-open` or
+        // `review: clean`, the same words the summary's review section and the wake carry.
+        if (_roles.ReviewBlockLine is { } review)
+        {
+            await w.WriteLineAsync($"review:   {review}").ConfigureAwait(false);
+        }
+
         if (_worktree is not null)
         {
             await w.WriteLineAsync($"worktree: {_worktree.Action} {EvidenceBlock.OneLine(_worktree.Reason)} {EvidenceBlock.OneLine(_worktree.WorktreePath)}").ConfigureAwait(false);

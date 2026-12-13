@@ -242,6 +242,17 @@ internal sealed class RepoConfig
         {
             throw new LaunchException($"{ContextLine.Escape(File)}: review.crossFamily is false, but the operator requires it (Z11: the stricter value)");
         }
+
+        // Z70 (D36): the operator's machine-wide minimum classes cannot be answered with none — a repository that
+        // names one of them with an empty glob list refuses (Z11: no tier loosens the tier above it). The operator's
+        // override fixing a repository's globs needs no check here: lookup puts the override first.
+        foreach (string cls in MinimumClasses())
+        {
+            if (Repo.Review?.Classes?.TryGetValue(cls, out List<string>? globs) is true && globs.Count is 0)
+            {
+                throw new LaunchException($"{ContextLine.Escape(File)}: review.classes.{ContextLine.Escape(cls)} is none, but the operator's machine-wide minimum requires it (Z11: the operator's minimum classes cannot be set to none)");
+            }
+        }
     }
 
     private static int? RoundsMajor(IEnumerable<TierConfig> tiers) => tiers.Min(tier => tier.Review?.RoundsMajor);
@@ -419,6 +430,64 @@ internal sealed class RepoConfig
     /// The effective <c>review.crossFamily</c> (lookup, Z10: the first tier that sets it), or null.
     /// </summary>
     public bool? CrossFamily() => Lookup().Select(t => t.Review?.CrossFamily).FirstOrDefault(v => v is not null);
+
+    /// <summary>
+    /// Z70: the effective class globs (lookup per class, Z10: the operator's override fixes the repository's globs,
+    /// the machine tier holds the minimum classes' defaults), keyed in name order. A class any tier names is here,
+    /// even with an empty glob list (none by paths; the task sources may still name it).
+    /// </summary>
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> ReviewClasses()
+    {
+        SortedDictionary<string, IReadOnlyList<string>> classes = new(StringComparer.Ordinal);
+        foreach (TierConfig tier in Lookup())
+        {
+            foreach ((string cls, List<string> globs) in tier.Review?.Classes ?? [])
+            {
+                if (!classes.ContainsKey(cls))
+                {
+                    classes.Add(cls, globs);
+                }
+            }
+        }
+
+        return classes;
+    }
+
+    /// <summary>
+    /// Z70: the operator's machine-wide minimum classes — the classes the machine tier names. They are required
+    /// whatever the change carries, and a repository cannot answer one with none (<see cref="ValidateReview"/>).
+    /// </summary>
+    internal IReadOnlyList<string> MinimumClasses()
+    {
+        List<string> minimum = [];
+        foreach (TierConfig tier in Authority())
+        {
+            if (tier != Repo && tier.Review?.Classes is { } classes)
+            {
+                minimum.AddRange(classes.Keys);
+            }
+        }
+
+        return [.. minimum.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+    }
+
+    /// <summary>
+    /// Z71: the effective <c>review.rounds.major</c> — the repository's under the operator's (the read refused an
+    /// over-ceiling one), else the operator's, else the built-in ceiling. The ceiling is the most any tier may set.
+    /// </summary>
+    internal int RoundsMajor()
+    {
+        return Repo.Review?.RoundsMajor
+            ?? Authority().Where(t => t != Repo).Select(t => t.Review?.RoundsMajor).FirstOrDefault(v => v is not null)
+            ?? TierConfig.MajorRoundsCeiling;
+    }
+
+    /// <summary>
+    /// Z72: the effective <c>review.minors</c> (lookup, Z10) — where minors go: <c>backlog</c> (filed) or
+    /// <c>report</c> (kept in the report, the verdict says <c>minors: not filed</c>). Null where no tier set it:
+    /// the report keeps them, exactly as for <c>report</c>.
+    /// </summary>
+    internal string? MinorsTarget() => Lookup().Select(t => t.Review?.Minors).FirstOrDefault(v => v is not null);
 
     /// <summary>
     /// The ids of the effective pipeline's steps (Z61): the stacks' required presets, the operator's additions and the

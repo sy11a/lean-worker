@@ -46,6 +46,8 @@ internal static class Program
                 "config" when args is [_, "check", ..] => await ConfigCommand.CheckAsync(args[1..], Console.Out).ConfigureAwait(false),
                 // The verify pipeline's one reader (Z65): the gate's fast tier and pr-check's full tier both call this.
                 "verify" => await VerifyCommand.RunAsync(args[1..], Console.Out).ConfigureAwait(false),
+                // The review policy's pre-CI check (Z73), dispatched through Commands like the other read verbs.
+                "pr-check" => await Commands.PrCheckAsync(args[1..]).ConfigureAwait(false),
                 "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };
