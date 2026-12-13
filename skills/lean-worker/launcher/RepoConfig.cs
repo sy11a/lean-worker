@@ -26,7 +26,7 @@ internal sealed class RepoConfig
     private static readonly string[] _modeOrder = ["plan", "manual", "dontAsk", "acceptEdits", "auto", "bypassPermissions"];
 
     private RepoConfig(string root, string file, string sha256, TierConfig repo, TierConfig? over, TierConfig? machine, RegistryEntry? entry, string? identity,
-        RoleTable roles, VerifyPresets presets)
+        RoleTable roles, VerifyPresets presets, RepoRegistry registry)
     {
         Root = root;
         File = file;
@@ -38,6 +38,7 @@ internal sealed class RepoConfig
         Identity = identity;
         Roles = roles;
         Presets = presets;
+        Registry = registry;
     }
 
     public string Root { get; }
@@ -65,6 +66,13 @@ internal sealed class RepoConfig
     public RoleTable Roles { get; }
 
     public VerifyPresets Presets { get; }
+
+    /// <summary>
+    /// The operator's registry the entry was found in (never null after a read): the forge coordinates' source
+    /// (Z24) — <see cref="Backlog.For"/> counts this identity's entries, so an ambiguous registry refuses closed
+    /// instead of an arbitrary pick.
+    /// </summary>
+    internal RepoRegistry Registry { get; }
 
     /// <summary>
     /// The digest of the code-class values (null when the file has none): what <c>repo trust</c> pins.
@@ -137,7 +145,7 @@ internal sealed class RepoConfig
         registry ??= RepoRegistry.ForHost(roles, presets);
         string? identity = await RepoRegistry.IdentityAsync(root).ConfigureAwait(false);
         RegistryEntry? entry = identity is null ? null : registry.Find(identity);
-        RepoConfig config = new(root, file, ConfigShape.Sha256(bytes), repo, entry?.Override, registry.Machine, entry, identity, roles, presets);
+        RepoConfig config = new(root, file, ConfigShape.Sha256(bytes), repo, entry?.Override, registry.Machine, entry, identity, roles, presets, registry);
         config.Validate(checkClasses);
         return config;
     }
@@ -306,8 +314,9 @@ internal sealed class RepoConfig
 
     /// <summary>
     /// Z16, Z20-Z24: the backlog source's verdict, resolved as a filing would resolve it (the adapter of the
-    /// section). <c>github</c> refuses as not-yet-supported (slice 6, named — never silently ignored); an unknown
-    /// provider refuses naming what is supported (the parse refuses it first; this fails closed).
+    /// section). A <c>github</c> source resolves through the registry (the forge half of slice 6) or refuses
+    /// closed with its own word; an unknown provider refuses naming what is supported (the parse refuses it
+    /// first; this fails closed).
     /// </summary>
     private string SourceVerdict()
     {

@@ -417,24 +417,10 @@ internal static class VerifyCommand
     private static async Task<(int ExitCode, string Tail)> RunStepProcessAsync(string id, List<string> argv, string root)
     {
         const int tailChars = 16_000;
-        ProcessStartInfo psi = new()
-        {
-            FileName = argv[0],
-            WorkingDirectory = root,
-            RedirectStandardInput = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        for (int i = 1; i < argv.Count; i++)
-        {
-            psi.ArgumentList.Add(argv[i]);
-        }
-
         Process process;
         try
         {
-            process = Process.Start(psi) ?? throw new StartFailedException(id, "the process could not be started");
+            process = ProcessRun.Start(argv, workingDirectory: root) ?? throw new StartFailedException(id, "the process could not be started");
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or FileNotFoundException or PlatformNotSupportedException)
         {

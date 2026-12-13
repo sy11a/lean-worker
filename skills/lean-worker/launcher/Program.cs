@@ -48,6 +48,10 @@ internal static class Program
                 "verify" => await VerifyCommand.RunAsync(args[1..], Console.Out).ConfigureAwait(false),
                 // The review policy's pre-CI check (Z73), dispatched through Commands like the other read verbs.
                 "pr-check" => await Commands.PrCheckAsync(args[1..]).ConfigureAwait(false),
+                // The backlog source's only door (Z20): `backlog next|show|file|link` over the seam, dispatched
+                // like run and wait, so a launch's option parser never sees the verb (a `--task <file>` launch
+                // does not pass this door and is not refused).
+                "backlog" when args is [_, var verb, .. var rest] => await Commands.SourceDoorAsync(verb, rest).ConfigureAwait(false),
                 "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };

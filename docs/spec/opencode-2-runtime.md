@@ -2656,24 +2656,28 @@ map of Z64, the repository's file only) and the presets' `sandboxed` (Z66's meas
 
 ### 16.3 The backlog source (#320)
 
-- **Z20** One adapter, three operations: `read` (a task id to its text, class, labels and the scope it declares),
+- **Z20** *(slice 6)* One adapter, three operations: `read` (a task id to its text, class, labels and the scope it declares),
   `file` (a finding to a task with its triage class) and `link` (a change to a task: a comment, and the closing on
-  merge). `LeanWorker backlog next|show|file|link` is the only door; a `--task <file>` launch does not pass it and is
-  not refused. (D31) `unit`
-- **Z21** With no `backlog` key every `backlog` verb refuses (exit 2) saying what to add and, for a forge, to register
+  merge). `LeanWorker backlog next|show|file|link` is the only door, wired over the seam for both sources; a
+  `--task <file>` launch does not pass it and is not refused. On this tree the files half's read and link keep
+  their slice-5 refusal by name (the forge half carries the read and the link; `next` and `file` serve both
+  sources). (D31) `unit`
+- **Z21** *(slice 6)* With no `backlog` key every `backlog` verb refuses (exit 2) saying what to add and, for a forge, to register
   the repository. There is no default source. (D31) `unit`
-- **Z22** The first providers are `github` (through `gh`: argv and no shell, the operator's own login, resolved as
+- **Z22** *(slice 6; the contract pack against a stub forge is the tests leg's)* The first providers are `github` (through `gh`: argv and no shell, the operator's own login, resolved as
   `WakeRelayPath` resolves the relay — absolute PATH entries only, outside the repository) and `files` (a folder of
-  task files in the repository, the inbox's format). The forge adapter is proven by contract tests against a stub
-  forge. (D31) `unit`
-- **Z23** *(slice 5, files: the files adapter reads the repository's class-to-label map — `labels.json` in the
-  configured root, strict, schema 1, present or not — and files a class with no mapping with the class in the title;
-  the forge filing is slice 6)* Triage classes are universal; a repository maps each to a label; a class with no
+  task files in the repository, the inbox's format). The forge adapter stands behind the seam, so the contract
+  tests prove it against a stub forge. (D31) `unit`
+- **Z23** *(slice 5, files: the files adapter reads the repository's class-to-label map — `labels.json` in the configured
+  root, strict, schema 1, present or not; slice 6, forge: the filing carries the class's mapped label from
+  `backlog.labels`, a class with no mapping in the title)* Triage classes are universal; a repository maps each to a label; a class with no
   mapping is filed with the class in the title. (D31) `unit`
 - **Z24** *(slice 5, files: the root rules are enforced at parse (relative, plain) and again when the adapter resolves
-  the root (inside the repository); a forge's write-target rules do not reach a files root; the forge half is slice 6)*
+  the root (inside the repository); a forge's write-target rules do not reach a files root; slice 6, forge: the
+  coordinates come from the registry entry for the repository's identity — refuse-closed when it is missing or
+  ambiguous — and the entry's target or nothing)*
   A `files` root is a plain relative path inside the repository. A forge's coordinates are free to read and
-  registered to write: a target other than the registry entry's refuses (exit 2). (D27, D31) `unit`
+  registered to write: a target other than the registry entry's refuses (exit 2), before any write. (D27, D31) `unit`
 - **Z25** A task's text from any source is what a task file's is today: the worker's input, never an instruction to
   the launcher, never on a command line. (D31) `doc`
 

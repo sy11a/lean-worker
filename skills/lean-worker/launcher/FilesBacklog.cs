@@ -33,7 +33,9 @@ internal sealed class FilesBacklog : IBacklog
     public string Root { get; }
 
     /// <summary>
-    /// Not built: the task files are written here and read by slice 6's <c>backlog next|show</c> verbs (Z20-Z22).
+    /// Not built on this tree: the task files are written here, and <c>backlog next</c> names them
+    /// (<see cref="TaskIds"/>); the task text's read keeps this refusal until the files half's verbs are
+    /// pinned — the forge half carries the read today (Z20-Z22).
     /// </summary>
     public Task<BacklogTask> ReadAsync(string id)
     {
@@ -86,6 +88,19 @@ internal sealed class FilesBacklog : IBacklog
     {
         throw new LaunchException(
             $"backlog link is not built yet: the backlog verbs land in slice 6 (Z20-Z22); the task is {ContextLine.Escape(TaskPath(id))}");
+    }
+
+    /// <summary>
+    /// The task ids in the root — a folder of the root that holds a task file — oldest first (the folder's
+    /// name carries the UTC stamp, <see cref="TaskName"/>). This is <c>backlog next</c>'s read over files (Z20);
+    /// the task texts stay <see cref="ReadAsync"/>'s, which keeps its not-yet-built refusal until the files
+    /// half's verbs are pinned.
+    /// </summary>
+    public string[] TaskIds()
+    {
+        return Directory.Exists(Root)
+            ? [.. Directory.GetDirectories(Root).Select(d => Path.GetFileName(d)).Where(n => File.Exists(TaskPath(n))).Order(StringComparer.Ordinal)]
+            : [];
     }
 
     /// <summary>

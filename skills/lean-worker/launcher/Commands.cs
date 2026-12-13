@@ -1,7 +1,7 @@
 // Subcommands besides launching a worker: the worker's pre-tool hook, subscription quota, run
-// statistics, the profiles mapping, the merged price book, the context line and the worktree sweep.
-// (The pricing of a manual session is CostCommand; the run and wait verbs are RunCommand and
-// WaitCommand, dispatched by SessionVerbAsync below.)
+// statistics, the profiles mapping, the merged price book, the context line, the worktree sweep
+// and the backlog door. (The pricing of a manual session is CostCommand; the run and wait verbs
+// are RunCommand and WaitCommand, dispatched by SessionVerbAsync below.)
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -192,6 +192,25 @@ internal static class Commands
         catch (Exception ex) when (VerbExit.Refusable(ex))
         {
             await Console.Error.WriteLineAsync(VerbExit.Refusal("pr-check", ex)).ConfigureAwait(false);
+            return 2;
+        }
+    }
+
+    /// <summary>
+    /// <c>backlog next|show|file|link</c> (Z20, Backlog.VerbAsync): the backlog source's only door. The verb
+    /// runs in PrCheckAsync's discipline: a refusal is exit 2 with its reason on the error stream, never the
+    /// launch-failed banner.
+    /// </summary>
+    public static async Task<int> SourceDoorAsync(string verb, string[] args)
+    {
+        try
+        {
+            await Console.Out.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            return await Backlog.VerbAsync(verb, args, Console.Out).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (VerbExit.Refusable(ex))
+        {
+            await Console.Error.WriteLineAsync(VerbExit.Refusal(verb, ex)).ConfigureAwait(false);
             return 2;
         }
     }
