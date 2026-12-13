@@ -2507,9 +2507,9 @@ the shared one; remove its v1-only helpers. Nothing here is done ahead of that w
 ## 15. Issues
 
 Phase 0-3 issues carry `backlog` and a type label and point to the requirement ids they build; the `sy11a_tools`
-ones point back to this file. Replaced issues: #60 (W5), #26 (P5), #71 (W4); #22 items 2 and 3 are dropped by D13
-(wrap-up on the context line, the final turn as the report reserve); items 1, 4 and 5 stay. #127 stays open: usage-limit handling is open
-item 6, measured in phase 2.
+  ones point back to this file. Replaced issues: #60 (W5), #26 (P5), #71 (W4); #22 items 2 and 3 are dropped by D13
+  (wrap-up on the context line, the final turn as the report reserve); items 1, 4 and 5 stay. #127 stays open: usage-limit handling is open
+  item 6, measured in phase 2.
 
 ## 16. Per-repository configuration (Z)
 
@@ -2522,8 +2522,8 @@ item 6, measured in phase 2.
   hostile-repository pack: every slice adds its rows; slice 2 adds the rows of Z1-Z5 and Z10-Z16, per trust class and per
   row of D30's table); Z20-Z25 (the backlog source: the `files` provider is pulled forward to slice 5 — its part is
   landed in production, marked *(slice 5, files)* below, its `unit` proof the tests round that follows; the `backlog`
-  verbs, Z21's refusal and the forge adapter are slice 6); Z30-Z35 (the worktree policy, slice 7); Z40-Z45 (worker runs attached,
-  slice 1, measured first); Z60-Z67 (the verify pipeline, slice 4); Z70-Z74 (the
+  verbs, Z21's refusal and the forge adapter are slice 6); Z30-Z35 (the worktree policy, slice 7); Z40-Z45 (worker runs
+  attached, slice 1, measured first); Z70-Z74 (the
   review policy, slice 5). Slice 2 parses and classifies all five sections and enforces the refusals and the
   bookkeeping above; it gives a chain, a pipeline step, a review class, a worktree key and a backlog source no
   behaviour.
@@ -2532,6 +2532,13 @@ item 6, measured in phase 2.
   and its fallback, the record's `role`, the scope and family rules of Z56; a repository without the file still runs as
   today (Z1). The pipeline's implied patterns wait for Z62 (slice 4), the review rounds for slice 5 (`--review-of` is
   the refusal rule only), and a mid-run hand-over stays #127's.
+- **Slice 4 (the verify pipeline) must satisfy:** Z60-Z67 (marked *(slice 4)* below); all of them `unit` but Z66's
+  measurement — its case `HX-Q-gate-sandboxed` is ahead, so the per-preset decision ships with the default — and Z67's
+  `doc`; proven by the tests round that follows the production round. Slice 4 wires the pipeline: the one reader
+  (`LeanWorker verify --tier fast|full`), the gate calling the fast tier after a worker, the floor's implied patterns
+  (Z62's seam), the repository's path-to-unit map (Z64) and the presets' `sandboxed` field (Z66); `pr-check` is Z73
+  (slice 5), which runs the full tier through this reader. Z63's enforcement is the slice-2 pin (Z13's table) — slice 4
+  found it already wired and adds nothing to it.
 - **Decisions:** 0002 (D23-D37). D1-D22 of 0001 stand unchanged; where this text and a decision disagree, the decision
   wins.
 - **Evidence:** 0002's evidence list; the launcher as slice 2 builds it (`RepoConfig`, `TierConfig`, `RepoRegistry`,
@@ -2637,7 +2644,8 @@ Slice 2's keys inside these sections: a role holds `chain`, `effort`, `tools`, `
 `commands` (a pinned explicit pattern); the operator's tiers add a role's `permissionMode` and `verify.waive`; a step is
 `{preset, affected?, tiers?}` or an explicit `{name, command, tiers?, failure?, network?, host?}`; `review` holds
 `classes`, `rounds.major` (ceiling 3), `minors` (`backlog` | `report`) and `crossFamily`; the operator's machine-wide tier
-is the top-level `defaults` of `repositories.json`.
+is the top-level `defaults` of `repositories.json`. Slice 4's keys: the repository's `verify.units` (the path-to-unit
+map of Z64, the repository's file only) and the presets' `sandboxed` (Z66's measured decision, in `verify-presets.json`).
 
 ### 16.3 The backlog source (#320)
 
@@ -2727,23 +2735,26 @@ is the top-level `defaults` of `repositories.json`.
 
 ### 16.7 The verify pipeline (#324)
 
-- **Z60** A preset is shipped data (`verify-presets.json`, changed by pull request): argv template, tiers (`fast`,
+- **Z60** *(slice 4)* A preset is shipped data (`verify-presets.json`, changed by pull request): argv template, tiers (`fast`,
   `full`), an affected-only form or none, what a failure means (`blocking`, `warning`), how its report is read, the
   command patterns it implies, the lock and sandbox its step needs. (D35) `unit`
-- **Z61** The effective pipeline is the stacks' required set, the operator's additions and the repository's steps. A
+- **Z61** *(slice 4)* The effective pipeline is the stacks' required set, the operator's additions and the repository's steps. A
   repository adds; only the operator waives, with a reason. An unknown stack, preset or parameter refuses (exit 2).
   (D35) `unit`
-- **Z62** The worker's command patterns are those the effective pipeline's presets imply (through the named lock)
+- **Z62** *(slice 4)* The worker's command patterns are those the effective pipeline's presets imply (through the named lock)
   plus the role's; a repository never writes one. (D35) `unit`, `HX-P1-floor-from-presets`
-- **Z63** An explicit step (`command`), an explicit pattern, and an explicit step's `network` or `host` are of the
+- **Z63** *(slice 4)* An explicit step (`command`), an explicit pattern, and an explicit step's `network` or `host` are of the
   pinned class. (D35) `unit`
-- **Z64** Where a stack has no affected-test tool, a repository may give a path-to-unit map; it narrows the fast tier
+- **Z64** *(slice 4)* Where a stack has no affected-test tool, a repository may give a path-to-unit map (`verify.units`: changed-path
+  globs to the argv pieces that select the unit); it narrows the fast tier
   only. The full tier runs everything, and `pr-check` runs the full tier. (D35) `unit`
-- **Z65** `LeanWorker verify --tier fast|full [--base <ref>]` is the one reader: the gate calls the fast tier after a
+- **Z65** *(slice 4)* `LeanWorker verify --tier fast|full [--base <ref>]` is the one reader: the gate calls the fast tier after a
   worker, `pr-check` the full tier before a pull request. The gate's chain and trust checks are unchanged. (D35) `unit`
-- **Z66** v1 runs a step as today. Whether a v2 step runs inside the tool-shell sandbox is measured
-  (`HX-Q-gate-sandboxed`) and decided per preset. (D35) `HX-Q-gate-sandboxed`
-- **Z67** Stated limit: building a repository runs its build scripts as the user. (D35) `doc`
+- **Z66** *(slice 4; the case ahead)* v1 runs a step as today. Whether a v2 step runs inside the tool-shell sandbox is measured
+  (`HX-Q-gate-sandboxed`) and decided per preset (`sandboxed` in `verify-presets.json`; the shipped default is the host,
+  and a preset decided for the sandbox refuses until the measured path exists — slice 4 could not run the case).
+  (D35) `HX-Q-gate-sandboxed`
+- **Z67** *(slice 4)* Stated limit: building a repository runs its build scripts as the user. (D35) `doc`
 
 ### 16.8 The review policy (#325)
 
@@ -2764,7 +2775,10 @@ is the top-level `defaults` of `repositories.json`.
 ### 16.9 Harness cases, slices, issues
 
 New cases: `HX-I4-child-metadata`, `HX-T-child-visible`, `HX-R-child-adopt` (slice 1, all of it first);
-`HX-P1-floor-from-presets`, `HX-Q-gate-sandboxed` (slice 4). Each is red on the base and green on the head (H4). The
+`HX-P1-floor-from-presets`, `HX-Q-gate-sandboxed` (slice 4). Each is red on the base and green on the head (H4). Slice
+4's production round wires what `HX-P1-floor-from-presets` names (the floor derivation of Z62) and leaves
+`HX-Q-gate-sandboxed` ahead: the per-preset decision field ships with the default (Z66), and the measurement proves the
+value a later pull request ships. The
 slices, their order, sizes and the operator's ruling per slice are 0002's D37; the issues are #320-#325 under #326,
 and #127 stays open.
 
@@ -2774,7 +2788,7 @@ and #127 stays open.
 |---|---|---|---|
 | `config.json` | `<workspace root>/.lean-worker/` (the placed root only, Z2) | the repository | Z1, Z3, Z13: `schema` 1 and the optional sections `backlog`, `worktree`, `roles`, `verify`, `review` |
 | `roles.json` | next to the launcher; the operator's in the lean-worker config directory replaces a role wholesale | pull requests of this repository; the operator | `schema` 1, `roles.<name>`: `tools`, `commands`, `permissionMode`, `maxBudgetUsd` (Z15) |
-| `verify-presets.json` | next to the launcher; the operator's in the config directory adds | pull requests of this repository; the operator | `schema` 1, `locks`, `families.<name>`: `required`, `presets.<id>`: `argv`, `tiers`, `affected`, `failure`, `report`, `commands`, `lock`, `sandbox` (Z15, Z60) |
+| `verify-presets.json` | next to the launcher; the operator's in the config directory adds | pull requests of this repository; the operator | `schema` 1, `locks`, `families.<name>`: `required`, `presets.<id>`: `argv`, `tiers`, `affected`, `failure`, `report`, `commands`, `lock`, `sandbox`, `sandboxed` (Z15, Z60, Z66) |
 | `repositories.json` | the lean-worker config directory (`FloorV2.ProtectedFolders` covers it on v2) | `LeanWorker repo add`, `LeanWorker repo trust` | `schema` 1, `defaults`, `repositories.<name>`: `gitCommonDir`, `backlog`, `codeDigest`, `override` (Z14) |
 | `labels.json` | the files backlog's root (`backlog.root`, Z24); read when present (Z23) | the repository | `schema` 1, `labels.<class>`: the label a filed task's title carries |
 

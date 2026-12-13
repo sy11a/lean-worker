@@ -5,6 +5,7 @@
 // lock, a number over its ceiling, or a path that is not relative and plain refuses with the key's path (exit 2). Models and
 // families are checked against the price book and the context line afterwards (RepoPolicy.CheckModels). The operator's
 // tiers may also set a role's permissionMode and waive a verify step with a reason; the repository's file may not.
+// The repository's file alone may give verify.units, the path-to-unit map (Z64).
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -13,7 +14,7 @@ using System.Text.RegularExpressions;
 namespace LeanWorker;
 
 internal sealed partial record TierConfig(string Tier, string File, BacklogSetting? Backlog, WorktreeSetting? Worktree, Dictionary<string, RoleSetting> Roles,
-    List<string>? Stacks, List<StepSetting>? Steps, List<Waiver>? Waive, ReviewSetting? Review)
+    List<string>? Stacks, List<StepSetting>? Steps, List<Waiver>? Waive, ReviewSetting? Review, List<UnitMap>? Units = null)
 {
     public const string RepositoryTier = "repository";
     public const string OverrideTier = "override";
@@ -52,9 +53,10 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
         List<string>? stacks = null;
         List<StepSetting>? steps = null;
         List<Waiver>? waive = null;
+        List<UnitMap>? units = null;
         if (verify is not null)
         {
-            ConfigShape.Keys(verify, file, "verify", op ? ["stacks", "steps", "waive"] : ["stacks", "steps"]);
+            ConfigShape.Keys(verify, file, "verify", op ? ["stacks", "steps", "waive"] : ["stacks", "steps", "units"]);
             stacks = ConfigShape.StrList(verify, "stacks", file, "verify", 16, (s, w) =>
             {
                 ConfigShape.Name(s, w);
@@ -62,19 +64,35 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
             });
             steps = ParseSteps(verify, file, presets);
             waive = op ? Waivers(verify, file) : null;
+            units = op ? null : ParseUnits(verify, file, presets);
         }
 
-        return new TierConfig(tier, file, op ? null : ParseBacklog(doc, file), ParseWorktree(doc, file), ParseRoles(doc, file, op, roles), stacks, steps, waive, ParseReview(doc, file));
+        return new TierConfig(tier, file, op ? null : ParseBacklog(doc, file), ParseWorktree(doc, file), ParseRoles(doc, file, op, roles), stacks, steps, waive, ParseReview(doc, file), units);
     }
 
-    private static BacklogSetting? ParseBacklog(JsonObject doc, string file)
+    /// <summary>
+    /// The top-level section <paramref name="key"/> of the tier document, its keys checked when present; null when the
+    /// section is absent. The one reader behind backlog, worktree and review, which share the section shape.
+    /// </summary>
+    private static JsonObject? Section(JsonObject doc, string file, string key, params string[] allowed)
     {
-        if (ConfigShape.Object(doc, "backlog", file, string.Empty) is not { } b)
+        JsonObject? section = ConfigShape.Object(doc, key, file, string.Empty);
+        if (section is null)
         {
             return null;
         }
 
-        ConfigShape.Keys(b, file, "backlog", "provider", "repository", "root", "labels");
+        ConfigShape.Keys(section, file, key, allowed);
+        return section;
+    }
+
+    private static BacklogSetting? ParseBacklog(JsonObject doc, string file)
+    {
+        if (Section(doc, file, "backlog", "provider", "repository", "root", "labels") is not { } b)
+        {
+            return null;
+        }
+
         string provider = ConfigShape.Enum(b, "provider", file, "backlog", "github", "files") ?? throw new LaunchException($"{ContextLine.Escape(file)}: backlog.provider is required (github | files)");
         string? repository = ConfigShape.Str(b, "repository", file, "backlog");
         string? root = ConfigShape.Str(b, "root", file, "backlog");
@@ -102,12 +120,11 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
 
     private static WorktreeSetting? ParseWorktree(JsonObject doc, string file)
     {
-        if (ConfigShape.Object(doc, "worktree", file, string.Empty) is not { } w)
+        if (Section(doc, file, "worktree", "default", "base", "pullRequest") is not { } w)
         {
             return null;
         }
 
-        ConfigShape.Keys(w, file, "worktree", "default", "base", "pullRequest");
         string? baseRef = ConfigShape.Str(w, "base", file, "worktree");
         if (baseRef is not null && (!GitRef().IsMatch(baseRef) || baseRef.Contains("..", StringComparison.Ordinal) || baseRef.EndsWith('/') || baseRef.EndsWith(".lock", StringComparison.Ordinal)))
         {
@@ -191,19 +208,37 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
         return chain;
     }
 
-    private static List<StepSetting>? ParseSteps(JsonObject verify, string file, VerifyPresets presets)
+    /// <summary>
+    /// The optional <c>verify</c> sub-key <paramref name="key"/> as a <typeparamref name="TNode"/>, or null when the
+    /// key is absent; a present-but-wrong shape refuses naming the key's path. The one reader behind steps, units and
+    /// waive, which share the guard shape.
+    /// </summary>
+    private static TNode? Optional<TNode>(JsonObject verify, string file, string key, string expected) where TNode : JsonNode
     {
-        if (!verify.ContainsKey("steps"))
+        if (!verify.ContainsKey(key))
         {
             return null;
         }
 
-        JsonArray array = verify["steps"] as JsonArray ?? throw ConfigShape.Wrong(file, "verify.steps", "an array of steps", verify["steps"]);
+        return verify[key] as TNode ?? throw ConfigShape.Wrong(file, $"verify.{key}", expected, verify[key]);
+    }
+
+    private static JsonObject Element(JsonArray array, int i, string file, string at) =>
+        array[i] as JsonObject ?? throw ConfigShape.Wrong(file, at, "an object", array[i]);
+
+    private static List<StepSetting>? ParseSteps(JsonObject verify, string file, VerifyPresets presets)
+    {
+        JsonArray? array = Optional<JsonArray>(verify, file, "steps", "an array of steps");
+        if (array is null)
+        {
+            return null;
+        }
+
         List<StepSetting> steps = [];
         for (int i = 0; i < array.Count; i++)
         {
             string at = $"verify.steps[{i.ToString(CultureInfo.InvariantCulture)}]";
-            JsonObject s = array[i] as JsonObject ?? throw ConfigShape.Wrong(file, at, "an object", array[i]);
+            JsonObject s = Element(array, i, file, at);
             string where = $"{ContextLine.Escape(file)}: {at}";
             StepSetting step = s.ContainsKey("preset") ? PresetStep(s, file, at, presets) : ExplicitStep(s, file, at);
             _ = steps.Exists(o => o.Id == step.Id) ? throw new LaunchException($"{where} repeats the step \"{ContextLine.Escape(step.Id)}\"") : 0;
@@ -244,12 +279,11 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
 
     private static List<Waiver>? Waivers(JsonObject verify, string file)
     {
-        if (!verify.ContainsKey("waive"))
+        if (Optional<JsonArray>(verify, file, "waive", "an array of {step, reason}") is not { } array)
         {
             return null;
         }
 
-        JsonArray array = verify["waive"] as JsonArray ?? throw ConfigShape.Wrong(file, "verify.waive", "an array of {step, reason}", verify["waive"]);
         List<Waiver> waivers = [];
         for (int i = 0; i < array.Count; i++)
         {
@@ -264,14 +298,49 @@ internal sealed partial record TierConfig(string Tier, string File, BacklogSetti
         return waivers;
     }
 
-    private static ReviewSetting? ParseReview(JsonObject doc, string file)
+    /// <summary>
+    /// Z64: the repository's path-to-unit map (<c>verify.units</c>), the repository's file only (the operator's tiers
+    /// refuse the key). Each entry names a preset and maps changed-path globs to the argv pieces that select the unit:
+    /// the map narrows the preset's fast tier only, so a preset that has an affected-only form of its own refuses the
+    /// map (the affected form is the narrowing there), and an unknown preset refuses (Z61).
+    /// </summary>
+    private static List<UnitMap>? ParseUnits(JsonObject verify, string file, VerifyPresets presets)
     {
-        if (ConfigShape.Object(doc, "review", file, string.Empty) is not { } rv)
+        if (Optional<JsonObject>(verify, file, "units", "an object of preset -> glob -> argv pieces") is not JsonObject units)
         {
             return null;
         }
 
-        ConfigShape.Keys(rv, file, "review", "classes", "rounds", "minors", "crossFamily");
+        List<UnitMap> maps = [];
+        foreach ((string preset, JsonNode? value) in units)
+        {
+            string at = $"verify.units.{preset}";
+            Preset known = presets.Find(preset) ?? throw new LaunchException($"{ContextLine.Escape(file)}: {at}: unknown preset \"{ContextLine.Escape(preset)}\" (the operator adds one in {VerifyPresets.FileName})");
+            _ = known.AffectedArgv is null ? 0 : throw new LaunchException($"{ContextLine.Escape(file)}: {at} maps \"{ContextLine.Escape(preset)}\", which has an affected-only form; the units map is where a stack has none (Z64)");
+            JsonObject globs = value as JsonObject ?? throw ConfigShape.Wrong(file, at, "an object of glob -> argv pieces", value);
+            _ = globs.Count is > 0 and <= 64 ? 0 : throw new LaunchException($"{ContextLine.Escape(file)}: {at} holds {globs.Count.ToString(CultureInfo.InvariantCulture)} globs (1 to 64)");
+            List<UnitEntry> entries = [];
+            foreach ((string glob, JsonNode? piecesNode) in globs)
+            {
+                string where = $"{ContextLine.Escape(file)}: {at}.{glob}";
+                ConfigShape.PlainPath(glob, where);
+                entries.Add(new UnitEntry(glob, ConfigShape.StrList(globs, glob, file, at, 32) ?? throw ConfigShape.Wrong(file, ConfigShape.Join(at, glob), "an array of argv pieces", piecesNode)));
+            }
+
+            maps.Add(new UnitMap(preset, entries));
+        }
+
+        _ = maps.Count is 0 ? throw new LaunchException($"{ContextLine.Escape(file)}: verify.units is empty (name a preset or remove the key)") : 0;
+        return maps;
+    }
+
+    private static ReviewSetting? ParseReview(JsonObject doc, string file)
+    {
+        if (Section(doc, file, "review", "classes", "rounds", "minors", "crossFamily") is not { } rv)
+        {
+            return null;
+        }
+
         Dictionary<string, List<string>>? classes = null;
         if (ConfigShape.Object(rv, "classes", file, "review") is { } c)
         {

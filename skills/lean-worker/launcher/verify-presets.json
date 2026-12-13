@@ -16,7 +16,8 @@
           "report": "exit-code",
           "commands": ["Bash(dotnet build:*)"],
           "lock": "dotnet",
-          "sandbox": { "network": "registry", "writes": ["bin/**", "obj/**"] }
+          "sandbox": { "network": "registry", "writes": ["bin/**", "obj/**"] },
+          "sandboxed": false
         },
         "dotnet-test": {
           "argv": ["dotnet", "test", "--nologo", "--no-build"],
@@ -26,7 +27,8 @@
           "report": "trx",
           "commands": ["Bash(dotnet test:*)"],
           "lock": "dotnet",
-          "sandbox": { "network": "none", "writes": ["bin/**", "obj/**", "TestResults/**"] }
+          "sandbox": { "network": "none", "writes": ["bin/**", "obj/**", "TestResults/**"] },
+          "sandboxed": false
         },
         "dotnet-format": {
           "argv": ["dotnet", "format", "--verify-no-changes"],
@@ -36,7 +38,8 @@
           "report": "exit-code",
           "commands": ["Bash(dotnet format:*)"],
           "lock": "dotnet",
-          "sandbox": { "network": "none", "writes": [] }
+          "sandbox": { "network": "none", "writes": [] },
+          "sandboxed": false
         }
       }
     },
@@ -51,7 +54,8 @@
           "report": "exit-code",
           "commands": ["Bash(cargo fmt:*)"],
           "lock": "cargo",
-          "sandbox": { "network": "none", "writes": [] }
+          "sandbox": { "network": "none", "writes": [] },
+          "sandboxed": false
         },
         "rust-clippy": {
           "argv": ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
@@ -61,7 +65,8 @@
           "report": "exit-code",
           "commands": ["Bash(cargo clippy:*)"],
           "lock": "cargo",
-          "sandbox": { "network": "registry", "writes": ["target/**"] }
+          "sandbox": { "network": "registry", "writes": ["target/**"] },
+          "sandboxed": false
         },
         "rust-test": {
           "argv": ["cargo", "test"],
@@ -71,7 +76,8 @@
           "report": "exit-code",
           "commands": ["Bash(cargo test:*)"],
           "lock": "cargo",
-          "sandbox": { "network": "none", "writes": ["target/**"] }
+          "sandbox": { "network": "none", "writes": ["target/**"] },
+          "sandboxed": false
         },
         "rust-deny": {
           "argv": ["cargo", "deny", "check"],
@@ -81,7 +87,8 @@
           "report": "exit-code",
           "commands": ["Bash(cargo deny:*)"],
           "lock": "cargo",
-          "sandbox": { "network": "registry", "writes": [] }
+          "sandbox": { "network": "registry", "writes": [] },
+          "sandboxed": false
         }
       }
     }

@@ -44,6 +44,8 @@ internal static class Program
                 "sweep-runs" => SweepRunsCommand.Run(args[1..], Console.Out, Console.Error),
                 "repo" => await ConfigCommand.RepoAsync(args[1..], Console.Out).ConfigureAwait(false),
                 "config" when args is [_, "check", ..] => await ConfigCommand.CheckAsync(args[1..], Console.Out).ConfigureAwait(false),
+                // The verify pipeline's one reader (Z65): the gate's fast tier and pr-check's full tier both call this.
+                "verify" => await VerifyCommand.RunAsync(args[1..], Console.Out).ConfigureAwait(false),
                 "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };

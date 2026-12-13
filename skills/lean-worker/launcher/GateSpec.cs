@@ -85,6 +85,39 @@ internal sealed partial record GateSpec(List<string> Command, Regex ReportFromLa
     public static GateSpec? FromProfile(JsonObject? profile) => FromProfile(profile, Directory.GetCurrentDirectory());
 
     /// <summary>
+    /// Z65: the gate of a repository that configures roles — this launcher calling <c>verify --tier fast</c> (the
+    /// verify pipeline's one reader) after a worker, its report under the runs root's <c>inbox/</c> (a folder the
+    /// trust walks never descend into, LaunchRun) and declared as the command's output, the findings array its count
+    /// path. Null when the effective pipeline is empty: no gate, as a repository without steps runs today. The gate's
+    /// chain and trust checks are unchanged. The launcher is named the way G18 names it
+    /// (<see cref="Opencode2Command.LauncherPath"/>), so the gate runs the apphost the unit pins, never a PATH lookup.
+    /// </summary>
+    public static GateSpec? FromPipeline(RepoConfig config, string runsRootAbsolute)
+    {
+        if (config.PipelineSteps().Count is 0)
+        {
+            return null;
+        }
+
+        string report = Path.Combine(runsRootAbsolute, "inbox", "verify-report.json");
+        return new GateSpec(
+            Command: [Opencode2Command.LauncherPath(), "verify", "--tier", "fast", "--out", report],
+            ReportFromLastLine: VerifyReportLine(),
+            CountPath: "findings",
+            FeedbackMaxChars: 8000,
+            TimeoutMinutes: 30,
+            MaxRounds: 5,
+            MaxTotalUsd: null,
+            Env: [ConfigDir.OverrideVariable, "XDG_CONFIG_HOME"],
+            Trust: [],
+            Outputs: [report],
+            Name: "verify");
+    }
+
+    [GeneratedRegex("^verify: (?<report>.+)$", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
+    private static partial Regex VerifyReportLine();
+
+    /// <summary>
     /// Returns null when the profile has no gate key. Any other value (a string, number, array, object
     /// other than the gate spec) throws so a mis-spelled gate key fails fast with a precise message.
     /// </summary>
