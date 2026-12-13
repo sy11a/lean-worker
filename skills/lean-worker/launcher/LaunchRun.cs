@@ -1088,12 +1088,25 @@ internal sealed class LaunchRun
                 return;
             }
 
-            specs = GateSpec.FromProfileAll(_profile, _workspaceRoot);
+            // Z65: the gate of a repository that configures roles is the verify pipeline's fast tier — the one reader
+            // (VerifyCommand) as a gate command, the gate's chain and trust checks unchanged. A repository without
+            // steps runs as today (no gate).
+            if (_config.Active)
+            {
+                specs = _config.VerifyGate(_workspaceRoot, _runsRoot) is { } verify ? [verify] : null;
+            }
+            else
+            {
+                specs = GateSpec.FromProfileAll(_profile, _workspaceRoot);
+            }
+
             if (specs is null)
             {
                 if (_o.GateMaxRounds is not null)
                 {
-                    throw new LaunchException("--gate-max-rounds needs a profile with a gate");
+                    throw new LaunchException(_config.Active
+                        ? "--gate-max-rounds needs verify steps (this repository's effective pipeline is empty)"
+                        : "--gate-max-rounds needs a profile with a gate");
                 }
 
                 return;

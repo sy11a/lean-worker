@@ -210,18 +210,12 @@ internal static class Commands
         List<StatsRow> rows = StatsRows(runs);
         if (f.ContainsKey("--json"))
         {
-            JsonArray groups = new([.. rows.Select(r => (JsonNode)new JsonObject
-            {
-                ["profile"] = r.Profile,
-                ["model"] = r.Model,
-                ["runs"] = r.Runs,
-                ["success"] = r.Success,
-                ["wrapped_up"] = r.WrappedUp,
-                ["escalations"] = r.Escalations,
-                ["cost_usd"] = decimal.Round(r.CostUsd, 6, MidpointRounding.ToEven),
-                ["cost_per_success_usd"] = r.CostPerSuccessUsd is { } c ? decimal.Round(c, 6, global::System.MidpointRounding.ToEven) : null,
-                ["quota_pct_per_run"] = r.QuotaPctPerRun is { } q ? decimal.Round(q, 2, global::System.MidpointRounding.ToEven) : null,
-            }),
+            JsonArray groups = new([.. rows.Select(r => (JsonNode)new ReportRow().Put("profile", r.Profile).Put("model", r.Model).Put("runs", r.Runs)
+                .Put("success", r.Success).Put("wrapped_up", r.WrappedUp).Put("escalations", r.Escalations)
+                .Put("cost_usd", decimal.Round(r.CostUsd, 6, MidpointRounding.ToEven))
+                .Put("cost_per_success_usd", r.CostPerSuccessUsd is { } c ? decimal.Round(c, 6, global::System.MidpointRounding.ToEven) : null)
+                .Put("quota_pct_per_run", r.QuotaPctPerRun is { } q ? decimal.Round(q, 2, global::System.MidpointRounding.ToEven) : null)
+                .Build()),
             ]);
             JsonObject doc = new()
             {

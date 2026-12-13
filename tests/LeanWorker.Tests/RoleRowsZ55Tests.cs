@@ -150,9 +150,7 @@ public sealed class RoleRowsZ55Tests : IDisposable
         Assert.Contains("Bash(dotnet test:*)", config.ImpliedPatterns(), StringComparer.Ordinal);
     }
 
-#pragma warning disable xUnit1004 // a deliberate skip: the pipeline patterns are slice 4's (Z62), not a red test left in the suite
-    [Fact(Skip = "deferred to slice 4 (Z62, the pipeline patterns the launcher derives into the allowance); slice 3 does not derive them")]
-#pragma warning restore xUnit1004
+    [Fact]
     public async Task The_launcher_derived_allowance_is_the_roles_patterns_plus_the_pipelinesAsync()
     {
         RepoConfig config = await ConfigAsync("\"verify\": {\"stacks\": [\"dotnet\"]}");

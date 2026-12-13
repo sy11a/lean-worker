@@ -111,7 +111,7 @@ public sealed class RepoConfigLaunchTests : IDisposable
     [Fact]
     public async Task The_digest_and_the_sha256_land_in_status_and_summaryAsync()
     {
-        const string text = """{"schema": 1, "verify": {"steps": [{"name": "lint", "command": ["make", "lint"]}]}}""";
+        const string text = """{"schema": 1, "verify": {"steps": [{"name": "lint", "command": ["true"]}]}}""";
         _rig.Write(text);
         RepoConfig expected = await _rig.ReadUncheckedAsync();
         await _rig.RegisterAsync(digest: expected.CodeDigest);

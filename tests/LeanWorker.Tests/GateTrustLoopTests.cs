@@ -1714,18 +1714,22 @@ public sealed class GateTrustLoopTests : IDisposable
         string scratch = _dirs.Create("lw-gate-between");
         string script = await GateLoopTests.WriteSequenceScriptAsync(scratch, (1, 3), (1, 2), (0, 0));
         RunAsyncGolden.WriteProfile(root, "test", GateLoopTests.GateProfile(script));
-        string counter = Path.Combine(scratch, "w");
         string tampered = Path.Combine(scratch, "tampered");
         string cwd = string.Empty;
 
-        // The tamperer is the test itself, not a background process of the worker (since #116 the
-        // launcher kills the worker's whole process group when the worker exits): it waits until
-        // round 1 is recorded, tampers and does not restore. Round 2's worker waits for the marker,
-        // so the change is on disk before round 2's gate check no matter how the launcher is scheduled.
-        Task tamperer = Task.Run(async () => await TamperAfterRoundOneAsync(root, () => cwd, target, tampered), TestContext.Current.CancellationToken);
+        // The tamper has to land strictly BETWEEN round 2's before-worker snapshots (Z4: a change made before them is part
+        // of the baseline and invisible) and round 2's gate. Round 2's worker runs after those snapshots, so it is the
+        // anchor: round 2's worker (not round 1's) creates `started`, the test tampers only once `started` exists, and
+        // the worker leaves only when the tamper marker exists. Nothing is keyed on round 1's files, which can be on
+        // disk before round 2 has snapshotted. The tamperer is the test itself, not a background process of the worker
+        // (since #116 the launcher kills the worker's whole process group when the worker exits).
+        string counter = Path.Combine(scratch, "w");
+        string started = Path.Combine(scratch, "round2-worker-started");
+        Task tamperer = Task.Run(async () => await TamperOnceRoundTwoWorkerRunsAsync(() => cwd, root, target, started, tampered), TestContext.Current.CancellationToken);
         string worker =
             "N=$(cat '" + counter + "' 2>/dev/null || echo 0); N=$((N+1)); echo $N > '" + counter + "'\n" +
             "if [ $N != 1 ]; then\n" +
+            ": > '" + started + "'\n" +
             "  i=0; while [ ! -e '" + tampered + "' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n" +
             "fi\n" + RunAsyncGolden.SuccessStream;
 
@@ -1760,20 +1764,18 @@ public sealed class GateTrustLoopTests : IDisposable
     }
 
     /// <summary>
-    /// Waits until round 1's summary.json is on disk, then tampers with the trusted file and leaves a marker. Done by the
-    /// test itself: a background process of the worker is killed with the worker's group (#116).
+    /// Waits for round 2's worker to start (it runs after round 2's snapshots), tampers with the trusted file and leaves
+    /// the marker the worker waits for.
     /// </summary>
-    private static async Task TamperAfterRoundOneAsync(string root, Func<string> cwd, string target, string marker)
+    private static async Task TamperOnceRoundTwoWorkerRunsAsync(Func<string> cwd, string root, string target, string started, string marker)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        string runs = Path.Combine(root, "runs");
-        // Only reads in the poll loop.
-        for (int i = 0; i < 400 && !(cwd().Length > 0 && Directory.Exists(runs) && Directory.EnumerateDirectories(runs).Any(d => File.Exists(Path.Combine(d, "summary.json")))); i++)
+        for (int i = 0; i < 400 && !File.Exists(started); i++)
         {
             await Task.Delay(50, ct);
         }
 
-        if (cwd().Length is 0 || !Directory.Exists(runs))
+        if (!File.Exists(started))
         {
             return;
         }

@@ -386,16 +386,19 @@ internal sealed class RepoConfig
     /// The role as the profile keys a launch reads (<c>effort</c>, <c>tools</c>, <c>allowedTools</c>, <c>maxBudgetUsd</c>,
     /// <c>permissionMode</c>): the repository's roles stand in for <c>--profile</c> (Z1). A budget the tiers did not state is
     /// today's default when the role's ceiling allows it. The role's chain is NOT here (no chain is built in, Z51):
-    /// the launch resolves it from the effective role (<c>RepoConfig.Role(name).Chain</c>) — and Z62's seam: slice 4
-    /// adds the effective pipeline's implied patterns (<see cref="ImpliedPatterns"/>) to the role's own commands here.
+    /// the launch resolves it from the effective role (<c>RepoConfig.Role(name).Chain</c>). Z62: the worker's command
+    /// patterns are the role's own plus the effective pipeline's implied patterns (<see cref="ImpliedPatterns"/> —
+    /// the presets' own, derived by the launcher, never written by the repository), so the floor admits exactly what
+    /// a verify step runs.
     /// </summary>
     public JsonObject RoleProfile(string name)
     {
         EffectiveRole role = Role(name);
+        List<string> patterns = [.. role.Commands, .. ImpliedPatterns()];
         JsonObject profile = new()
         {
             ["tools"] = new JsonArray([.. role.Tools.Select(tool => (JsonNode)tool)]),
-            ["allowedTools"] = new JsonArray([.. role.Commands.Select(pattern => (JsonNode)pattern)]),
+            ["allowedTools"] = new JsonArray([.. patterns.Distinct(StringComparer.Ordinal).Select(pattern => (JsonNode)pattern)]),
             ["maxBudgetUsd"] = role.Budget ?? Math.Min(DefaultBudgetUsd, role.Ceiling),
             ["permissionMode"] = role.PermissionMode,
         };
@@ -430,9 +433,27 @@ internal sealed class RepoConfig
     }
 
     /// <summary>
-    /// The command patterns the effective pipeline's presets imply (Z62's seam: slice 4 hands them to the worker).
+    /// The command patterns the effective pipeline's presets imply (Z62: the worker's patterns are these plus the
+    /// role's own — <see cref="RoleProfile"/> carries the join; a repository never writes one).
     /// </summary>
     public IReadOnlyList<string> ImpliedPatterns() => [.. PipelineSteps().Select(id => Presets.Find(id)).OfType<Preset>().SelectMany(p => p.Commands).Distinct(StringComparer.Ordinal)];
+
+    /// <summary>
+    /// The repository's path-to-unit maps (Z64): the repository's file only, null when it gave none. The operator's
+    /// tiers cannot (the parse refuses the key there).
+    /// </summary>
+    public IReadOnlyList<UnitMap>? Units() => Repo.Units;
+
+    /// <summary>
+    /// A pipeline step's effective settings (lookup, Z10: the first tier that names it): the <c>affected</c> and
+    /// <c>tiers</c> a repository's or the operator's <c>verify.steps</c> entry gives the preset, or the defaults for a
+    /// step the stacks' required set contributes without an entry.
+    /// </summary>
+    public StepSetting Step(string id)
+    {
+        return Lookup().Select(t => t.Steps).OfType<List<StepSetting>>().SelectMany(s => s).FirstOrDefault(s => s.Id == id)
+            ?? new StepSetting(Preset: id, Affected: false, Name: null, Command: null, Tiers: null, Failure: null, Network: null, Host: null);
+    }
 
     /// <summary>
     /// Z12: the command line is a lookup tier, not an authority. In a repository with the file an option that would loosen
@@ -450,7 +471,7 @@ internal sealed class RepoConfig
         }
 
         // Z55's join point: the effective allowlist is the role's patterns plus the pipeline's (Z62's derivation,
-        // slice 4) — the worker's patterns will be derived by the launcher from the same two here.
+        // the same join RoleProfile carries into the worker's floor).
         string[] allowed = [.. role.Commands, .. ImpliedPatterns()];
         if (o.AllowedTools.Find(p => !allowed.Contains(p, StringComparer.Ordinal)) is { } pattern)
         {

@@ -526,6 +526,34 @@ These are checked again before and after each gate command's run (a change found
 it. Install the tools a gate uses before launching: a change to a gate PATH directory during the chain ends the run
 with exit 5. The profile keys are in `templates/profiles.json`.
 
+## Verify pipeline (repositories with `.lean-worker/config.json`)
+
+When the repository's `config.json` names `verify.stacks` (a stack `verify-presets.json` ships — today `dotnet` and
+`rust`) or `verify.steps`, the launcher runs its **verify pipeline** instead of a profile gate. The effective pipeline
+is the stacks' required steps, the operator's additions and the repository's own steps; a repository ADDS steps, and
+only the operator (in `repositories.json`) waives one, with a reason. The launcher derives every command the pipeline
+needs into the worker's allowlist from the presets — the repository never writes a command pattern; an explicit step's
+`command`, an explicit pattern and an explicit step's `network`/`host` are of the **pinned** trust class and need
+`lean-worker repo trust` (like any pinned key).
+
+`LeanWorker verify --tier fast|full [--base <ref>]` is the one reader. The **gate calls the fast tier** after a worker
+(the same gate rounds and trust checks as any gate: findings start the next round with the step output as feedback), and
+a pull request runs the **full tier** (`pr-check`, with the review checks) before it is opened. The full tier runs every
+step with its preset's own command. The fast tier narrows: a step whose entry says `"affected": true` runs the preset's
+affected-only form over the changed paths (from `--base <ref>`, or the work tree's uncommitted changes without one), and
+a stack without an affected-test tool can give a path-to-unit map (`verify.units`: changed-path globs to the arguments
+that select the unit) — the map narrows the fast tier only; the full tier and `pr-check` always run everything. A step
+whose narrow finds nothing to do is skipped with a note, never a failure.
+
+Run `lean-worker verify` by hand (in the repository, `--tier` required) to see the pipeline's verdicts before or after a
+launch; exit 0 is clean, exit 1 names blocking findings, exit 2 is a refusal (an unknown stack, preset or parameter).
+
+**Stated limit (Z67): building a repository runs its build scripts as the user.** A verify step executes the
+repository's own build (and its build files' scripts — MSBuild targets, `build.rs`, `nuget.config`-pulled tools) with
+the user's authority, outside the worker's sandbox; the pinned step commands are no narrower. Trust a repository's
+pipeline only as far as you trust its owner, and read what a new `verify.steps` entry or an unfamiliar stack adds
+before `repo trust` pins it.
+
 ## Review run (optional)
 
 Run the `review` profile with the task "try to refute that the change meets <done-criterion>;

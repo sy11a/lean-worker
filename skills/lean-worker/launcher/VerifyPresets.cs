@@ -1,9 +1,11 @@
-// Spec Z15, Z60 (#326, D35): a verify preset is shipped data (verify-presets.json next to the launcher, changed by pull
+// Spec Z15, Z60, Z66 (#326, D35): a verify preset is shipped data (verify-presets.json next to the launcher, changed by pull
 // request): its argv template, its tiers (fast, full), an affected-only form or none, what a failure means (blocking,
-// warning), how its report is read, the command patterns it implies, and the lock and sandbox its step needs. The shipped
-// families are dotnet and rust. The operator's copy in the lean-worker config directory ADDS families, presets and named
-// locks (it never replaces or removes a shipped one: a name both files hold refuses). No chain is built in. Strict
-// (StrictJson, schema 1).
+// warning), how its report is read, the command patterns it implies, and the lock and sandbox its step needs. Z66's
+// `sandboxed` is the per-preset decision whether a v2 step runs inside the tool-shell sandbox — a measured decision
+// (HX-Q-gate-sandboxed), not a guessed one: the shipped default is false (the step runs on the host as v1 does), and the
+// verify runner refuses a preset whose value is true until the measurement decides it. The shipped families are dotnet and
+// rust. The operator's copy in the lean-worker config directory ADDS families, presets and named locks (it never replaces
+// or removes a shipped one: a name both files hold refuses). No chain is built in. Strict (StrictJson, schema 1).
 
 using System.Text.Json.Nodes;
 
@@ -15,7 +17,7 @@ internal sealed class VerifyPresets
 
     private readonly Dictionary<string, Preset> _presets = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Family> _families = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _locks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _locks = new(StringComparer.Ordinal);
 
     private VerifyPresets()
     {
@@ -40,7 +42,18 @@ internal sealed class VerifyPresets
 
     public bool HasFamily(string name) => _families.ContainsKey(name);
 
-    public bool HasLock(string name) => _locks.Contains(name);
+    public bool HasLock(string name) => _locks.ContainsKey(name);
+
+    /// <summary>
+    /// The scope a named lock was declared with (<c>machine</c> or <c>repository</c>) — what the verify runner places
+    /// the lock by (Z60: "the lock and sandbox its step needs"). A lock no file defined refuses.
+    /// </summary>
+    public string LockScope(string name)
+    {
+        return _locks.TryGetValue(name, out string? scope)
+            ? scope
+            : throw new LaunchException($"the lock \"{ContextLine.Escape(name)}\" is not one verify-presets.json defines");
+    }
 
     public IEnumerable<string> FamilyNames => _families.Keys.Order(StringComparer.Ordinal);
 
@@ -57,7 +70,7 @@ internal sealed class VerifyPresets
             JsonObject l = value as JsonObject ?? throw ConfigShape.Wrong(file, $"locks.{name}", "an object", value);
             ConfigShape.Keys(l, file, $"locks.{name}", "scope");
             _ = ConfigShape.Enum(l, "scope", file, $"locks.{name}", "machine", "repository");
-            if (!_locks.Add(name))
+            if (!_locks.TryAdd(name, l["scope"]!.GetValue<string>()))
             {
                 throw new LaunchException($"{ContextLine.Escape(file)}: the lock \"{ContextLine.Escape(name)}\" is already defined (the operator's file adds locks, it does not replace one)");
             }
@@ -99,7 +112,7 @@ internal sealed class VerifyPresets
 
     private Preset ParsePreset(string id, string family, JsonObject p, string file, string path)
     {
-        ConfigShape.Keys(p, file, path, "argv", "tiers", "affected", "failure", "report", "commands", "lock", "sandbox");
+        ConfigShape.Keys(p, file, path, "argv", "tiers", "affected", "failure", "report", "commands", "lock", "sandbox", "sandboxed");
         List<string> argv = ConfigShape.StrList(p, "argv", file, path) ?? throw new LaunchException($"{ContextLine.Escape(file)}: {path}.argv is required");
         List<string> tiers = ConfigShape.StrList(p, "tiers", file, path, 2, (t, w) => _ = t is "fast" or "full" ? 0 : throw new LaunchException($"{w} must be fast or full")) ?? throw new LaunchException($"{ContextLine.Escape(file)}: {path}.tiers is required");
         List<string>? affected = ParseAffected(p, file, path);
@@ -107,12 +120,17 @@ internal sealed class VerifyPresets
         string report = ConfigShape.Enum(p, "report", file, path, "exit-code", "trx", "junit-xml", "text") ?? throw new LaunchException($"{ContextLine.Escape(file)}: {path}.report is required");
         List<string> commands = ConfigShape.StrList(p, "commands", file, path) ?? throw new LaunchException($"{ContextLine.Escape(file)}: {path}.commands is required");
         string? lockName = p["lock"] is null ? null : ConfigShape.Str(p, "lock", file, path);
-        if (lockName is not null && !_locks.Contains(lockName))
+        if (lockName is not null && !_locks.ContainsKey(lockName))
         {
             throw new LaunchException($"{ContextLine.Escape(file)}: {path}.lock names \"{ContextLine.Escape(lockName)}\", which no verify-presets.json defines under locks");
         }
 
-        return new Preset(id, family, argv, tiers, affected, failure, report, commands, lockName, ParseSandbox(p, file, path));
+        // Z66: the v2 sandbox decision is measured per preset (HX-Q-gate-sandboxed). The field is present with the
+        // shipped default (false: the step runs on the host, as v1 does); the verify runner refuses a preset whose
+        // value is true until the measurement decides one — the data parses, the behaviour waits.
+        bool sandboxed = ConfigShape.Bool(p, "sandboxed", file, path) ?? false;
+
+        return new Preset(id, family, argv, tiers, affected, failure, report, commands, lockName, ParseSandbox(p, file, path), sandboxed);
     }
 
     private static List<string>? ParseAffected(JsonObject p, string file, string path)

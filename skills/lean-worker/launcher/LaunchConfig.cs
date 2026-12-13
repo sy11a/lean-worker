@@ -94,6 +94,23 @@ internal sealed class LaunchConfig
     public JsonObject? RoleProfile(string? role) => _repo?.RoleProfile(role ?? "code");
 
     /// <summary>
+    /// Z65: the verify pipeline's gate spec — this launcher calling <c>verify --tier fast</c> after a worker, its report
+    /// under the runs root's <c>inbox/</c> (the runs root absolutized here, so the caller passes what it holds). Null
+    /// when the repository has no file or its effective pipeline is empty: no gate, as today. The gate's chain and trust
+    /// checks are unchanged.
+    /// </summary>
+    public GateSpec? VerifyGate(string workspaceRoot, string runsRoot)
+    {
+        if (_repo is null)
+        {
+            return null;
+        }
+
+        string runsRootAbsolute = Path.GetFullPath(Path.IsPathFullyQualified(runsRoot) ? runsRoot : Path.Combine(workspaceRoot, runsRoot));
+        return GateSpec.FromPipeline(_repo, runsRootAbsolute);
+    }
+
+    /// <summary>
     /// Z3: an unknown model or family refuses before any side effect.
     /// </summary>
     public void CheckModels(PriceBook prices, ModelChain models) => _repo?.CheckModels(prices, models);
