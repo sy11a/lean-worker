@@ -78,9 +78,14 @@ internal sealed class LaunchConfig
     public EffectiveRole? Role(string? name) => _repo?.Role(name ?? "code");
 
     /// <summary>
-    /// The paths the repository's effective <c>tests</c> role declares (Z56), or null when it declares none.
+    /// Z56: the paths the repository's effective <c>tests</c> role declares, or null when it declares none.
     /// </summary>
     public IReadOnlyList<string>? TestsPaths() => Role("tests")?.Paths;
+
+    /// <summary>
+    /// The effective worktree policy (Z30, Z35; lookup, Z10 per key), or null when the repository has no file.
+    /// </summary>
+    internal (string? Default, string? Base, string? PullRequest)? WorktreePolicy() => _repo?.WorktreePolicy();
 
     /// <summary>
     /// The effective <c>review.crossFamily</c> (lookup, Z10: the first tier that sets it), or null.

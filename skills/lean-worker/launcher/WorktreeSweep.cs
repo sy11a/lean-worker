@@ -63,6 +63,7 @@ internal static class WorktreeSweep
     private const string InUse = "in-use";
     private const string Young = "young";
     private const string Missing = "missing";
+    private const string TrainHeld = "train-held";
 
     /// <summary>
     /// The usage of the mode, printed by <c>--help</c>.
@@ -76,7 +77,9 @@ internal static class WorktreeSweep
           --apply                remove the worktrees that may go (the default is a dry run)
           --help, -h             print this text
         One line per linked worktree: REMOVE|KEEP <reason> <path>.
-        Reasons: merged, landed, dirty, unmerged, locked, protected, nested, in-use, young, missing.
+        Reasons: merged, landed, dirty, unmerged, locked, protected, nested, in-use, young, missing, train-held.
+        A keyed worktree (a train's, the worktree policy Z35) goes when its branch is merged and no run holds
+        its claim, whatever its age while the train is open; every other worktree must also be old enough.
         """;
 
     /// <summary>
@@ -376,15 +379,7 @@ internal static class WorktreeSweep
         foreach (Worktree worktree in repo.Worktrees.Skip(1))
         {
             Decision decision = await DecideAsync(repo.Path, worktree, options, defaultBranch, allPaths, workingDirectories, cutoff).ConfigureAwait(false);
-            if (decision.Action is Remove && options.Apply && decision.Reason is not Missing)
-            {
-                // Right before the removal the world may have moved: a process may work in the worktree now.
-                if (IsInUse(worktree.Path, ProcessDirectories()))
-                {
-                    decision = new Decision(Keep, InUse, worktree.Path);
-                }
-            }
-
+            decision = ReChecked(repo.Path, worktree, decision, options);
             await Console.Out.WriteLineAsync($"{decision.Action} {decision.Reason} {decision.Path}").ConfigureAwait(false);
             total++;
             if (decision.Action is not Remove)
@@ -398,23 +393,9 @@ internal static class WorktreeSweep
             }
 
             removable++;
-            if (!options.Apply)
+            if (options.Apply && decision.Reason is not Missing)
             {
-                continue;
-            }
-
-            if (decision.Reason is Missing)
-            {
-                // The folder is gone: there is nothing to remove, the prune drops the record.
-                continue;
-            }
-
-            if (await RemoveAsync(repo.Path, worktree.Path).ConfigureAwait(false))
-            {
-                // The worktree is gone: .worktrees/<repository> and .worktrees go with it while they
-                // are empty, the same way a run's own removal takes them (issue #157). The layout is
-                // the swept repository's own; nothing is reported, the total counts worktrees only.
-                WorktreeRun.RemoveEmptyLayoutFolders(repo.Path, worktree.Path);
+                await RemoveWithBookkeepingAsync(repo.Path, worktree.Path).ConfigureAwait(false);
             }
         }
 
@@ -427,9 +408,48 @@ internal static class WorktreeSweep
     }
 
     /// <summary>
-    /// Whether the worktree may go, and why it stays when it may not. A worktree goes when it is not the main
-    /// one, not locked, not protected, not the home of another worktree, clean, its branch landed in the
-    /// default branch, no process works in it and it is old enough.
+    /// Right before a removal the world may have moved: a process may work in the worktree now — or another
+    /// run may have taken the train's claim (Z35), which the keyed rule reads instead of the process
+    /// directories. A worktree that became busy stays, under the reason that says which.
+    /// </summary>
+    private static Decision ReChecked(string repo, Worktree worktree, Decision decision, SweepOptions options)
+    {
+        if (decision.Action is not Remove || !options.Apply || decision.Reason is Missing)
+        {
+            return decision;
+        }
+
+        string? claim = WorktreeTrain.ClaimPathIfKeyed(repo, worktree.Path);
+        if (claim is not null)
+        {
+            return WorktreeTrain.ClaimHeld(claim) ? new Decision(Keep, TrainHeld, worktree.Path) : decision;
+        }
+
+        return IsInUse(worktree.Path, ProcessDirectories()) ? new Decision(Keep, InUse, worktree.Path) : decision;
+    }
+
+    /// <summary>
+    /// Removes the worktree; when it is gone, its bookkeeping goes with it: a keyed worktree's claim file
+    /// (Z35), then the empty layout folders (.worktrees/&lt;repository&gt; and .worktrees, the same way a run's
+    /// own removal takes them, issue #157). The layout is the swept repository's own; nothing is reported,
+    /// the total counts worktrees only.
+    /// </summary>
+    private static async Task RemoveWithBookkeepingAsync(string repo, string worktreePath)
+    {
+        if (!await RemoveAsync(repo, worktreePath).ConfigureAwait(false))
+        {
+            return;
+        }
+
+        WorktreeTrain.RemoveClaim(repo, worktreePath);
+        WorktreeRun.RemoveEmptyLayoutFolders(repo, worktreePath);
+    }
+
+    /// <summary>
+    /// Whether the worktree may go, and why it stays when it may not. The safety rules first — a locked, a
+    /// protected one, the home of another worktree — then the keyed rule (Z35) for a train's worktree and the
+    /// ordinary one for every other: clean, its branch landed in the default branch, no process works in it
+    /// and it is old enough.
     /// </summary>
     private static async Task<Decision> DecideAsync(string repo, Worktree worktree, SweepOptions options,
         string? defaultBranch, HashSet<string> allPaths, HashSet<string> workingDirectories, DateTime cutoff)
@@ -455,6 +475,19 @@ internal static class WorktreeSweep
             return new Decision(Remove, Missing, worktree.Path);
         }
 
+        string? claim = WorktreeTrain.ClaimPathIfKeyed(repo, worktree.Path);
+        return claim is not null
+            ? await KeyedDecisionAsync(repo, worktree, defaultBranch, claim).ConfigureAwait(false)
+            : await OrdinaryDecisionAsync(repo, worktree, defaultBranch, workingDirectories, cutoff).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The ordinary rule: work left in the tree (a rebase, a merge, a dirty status) and an unmerged branch
+    /// keep the worktree, so does a process working in it, and a young one keeps too (the age rule).
+    /// </summary>
+    private static async Task<Decision> OrdinaryDecisionAsync(string repo, Worktree worktree,
+        string? defaultBranch, HashSet<string> workingDirectories, DateTime cutoff)
+    {
         if (await InProgressAsync(worktree.Path).ConfigureAwait(false))
         {
             // A rebase, a merge, a cherry-pick, a revert or a bisect runs there: the work is in progress.
@@ -467,7 +500,7 @@ internal static class WorktreeSweep
             return new Decision(Keep, Dirty, worktree.Path);
         }
 
-        string landed = await LandedAsync(repo, worktree, defaultBranch).ConfigureAwait(false);
+        string landed = await LandedAsync(repo, worktree, defaultBranch, claim: null).ConfigureAwait(false);
         if (landed is Unmerged)
         {
             return new Decision(Keep, Unmerged, worktree.Path);
@@ -478,10 +511,48 @@ internal static class WorktreeSweep
             return new Decision(Keep, InUse, worktree.Path);
         }
 
+        return await AgedDecisionAsync(worktree, landed, cutoff).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The age rule of an ordinary worktree: a young one stays, an old enough one goes, its branch landed
+    /// (the reason names the landing: merged into the default branch, or landed by a squash merge). A keyed
+    /// worktree never reaches this: its own rule has no age (Z35).
+    /// </summary>
+    private static async Task<Decision> AgedDecisionAsync(Worktree worktree, string landed, DateTime cutoff)
+    {
         DateTime last = await LastChangeAsync(worktree.Path).ConfigureAwait(false);
-        if (last > cutoff)
+        return last > cutoff ? new Decision(Keep, Young, worktree.Path) : new Decision(Remove, landed, worktree.Path);
+    }
+
+    /// <summary>
+    /// The keyed rule (Z35): work left in the tree (a rebase or a dirty status) and an unmerged branch keep
+    /// the worktree; a run that holds the claim keeps it (<c>train-held</c> — the claim is the train's one
+    /// run at a time, Z31); a merged branch beside a free claim lets the worktree go, whatever its age —
+    /// never by age while the train is open.
+    /// </summary>
+    private static async Task<Decision> KeyedDecisionAsync(string repo, Worktree worktree, string? defaultBranch, string claim)
+    {
+        if (await InProgressAsync(worktree.Path).ConfigureAwait(false))
         {
-            return new Decision(Keep, Young, worktree.Path);
+            return new Decision(Keep, Dirty, worktree.Path);
+        }
+
+        string? status = await Git.RunAsync(worktree.Path, "--no-optional-locks", "status", "--porcelain").ConfigureAwait(false);
+        if (status?.Trim().Length is not 0)
+        {
+            return new Decision(Keep, Dirty, worktree.Path);
+        }
+
+        string landed = await LandedAsync(repo, worktree, defaultBranch, claim).ConfigureAwait(false);
+        if (landed is Unmerged)
+        {
+            return new Decision(Keep, Unmerged, worktree.Path);
+        }
+
+        if (WorktreeTrain.ClaimHeld(claim))
+        {
+            return new Decision(Keep, TrainHeld, worktree.Path);
         }
 
         return new Decision(Remove, landed, worktree.Path);
@@ -560,9 +631,11 @@ internal static class WorktreeSweep
     /// <summary>
     /// Whether the branch of the worktree landed in the default branch: its head is an ancestor of it, or every
     /// file the branch changed since the merge base is the same there (a squash merge). Anything else is
-    /// unmerged, and an empty file list is no landing at all.
+    /// unmerged, and an empty file list is no landing at all. A keyed worktree whose branch never left the
+    /// merge base holds no landing of its own, and a claim that holds a run which did not end success keeps
+    /// the tree: the sweep does not take the hold's worktree and claim file away (Z34 — the hold survives).
     /// </summary>
-    private static async Task<string> LandedAsync(string repo, Worktree worktree, string? defaultBranch)
+    private static async Task<string> LandedAsync(string repo, Worktree worktree, string? defaultBranch, string? claim)
     {
         if (defaultBranch is null)
         {
@@ -572,6 +645,12 @@ internal static class WorktreeSweep
         Git.Result? ancestor = await Git.RunResultAsync(repo, "merge-base", "--is-ancestor", worktree.Head, defaultBranch).ConfigureAwait(false);
         if (ancestor?.ExitCode is 0)
         {
+            if (claim is not null && await AtCommonBaseAsync(repo, worktree, defaultBranch).ConfigureAwait(false)
+                && WorktreeTrain.HoldsFailedRun(claim))
+            {
+                return Unmerged;
+            }
+
             return Merged;
         }
 
@@ -588,6 +667,16 @@ internal static class WorktreeSweep
         }
 
         return await SameFilesAsync(repo, worktree.Head, defaultBranch, files).ConfigureAwait(false) ? Landed : Unmerged;
+    }
+
+    /// <summary>
+    /// Whether the worktree's head is the merge base itself: the branch's tip is the commit the two branches
+    /// share, so the branch never moved past the point it and the default branch branched from.
+    /// </summary>
+    private static async Task<bool> AtCommonBaseAsync(string repo, Worktree worktree, string defaultBranch)
+    {
+        string? common = await Git.RunAsync(repo, "merge-base", worktree.Head, defaultBranch).ConfigureAwait(false);
+        return common?.Trim().Equals(worktree.Head, StringComparison.Ordinal) is true;
     }
 
     /// <summary>
