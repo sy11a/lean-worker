@@ -252,8 +252,8 @@ public sealed class Opencode2InstallTests : IDisposable
     }
 
     [Fact]
-    public async Task With_the_shipped_empty_list_every_version_is_refusedAsync() =>
-        Assert.Contains("accepts: none yet", (await RefusedAsync(versions: OpencodeVersions.Shipped())).Message, StringComparison.Ordinal);
+    public async Task With_the_shipped_list_only_2_4_2_is_acceptedAsync() =>
+        Assert.Contains("accepts: 2.4.2", (await RefusedAsync("2.4.3", OpencodeVersions.Shipped())).Message, StringComparison.Ordinal);
 
     [Fact]
     public async Task An_accepted_version_with_no_valid_integrity_is_refused_before_any_downloadAsync()
