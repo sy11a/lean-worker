@@ -43,6 +43,14 @@ internal sealed class LaunchRun
     // evidence block record.
     private WorktreeRun? _worktree;
 
+    // The train this run works in (the worktree policy, Z30-Z35): the key the keyed worktree is declared by
+    // (--worktree-key, else the scope the task declares), and the pull-request unit the repository names
+    // (worktree.pullRequest, train by default). Null for a launch without a key: today's --worktree and
+    // checkout runs. The claim itself is held on the options (one launch, many rounds, one claim), and the
+    // run never decides over a train's worktree (Z35) — the sweep does, on merge.
+    private string? _trainKey;
+    private string? _trainPullRequest;
+
     // ResolvePriceBookAndChain (price book + context line + runtime policy + chain), before the worktree
     private PriceBook? _prices;
     private readonly List<string> _notes = [];
@@ -488,15 +496,31 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
-    /// The worktree the run owns (--worktree): created before the worker starts, and the workspace
-    /// root from then on, so the worker, the write scope and the gate all work in it. The run's own
-    /// bookkeeping stays in the repository the launcher was called in: the run directory, the ledger
-    /// and the profiles are read from there, so the ledger holds one row per run.
+    /// The worktree the run works in: created before the worker starts, and the workspace root from then on,
+    /// so the worker, the write scope and the gate all work in it. The run's own bookkeeping stays in the
+    /// repository the launcher was called in: the run directory, the ledger and the profiles are read from
+    /// there, so the ledger holds one row per run.
+    /// A keyed launch (Z30) works in the train's worktree: the key (--worktree-key, else the scope the task
+    /// declares, else nothing) names the worktree and its branch, the claim is taken before anything of the
+    /// train is touched (Z31, busy refuses exit 2), a failed predecessor holds the train until this launch
+    /// names it (Z34), and the worktree is created from the base on first use and reused after. Without a
+    /// key the policy's default applies (Z30): checkout — the workspace as it is — or task, a run-owned
+    /// worktree that goes when it is left empty (today's <c>--worktree</c> machinery).
     /// </summary>
     private async Task PrepareWorktreeAsync()
     {
+        _trainKey = await ResolveWorktreeKeyAsync().ConfigureAwait(false);
+        _ = _o.Worktree is not null && _trainKey is not null ? throw new LaunchException(
+            "--worktree cannot be combined with a worktree key (--worktree-key or the task's scope line): a key names its worktree and its branch (Z30)") : 0;
+        if (_trainKey is not null)
+        {
+            await PrepareTrainAsync().ConfigureAwait(false);
+            return;
+        }
+
         if (_o.Worktree is null)
         {
+            await PreparePolicyWorktreeAsync().ConfigureAwait(false);
             return;
         }
 
@@ -510,17 +534,132 @@ internal sealed class LaunchRun
     }
 
     /// <summary>
+    /// The launch's worktree key (Z30): <c>--worktree-key</c> (its character rule was checked when the
+    /// options were read), else the scope the task declares — a <c>scope:</c> line in the task's text, the
+    /// same declaration the backlog adapter reads; a declared token that fails the key's character rule
+    /// refuses (exit 2) — else null (the policy's default applies).
+    /// </summary>
+    private async Task<string?> ResolveWorktreeKeyAsync() =>
+        Workspace.Key(_o.WorktreeKey, await DeclaredTaskTextAsync().ConfigureAwait(false));
+
+    /// <summary>
+    /// The task text the worktree key is read from: a gate round builds on round 1's original task; a
+    /// continuation on the run it continues (its task.md, already read); a fresh launch on the task file
+    /// (validated to exist before this runs). Null when the launch has no task text yet.
+    /// </summary>
+    private async Task<string?> DeclaredTaskTextAsync()
+    {
+        if (GateContext is not null)
+        {
+            return GateContext.OriginalTask;
+        }
+
+        if (_o.ContinueFrom is not null)
+        {
+            return _prevTask;
+        }
+
+        return _o.TaskFile is null ? null : await File.ReadAllTextAsync(_o.TaskFile, Json.Utf8, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The train (Z30-Z35): the claim is taken first — a busy key refuses before anything of the train is
+    /// touched (Z31) — then a failed predecessor's hold is checked (Z34), and only then the worktree is
+    /// created from the base on first use or reused. Later rounds of the gate chain keep round 1's claim
+    /// (held on the options) and reuse the worktree it created.
+    /// </summary>
+    private async Task PrepareTrainAsync()
+    {
+        string key = _trainKey!;
+        _invokingRoot = _workspaceRoot;
+        string setup = Path.Combine(_invokingRoot, ".lean-worker");
+        (_, string? policyBase, string? pullRequest) = _config.WorktreePolicy() ?? default;
+        _trainPullRequest = pullRequest;
+        _worktree = await Workspace.KeyedWorktreeAsync(_o, _invokingRoot, key, _o.WorktreeBase ?? policyBase, setup, GateContext is not null).ConfigureAwait(false);
+        _workspaceRoot = _worktree.WorktreePath;
+        _notes.Add(EvidenceBlock.OneLine($"worktree {_worktree.WorktreePath} (branch {_worktree.Branch}, from {_worktree.Base}, key {key})"));
+        _notes.AddRange(_worktree.ContinueNote is { Length: > 0 } note ? [EvidenceBlock.OneLine(note)] : []);
+    }
+
+    /// <summary>
+    /// A launch without a key (Z30): the policy's <c>default</c> decides — <c>checkout</c> (or nothing set)
+    /// keeps the workspace as it is (today's default), <c>task</c> gives the run a worktree of its own that
+    /// goes when it is left empty: the same machinery as <c>--worktree</c>, the branch and the folder named
+    /// after the run. A repository without config.json has no policy: checkout.
+    /// </summary>
+    private async Task PreparePolicyWorktreeAsync()
+    {
+        (string? policyDefault, string? policyBase, _) = _config.WorktreePolicy() ?? default;
+        if (policyDefault is not "task")
+        {
+            return;
+        }
+
+        string? name = PolicyRunName();
+        _ = name is { Length: > 0 } ? 0 : throw new LaunchException(
+            "worktree.default task gives the run a worktree of its own, and the run has no name for one: pass --name <name> (Z30)");
+        string branch = Launcher.SafeName(name);
+        _invokingRoot = _workspaceRoot;
+        string setup = Path.Combine(_invokingRoot, ".lean-worker");
+        string baseRef = await WorktreeRun.PolicyBaseRefAsync(_invokingRoot, _o.WorktreeBase ?? policyBase).ConfigureAwait(false);
+        _worktree = GateContext is not null
+            ? await WorktreeRun.ReuseAsync(_invokingRoot, branch, baseRef, name, setup).ConfigureAwait(false)
+            : await WorktreeRun.CreateAsync(_invokingRoot, branch, baseRef, name, setup).ConfigureAwait(false);
+        _workspaceRoot = _worktree.WorktreePath;
+        _notes.Add(EvidenceBlock.OneLine($"worktree {_worktree.WorktreePath} (branch {_worktree.Branch}, from {_worktree.Base})"));
+        _notes.AddRange(_worktree.ContinueNote is { Length: > 0 } note ? [EvidenceBlock.OneLine(note)] : []);
+    }
+
+    /// <summary>
+    /// The name a policy task worktree is named after, derived the way the run dir's name is (PrepareTaskAsync):
+    /// --name, else the task file's folder name, else the continued run's name, else the gate round's.
+    /// </summary>
+    private string? PolicyRunName()
+    {
+        if (GateContext is not null)
+        {
+            return $"{GateContext.OriginalName}-gate{GateContext.Round.ToString(CultureInfo.InvariantCulture)}";
+        }
+
+        if (_o.Name is { Length: > 0 } given)
+        {
+            return given;
+        }
+
+        if (_o.TaskFile is not null)
+        {
+            string folder = Path.GetDirectoryName(Path.GetFullPath(_o.TaskFile))!;
+            return Path.GetFileName(folder) is { Length: > 0 } folderName ? folderName : folder;
+        }
+
+        return _o.ContinueFrom is not null ? Json.Str(_prevSummary, "name") ?? "continuation" : null;
+    }
+
+    /// <summary>
     /// The worktree after the worker: it goes when it holds no change and its branch no commit
     /// beyond the base, and it stays otherwise. A gate chain that continues keeps it for the next
     /// round. A run that touched the repository's own git metadata keeps it as well: the decision
     /// runs git over that repository, and a worker that planted a clean filter there would have it
-    /// run under the decision (issue #114).
+    /// run under the decision (issue #114). A train's worktree (Z35) is never decided over by the
+    /// run: it stays, and the sweep removes it when its branch is merged and no run holds its claim;
+    /// the claim is released when the chain's last round ends.
     /// </summary>
     private async Task FinishWorktreeAsync()
     {
         WorktreeRun? worktree = _worktree;
         if (worktree is null || worktree.Action.Length > 0)
         {
+            return;
+        }
+
+        if (_trainKey is not null)
+        {
+            worktree.KeepForTrain();
+            if (!ContinuesChain)
+            {
+                await Workspace.ReleaseClaimAsync(_o, _trainKey, worktree.WorktreePath, worktree.Branch, RunDir, _status).ConfigureAwait(false);
+            }
+
             return;
         }
 
@@ -551,11 +690,25 @@ internal sealed class LaunchRun
     /// that dies before the worker leaves the worktree behind as well. A launch that died before
     /// the after-worker pass could say whether the run touched the repository's own git metadata
     /// keeps it as "unverified": nothing may be decided over a repository the launcher cannot
-    /// vouch for (issue #114).
+    /// vouch for (issue #114). A train's worktree is never decided over (Z35); the claim is
+    /// released, and a run with a run dir has its end recorded first (Z34).
     /// </summary>
     private async Task FinishWorktreeOnFailureAsync()
     {
         WorktreeRun? worktree = _worktree;
+        if (_trainKey is not null)
+        {
+            worktree?.KeepForTrain();
+            await Workspace.ReleaseClaimAsync(_o, _trainKey, worktree?.WorktreePath ?? _workspaceRoot, worktree?.Branch ?? string.Empty,
+                RunDir, _status).ConfigureAwait(false);
+            if (worktree is not null)
+            {
+                await Console.Error.WriteLineAsync($"worktree: {worktree.Action} {EvidenceBlock.OneLine(worktree.Reason)} {EvidenceBlock.OneLine(worktree.WorktreePath)}").ConfigureAwait(false);
+            }
+
+            return;
+        }
+
         if (worktree is null)
         {
             return;
@@ -3246,6 +3399,13 @@ internal sealed class LaunchRun
             _summary["refused"] = refused;
         }
 
+        if (_o.AfterRun is { } after)
+        {
+            // Z34: the run this launch follows on its worktree key (a failed run held the train until this
+            // launch named it); absent for every other run.
+            _summary["after_run"] = after;
+        }
+
         if (StateRecord)
         {
             // Spec T6: when a v2 run's record was closed (UTC), the age `sweep-runs` measures; absent for every other run.
@@ -3337,13 +3497,22 @@ internal sealed class LaunchRun
             return null;
         }
 
-        return new JsonObject
+        JsonObject section = new()
         {
             ["path"] = _worktree.WorktreePath,
             ["branch"] = _worktree.Branch,
             ["action"] = _worktree.Action,
             ["reason"] = _worktree.Reason,
         };
+        if (_trainKey is not null)
+        {
+            // Z30, Z35: the key the train is declared by and the pull-request unit the repository names
+            // (train by default — one pull request per key). Only a keyed run carries them.
+            section["key"] = _trainKey;
+            section["pull_request"] = _trainPullRequest ?? "train";
+        }
+
+        return section;
     }
 
     private JsonNode? BuildGateSection()

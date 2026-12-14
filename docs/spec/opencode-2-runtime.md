@@ -2683,18 +2683,18 @@ map of Z64, the repository's file only) and the presets' `sandboxed` (Z66's meas
 
 ### 16.4 The worktree policy (#321)
 
-- **Z30** A launch's worktree key is `--worktree-key <k>`, else the scope the adapter read; without one the policy's
+- **Z30** *(slice 7)* A launch's worktree key is `--worktree-key <k>`, else the scope the adapter read; without one the policy's
   `default` applies (`checkout`: the workspace as it is; `task`: a run-owned worktree that goes when it is left
   empty). The key names the worktree and its branch, matches I1's character rule, and the worktree is created from
   `base` on first use. (D32) `unit`
-- **Z31** A keyed worktree admits one run at a time: the launch takes a claim (an exclusive `flock` through
+- **Z31** *(slice 7)* A keyed worktree admits one run at a time: the launch takes a claim (an exclusive `flock` through
   `HeldFile`, as I3's track lock) and a second launch on the same key refuses as busy (exit 2). (D32) `unit`
-- **Z32** A train is declared by its key. Nothing is inferred from a dependency graph. (D32) `unit`
-- **Z33** A run in a shared worktree is judged on its own delta: the write scope's before-and-after snapshots
+- **Z32** *(slice 7)* A train is declared by its key. Nothing is inferred from a dependency graph. (D32) `unit`
+- **Z33** *(slice 7)* A run in a shared worktree is judged on its own delta: the write scope's before-and-after snapshots
   (`WriteScope`), and for a git-writing run its launch sha (`GitImport`). (D32) `unit`
-- **Z34** After a run that did not end `success`, the next launch on the key refuses until it names that run
+- **Z34** *(slice 7)* After a run that did not end `success`, the next launch on the key refuses until it names that run
   (`--after <run>`), recorded in the new run. The launcher never resets a worktree. (D32) `unit`
-- **Z35** One pull request per key unless the repository says `task`; the sweep removes a keyed worktree when its
+- **Z35** *(slice 7)* One pull request per key unless the repository says `task`; the sweep removes a keyed worktree when its
   branch is merged and no run holds its claim, never by age while the train is open. (D32) `unit`
 
 ### 16.5 Worker runs attached to the orchestrator's session (#322, with #277)

@@ -608,6 +608,34 @@ free to read and registered to write — a `backlog.repository` that is not the 
 executable resolved outside the repository (the same discipline as the wake's msg-relay). A `--task <file>`
 launch does not pass this door and is not refused.
 
+## Worktree policy (Z30-Z35)
+
+A launch can work in a **train's worktree** instead of the checkout: `--worktree-key <k>` names it. The key is
+`<repo>` or `<repo>/<name>` (each part 1 to 64 characters of A-Z, a-z, 0-9 and `._-`), it names the worktree
+and its branch, and the worktree is created from the base on first use and reused after. Without the flag, the
+task's own `scope:` line names the key (the same line the backlog adapter reads); without either, the
+repository's `worktree.default` decides — `checkout` (the workspace as it is, today's default) or `task` (a
+run-owned worktree of its own that goes when the run leaves it empty, the machinery of `--worktree`). The base
+is `--worktree-base`, else `worktree.base` of `config.json`, else the default branch of origin.
+
+- **One run at a time (Z31).** The launch takes the train's claim before anything is touched; a second launch
+  on the same key refuses as busy (exit 2). Parallel is between keys, never inside one. The claim is released
+  when the run ends.
+- **A train is its key (Z32).** Nothing is inferred from a dependency graph; the key is the only declaration.
+- **Judged on its own delta (Z33).** A run in the shared tree is judged like any run: the write scope's
+  before-and-after snapshots tell its changes from what was already dirty, and a git-writing run lands its
+  commit against the sha the tree was at when it started. The claim is what keeps the tree single-run while
+  the gate judges it.
+- **A failed run holds the train (Z34).** After a run that did not end `success`, the next launch on the key
+  refuses until it names that run — `--after <run-dir>` — and the name is recorded in the new run. The
+  launcher never resets a worktree: the predecessor's work stays in the tree, whatever the failure was.
+- **The sweep law (Z35).** One pull request per key, unless the repository says `worktree.pullRequest: task`.
+  `sweep-worktrees` removes a keyed worktree when its branch is merged and no run holds its claim — never by
+  age while the train is open. After a merge the train reopens by dropping the merged branch (`git branch -d`)
+  or by naming a new key.
+
+The run's summary records the train (`worktree.key`, the pull-request unit) beside the usual worktree fields.
+
 ## Quota, costs and statistics
 
 When the user asks what is left on a subscription, or how much something cost, run the launcher's

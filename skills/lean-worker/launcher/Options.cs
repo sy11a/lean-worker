@@ -61,10 +61,24 @@ internal sealed class Options
                                      directory's tree (#120): the worker, the write scope and the gate run there;
                                      a task placed in another tree's launcher state refuses (exit 2, naming both)
           --worktree <branch>        run the worker in a new worktree of this repository, created from
-                                     --worktree-base (needs --name) at <parent>/.worktrees/<repo>/<name>;
-                                     the worktree is removed again when the run leaves it empty
-          --worktree-base <ref>      the ref the new worktree is branched from (default: the default
-                                     branch of origin, the one the sweep compares the worktrees against)
+                                      --worktree-base (needs --name) at <parent>/.worktrees/<repo>/<name>;
+                                      the worktree is removed again when the run leaves it empty
+          --worktree-base <ref>      the ref the new worktree is branched from (default: worktree.base of
+                                      config.json, else the default branch of origin, the one the sweep
+                                      compares the worktrees against)
+          --worktree-key <k>         run the worker in the train's worktree named by this key (Z30): the key
+                                      names the worktree and its branch (<repo> or <repo>/<name>, I1's
+                                      character rule), the worktree is created from --worktree-base on
+                                      first use and reused after; one run at a time (a second launch on the
+                                      key refuses as busy, exit 2), a failed run holds the train until a
+                                      launch names it (--after <run>), and the sweep removes the worktree
+                                      when its branch is merged and no run holds its claim. Without a key
+                                      the task's `scope:` line names it; without either the worktree
+                                      policy's default applies (checkout: the workspace as it is; task: a
+                                      run-owned worktree that goes when it is left empty)
+          --after <run>              the run this launch follows on its worktree key (Z34): after a run that
+                                      did not end success the next launch on the key refuses until it names
+                                      that run; the named run is recorded in this one
           --claude-settings <file>   passed to claude as --settings (e.g. an apiKeyHelper for --bare)
           --timeout-minutes <n>      kill the worker after n minutes (default 60)
           --report-max-chars <n>     truncate the printed report (default 6000)
@@ -513,6 +527,21 @@ internal sealed class Options
     public string? Worktree;
     public string? WorktreeBase;
 
+    // The worktree key of the launch (--worktree-key, Z30): names the worktree and its branch, I1's character
+    // rule (checked here, so a bad key refuses before anything starts). Null: the scope the task declares,
+    // else the worktree policy's default.
+    public string? WorktreeKey;
+
+    // The run this launch follows on its worktree key (--after, Z34): a failed run on the key holds the
+    // train until a launch names it; the named run is recorded in this run.
+    public string? AfterRun;
+
+    // The held claim of the launch's keyed worktree (Z31): taken by round 1 and held across the gate chain's
+    // rounds — one run on the key at a time, the chain included — and released when the chain's last round
+    // ends (or the launch fails). Null for a launch without a key. Carried on the options the way the read
+    // config is (one launch, many rounds).
+    internal FileStream? TrainClaim;
+
     // The workspace a --task launch runs in (--workspace, #120): the explicit override of the
     // launcher's working directory. Null: the workspace follows the cwd.
     public string? WorkspaceOverride;
@@ -814,8 +843,10 @@ internal sealed class Options
     }
 
     /// <summary>
-    /// The worktree options: the branch the run owns and the ref it is branched from; the workspace
-    /// override of a <c>--task</c> launch (<c>--workspace</c>, #120).
+    /// The worktree options: the branch a run-owned worktree checks out and the ref it is branched from; the
+    /// worktree key of a train (Z30, I1's character rule, refused here before anything starts); the run a
+    /// launch follows on its key (--after, Z34); and the workspace override of a <c>--task</c> launch
+    /// (<c>--workspace</c>, #120).
     /// </summary>
     private bool TrySetWorktree(string arg, Func<string> next)
     {
@@ -823,6 +854,20 @@ internal sealed class Options
         {
             case "--worktree": { Worktree = next(); return true; }
             case "--worktree-base": { WorktreeBase = next(); return true; }
+            case "--worktree-key":
+                {
+                    string key = next();
+                    if (!OwnerKeys.ValidTrack(key))
+                    {
+                        throw new LaunchException("--worktree-key needs a key <repo> or <repo>/<name>, each part 1 to " +
+                                                  $"{OwnerKeys.TrackPartLength} characters of A-Z, a-z, 0-9 and ._- (the key names the worktree and its branch, Z30)");
+                    }
+
+                    WorktreeKey = key;
+                    return true;
+                }
+
+            case "--after": { AfterRun = next(); return true; }
             case "--workspace": { WorkspaceOverride = next(); return true; }
         }
 

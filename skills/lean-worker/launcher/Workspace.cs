@@ -278,6 +278,87 @@ internal static class Workspace
     }
 
     /// <summary>
+    /// The launch's worktree key (Z30): the explicit <paramref name="explicitKey"/> (its character rule was
+    /// checked when the options were read), else the scope the task declares — a <c>scope:</c> line's token in
+    /// the task's text, the one declaration the backlog adapter reads too — held to the key's character rule
+    /// (I1's; a declared token that fails it refuses, exit 2), else null: the worktree policy's default
+    /// applies. A train is declared by its key and by nothing else (Z32); nothing is inferred here.
+    /// </summary>
+    internal static string? Key(string? explicitKey, string? taskText)
+    {
+        if (explicitKey is not null)
+        {
+            return explicitKey;
+        }
+
+        string? declared = WorktreeTrain.DeclaredScope(taskText);
+        if (declared is null || WorktreeTrain.ValidKey(declared))
+        {
+            return declared;
+        }
+
+        throw new LaunchException($"the task declares scope \"{ContextLine.Escape(declared)}\", which is not a worktree key (a key is <repo> or "
+            + "<repo>/<name>, each part 1 to 64 characters of A-Z, a-z, 0-9 and ._-); name the key with --worktree-key or fix the task's scope line (Z30)");
+    }
+
+    /// <summary>
+    /// The keyed worktree of a train (Z30-Z35): the claim is taken first — one run on the key at a time (Z31),
+    /// a busy key refuses (exit 2) before anything of the train is touched — then a failed predecessor's hold
+    /// is checked (<c>--after</c>, Z34), and only then the worktree: created from the base on first use and
+    /// reused after. A later gate round keeps round 1's claim (held on <paramref name="o"/>) and reuses the
+    /// worktree it created. The base is <paramref name="baseRef"/> when given (--worktree-base), else the
+    /// repository's <c>worktree.base</c> as the caller resolved it, else the default branch.
+    /// </summary>
+    internal static async Task<WorktreeRun> KeyedWorktreeAsync(Options o, string repoRoot, string key, string? baseRef, string setup, bool reuse)
+    {
+        if (o.TrainClaim is null)
+        {
+            await WorktreeTrain.ClaimAsync(o, repoRoot, key, o.AfterRun).ConfigureAwait(false);
+        }
+
+        return await WorktreeTrain.WorktreeAsync(repoRoot, key, baseRef, setup, reuse).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Releases the train's claim when the run ends (Z31): the run's end is recorded in the claim's state
+    /// while the claim is still held — the last run on the key and the status it ended in (Z34; a launch with
+    /// no run dir has no run to record, and the claim's state stays as it was; an unstated status is an
+    /// error) — then the claim's stream is disposed and the flock with it. Never throws: a state that cannot
+    /// be written is a line on the error stream, and the next launch on the key reads what the file holds.
+    /// </summary>
+    internal static async Task ReleaseClaimAsync(Options o, string? key, string worktreePath, string branch, string runDir, string status)
+    {
+        FileStream? claim = o.TrainClaim;
+        if (claim is null)
+        {
+            return;
+        }
+
+        o.TrainClaim = null;
+        try
+        {
+            if (runDir.Length > 0 && key is not null)
+            {
+                string ended = status.Length > 0 ? status : "error";
+                await WorktreeTrain.WriteStateAsync(claim, new WorktreeTrain.State(key, worktreePath, branch, runDir, ended)).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            await Console.Error.WriteLineAsync($"worktree: the train's state could not be written: {EvidenceBlock.OneLine(ex.Message)}").ConfigureAwait(false);
+        }
+
+        try
+        {
+            await claim.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
+        {
+            // The flock dies with the process at the latest; nothing else is released here.
+        }
+    }
+
+    /// <summary>
     /// A relative task / continue-from path that does not exist under <paramref name="cwd"/> is
     /// retried against the git working tree containing it, so a repo-root-relative
     /// <c>.lean-worker/inbox/.../task.md</c> resolves from any subdirectory of the checkout.

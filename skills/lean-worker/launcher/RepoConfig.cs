@@ -441,6 +441,18 @@ internal sealed class RepoConfig
     public bool? CrossFamily() => Lookup().Select(t => t.Review?.CrossFamily).FirstOrDefault(v => v is not null);
 
     /// <summary>
+    /// The effective worktree policy (Z30, Z35; lookup per key, Z10): what a launch without a key gets
+    /// (<c>default</c>), the ref a keyed worktree is created from on first use (<c>base</c>), and the
+    /// pull-request unit of a train (<c>pullRequest</c>, train by default). Null where no tier set the key.
+    /// </summary>
+    internal (string? Default, string? Base, string? PullRequest) WorktreePolicy()
+    {
+        return (Lookup().Select(t => t.Worktree?.Default).FirstOrDefault(v => v is not null),
+                Lookup().Select(t => t.Worktree?.Base).FirstOrDefault(v => v is not null),
+                Lookup().Select(t => t.Worktree?.PullRequest).FirstOrDefault(v => v is not null));
+    }
+
+    /// <summary>
     /// Z70: the effective class globs (lookup per class, Z10: the operator's override fixes the repository's globs,
     /// the machine tier holds the minimum classes' defaults), keyed in name order. A class any tier names is here,
     /// even with an empty glob list (none by paths; the task sources may still name it).

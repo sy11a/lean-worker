@@ -376,6 +376,31 @@ internal sealed class WorktreeRun
     }
 
     /// <summary>
+    /// The ref the worktree of a launch without a key (the policy's <c>task</c> default, Z30) is branched
+    /// from: the named base (the policy's <c>worktree.base</c>, else <c>--worktree-base</c>), else the
+    /// default branch of origin — and, in a repository with no origin to name one, the commit the workspace
+    /// is at: the workspace as it is, in commit terms. An unborn HEAD (no commit at all) still refuses, as
+    /// every base that does not resolve does.
+    /// </summary>
+    public static async Task<string> PolicyBaseRefAsync(string repoRoot, string? baseRef)
+    {
+        if (baseRef is { Length: > 0 })
+        {
+            return baseRef;
+        }
+
+        string? defaultBranch = await WorktreeSweep.DefaultBranchAsync(repoRoot).ConfigureAwait(false);
+        if (defaultBranch is not null)
+        {
+            return defaultBranch;
+        }
+
+        string? head = await Git.RunAsync(repoRoot, "rev-parse", "HEAD").ConfigureAwait(false);
+        return head is { Length: > 0 } ? head.Trim()
+            : throw new LaunchException($"no default branch and no commit in {repoRoot}; name the base with worktree.base or --worktree-base <ref> (Z30)");
+    }
+
+    /// <summary>
     /// Refuses a <c>--worktree</c> name that is not a plain branch name, before git takes the name
     /// anywhere (issue #166). <c>git worktree add -b &lt;branch&gt;</c> hands the name as it is to
     /// <c>git branch</c>: a name like <c>--force</c> is read there as an option (git then makes a
@@ -589,6 +614,17 @@ internal sealed class WorktreeRun
     {
         Action = "kept";
         Reason = "chain";
+    }
+
+    /// <summary>
+    /// The worktree stays because it is a train's (the worktree policy, Z35): a keyed worktree is never
+    /// decided over by the run that used it — the sweep removes it when its branch is merged and no run
+    /// holds its claim, and the launcher never resets a worktree (Z34).
+    /// </summary>
+    public void KeepForTrain()
+    {
+        Action = "kept";
+        Reason = "train";
     }
 
     /// <summary>

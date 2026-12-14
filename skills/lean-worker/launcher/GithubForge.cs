@@ -33,9 +33,6 @@ internal sealed partial class GithubForge : IBacklog
     [GeneratedRegex(@"\A(?:https?://\S+/)?(?:(?:issues|pull)/)?(?<number>[0-9]+)\z", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
     private static partial Regex IssueId();
 
-    [GeneratedRegex(@"^[A-Za-z0-9._:-]{1,64}$", RegexOptions.None, matchTimeoutMilliseconds: 1000)]
-    private static partial Regex ScopeToken();
-
     /// <summary>
     /// How one call of the forge ended: its exit code and streams. A non-zero exit, a stream that cannot be
     /// read or a time limit is an unreadable answer — the caller refuses, never guesses.
@@ -281,21 +278,14 @@ internal sealed partial class GithubForge : IBacklog
     }
 
     /// <summary>
-    /// The scope the task declares (Z30's "the scope the adapter read"): a <c>scope:</c> line's token, or null.
+    /// The scope the task declares (Z30's "the scope the adapter read"): a <c>scope:</c> line's token, or
+    /// null. The one parse, shared with the launch's own read of a task's text (WorktreeTrain.DeclaredScope);
+    /// the token the adapter reports keeps the shape it has read since slice 6 — no slash in it, the launch
+    /// reads the key from the task's text itself, so a <c>scope: repo/name</c> line is the launch's key and
+    /// no token of the adapter's.
     /// </summary>
-    private static string? ScopeOf(string body)
-    {
-        foreach (string raw in body.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
-        {
-            string line = raw.TrimEnd('\r');
-            if (line.StartsWith("scope:", StringComparison.Ordinal) && line["scope:".Length..].Trim() is { Length: > 0 } token && ScopeToken().IsMatch(token))
-            {
-                return token;
-            }
-        }
-
-        return null;
-    }
+    private static string? ScopeOf(string body) =>
+        WorktreeTrain.DeclaredScope(body) is { } token && !token.Contains('/', StringComparison.Ordinal) ? token : null;
 
     private static LaunchException Unreadable(string what, Answer answer)
     {
