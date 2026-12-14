@@ -1,10 +1,13 @@
 # lean-worker
 
-A skill for orchestrating sessions in Claude Code and opencode. It runs one coding task in a separate,
-minimal-context worker: Claude Code
-(`claude -p`) or opencode (`opencode run`), on Claude or on other providers' models (GLM, DeepSeek,
-MiniMax). The orchestrating session gets back the worker's report together with its token
-usage and cost. Near its budget the worker writes a handoff instead of stopping blind, and a fresh
+A leg launcher for orchestration sessions: it runs one scoped coding task as a separate,
+minimal-context worker leg — Claude Code (`claude -p`) or opencode (`opencode run`; the opencode 2
+runtime is specced in `docs/spec/opencode-2-runtime.md` and exercised by the harness) — on Claude or
+other providers' models (GLM, DeepSeek), under a budget cap, a wall-clock cap and the repository's
+gates, with machine-readable evidence for every run (`status.json`, `summary.json`, `report.md`, the
+runs ledger). Per repository it configures roles and model chains, the verify and review pipelines,
+the worktree policy (a train's keyed worktree, one run at a time, one pull request per train) and the
+backlog forge. Near its budget the worker writes a handoff instead of stopping blind, and a fresh
 worker can pick the task up from it.
 
 > **Quick install through your agent:** in a Claude Code or opencode session in your project, say
