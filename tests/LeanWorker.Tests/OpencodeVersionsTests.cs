@@ -3,7 +3,7 @@ using Xunit;
 namespace LeanWorker.Tests;
 
 /// <summary>
-/// The accepted opencode 2 versions (spec V1, V2, section 13): the list shipped in the launcher is embedded and empty;
+/// The accepted opencode 2 versions (spec V1, V2, section 13): the list shipped in the launcher is embedded; V2 added 2.4.2 by the battery pull request;
 /// a version is accepted by exact ordinal string equality only (no range, no prefix, no case folding); the file's
 /// rules (schema 1, known keys, a version listed once).
 /// </summary>
@@ -21,10 +21,14 @@ public sealed class OpencodeVersionsTests
     // ---- the shipped list ----
 
     [Fact]
-    public void The_shipped_list_is_empty()
+    public void The_shipped_list_accepts_exactly_2_4_2_with_its_battery_evidence()
     {
-        Assert.Empty(OpencodeVersions.Shipped().Accepted);
-        Assert.False(OpencodeVersions.Shipped().Accepts("2.4.2"));
+        Assert.Equal(["2.4.2"], OpencodeVersions.Shipped().Accepted);
+        Assert.True(OpencodeVersions.Shipped().Accepts("2.4.2"));
+        OpencodeVersion? entry = OpencodeVersions.Shipped().Entry("2.4.2");
+        Assert.NotNull(entry);
+        Assert.StartsWith("sha512-", entry.Integrity, StringComparison.Ordinal);
+        Assert.False(string.IsNullOrWhiteSpace(entry.Battery), "the entry carries the battery run's log (V2)");
     }
 
     [Fact]
@@ -34,7 +38,7 @@ public sealed class OpencodeVersionsTests
         Assert.NotNull(stream);
         using StreamReader reader = new(stream);
 
-        Assert.Equal("{\"schema\":1,\"accepted\":[]}", reader.ReadToEnd().Trim());
+        Assert.StartsWith("{\"schema\":1,\"accepted\":[{\"version\":\"2.4.2\"", reader.ReadToEnd().Trim(), StringComparison.Ordinal);
     }
 
     [Fact]
