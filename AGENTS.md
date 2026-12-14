@@ -49,6 +49,19 @@ Never commit to `master` directly and never force-push it.
   `tests/acceptance.sh` points the run index at its scratch directory (`LEAN_WORKER_STATE_DIR`); the caller's index
   is not written.
 
+- **Leg lanes (the operator's 2026-12-13 ruling, #455; codified 2026-12-14).** A tests or review
+  leg runs on the Claude Code subscription first (opus and sonnet allowed there). The standing
+  fallback lane takes a leg ONLY when the subscription's limit is observed (the notice board
+  `notice-ctl check or-relay` is the live state at the point of use; a session lifts the block
+  only upon observing the limit), and a fallback-lane leg stays split small with a hard budget
+  cap and the lane's limits checked at point of use — never named, priced or gated in a
+  git-tracked file (#440).
+- **A deliberate red is a SKIPPED row (the #454 convention, the operator's pick (b) of
+  2026-12-14).** A worker whose suite has a row it must leave red lands that row `SKIPPED` with
+  the finding in the row's name and reports the finding: the suite stays green, the finding
+  stays visible in the counts, and the review judges it. A leg must not exit 0 on a red it could
+  have skipped; the launcher-exit shape (#454's option (a)) stays rejected.
+
 ## Evidence, handoffs, worktrees
 
 - A report or handoff states each claim with its evidence: the command, its exit code and the log
