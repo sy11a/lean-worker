@@ -52,10 +52,11 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// Spec V1: the running 2.4.2 server with the right password: the shipped (empty) list refuses it with exit 9 and
-    /// V1's exact text; a list given in-process that holds 2.4.2 lets the check pass, and the run (with an owner track,
-    /// I5) creates its worker session (P3-03), records its id in status.json and (P3-04) drives it with the v2 home's run
-    /// client, never the v1 opencode on PATH.
+    /// Spec V1: the running 2.4.2 server with the right password: an in-process list that lacks the server's version
+    /// (here an explicitly empty one, injected — never the shipped list, which accepts 2.4.2 since #464) refuses it with
+    /// exit 9 and V1's exact text; a list given in-process that holds 2.4.2 lets the check pass, and the run (with an
+    /// owner track, I5) creates its worker session (P3-03), records its id in status.json and (P3-04) drives it with the
+    /// v2 home's run client, never the v1 opencode on PATH.
     /// </summary>
     [Fact]
     public async Task HX_V1_version_refusedAsync()
@@ -65,7 +66,9 @@ public sealed class LaunchCheckCases : IAsyncDisposable
         _rig.WritePassword(_rig.Home.Password);
         string shown = ServerProbe.Shown(server.Url);
 
-        LaunchRefusedException refused = await RefusedAsync();
+        // An empty list given in-process, never the shipped one (which has accepted 2.4.2 since #464): the version check
+        // (inside ConnectAsync) runs before the owner-track resolution, so no track is needed for the exit 9.
+        LaunchRefusedException refused = await RefusedAsync(OpencodeVersions.ForTest([]));
 
         Assert.Equal(LaunchRefused.VersionRefused, refused.ExitCode);
         Assert.Equal("opencode 2 server at " + shown + " runs version " + OpencodeBinary.Version + ", which is not accepted (opencode-versions.json accepts: none yet)", refused.Message);
@@ -89,11 +92,12 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// One launch with the shipped list of accepted versions, which must be refused (exit 8 or 9).
+    /// One launch with the list of accepted versions <paramref name="accepted"/> (null: the shipped one), which must be
+    /// refused (exit 8 or 9).
     /// </summary>
-    private async Task<LaunchRefusedException> RefusedAsync()
+    private async Task<LaunchRefusedException> RefusedAsync(OpencodeVersions? accepted = null)
     {
-        LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await _rig.LaunchAsync(accepted: null));
+        LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () => await _rig.LaunchAsync(accepted));
         Assert.DoesNotContain(_rig.Home.Password, ex.Message + ex.Detail, StringComparison.Ordinal);
         return ex;
     }

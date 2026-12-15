@@ -274,12 +274,12 @@ public sealed class ServerProbeTests
     }
 
     [Fact]
-    public async Task A_version_the_shipped_list_lacks_is_refused_with_exit_9_and_V1s_textAsync()
+    public async Task A_version_an_empty_list_lacks_is_refused_with_exit_9_and_V1s_textAsync()
     {
         using FakeHandler handler = Answer(HttpStatusCode.OK, "{\"version\":\"2.4.2\"}");
         string version = await VersionAsync(handler);
 
-        LaunchRefusedException ex = Assert.Throws<LaunchRefusedException>(() => ServerProbe.CheckVersion(version, OpencodeVersions.Shipped(), _url));
+        LaunchRefusedException ex = Assert.Throws<LaunchRefusedException>(() => ServerProbe.CheckVersion(version, OpencodeVersions.ForTest([]), _url));
 
         Assert.Equal(LaunchRefused.VersionRefused, ex.ExitCode);
         Assert.Equal("opencode 2 server at http://127.0.0.1:4296 runs version 2.4.2, which is not accepted (opencode-versions.json accepts: none yet)", ex.Message);

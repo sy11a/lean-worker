@@ -257,6 +257,7 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
             Worktree(o);
             o.Opencode = "v2";
             o.ServerHandler = server;
+            o.AcceptedVersions = OpencodeVersions.ForTest([]);
         }));
 
         Assert.Equal(LaunchRefused.VersionRefused, ex.ExitCode);
@@ -273,7 +274,11 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         using InfoHandler server = Version("2.4.2");
 
         LaunchRefusedException ex = await Assert.ThrowsAsync<LaunchRefusedException>(async () =>
-            await LaunchAsync(root, Touching(OpencodeSuccess), folders, o => o.ServerHandler = server));
+            await LaunchAsync(root, Touching(OpencodeSuccess), folders, o =>
+            {
+                o.ServerHandler = server;
+                o.AcceptedVersions = OpencodeVersions.ForTest([]);
+            }));
 
         Assert.Equal(LaunchRefused.VersionRefused, ex.ExitCode);
         Assert.Equal(1, server.Calls);
@@ -547,13 +552,16 @@ public sealed class RunHardeningOpencode2Tests : IDisposable
         string root = _dirs.NewRoot();
         string port = FreePort();
         (string Config, string State) folders = Opencode2Files(RuntimeJson(address: "http://127.0.0.1:" + port, unit: unit));
-        Task<string?> served = ServeInfoOnceAsync("http://127.0.0.1:" + port + "/", "{\"version\":\"2.4.2\"}");
+        // A launcher process has no in-process list seam: serve a version the shipped list lacks (2.4.2 is on it since #464).
+        const string Unlisted = "0.0.1";
+        Assert.DoesNotContain(Unlisted, OpencodeVersions.Shipped().Accepted, StringComparer.Ordinal);
+        Task<string?> served = ServeInfoOnceAsync("http://127.0.0.1:" + port + "/", "{\"version\":\"" + Unlisted + "\"}");
 
         LauncherProcess.Result result = await LaunchProcessAsync(root, folders);
         string? authorization = await served;
 
         Assert.True(result.ExitCode is LaunchRefused.VersionRefused, Seen(result));
-        Assert.Contains("LEAN-WORKER LAUNCH FAILED: opencode 2 server at http://127.0.0.1:" + port + " runs version 2.4.2, which is not accepted (opencode-versions.json accepts: none yet)",
+        Assert.Contains("LEAN-WORKER LAUNCH FAILED: opencode 2 server at http://127.0.0.1:" + port + " runs version " + Unlisted + ", which is not accepted (opencode-versions.json accepts: " + string.Join(", ", OpencodeVersions.Shipped().Accepted) + ")",
             result.Stdout.Split('\n'), StringComparer.Ordinal);
         Assert.Equal("Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + PasswordText)), authorization);
         Assert.DoesNotContain(PasswordText, result.Stdout + result.Stderr, StringComparison.Ordinal);
