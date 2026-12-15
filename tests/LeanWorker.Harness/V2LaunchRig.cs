@@ -150,6 +150,12 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     public const string KeyVariable = "ZAI_CODING_PLAN_API_KEY";
 
     /// <summary>
+    /// The variable the launcher reads for <see cref="Provider"/>'s key (the shipped price book's <c>keyEnv</c>, which the
+    /// rig's own prices file does not replace).
+    /// </summary>
+    public const string LauncherKeyVariable = "ZAI_API_KEY";
+
+    /// <summary>
     /// The stub's list prices (USD per million tokens): small and non-zero, so a run meters a cost and the cap logic
     /// sees it.
     /// </summary>
@@ -534,6 +540,10 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             ("XDG_CONFIG_HOME", null),
             ("PATH", _stubBin + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH")),
             ("ANTHROPIC_API_KEY", "dummy-test-key"),
+            // The launcher's own key check (Runtimes.HasKey, the model pick) wants the shipped book's keyEnv of Model's
+            // provider in ITS process environment; the server's key (KeyVariable) is another variable in another process.
+            // Set here so the pick never depends on what the operator's shell happens to export (#470).
+            (LauncherKeyVariable, "harness-stub"),
             .. InProcessLaunch.TrackVariables.Select(v => (v, (string?)null)),
             .. extra,
         ]);
