@@ -54,6 +54,7 @@ public sealed class RunHardeningOpencode2ChecksTests : IDisposable
         {
             o.Opencode = "v2";
             o.ServerListener = ListenerIdentity.Process(Environment.ProcessId);
+            o.AcceptedVersions = OpencodeVersions.ForTest([]);
         }));
         string? authorization = await served;
 
