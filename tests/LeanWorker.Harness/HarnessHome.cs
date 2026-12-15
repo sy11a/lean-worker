@@ -119,7 +119,13 @@ internal sealed class HarnessHome : IDisposable
     public static HarnessHome Create() => CreateUnder(parent: null);
 
     /// <summary>
-    /// <see cref="Create"/> with the directory made in <paramref name="parent"/> (null: the temp folder). A case whose
+    /// Where a null parent stages work: <c>/var/tmp</c>, not the system temp. The #397 floor refuses work under
+    /// <c>/tmp</c> (6 GB quota, #208), so the default must live outside it (issue #463).
+    /// </summary>
+    private const string DefaultParent = "/var/tmp";
+
+    /// <summary>
+    /// <see cref="Create"/> with the directory made in <paramref name="parent"/> (null: <c>/var/tmp</c>). A case whose
     /// sandboxed shell reads the worktree or the private git copy needs a parent outside <c>/tmp</c>: the sandbox binds
     /// the run's own folder over <c>/tmp</c> after those binds, so under <c>/tmp</c> neither is visible to the shell.
     /// </summary>
@@ -127,9 +133,7 @@ internal sealed class HarnessHome : IDisposable
     {
         string realHome = RealHomeOf();
         V1ReadOnlyBelt.Require(realHome);
-        string root = parent is null
-            ? Directory.CreateTempSubdirectory("lw-harness-").FullName
-            : Directory.CreateDirectory(Path.Combine(parent, "lw-harness-" + Path.GetRandomFileName())).FullName;
+        string root = Directory.CreateDirectory(Path.Combine(parent ?? DefaultParent, "lw-harness-" + Path.GetRandomFileName())).FullName;
         HarnessHome home = new(root, realHome);
         Guard(home._environment, root, realHome);
         return home;
