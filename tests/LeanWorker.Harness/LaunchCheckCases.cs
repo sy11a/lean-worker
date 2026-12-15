@@ -52,10 +52,11 @@ public sealed class LaunchCheckCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// Spec V1: the running 2.4.2 server with the right password: a list given in-process that lacks it (empty) refuses it with exit 9 and
-    /// V1's exact text; a list given in-process that holds 2.4.2 lets the check pass, and the run (with an owner track,
-    /// I5) creates its worker session (P3-03), records its id in status.json and (P3-04) drives it with the v2 home's run
-    /// client, never the v1 opencode on PATH.
+    /// Spec V1: the running 2.4.2 server with the right password: an in-process list that lacks the server's version
+    /// (here an explicitly empty one, injected — never the shipped list, which accepts 2.4.2 since #464) refuses it with
+    /// exit 9 and V1's exact text; a list given in-process that holds 2.4.2 lets the check pass, and the run (with an
+    /// owner track, I5) creates its worker session (P3-03), records its id in status.json and (P3-04) drives it with the
+    /// v2 home's run client, never the v1 opencode on PATH.
     /// </summary>
     [Fact]
     public async Task HX_V1_version_refusedAsync()
