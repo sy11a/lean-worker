@@ -78,7 +78,9 @@ internal sealed class Options
                                       run-owned worktree that goes when it is left empty)
           --after <run>              the run this launch follows on its worktree key (Z34): after a run that
                                       did not end success the next launch on the key refuses until it names
-                                      that run; the named run is recorded in this one
+                                      that run; the named run is recorded in this one. Naming the run the
+                                      owner track's dispatch lease holds also takes that lease over (#20:
+                                      the escape from the busy refusal)
           --claude-settings <file>   passed to claude as --settings (e.g. an apiKeyHelper for --bare)
           --timeout-minutes <n>      kill the worker after n minutes (default 60)
           --report-max-chars <n>     truncate the printed report (default 6000)
@@ -103,7 +105,14 @@ internal sealed class Options
           --owner-track <track>      the owner track of the run, <repo> or <repo>/<name> (default:
                                      LEAN_WORKER_TRACK, else the repository's name when the launch has a
                                      calling session); `status --owner track:<track>` lists the run; required
-                                     for an opencode v2 run
+                                     for an opencode v2 run. One launch at a time per track (#20): the launch
+                                      holds the track's dispatch lease (<state>/tracks/<track@>.lease.json)
+                                      until its whole gate chain ends, and a second launch on the track refuses
+                                      (exit 2) while another is in flight (a live launcher whose run has no end
+                                      recorded) — the refusal names the run; re-launch with --after <run> to
+                                      follow it or --continue-from <run> to continue it, or remove the lease
+                                      file once nothing of the track runs. A provably dead holder's lease is
+                                      taken over; runs of other tracks are never affected
 
         Other commands:
           pr-check [--base <ref>]    the pre-CI check (Z73): the repository's full verify tier, then each required
@@ -542,6 +551,13 @@ internal sealed class Options
     // config is (one launch, many rounds).
     internal FileStream? TrainClaim;
 
+    // The per-track dispatch lease this launch holds (defect 2, #20-class): taken after the owner track resolves
+    // (a trackless launch holds none), rewritten by each round with the round's run dir, released when the whole
+    // chain ends. Null also when the platform cannot judge a holder's liveness (never Linux: there a lease that
+    // cannot carry a checkable identity refuses the launch instead) or no state directory is known. Carried on the
+    // options like the train claim: one launch, many rounds.
+    internal TrackLeases.Held? TrackLease;
+
     // The workspace a --task launch runs in (--workspace, #120): the explicit override of the
     // launcher's working directory. Null: the workspace follows the cwd.
     public string? WorkspaceOverride;
@@ -784,6 +800,41 @@ internal sealed class Options
                 async dir => await Git.RepositoryNameAsync(dir).ConfigureAwait(false), Console.Error, required).ConfigureAwait(false);
         _ownerTrackResolved = true;
         OwnerTrack = track ?? (required ? throw new LaunchException(OwnerKeys.NoTrackRefusal) : null);
+    }
+
+    /// <summary>
+    /// Takes or renews the launch's per-track dispatch lease (defect 2, #20-class) for the round's run dir: the
+    /// owner track must already be resolved. A launch whose track already has an in-flight run (a live launcher
+    /// whose run has not ended) refuses here (exit 2) naming it; naming that run with --after, or continuing it
+    /// with --continue-from, takes the lease over; a dead holder's lease is taken without a word. Each round of the
+    /// gate chain renews the lease with its own run dir, so the in-flight check always reads the live round's
+    /// status; the whole chain releases the lease once, at its end (<see cref="ReleaseTrackLeaseAsync"/>). Never
+    /// called for a launch without an owner track.
+    /// </summary>
+    internal async Task HoldTrackLeaseAsync(string runDir)
+    {
+        if (OwnerTrack is null)
+        {
+            return;
+        }
+
+        TrackLease = await TrackLeases.HoldAsync(OwnerTrack, runDir, ContinuesFrom, AfterRun,
+            name => Environment.GetEnvironmentVariable(name), ProcFs.Host, ProcFs.Host.BootId(), TimeProvider.System).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Releases the launch's track lease at the chain's end (best effort, never throws): only a file that still
+    /// holds this launcher's identity is removed; a stolen one is the thief's. A launch that holds none does nothing.
+    /// </summary>
+    internal async Task ReleaseTrackLeaseAsync()
+    {
+        if (TrackLease is not { } held)
+        {
+            return;
+        }
+
+        TrackLease = null;
+        _ = await TrackLeases.ReleaseAsync(held, ProcFs.Host, ProcFs.Host.BootId(), TimeProvider.System).ConfigureAwait(false);
     }
 
     private bool TrySetOwner(string arg, Func<string> next)

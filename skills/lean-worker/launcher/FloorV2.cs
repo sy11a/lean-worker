@@ -687,8 +687,11 @@ internal static class FloorV2
 
     /// <summary>
     /// Creates the per-run sandbox folders (<see cref="SandboxPaths.Home"/>, <see cref="SandboxPaths.Tmp"/>; mode 700)
-    /// that bwrap binds, and writes the seccomp filter (<see cref="WriteSeccompFilter"/>, #334); they must exist before
-    /// the first shell call.
+    /// that bwrap binds, writes the seccomp filter (<see cref="WriteSeccompFilter"/>, #334), and provisions the
+    /// sandbox home with the host's working NuGet user config
+    /// (<see cref="SandboxNuGet.Provision(LeanWorker.SandboxPaths)"/>, defect 1: mode 0600 in the per-run folder,
+    /// never the v2 home, best effort) so a dotnet run inside the sandbox resolves the private feeds; they must all
+    /// exist before the first shell call.
     /// </summary>
     public static void CreateSandboxFolders(SandboxPaths paths)
     {
@@ -701,6 +704,7 @@ internal static class FloorV2
         }
 
         WriteSeccompFilter(paths);
+        SandboxNuGet.Provision(paths);
     }
 
     private static void AddShellAsks(RunSpec spec, List<string> searches, string prefix, JsonArray rules)

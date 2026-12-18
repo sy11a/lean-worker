@@ -340,13 +340,9 @@ internal sealed class LaunchRun
         {
             await ResolveWorkspaceAsync().ConfigureAwait(false);
             await LoadProfileAsync().ConfigureAwait(false);
-            if (_continueRefusal is { } refusal)
+            if (await ContinueRefusalExitAsync().ConfigureAwait(false) is { } refused)
             {
-                // The run the caller wanted to continue changed the repository's own git metadata:
-                // the operator has to look at that first (issue #114). The refusal is a failed run
-                // (exit 1), not a launcher error: nothing was started and nothing is left behind.
-                await Console.Out.WriteLineAsync($"continue: refused: {refusal}").ConfigureAwait(false);
-                return 1;
+                return refused;
             }
 
             ResolvePriceBookAndChain(); // C3, then C5 and the model's refusals (#212): all before the worktree
@@ -363,6 +359,10 @@ internal sealed class LaunchRun
             await PrepareTaskAsync().ConfigureAwait(false);
             // The repository the launcher was called in (round 1 resolves it for the whole chain).
             await _o.ResolveOwnerTrackAsync(GitLabelBase()).ConfigureAwait(false);
+            // The per-track dispatch lease (#20): the track is known and this round's run dir claimed — a second
+            // launch on the track refuses here (exit 2) while another launch of it is in flight. Each round
+            // renews the lease with its own run dir; the whole chain releases it once, at its end.
+            await _o.HoldTrackLeaseAsync(RunDir).ConfigureAwait(false);
             await OpenStatusAsync().ConfigureAwait(false);
             await WriteSystemAsync().ConfigureAwait(false);
             await ExecuteAsync().ConfigureAwait(false);
@@ -394,6 +394,22 @@ internal sealed class LaunchRun
             await FinishWorktreeOnFailureAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The refused continuation's early exit (issue #114): the run the caller wanted to continue changed the
+    /// repository's own git metadata, and the operator has to look at that first. The refusal is a failed run
+    /// (exit 1), not a launcher error: nothing was started and nothing is left behind. Null: no refusal.
+    /// </summary>
+    private async Task<int?> ContinueRefusalExitAsync()
+    {
+        if (_continueRefusal is not { } refusal)
+        {
+            return null;
+        }
+
+        await Console.Out.WriteLineAsync($"continue: refused: {refusal}").ConfigureAwait(false);
+        return 1;
     }
 
     /// <summary>

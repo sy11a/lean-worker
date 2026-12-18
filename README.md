@@ -618,6 +618,55 @@ Exit codes:
 - `4`: the gate is stuck.
 - `5`: the gate failed, or a trusted input changed.
 
+### One launch per owner track at a time (the dispatch lease)
+
+A launch with an owner track (`--owner-track`, `LEAN_WORKER_TRACK`, or the repository's name for a
+launch with a calling session) holds its track's **dispatch lease** for the whole run: the file
+`<state>/tracks/<track@>.lease.json` (`<state>` is `LEAN_WORKER_STATE_DIR`, else
+`$XDG_STATE_HOME/lean-worker`, else `~/.local/state/lean-worker`; the track with every `/` as `@`),
+holding the run directory and the launcher process's identity (pid, `/proc` start ticks, boot id).
+A second launch on the same track refuses (exit 2) while the first is **in flight** — its launcher
+provably alive and its run's `status.json` recording no end yet — naming the in-flight run and the
+way out. This is the fix for the 2026-12-17/18 dispatch collisions, where two orchestrator sessions
+sent production writers into the same working tree within a minute. Orchestrators must handle the new
+exit 2: re-launch with `--after <run>` (the named run's lease is taken over — the escape the refusal
+names), or `--continue-from <run>` for a continuation of that run (both are exempt from the refusal),
+or remove the lease file once nothing of the track runs. A launcher that died holds a lease no
+longer: a provably dead holder (another boot, a reused pid, an exited process — the same pid
+liveness the orchestrator records use) is taken over without a word, so a killed launch never wedges
+its track. A holder that cannot be judged (the lease unreadable, `/proc` silent) refuses, fail
+closed, naming the lease file. Launches on other tracks never see each other's leases, and a launch
+without an owner track holds none. Each round of a gate chain renews the lease with its own run
+directory, so the in-flight check always reads the live round's status; the whole chain releases the
+lease once, at its end.
+
+### The sandbox's dotnet environment (defect 1)
+
+Two things a dotnet run does used to block every opencode v2 launch after it:
+
+- **dotnet scratch in the v2 home.** A process whose `HOME` is the v2 home (an orchestrator session's
+  shell; a launch whose own environment sits in the home) writes `.dotnet` (the CLI's sentinels),
+  `.nuget` (NuGet's user config and default package folder) and `.cache/Microsoft` — none of them in
+  the V3 allow-list, so the next launch refused and an operator had to clean up by hand (five times
+  in the 2026-12-17/18 train). The V3 check now tolerates exactly these dotnet-generated paths:
+  `.dotnet` and `.nuget` at the home root and `Microsoft` under `.cache`, each only as a folder;
+  everything else of the home's allow-list refuses as before. The alternative — redirecting
+  `DOTNET_CLI_HOME`/`NUGET_PACKAGES` in the tool shells' environment — is deliberately **not**
+  implemented: the sandbox head's environment section is pinned token-by-token by the guard plugin,
+  and a widened one is refused, so it would take a pinned-plugin release to ship, while processes the
+  launcher does not start (the server's own shells) have no sandbox environment to redirect anyway.
+- **the private NuGet feed inside a sandbox.** A tool shell's `HOME` is the run's own sandbox folder,
+  which starts empty: dotnet found only nuget.org there and a private feed (`Sy11a.Analyzers`) failed
+  with NU1301 401 — the reason every gate command carried the `-p:RestorePackagesPath=<host packages>`
+  workaround. At sandbox setup, before the worker session exists, the launcher now copies the host's
+  working NuGet user config (`<home>/.nuget/NuGet/NuGet.Config`, the passwd entry's home first, else
+  `$HOME`) into the sandbox home, byte for byte, mode 0600 (the run dir is 0700; the v2 home itself is
+  never touched, G2 keeps it free of credentials). Restores inside the sandbox then resolve the
+  private feeds with their credentials, and the `-p:RestorePackagesPath` workaround can be dropped
+  from gate forms. Provisioning is best effort: a missing or unreadable host config leaves the
+  sandbox as it was.
+
+
 A run the provider's output limit cut off is never a success: when the last step stopped on the
 limit and produced nothing (no final text, no output tokens), the run ends with
 `status: truncated` and `terminal_reason: length`, and it exits `1` like a failed run. The report

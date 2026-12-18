@@ -734,6 +734,43 @@ public sealed class PluginPinsTests : IDisposable
         Assert.Contains(path + " is a symlink or not a folder", ex.Message, StringComparison.Ordinal);
     }
 
+    // ---- the dotnet scratch the home root tolerates (defect 1, #19-class) ----
+
+    [Theory]
+    [InlineData(".dotnet")]
+    [InlineData(".nuget")]
+    public async Task The_dotnet_scratch_folders_are_tolerated_at_the_home_rootAsync(string name)
+    {
+        string path = Path.Combine(_rig.Home, name);
+
+        string home = await PassesAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Equal(home, await PassesAfterAsync(() => Touch(Path.Combine(path, "8.0.12.dotnet.firstUseSentinel"))));
+    }
+
+    [Theory]
+    [InlineData(".dotnet", "file")]
+    [InlineData(".nuget", "file")]
+    [InlineData(".dotnet", "link")]
+    public async Task The_dotnet_scratch_of_the_wrong_type_is_refusedAsync(string name, string kind)
+    {
+        string path = Path.Combine(_rig.Home, name);
+
+        LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, _rig.Base));
+
+        Assert.Contains(path + " is a symlink or not a folder", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_unlisted_home_entry_refusal_names_the_dotnet_scratchAsync()
+    {
+        string path = Path.Combine(_rig.Home, "bunfig.toml");
+
+        LaunchException ex = await RefusedAfterAsync(() => Touch(path));
+
+        Assert.Contains("and dotnet's scratch folders .dotnet, .nuget", ex.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_gitconfig_folder_is_refusedAsync()
     {
@@ -894,7 +931,27 @@ public sealed class PluginPinsTests : IDisposable
             }
         });
 
-        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Dot_cache_holding_the_dotnet_scratch_folder_passesAsync()
+    {
+        string path = Path.Combine(_rig.Home, ".cache", "Microsoft");
+
+        string home = await PassesAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Equal(home, await PassesAfterAsync(() => Touch(Path.Combine(path, "sentinel"))));
+    }
+
+    [Fact]
+    public async Task Dot_cache_holding_the_dotnet_scratch_of_the_wrong_type_is_refusedAsync()
+    {
+        string path = Path.Combine(_rig.Home, ".cache", "Microsoft");
+
+        LaunchException ex = await RefusedAfterAsync(() => Touch(path));
+
+        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

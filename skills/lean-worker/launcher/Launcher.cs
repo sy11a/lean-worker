@@ -54,6 +54,13 @@ internal static class Launcher
             _ = await ended.WakeAsync(RunWake.ErrorStatus, Program.ExitCodeOf(ex)).ConfigureAwait(false);
             throw;
         }
+        finally
+        {
+            // The chain's end releases the owner track's dispatch lease (#20), after the wake: an owner that
+            // re-launches on the wake finds the track free. Best effort, never throws, and a lease that could not
+            // be released stays — its pid liveness makes it stealable.
+            await o.ReleaseTrackLeaseAsync().ConfigureAwait(false);
+        }
 
         // The chain's end (its last round does not continue it): the wake, after the result block; it never changes
         // the exit code (m6). A later round that returned before it claimed a run dir (a continue refusal) leaves the

@@ -5,7 +5,9 @@
 // top-level keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the
 // home root
 // holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
-// lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin), no ancestor of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
+// lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin) plus the dotnet
+// scratch defect 1 tolerates (DotnetScratch at the root, CacheDotnetScratch under .cache, each a folder only), no ancestor
+// of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
 //   refuses; for each regular file in ordinal order of its relative path ('/' separators) feed
@@ -72,8 +74,30 @@ internal static class PluginPins
     /// <item><c>.gitconfig</c>: a regular file holding exactly the <c>[user]</c> name and email install writes
     /// (<see cref="GitIdentity.IsWrittenText"/>).</item>
     /// </list>
+    /// Next to them the home root tolerates <see cref="DotnetScratch"/>, the folders a dotnet run with its HOME in
+    /// the home writes (defect 1, #19-class), each as a folder only.
     /// </summary>
     public static readonly string[] HomeEntries = ["bin", "lib", "plugins", ".config", ".local", ".cache", ".opencode", GitConfigName];
+
+    /// <summary>
+    /// The dotnet scratch folders tolerated at the v2 home root (defect 1, #19-class), each only as a folder (a
+    /// file or a link of that name refuses like any other entry): <c>.dotnet</c> holds the CLI's first-use
+    /// sentinels and telemetry (DOTNET_CLI_HOME defaults to HOME), <c>.nuget</c> NuGet's user config and its
+    /// default global packages folder. A process the launcher does not start runs dotnet with its HOME in the
+    /// home — an orchestrator session's shell, or a launch whose own environment already sits in the home — and
+    /// every such run made the next launch refuse (five operator cleanups in the 2026-12-17/18 sessionctl train).
+    /// The folders hold no opencode config (nothing the server reads as a project: no <c>bunfig.toml</c>, no
+    /// <c>.env</c>), they are not walked for links or hard links (only the six opencode folders are), and the
+    /// tool shells cannot write them (the sandbox hides the home and gives them a HOME under the run dir).
+    /// </summary>
+    public static readonly string[] DotnetScratch = [".dotnet", ".nuget"];
+
+    /// <summary>
+    /// The dotnet scratch folder tolerated under <c>&lt;home&gt;/.cache/</c> (defect 1, #19-class), only as a
+    /// folder: <c>Microsoft</c>, where a dotnet run with its HOME in the home keeps cache entries of its own. Bun's
+    /// caches (<see cref="CacheRefusedNames"/>) are still refused; this folder holds nothing the server loads.
+    /// </summary>
+    public const string CacheDotnetScratch = "Microsoft";
 
     /// <summary>
     /// The git identity file of the v2 home (operator ruling G2), the only regular file <see cref="HomeEntries"/> allows.
@@ -96,11 +120,12 @@ internal static class PluginPins
     public static readonly string[] BinEntries = ["opencode"];
 
     /// <summary>
-    /// The only entry <c>&lt;home&gt;/.cache/</c> (the server's <c>XDG_CACHE_HOME</c>) may hold (V3): the folder
-    /// <c>opencode</c>. Bun's install cache and transpiler cache (<c>.cache/bun</c>) would hand the server code nothing
-    /// hashes; the unit sets <c>BUN_RUNTIME_TRANSPILER_CACHE_PATH=0</c> as well.
+    /// The only entries <c>&lt;home&gt;/.cache/</c> (the server's <c>XDG_CACHE_HOME</c>) may hold (V3): the folder
+    /// <c>opencode</c> and, as dotnet scratch (defect 1, #19-class), <see cref="CacheDotnetScratch"/>. Bun's install
+    /// cache and transpiler cache (<c>.cache/bun</c>) would hand the server code nothing hashes; the unit sets
+    /// <c>BUN_RUNTIME_TRANSPILER_CACHE_PATH=0</c> as well.
     /// </summary>
-    public static readonly string[] CacheHomeEntries = ["opencode"];
+    public static readonly string[] CacheHomeEntries = ["opencode", CacheDotnetScratch];
 
     /// <summary>
     /// The entries <c>&lt;home&gt;/.cache/opencode/</c> may not hold, of any type (V3): opencode installs its default
@@ -347,7 +372,8 @@ internal static class PluginPins
     /// The allow-lists of the v2 home (V3), each failure a <see cref="LaunchException"/> naming the entry; an entry of
     /// any type, a symlink included, counts, and a missing folder passes. <paramref name="consequence"/> says what is
     /// refused. In order: no ancestor of the home (its path as written and its real path, up to <c>/</c>) holds a
-    /// <see cref="AncestorRefusedName"/>; the home root holds only <see cref="HomeEntries"/>, each a folder but for
+    /// <see cref="AncestorRefusedName"/>; the home root holds only <see cref="HomeEntries"/> (and the dotnet scratch
+    /// <see cref="DotnetScratch"/>, defect 1, folder only), each a folder but for
     /// <c>.gitconfig</c>, a regular file whose text is exactly what install writes; <c>.config/</c> holds only
     /// <see cref="ConfigHomeEntries"/> and <c>.config/opencode/</c> only <see cref="ConfigFolderEntries"/>;
     /// <c>.opencode</c> is absent or empty; <c>plugins/</c> holds only folders named in
@@ -377,7 +403,7 @@ internal static class PluginPins
     {
         if (FirstUnlisted(home.CacheHome, CacheHomeEntries, EntryType.Directory, consequence) is { } unlisted)
         {
-            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(", ", CacheHomeEntries)} (V3: bun keeps its install and transpiler caches there, code the server would load unhashed), so {consequence}; remove it");
+            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(" and the folder ", CacheHomeEntries)} (V3: bun keeps its install and transpiler caches there, code the server would load unhashed; {CacheDotnetScratch} is the dotnet scratch defect 1 tolerates), so {consequence}; remove it");
         }
 
         string cache = Path.Combine(home.CacheHome, "opencode");
@@ -414,16 +440,17 @@ internal static class PluginPins
     }
 
     /// <summary>
-    /// The home root holds only <see cref="HomeEntries"/>, each of its type, and <c>.gitconfig</c> is what install writes.
+    /// The home root holds only <see cref="HomeEntries"/> (each of its type) and the folders of
+    /// <see cref="DotnetScratch"/> (defect 1, #19-class, folder only), and <c>.gitconfig</c> is what install writes.
     /// </summary>
     private static void RefuseHomeRoot(V2Home home, string consequence)
     {
         foreach (string path in Listing(home.Root, consequence))
         {
             string name = Path.GetFileName(path);
-            if (!HomeEntries.Contains(name, StringComparer.Ordinal))
+            if (!HomeEntries.Contains(name, StringComparer.Ordinal) && !DotnetScratch.Contains(name, StringComparer.Ordinal))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env), so {consequence}; {LeftoverNote(name)}");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} and dotnet's scratch folders {string.Join(", ", DotnetScratch)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env; the scratch is what a dotnet run with HOME in the home writes, defect 1), so {consequence}; {LeftoverNote(name)}");
             }
 
             EntryType expected = name is GitConfigName ? EntryType.Regular : EntryType.Directory;
