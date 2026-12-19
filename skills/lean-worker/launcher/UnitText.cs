@@ -69,36 +69,22 @@ internal static class UnitText
     /// (<c>GIT_CONFIG_COUNT</c> = the number of <see cref="V2Home.ServerGitPins"/> in place of the home's <c>0</c>, then
     /// <c>GIT_CONFIG_KEY_n</c>/<c>GIT_CONFIG_VALUE_n</c> for each), <c>UnsetEnvironment=</c> with the
     /// <see cref="V2Home.ClearedVariables"/> (the user manager's environment may carry them), <c>Restart=on-failure</c>,
-    /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. Every path and value
+    /// <c>MemoryMax=</c><see cref="MemoryMax"/>; <c>[Install]</c> <c>WantedBy=default.target</c>. The tool-scratch root
+    /// <paramref name="toolScratchRoot"/> (#479 follow-up) is pinned as <see cref="ToolScratch.Variable"/> and the
+    /// language tooling variables (GOCACHE, GOMODCACHE, GOPATH, GOENV, GOPLSCACHE, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR,
+    /// UV_TOOL_DIR, DOTNET_CLI_HOME) point at folders under it (a root inside the v2 home or a v1 folder is refused) (<see cref="ToolScratch.UnitVariables"/>), outside the v2 home; a second
+    /// <c>ExecStartPre=/bin/mkdir -p</c> creates them before every start (<see cref="ToolScratch.UnitDirectories"/>).
+    /// Every path and value
     /// must be made of <c>A-Z a-z 0-9 / . _ @ + -</c> only (no quoting, no specifier <c>%</c>, no <c>$</c>, space, quote,
     /// backslash or line break), and the three paths plain absolute paths (no <c>.</c> or <c>..</c> part); anything else throws <see cref="LaunchException"/>.
     /// </summary>
-    public static string Build(V2Home home, string configDir, string launcher, string nugetPackages)
+    public static string Build(V2Home home, string configDir, string launcher, string nugetPackages, string toolScratchRoot)
     {
         ArgumentNullException.ThrowIfNull(home);
         string root = Path.TrimEndingDirectorySeparator(home.Root);
-        IReadOnlyDictionary<string, string> environment = home.Environment();
-
-        List<(string Name, string Value)> variables = [];
-        foreach (string name in V2Home.IsolatedVariables)
-        {
-            variables.Add((name, environment[name]));
-        }
-
-        foreach ((string name, string value) in environment.Where(kv => !V2Home.IsolatedVariables.Contains(kv.Key, StringComparer.Ordinal)).OrderBy(kv => kv.Key, StringComparer.Ordinal))
-        {
-            variables.Add((name, value));
-        }
-
-        variables.Add((ConfigDirVariable, AbsolutePath(configDir, ConfigDirVariable)));
-        string launcherPath = AbsolutePath(launcher, LauncherVariable);
-        variables.Add((LauncherVariable, launcherPath));
-        variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
-        // The shell 2.4.2 runs a tool shell's (wrapped) command with is pinned: the guard's quoting is POSIX, and the
-        // guard refuses every shell call when the server's SHELL is not bash or sh (spec 8a).
-        variables.Add((ShellVariable, ServerShell));
-
-        AddGitPins(variables);
+        List<(string Name, string Value)> variables = Variables(home, configDir, launcher, nugetPackages, toolScratchRoot);
+        string scratch = AbsolutePath(toolScratchRoot, ToolScratch.Variable);
+        ToolScratch.RefuseInside(scratch, home);
 
         if (variables.Exists(v => PasswordVariables.Contains(v.Name, StringComparer.Ordinal) || V2Home.ClearedVariables.Contains(v.Name, StringComparer.Ordinal)))
         {
@@ -114,7 +100,17 @@ internal static class UnitText
         // One root for the check, the binary and the working directory (V3: check refuses unless --home is
         // runtime.json's home, so the server never starts from a home the check did not cover).
         string plainRoot = Value(root, "WorkingDirectory");
+        string launcherPath = variables.Single(v => string.Equals(v.Name, LauncherVariable, StringComparison.Ordinal)).Value;
         b.Append("ExecStartPre=").Append(launcherPath).Append(" opencode2 check --home ").Append(plainRoot).Append('\n');
+        // The tool-scratch folders the environment below points at (#479 follow-up): created before every start,
+        // outside the v2 home, never removed here.
+        b.Append("ExecStartPre=/bin/mkdir -p");
+        foreach (string dir in ToolScratch.UnitDirectories(scratch))
+        {
+            b.Append(' ').Append(Value(dir, "a tool-scratch directory"));
+        }
+
+        b.Append('\n');
         b.Append("ExecStart=").Append(Value(Path.Combine(plainRoot, "bin", "opencode"), "ExecStart")).Append(" serve --service\n");
         b.Append("WorkingDirectory=").Append(plainRoot).Append('\n');
         foreach ((string name, string value) in variables)
@@ -132,6 +128,42 @@ internal static class UnitText
         b.Append("[Install]\n");
         b.Append("WantedBy=default.target\n");
         return b.ToString();
+    }
+
+    /// <summary>
+    /// The unit's <c>Environment=</c> variables in order: the five <see cref="V2Home.IsolatedVariables"/> (inside the
+    /// home), the home environment's remaining switches sorted by name, <see cref="ConfigDirVariable"/>,
+    /// <see cref="LauncherVariable"/>, <see cref="NugetVariable"/>, the tool-scratch pairs
+    /// (<see cref="ToolScratch.UnitVariables"/> under <paramref name="toolScratchRoot"/>, the #479 follow-up),
+    /// <see cref="ShellVariable"/> and the server's git pins (<see cref="AddGitPins"/>).
+    /// </summary>
+    private static List<(string Name, string Value)> Variables(V2Home home, string configDir, string launcher, string nugetPackages, string toolScratchRoot)
+    {
+        IReadOnlyDictionary<string, string> environment = home.Environment();
+        List<(string Name, string Value)> variables = [];
+        foreach (string name in V2Home.IsolatedVariables)
+        {
+            variables.Add((name, environment[name]));
+        }
+
+        foreach ((string name, string value) in environment.Where(kv => !V2Home.IsolatedVariables.Contains(kv.Key, StringComparer.Ordinal)).OrderBy(kv => kv.Key, StringComparer.Ordinal))
+        {
+            variables.Add((name, value));
+        }
+
+        variables.Add((ConfigDirVariable, AbsolutePath(configDir, ConfigDirVariable)));
+        variables.Add((LauncherVariable, AbsolutePath(launcher, LauncherVariable)));
+        variables.Add((NugetVariable, AbsolutePath(nugetPackages, NugetVariable)));
+        foreach ((string name, string value) in ToolScratch.UnitVariables(AbsolutePath(toolScratchRoot, ToolScratch.Variable)))
+        {
+            variables.Add((name, value));
+        }
+
+        // The shell 2.4.2 runs a tool shell's (wrapped) command with is pinned: the guard's quoting is POSIX, and the
+        // guard refuses every shell call when the server's SHELL is not bash or sh (spec 8a).
+        variables.Add((ShellVariable, ServerShell));
+        AddGitPins(variables);
+        return variables;
     }
 
     /// <summary>

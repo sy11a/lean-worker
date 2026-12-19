@@ -1752,9 +1752,9 @@ internal sealed class LaunchRun
         Provider providerInfo = NonNull(_providerInfo);
         IRuntime runtime = NonNull(_runtime);
         PriceBook prices = NonNull(_prices);
-        RunSpec spec = new(RunDir, _provider, _model, _effort, _variant, _tools, _allowed, _denied, _budget, _wrapUp, _permissionMode,
+        RunSpec spec = _o.WithAgentStage(new(RunDir, _provider, _model, _effort, _variant, _tools, _allowed, _denied, _budget, _wrapUp, _permissionMode,
             _mcpConfig, _runSystem, _o.ReplaceSystemPrompt, _mode, _cacheTtl, _o.KeepClaudeMd, _o.KeepMemory, _keepHooks,
-            !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot, _o.Generation);
+            !_o.NoUserEnv, _o.ClaudeSettings, providerInfo, _workspaceRoot, _o.Generation));
         // Locals declared before the try: needed by code after the try and the lambda inside.
         _meter = new Meter(prices, _provider, RunDir, _budget, _wrapUp, Meter.HandoffInstruction, NonNull(_fill));
         Meter meter = _meter;

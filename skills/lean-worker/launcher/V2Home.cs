@@ -135,18 +135,21 @@ internal sealed class V2Home
     /// </summary>
     private static readonly string[] _xdgVariables = ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"];
 
-    private readonly IReadOnlyList<string> _v1Folders;
-
     private V2Home(string root, IReadOnlyList<string> v1Folders)
     {
         Root = root;
-        _v1Folders = v1Folders;
+        GuardedV1Folders = v1Folders;
     }
 
     /// <summary>
     /// The home (<c>HOME</c>), as written in <c>runtime.json</c>.
     /// </summary>
     public string Root { get; }
+
+    /// <summary>
+    /// The v1 folders (absolute paths) the home was checked against.
+    /// </summary>
+    public IReadOnlyList<string> GuardedV1Folders { get; }
 
     public string DataHome => Path.Combine(Root, ".local", "share");
 
@@ -299,7 +302,7 @@ internal sealed class V2Home
     public void Check()
     {
         string realRoot = ResolvedPath.Of(Root);
-        string[] v1 = [.. _v1Folders.Select(f => ResolvedPath.Of(f)).Distinct(StringComparer.Ordinal)];
+        string[] v1 = [.. GuardedV1Folders.Select(f => ResolvedPath.Of(f)).Distinct(StringComparer.Ordinal)];
         foreach (string folder in v1)
         {
             if (ResolvedPath.IsAtOrUnder(realRoot, folder))

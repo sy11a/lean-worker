@@ -119,7 +119,78 @@ public sealed class Opencode2InstallTests : IDisposable
         Assert.DoesNotContain(Opencode2Rig.Tree(_rig.Home), p => Path.GetFileName(p).StartsWith('.') && Path.GetFileName(p) is not (".config" or ".local" or ".cache" or ".gitconfig"));
         Assert.Equal([Opencode2Rig.Version], Names(Path.Combine(_rig.Home, "lib")), StringComparer.Ordinal);
         Assert.Equal(["opencode"], Names(Path.Combine(_rig.Home, "bin")), StringComparer.Ordinal);
-        Assert.Equal(["opencode.json", "service.json"], Names(_rig.ConfigFolder), StringComparer.Ordinal);
+        Assert.Equal(["agent", "opencode.json", "service.json"], Names(_rig.ConfigFolder), StringComparer.Ordinal);
+    }
+
+    // ---- the seeded agent file (#484): the server reads <home>/.config/opencode/agent/lean-worker.md ----
+
+    [Fact]
+    public async Task A_good_install_seeds_the_agent_file_with_no_model_line_and_mode_600Async()
+    {
+        _ = await _rig.RunAsync();
+
+        string path = Path.Combine(_rig.ConfigFolder, "agent", "lean-worker.md");
+        Assert.Equal(["lean-worker.md"], Names(Path.GetDirectoryName(path)!), StringComparer.Ordinal);
+        string text = await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken);
+        Assert.StartsWith("---\n", text, StringComparison.Ordinal);
+        Assert.Contains("\nmode: primary\n", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("model:", text, StringComparison.Ordinal);
+        Assert.Equal(V2HomeFiles.Mode600, Mode(path));
+        Assert.Equal(V2HomeFiles.Mode700, Mode(Path.GetDirectoryName(path)!));
+    }
+
+    [Fact]
+    public async Task A_second_install_keeps_one_agent_file_and_replaces_a_staged_modelAsync()
+    {
+        _ = await _rig.RunAsync();
+        string path = Path.Combine(_rig.ConfigFolder, "agent", "lean-worker.md");
+        await File.WriteAllTextAsync(path, "---\nmode: primary\nmodel: p/m\n---\n", TestContext.Current.CancellationToken);
+
+        _ = await _rig.RunAsync();
+
+        Assert.Equal(["lean-worker.md"], Names(Path.GetDirectoryName(path)!), StringComparer.Ordinal);
+        Assert.DoesNotContain("model:", await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_existing_empty_agent_folder_is_tolerated_and_seededAsync()
+    {
+        _ = Directory.CreateDirectory(Path.Combine(_rig.ConfigFolder, "agent"));
+
+        _ = await _rig.RunAsync();
+
+        Assert.True(File.Exists(Path.Combine(_rig.ConfigFolder, "agent", "lean-worker.md")));
+    }
+
+    [Fact]
+    public async Task A_file_named_agent_in_the_config_folder_refuses_before_the_first_writeAsync()
+    {
+        string path = Path.Combine(_rig.ConfigFolder, "agent");
+        _ = Directory.CreateDirectory(_rig.ConfigFolder);
+        await File.WriteAllTextAsync(path, "x", TestContext.Current.CancellationToken);
+
+        LaunchException ex = await RefusedAsync();
+
+        Assert.Contains(path + " is a symlink or not a folder", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("the install is refused", ex.Message, StringComparison.Ordinal);
+        Assert.False(Path.Exists(Path.Combine(_rig.Home, "lib")));
+        Assert.Empty(_rig.Downloads);
+    }
+
+    [Fact]
+    public async Task A_symlink_named_agent_in_the_config_folder_refuses_and_is_not_written_throughAsync()
+    {
+        string target = Directory.CreateDirectory(Path.Combine(_rig.Base, "agent-elsewhere")).FullName;
+        string link = Path.Combine(_rig.ConfigFolder, "agent");
+        _ = Directory.CreateDirectory(_rig.ConfigFolder);
+        _ = Directory.CreateSymbolicLink(link, target);
+
+        LaunchException ex = await RefusedAsync();
+
+        // The install's own symlink walk of the home refuses first (before the config-folder allow-list).
+        Assert.Contains("the v2 home has a symlink at ", ex.Message, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(target));
+        Assert.Empty(_rig.Downloads);
     }
 
     /// <summary>
@@ -299,7 +370,6 @@ public sealed class Opencode2InstallTests : IDisposable
     [Theory]
     [InlineData("plugin", true)]
     [InlineData("plugins", true)]
-    [InlineData("agent", true)]
     [InlineData("command", true)]
     [InlineData("opencode.jsonc", false)]
     [InlineData("config.json", false)]

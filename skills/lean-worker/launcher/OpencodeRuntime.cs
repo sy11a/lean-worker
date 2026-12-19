@@ -49,6 +49,7 @@ internal sealed class OpencodeRuntime : IRuntime
 
         (bool providerFromUser, JsonObject? providerBlock) = AddProviderConfig(s, config);
         string xdg = InstallPlugin(s.RunDir);
+        StageAgentFile(xdg, s.Provider, s.Model, s.StageV2Home);
         Dictionary<string, string?> env = WorkerEnv(s, xdg, config);
         WriteRecordedConfig(s, config, providerFromUser, providerBlock);
 
@@ -239,6 +240,64 @@ internal sealed class OpencodeRuntime : IRuntime
             config["provider"] = new JsonObject { [s.Provider] = passthroughNode };
         }
         return (providerFromUser, providerBlock);
+    }
+
+    // The opencode 2 server stopped honoring the config-inline agent declaration ("Agent not
+    // found: lean-worker", seen 2026-12-19 after a server update): the v2 surface registers
+    // file-form agents from <config>/agent/<name>.md. Stage the run's agent there too — same
+    // mode/model semantics as the inline block, which stays for surfaces that still honor it.
+    // A failed stage is a launch refusal (exit 2), never a run that dies seconds in with an
+    // opaque server-side error.
+    private static void StageAgentFile(string xdg, string provider, string model, V2Home? stageV2Home)
+    {
+        // The opencode config root under XDG_CONFIG_HOME is <xdg>/opencode (the plugin goes to <xdg>/opencode/plugins).
+        string dir = Path.Combine(xdg, "opencode", PluginPins.AgentFolder);
+        string path = Path.Combine(dir, V2AgentFile.Name + ".md");
+        // The one text of the agent file (the model line is charset-checked there; a refusal is a LaunchException).
+        string text = V2AgentFile.Text(provider, model);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(path, text, Json.Utf8);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
+        {
+            throw new LaunchException($"the agent file {path} could not be staged ({ex.GetType().Name}): the opencode 2 surface requires the file-form agent — fix the scratch config home and retry");
+        }
+
+        if (new FileInfo(path).Length is 0)
+        {
+            throw new LaunchException($"the staged agent file {path} is empty: the opencode 2 surface requires the file-form agent");
+        }
+
+        // Only a run the launcher itself drives against the v2 server (Options.Opencode2Server set) touches the live v2
+        // home; any other Prepare (v1 runs, test rigs resolving the machine's runtime.json) stays in its scratch.
+        StageInV2Home(provider, model, stageV2Home);
+    }
+
+    // The server reads <v2 home>/.config/opencode/agent/<name>.md, not the run's scratch XDG: stage the same agent
+    // there: the home the launch itself verified (RunSpec.StageV2Home, not a second read of runtime.json). A launch with no
+    // such home (v1 runs, test rigs) stages nothing; a verified home whose staging fails is a refusal, never a silent skip.
+    private static void StageInV2Home(string provider, string model, V2Home? home)
+    {
+        if (home is null || !OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        if (PluginPins.Entry(Path.GetDirectoryName(home.ConfigFile)!)?.Type is not EntryType.Directory)
+        {
+            throw new LaunchException($"the v2 home {ContextLine.Escape(home.Root)} has no config folder, so the agent file cannot be staged: run LeanWorker opencode2 install");
+        }
+
+        try
+        {
+            V2AgentFile.Stage(home, provider, model);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new LaunchException($"the agent file {V2AgentFile.PathIn(home)} could not be staged in the v2 home ({ex.GetType().Name}): the server reads file-form agents there");
+        }
     }
 
     private static Dictionary<string, string?> WorkerEnv(RunSpec s, string xdg, JsonObject config)

@@ -380,6 +380,8 @@ internal sealed class Opencode2Install
         };
         V2HomeFiles.WriteAtomic(home.ConfigFile, Json.Utf8.GetBytes(config.ToJsonString(Json.Indented) + "\n"), V2HomeFiles.Mode600);
 
+        V2AgentFile.Stage(home, provider: null, model: null);
+
         (string password, bool kept) = ServicePassword(home.ServiceFile);
         JsonObject service = new() { ["port"] = server.Url.Port, ["password"] = password };
         V2HomeFiles.WriteAtomic(home.ServiceFile, Json.Utf8.GetBytes(service.ToJsonString(Json.Indented) + "\n"), V2HomeFiles.Mode600);

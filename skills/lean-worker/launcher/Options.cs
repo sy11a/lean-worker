@@ -730,6 +730,12 @@ internal sealed class Options
     internal bool StateRecord => Opencode2Server is not null;
 
     /// <summary>
+    /// <paramref name="spec"/> for a v2 run carries the verified v2 home its agent file is staged in; any other run's
+    /// spec is returned as it is.
+    /// </summary>
+    internal RunSpec WithAgentStage(RunSpec spec) => StateRecord ? spec with { StageV2Home = Opencode2Home } : spec;
+
+    /// <summary>
     /// The folder the run dir is claimed in (spec T6, plan G10): a v2 run's is <c>&lt;state&gt;/runs/&lt;track@&gt;</c>
     /// (<see cref="RunRecords.TrackRunsForHost"/>, with <see cref="OwnerTrack"/>, which a v2 launch always has, else
     /// <c>_</c>); every other run's is <c>&lt;runs-root&gt;/runs</c> under <paramref name="runsRoot"/>. A track that

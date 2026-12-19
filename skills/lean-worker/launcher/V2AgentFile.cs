@@ -1,0 +1,63 @@
+// The file-form agent of the opencode 2 server: it reads agents from <v2 home>/.config/opencode/agent/<name>.md and a
+// run naming an agent with no such file dies server-side with `Agent not found: "lean-worker"` (the config-inline agent
+// block and the run's scratch XDG are not read by the server). `opencode2 install` seeds the file (no model line: the
+// server's default) and every run restages it with the run's model. PluginPins tolerates the folder (AgentFolder).
+
+namespace LeanWorker;
+
+internal static class V2AgentFile
+{
+    public const string Name = "lean-worker";
+
+    /// <summary>
+    /// The canonical text: primary mode, and <c>model: &lt;provider&gt;/&lt;model&gt;</c> when a run gives one.
+    /// </summary>
+    public static string Text(string? provider, string? model)
+    {
+        string modelLine = provider is { Length: > 0 } && model is { Length: > 0 } ? $"model: {Checked(provider)}/{Checked(model)}\n" : string.Empty;
+        return "---\n"
+            + "description: lean-worker run agent (written by the launcher; overwritten by every install and run)\n"
+            + "mode: primary\n"
+            + modelLine
+            + "---\n\n"
+            + "You are a lean-worker worker process. Follow the task prompt exactly; make no changes beyond it.\n";
+    }
+
+    // The model line goes into front matter of a file that stays in the live home: a value outside the unit-line
+    // charset (A-Z a-z 0-9 / . _ @ + -) or a ':' (model tags such as qwen:7b) — a line break or '---' above all — refuses.
+    private static string Checked(string value)
+    {
+        return UnitText.Plain(value.Replace(':', '-')) && !value.Contains("---", StringComparison.Ordinal)
+            ? value
+            : throw new LaunchException($"the agent file's model line cannot take \"{ContextLine.Escape(value)}\" (only A-Z, a-z, 0-9 and /._@+-: is allowed, and no ---)");
+    }
+
+    /// <summary>
+    /// The agent file of <paramref name="home"/>: <c>.config/opencode/agent/lean-worker.md</c>.
+    /// </summary>
+    public static string PathIn(V2Home home) => Path.Combine(Path.GetDirectoryName(home.ConfigFile)!, PluginPins.AgentFolder, Name + ".md");
+
+    /// <summary>
+    /// Writes the agent file into <paramref name="home"/> (folder mode 700 when new, file atomic mode 600), replacing
+    /// what is there. A link or file named <c>agent</c>, or a non-regular agent file, refuses (nothing is written through
+    /// a link). Linux only.
+    /// </summary>
+    public static void Stage(V2Home home, string? provider, string? model)
+    {
+        ArgumentNullException.ThrowIfNull(home);
+        if (OperatingSystem.IsWindows())
+        {
+            throw V2HomeFiles.Unsupported();
+        }
+
+        string path = PathIn(home);
+        string folder = Path.GetDirectoryName(path)!;
+        V2HomeFiles.RefuseNonFolderAt(folder);
+        if (PluginPins.Entry(folder) is null)
+        {
+            _ = Directory.CreateDirectory(folder, V2HomeFiles.Mode700);
+        }
+
+        V2HomeFiles.WriteAtomic(path, Json.Utf8.GetBytes(Text(provider, model)), V2HomeFiles.Mode600);
+    }
+}

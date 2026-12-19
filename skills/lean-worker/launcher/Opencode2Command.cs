@@ -2,7 +2,8 @@
 // check` (spec 0.5, S1, V3) and `LeanWorker opencode2 orchestrator` (I2, I3): the operator's commands for the opencode 2
 // server. install fills the v2 home (Opencode2Install); unit prints or writes the systemd user unit (UnitText), and
 // with --sweep-timer prints the daily sweep's timer and service (SweepTimerText, T6); check
-// runs the home and V3 checks without a server (the unit's ExecStartPre); orchestrator creates an orchestrator's
+// runs the home and V3 checks without a server (the unit's ExecStartPre), --sweep moving the known tool-scratch
+// entries out of the home first (SweepForHost, #479 follow-up); orchestrator creates an orchestrator's
 // session (OrchestratorCommand). None runs systemctl, starts the binary or prints the password. A refusal exits 2
 // with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
 
@@ -16,7 +17,7 @@ internal static class Opencode2Command
         Usage: LeanWorker opencode2 install <version>
                LeanWorker opencode2 unit [--output <file>]
                LeanWorker opencode2 unit --sweep-timer
-               LeanWorker opencode2 check --home <v2 home>
+               LeanWorker opencode2 check --home <v2 home> [--sweep]
                LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
@@ -33,7 +34,11 @@ internal static class Opencode2Command
                               never writes, enables or starts them
           check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
                               without a server (the unit runs it before every start); refuses unless <dir> is
-                              runtime.json's v2 home; exit 0 or 2
+                              runtime.json's v2 home; exit 0 or 2. With --sweep the known tool-scratch entries
+                              (.dotnet, .nuget at the root; go, goimports, go-build, uv, uv-cache, uv-rust under
+                              .config and .cache; Microsoft, lean-worker under .cache) are moved (never deleted)
+                              into the tool-scratch root first (LEAN_WORKER_TOOL_SCRATCH, else the state directory),
+                              then the check runs as without the flag.
           orchestrator        starts an orchestrator: after the checks of a v2 launch (exit 2, 8 or 9), creates its
                               session on the server (track: --track, else the repository's name; handoff: --handoff,
                               else <git root>/.lean-worker/handoff.md) in the git root, and prints the session id and
@@ -46,14 +51,16 @@ internal static class Opencode2Command
     /// refusal (the reason on <paramref name="error"/>). <paramref name="install"/>, <paramref name="unit"/> and
     /// <paramref name="check"/> are the in-process seams (default: <see cref="Opencode2Install.ForHost"/>,
     /// <see cref="UnitForHost"/>, <see cref="CheckForHost"/>; <paramref name="check"/> takes the <c>--home</c> argument
-    /// and returns the checked version). <c>orchestrator</c> is <see cref="OrchestratorCommand.RunAsync"/> (its own exit
+    /// and returns the checked version; <paramref name="sweep"/> is the <c>--sweep</c> leg (<see cref="SweepForHost"/>,
+    /// run before the check)). <c>orchestrator</c> is <see cref="OrchestratorCommand.RunAsync"/> (its own exit
     /// codes: 0, 2, 8 or 9) with <paramref name="orchestrator"/> as its host (null: <see cref="OrchestratorCommand.ForHost"/>).
     /// <c>unit --sweep-timer</c> prints the sweep's timer and service (<see cref="SweepTimerText.Build"/>) from
     /// <paramref name="sweepTimer"/> (null: <see cref="SweepTimerText.Inputs.ForHost"/>); it reads no runtime.json.
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error,
                                            Func<Opencode2Install>? install = null, Func<UnitInputs>? unit = null, Func<string, string>? check = null,
-                                           OrchestratorCommand.Host? orchestrator = null, Func<SweepTimerText.Inputs>? sweepTimer = null)
+                                           OrchestratorCommand.Host? orchestrator = null, Func<SweepTimerText.Inputs>? sweepTimer = null,
+                                           Func<string, string>? sweep = null)
     {
         ArgumentNullException.ThrowIfNull(args);
         ArgumentNullException.ThrowIfNull(output);
@@ -76,12 +83,8 @@ internal static class Opencode2Command
 
                 case "unit":
                     return await UnitCommandAsync(args[1..], output, unit, sweepTimer).ConfigureAwait(false);
-                case "check" when args.Length is 3 && args[1] is "--home" && args[2].Length > 0:
-                    {
-                        string version = (check ?? CheckForHost)(args[2]);
-                        await output.WriteLineAsync($"opencode2 check: the v2 home and its global config pass for version {ContextLine.Escape(version)} (V3)").ConfigureAwait(false);
-                        return 0;
-                    }
+                case "check" when args.Length >= 2:
+                    return await CheckCommandAsync(args[1..], output, check, sweep).ConfigureAwait(false);
 
                 case "orchestrator":
                     return await OrchestratorCommand.RunAsync(args[1..], output, error, orchestrator).ConfigureAwait(false);
@@ -106,6 +109,37 @@ internal static class Opencode2Command
     }
 
     /// <summary>
+    /// The <c>check</c> leg (<see cref="RunAsync"/>): <c>--home &lt;dir&gt;</c> runs the check
+    /// (<paramref name="check"/>, null: <see cref="CheckForHost"/>); with a third <c>--sweep</c> argument the known
+    /// tool-scratch entries are moved out of the home first (<paramref name="sweep"/>, null:
+    /// <see cref="SweepForHost"/>), then the check runs as without the flag. Anything else is a usage error.
+    /// </summary>
+    private static async Task<int> CheckCommandAsync(string[] args, TextWriter output, Func<string, string>? check, Func<string, string>? sweep)
+    {
+        switch (args)
+        {
+            case ["--home", { Length: > 0 } home]:
+                {
+                    await output.WriteLineAsync(CheckedLine((check ?? CheckForHost)(home))).ConfigureAwait(false);
+                    return 0;
+                }
+
+            case ["--home", { Length: > 0 } home, "--sweep"]:
+                {
+                    await output.WriteLineAsync((sweep ?? SweepForHost)(home)).ConfigureAwait(false);
+                    await output.WriteLineAsync(CheckedLine((check ?? CheckForHost)(home))).ConfigureAwait(false);
+                    return 0;
+                }
+
+            default:
+                throw new LaunchException("Usage: LeanWorker opencode2 check --home <v2 home> [--sweep]");
+        }
+    }
+
+    private static string CheckedLine(string version) =>
+        $"opencode2 check: the v2 home and its global config pass for version {ContextLine.Escape(version)} (V3)";
+
+    /// <summary>
     /// The unit inputs of this host: runtime.json and the v1 folders of this user, the real lean-worker config
     /// directory, the launcher's own executable (<see cref="LauncherPath"/>), and <c>NUGET_PACKAGES</c> when the caller
     /// sets it, else <c>&lt;home&gt;/.nuget/packages</c>.
@@ -121,7 +155,7 @@ internal static class Opencode2Command
                 : throw new LaunchException("the home directory is not an absolute path, so NUGET_PACKAGES cannot be set");
         }
 
-        return new UnitInputs(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), ResolvedPath.Of(ConfigDir.FromEnvironment().Root), LauncherPath(), nuget);
+        return new UnitInputs(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), ResolvedPath.Of(ConfigDir.FromEnvironment().Root), LauncherPath(), nuget, ToolScratch.RootForHost());
     }
 
     /// <summary>
@@ -134,7 +168,15 @@ internal static class Opencode2Command
     /// <c>ExecStart=</c> runs from) must resolve to the same real path as runtime.json's home, else the check refuses:
     /// runtime.json edited after the unit was generated would otherwise pass a home the server does not run from.
     /// </summary>
-    public static string CheckForHost(string expectedHome)
+    public static string CheckForHost(string expectedHome) =>
+        Opencode2Runtime.CheckInstalled(HomeForHost(expectedHome), OpencodeVersions.Shipped());
+
+    /// <summary>
+    /// The v2 home <c>opencode2 check</c> and <c>check --sweep</c> work on: the runtime.json and v1-folder resolution
+    /// of <see cref="CheckForHost"/> (the passwd entry's home, the config through <see cref="ConfigDir.OverrideVariable"/>),
+    /// plus the refusal when <paramref name="expectedHome"/> is not runtime.json's home.
+    /// </summary>
+    private static V2Home HomeForHost(string expectedHome)
     {
         ArgumentNullException.ThrowIfNull(expectedHome);
         if (!Path.IsPathFullyQualified(expectedHome))
@@ -157,7 +199,69 @@ internal static class Opencode2Command
             throw new LaunchException($"--home {ContextLine.Escape(expectedHome)} (real path {ContextLine.Escape(expected)}) is not runtime.json's v2 home {ContextLine.Escape(server.Home)} (real path {ContextLine.Escape(actual)}): the unit runs a home the check would not cover; regenerate it with LeanWorker opencode2 unit (S1, V3)");
         }
 
-        return Opencode2Runtime.CheckInstalled(v2, OpencodeVersions.Shipped());
+        return v2;
+    }
+
+    /// <summary>
+    /// <c>opencode2 check --sweep</c>: moves the known tool-scratch entries out of the v2 home into the scratch root
+    /// (<see cref="ToolScratch.RootForHost"/>: <see cref="ToolScratch.Variable"/>, else <c>&lt;state&gt;/tool-scratch</c>),
+    /// each into <c>swept/&lt;home|.config|.cache&gt;/&lt;name&gt;</c> there (so no entry meets a folder the unit creates or one
+    /// of the same name from another parent) — the
+    /// home root's <see cref="PluginPins.DotnetScratch"/>, <c>.config/</c>'s <see cref="PluginPins.ToolScratchFolders"/>
+    /// and <c>.cache/</c>'s <see cref="PluginPins.CacheToolScratch"/>. Each entry is moved
+    /// (never deleted) only when it is a folder and the destination does not exist yet; anything else is left in
+    /// place for the check that follows to judge. The scratch root is created when missing.
+    /// </summary>
+    public static string SweepForHost(string expectedHome)
+    {
+        V2Home home = HomeForHost(expectedHome);
+        string root = ToolScratch.RootForHost();
+        ToolScratch.RefuseInside(root, home);
+        Directory.CreateDirectory(root);
+        List<string> moved = [];
+        List<string> kept = [];
+        (string Folder, string Origin, string[] Names)[] targets =
+        [
+            (home.Root, "home", PluginPins.DotnetScratch),
+            (home.ConfigHome, ".config", PluginPins.ToolScratchFolders),
+            (home.CacheHome, ".cache", PluginPins.CacheToolScratch),
+        ];
+        foreach ((string folder, string origin, string[] names) in targets)
+        {
+            if (PluginPins.Entry(folder)?.Type is not EntryType.Directory)
+            {
+                continue;
+            }
+
+            foreach (string path in Directory.EnumerateFileSystemEntries(folder).ToArray())
+            {
+                string name = Path.GetFileName(path);
+                if (!names.Contains(name, StringComparer.Ordinal))
+                {
+                    continue;
+                }
+
+                if (PluginPins.Entry(path)?.Type is not EntryType.Directory)
+                {
+                    kept.Add($"{origin}/{name} (not a folder, left in place)");
+                }
+                else if (PluginPins.Entry(Path.Combine(root, ToolScratch.SweptFolder, origin, name)) is not null)
+                {
+                    kept.Add($"{origin}/{name} (already swept, left in place)");
+                }
+                else
+                {
+                    string destination = Path.Combine(root, ToolScratch.SweptFolder, origin, name);
+                    _ = Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                    Directory.Move(path, destination);
+                    moved.Add($"{origin}/{name}");
+                }
+            }
+        }
+
+        string movedPart = moved.Count is 0 ? "nothing" : string.Join(", ", moved);
+        string keptPart = kept.Count is 0 ? string.Empty : $"; kept in the home: {string.Join(", ", kept)}";
+        return $"opencode2 check --sweep: moved {movedPart} into {ContextLine.Escape(root)}{keptPart} (nothing deleted; the check follows)";
     }
 
     /// <summary>
@@ -218,7 +322,7 @@ internal static class Opencode2Command
             ? $"the unit needs the opencode2 block (with its url) in {inputs.Config.File}"
             : $"the unit needs {inputs.Config.File} with an opencode2 block (with its url); the file does not exist");
         V2Home home = V2Home.Create(server.Home, inputs.V1Folders);
-        string text = UnitText.Build(home, inputs.ConfigDir, inputs.Launcher, inputs.NugetPackages);
+        string text = UnitText.Build(home, inputs.ConfigDir, inputs.Launcher, inputs.NugetPackages, inputs.ToolScratchRoot);
         if (file is null)
         {
             await output.WriteAsync(text).ConfigureAwait(false);

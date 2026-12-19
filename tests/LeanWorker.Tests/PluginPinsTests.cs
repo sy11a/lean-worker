@@ -621,7 +621,6 @@ public sealed class PluginPinsTests : IDisposable
     [Theory]
     [InlineData("plugin", true)]
     [InlineData("plugins", true)]
-    [InlineData("agent", true)]
     [InlineData("command", true)]
     [InlineData("mode", true)]
     [InlineData("tool", true)]
@@ -650,15 +649,94 @@ public sealed class PluginPinsTests : IDisposable
 
         Assert.Contains(path + " exists: opencode would read it as config", ex.Message, StringComparison.Ordinal);
         Assert.Contains("may hold only opencode.json, service.json (V3), so the launch is refused", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("the one tolerance: a folder named agent holding only the regular file lean-worker.md", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task The_config_folder_with_opencode_json_and_service_json_passesAsync()
+    public async Task The_installed_config_folder_holds_the_seeded_agent_folder_with_the_config_files_and_passesAsync()
     {
         (V2Home home, OpencodeVersion entry) = await InstalledAsync();
 
-        Assert.Equal(["opencode.json", "service.json"], Directory.EnumerateFileSystemEntries(_rig.ConfigFolder).Select(p => Path.GetFileName(p)).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal(["agent", "opencode.json", "service.json"], Directory.EnumerateFileSystemEntries(_rig.ConfigFolder).Select(p => Path.GetFileName(p)).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal("agent", PluginPins.AgentFolder);
         PluginPins.Check(home, entry);
+    }
+
+    [Fact]
+    public async Task An_agent_folder_with_the_agent_file_and_an_atomic_write_temp_name_passesAsync() =>
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => Touch(Path.Combine(_rig.ConfigFolder, "agent", ".lean-worker.md.tmp-abc123"))));
+
+    [Theory]
+    [InlineData("other.md")]
+    [InlineData("planted.md")]
+    [InlineData("lean-worker.md.bak")]
+    [InlineData(".other.md.tmp-abc123")]
+    public async Task An_agent_folder_holding_any_other_regular_file_is_refusedAsync(string name)
+    {
+        string path = Path.Combine(_rig.ConfigFolder, "agent", name);
+
+        LaunchException ex = await RefusedAfterAsync(() => Touch(path));
+
+        Assert.Contains(path + " exists: the agent folder may hold only lean-worker.md", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("so the launch is refused", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_empty_agent_folder_passesAsync()
+    {
+        string home = await PassesAfterAsync(() =>
+        {
+            Directory.Delete(Path.Combine(_rig.ConfigFolder, "agent"), recursive: true);
+            _ = Directory.CreateDirectory(Path.Combine(_rig.ConfigFolder, "agent"));
+        });
+
+        Assert.Equal(_rig.Home, home);
+    }
+
+    [Theory]
+    [InlineData("file")]
+    [InlineData("link")]
+    public async Task An_agent_entry_that_is_a_file_or_a_link_is_refusedAsync(string kind)
+    {
+        string path = Path.Combine(_rig.ConfigFolder, "agent");
+        string target = Directory.CreateDirectory(Path.Combine(_rig.Base, "agent-elsewhere")).FullName;
+
+        LaunchException ex = await RefusedAfterAsync(() =>
+        {
+            Directory.Delete(path, recursive: true);
+            Make(path, kind, target);
+        });
+
+        Assert.Contains(path + " is a symlink or not a folder (V3: only the folder agent is tolerated next to opencode.json), so the launch is refused", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("folder")]
+    [InlineData("link")]
+    public async Task An_agent_folder_entry_that_is_not_a_regular_file_is_refusedAsync(string kind)
+    {
+        string path = Path.Combine(_rig.ConfigFolder, "agent", ".lean-worker.md.tmp-nested");
+        string target = Directory.CreateDirectory(Path.Combine(_rig.Base, "agent-elsewhere")).FullName;
+
+        LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, target));
+
+        Assert.Contains(path + " is a symlink, a folder or not a regular file (V3: the agent folder holds regular files only), so the launch is refused", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_agent_folder_holding_a_link_to_a_file_is_refusedAsync()
+    {
+        string path = Path.Combine(_rig.ConfigFolder, "agent", "lean-worker.md");
+        string target = Path.Combine(_rig.Base, "elsewhere.md");
+
+        LaunchException ex = await RefusedAfterAsync(() =>
+        {
+            File.WriteAllText(target, "x");
+            File.Delete(path);
+            _ = File.CreateSymbolicLink(path, target);
+        });
+
+        Assert.Contains(path + " is a symlink, a folder or not a regular file", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -816,6 +894,47 @@ public sealed class PluginPinsTests : IDisposable
         LaunchException ex = await RefusedAfterAsync(() => Touch(path));
 
         Assert.Contains(path + " exists: " + _rig.Home + "/.config (the server's XDG_CONFIG_HOME) may hold only opencode", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust (each only as a folder;", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("--sweep to move the tool scratch out", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_tool_scratch_lists_are_the_reviewed_ones()
+    {
+        Assert.Equal(["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust"], PluginPins.ToolScratchFolders, StringComparer.Ordinal);
+        Assert.Equal([.. PluginPins.ToolScratchFolders, PluginPins.CacheDotnetScratch, "lean-worker"], PluginPins.CacheToolScratch, StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("go")]
+    [InlineData("goimports")]
+    [InlineData("go-build")]
+    [InlineData("uv")]
+    [InlineData("uv-cache")]
+    [InlineData("uv-rust")]
+    public async Task A_tool_scratch_folder_in_dot_config_passesAsync(string name)
+    {
+        string path = Path.Combine(_rig.Home, ".config", name);
+
+        string home = await PassesAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Equal(home, await PassesAfterAsync(() => Touch(Path.Combine(path, "sentinel"))));
+    }
+
+    [Theory]
+    [InlineData("go", "file")]
+    [InlineData("go", "link")]
+    [InlineData("uv-cache", "file")]
+    [InlineData("uv-cache", "link")]
+    [InlineData("go-build", "file")]
+    public async Task A_tool_scratch_name_in_dot_config_that_is_not_a_folder_is_refusedAsync(string name, string kind)
+    {
+        string path = Path.Combine(_rig.Home, ".config", name);
+        string target = Directory.CreateDirectory(Path.Combine(_rig.Base, "scratch-elsewhere")).FullName;
+
+        LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, target));
+
+        Assert.Contains(path + " exists: " + _rig.Home + "/.config (the server's XDG_CONFIG_HOME) may hold only opencode", ex.Message, StringComparison.Ordinal);
     }
 
     // ---- plugins, lib and bin ----
@@ -952,6 +1071,39 @@ public sealed class PluginPinsTests : IDisposable
         LaunchException ex = await RefusedAfterAsync(() => Touch(path));
 
         Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("go")]
+    [InlineData("goimports")]
+    [InlineData("go-build")]
+    [InlineData("uv")]
+    [InlineData("uv-cache")]
+    [InlineData("uv-rust")]
+    [InlineData("lean-worker")]
+    public async Task A_tool_scratch_folder_in_dot_cache_passesAsync(string name)
+    {
+        string path = Path.Combine(_rig.Home, ".cache", name);
+
+        string home = await PassesAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Equal(home, await PassesAfterAsync(() => Touch(Path.Combine(path, "sentinel"))));
+    }
+
+    [Theory]
+    [InlineData("go-build", "file")]
+    [InlineData("go-build", "link")]
+    [InlineData("lean-worker", "file")]
+    [InlineData("lean-worker", "link")]
+    public async Task A_tool_scratch_name_in_dot_cache_that_is_not_a_folder_is_refusedAsync(string name, string kind)
+    {
+        string path = Path.Combine(_rig.Home, ".cache", name);
+        string target = Directory.CreateDirectory(Path.Combine(_rig.Base, "cache-elsewhere")).FullName;
+
+        LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, target));
+
+        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust, Microsoft, lean-worker (each only as a folder;", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("--sweep to move the tool scratch out", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -29,11 +29,17 @@ public sealed class UnitTextTests : IDisposable
 
     private string Nuget => Path.Combine(_rig.RealHome, ".nuget", "packages");
 
+    private string Scratch => Path.Combine(_rig.Base, "tool-scratch");
+
+    private static readonly string[] _unitFolders = ["go-build", "go-mod", "go-path", "go-env", "gopls-cache", "uv-cache", "uv-python", "uv-tools", "dotnet-cli"];
+
+    private string MkdirLine => "ExecStartPre=/bin/mkdir -p " + string.Join(' ', _unitFolders.Select(f => Scratch + "/" + f));
+
     private V2Home Home() => V2Home.Create(_rig.Home, _rig.V1Folders);
 
-    private string Build() => UnitText.Build(Home(), _rig.ConfigDirectory, Launcher, Nuget);
+    private string Build() => UnitText.Build(Home(), _rig.ConfigDirectory, Launcher, Nuget, Scratch);
 
-    private UnitInputs Inputs(RuntimeConfig? config = null) => new(config ?? _rig.Config, _rig.V1Folders, _rig.ConfigDirectory, Launcher, Nuget);
+    private UnitInputs Inputs(RuntimeConfig? config = null) => new(config ?? _rig.Config, _rig.V1Folders, _rig.ConfigDirectory, Launcher, Nuget, Scratch);
 
     private async Task<(int Code, string Output, string Error)> UnitAsync(params string[] args)
     {
@@ -58,6 +64,7 @@ public sealed class UnitTextTests : IDisposable
             + "[Service]\n"
             + "Type=exec\n"
             + "ExecStartPre=" + Launcher + " opencode2 check --home " + home + "\n"
+            + MkdirLine + "\n"
             + "ExecStart=" + home + "/bin/opencode serve --service\n"
             + "WorkingDirectory=" + home + "\n"
             + "Environment=HOME=" + home + "\n"
@@ -77,6 +84,16 @@ public sealed class UnitTextTests : IDisposable
             + "Environment=LEAN_WORKER_CONFIG_DIR=" + _rig.ConfigDirectory + "\n"
             + "Environment=LEAN_WORKER_BIN=" + Launcher + "\n"
             + "Environment=NUGET_PACKAGES=" + Nuget + "\n"
+            + "Environment=LEAN_WORKER_TOOL_SCRATCH=" + Scratch + "\n"
+            + "Environment=GOCACHE=" + Scratch + "/go-build\n"
+            + "Environment=GOMODCACHE=" + Scratch + "/go-mod\n"
+            + "Environment=GOPATH=" + Scratch + "/go-path\n"
+            + "Environment=GOENV=" + Scratch + "/go-env/go.env\n"
+            + "Environment=GOPLSCACHE=" + Scratch + "/gopls-cache\n"
+            + "Environment=UV_CACHE_DIR=" + Scratch + "/uv-cache\n"
+            + "Environment=UV_PYTHON_INSTALL_DIR=" + Scratch + "/uv-python\n"
+            + "Environment=UV_TOOL_DIR=" + Scratch + "/uv-tools\n"
+            + "Environment=DOTNET_CLI_HOME=" + Scratch + "/dotnet-cli\n"
             + "Environment=SHELL=/bin/bash\n"
             + "Environment=GIT_CONFIG_KEY_0=submodule.recurse\n"
             + "Environment=GIT_CONFIG_VALUE_0=false\n"
@@ -123,9 +140,11 @@ public sealed class UnitTextTests : IDisposable
     {
         string[] lines = Build().Split('\n');
 
-        _ = Assert.Single(lines, l => l.StartsWith("ExecStartPre=", StringComparison.Ordinal));
+        string[] pre = [.. lines.Where(l => l.StartsWith("ExecStartPre=", StringComparison.Ordinal))];
+        Assert.Equal(2, pre.Length);
+        Assert.Equal("ExecStartPre=" + Launcher + " opencode2 check --home " + _rig.Home, pre[0]);
+        Assert.Equal(MkdirLine, pre[1]);
         Assert.True(Array.FindIndex(lines, l => l.StartsWith("ExecStartPre=", StringComparison.Ordinal)) < Array.FindIndex(lines, l => l.StartsWith("ExecStart=", StringComparison.Ordinal)));
-        Assert.Contains("ExecStartPre=" + Launcher + " opencode2 check --home " + _rig.Home, lines, StringComparer.Ordinal);
         Assert.Contains("ExecStart=" + _rig.Home + "/bin/opencode serve --service", lines, StringComparer.Ordinal);
         Assert.Contains("WorkingDirectory=" + _rig.Home, lines, StringComparer.Ordinal);
     }
@@ -174,7 +193,7 @@ public sealed class UnitTextTests : IDisposable
     {
         string[] bad = ["lean worker", "50%h", "$HOME", "a\"b", "a'b", "back\\slash", "new\nline", "semi;colon", "tab\tx", "café"];
         TheoryData<string, string> data = [];
-        foreach (string which in (string[])["launcher", "config", "nuget"])
+        foreach (string which in (string[])["launcher", "config", "nuget", "scratch"])
         {
             foreach (string value in bad)
             {
@@ -194,7 +213,8 @@ public sealed class UnitTextTests : IDisposable
         LaunchException ex = Assert.Throws<LaunchException>(() => UnitText.Build(Home(),
             which is "config" ? path : _rig.ConfigDirectory,
             which is "launcher" ? path : Launcher,
-            which is "nuget" ? path : Nuget));
+            which is "nuget" ? path : Nuget,
+            which is "scratch" ? path : Scratch));
 
         Assert.IsNotType<LaunchRefusedException>(ex);
     }
@@ -208,7 +228,7 @@ public sealed class UnitTextTests : IDisposable
     {
         V2Home home = V2Home.Create(Path.Combine(_rig.Base, name), _rig.V1Folders);
 
-        LaunchException ex = Assert.Throws<LaunchException>(() => UnitText.Build(home, _rig.ConfigDirectory, Launcher, Nuget));
+        LaunchException ex = Assert.Throws<LaunchException>(() => UnitText.Build(home, _rig.ConfigDirectory, Launcher, Nuget, Scratch));
 
         Assert.Contains("a character a unit line cannot take unquoted", ex.Message, StringComparison.Ordinal);
     }
@@ -218,11 +238,34 @@ public sealed class UnitTextTests : IDisposable
     [InlineData("./LeanWorker")]
     [InlineData("~/LeanWorker")]
     public void A_relative_launcher_path_is_refused(string launcher) =>
-        Assert.Contains("must be an absolute path", Assert.Throws<LaunchException>(() => UnitText.Build(Home(), _rig.ConfigDirectory, launcher, Nuget)).Message, StringComparison.Ordinal);
+        Assert.Contains("must be an absolute path", Assert.Throws<LaunchException>(() => UnitText.Build(Home(), _rig.ConfigDirectory, launcher, Nuget, Scratch)).Message, StringComparison.Ordinal);
 
     [Fact]
     public void A_path_with_a_dot_dot_part_is_refused() =>
-        _ = Assert.Throws<LaunchException>(() => UnitText.Build(Home(), _rig.ConfigDirectory, _rig.Base + "/a/../LeanWorker", Nuget));
+        _ = Assert.Throws<LaunchException>(() => UnitText.Build(Home(), _rig.ConfigDirectory, _rig.Base + "/a/../LeanWorker", Nuget, Scratch));
+
+    [Fact]
+    public void A_tool_scratch_root_inside_the_v2_home_or_a_v1_folder_is_refused()
+    {
+        foreach (string root in new[] { Path.Combine(_rig.Home, "scratch"), _rig.Home, Path.Combine(_rig.V1Folders[0], "scratch"), _rig.V1Folders[0] })
+        {
+            LaunchException ex = Assert.Throws<LaunchException>(() => UnitText.Build(Home(), _rig.ConfigDirectory, Launcher, Nuget, root));
+
+            Assert.Contains("the tool-scratch root " + root + " is inside ", ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void The_default_tool_scratch_root_is_a_dedicated_folder_under_the_state_directory()
+    {
+        string state = Path.Combine(_rig.Base, "state");
+
+        string? root = ToolScratch.Root(name => name is "LEAN_WORKER_STATE_DIR" ? state : null);
+
+        Assert.Equal(Path.Combine(StatusIndex.StateRoot(name => name is "LEAN_WORKER_STATE_DIR" ? state : null)!, "tool-scratch"), root);
+        Assert.NotEqual(state, root, StringComparer.Ordinal);
+        Assert.Equal(Scratch, ToolScratch.Root(name => name is "LEAN_WORKER_TOOL_SCRATCH" ? Scratch : null));
+    }
 
     // ---- the command ----
 

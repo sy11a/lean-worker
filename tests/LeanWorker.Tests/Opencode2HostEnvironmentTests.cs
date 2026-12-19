@@ -47,15 +47,182 @@ public sealed class Opencode2HostEnvironmentTests : IDisposable
         WriteRuntimeJson(_rig.Home);
         string link = Path.Combine(_rig.Base, "home-link");
         _ = Directory.CreateSymbolicLink(link, _rig.Home);
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, "plugins", "not-pinned"));
         using EnvScope scope = ConfigScope();
 
-        // The same real path, spelled directly or through a link, passes the home compare; the shipped list is empty, so
-        // the check then refuses the installed version (no other refusal comes first).
+        // The same real path, spelled directly or through a link, passes the home compare. The shipped list accepts the
+        // rig's version 2.4.2 (with its two pinned plugin folders), so the check does not stop at V1: it goes on to the
+        // V3 walk, which refuses the plugin folder the shipped entry does not pin, naming the shipped list.
         foreach (string home in (string[])[_rig.Home, link])
         {
             LaunchException ex = Assert.Throws<LaunchException>(() => Opencode2Command.CheckForHost(home));
-            Assert.Contains("leads to version 2.4.2, which opencode-versions.json does not accept (V1)", ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("does not accept (V1)", ex.Message, StringComparison.Ordinal);
+            Assert.Contains(_rig.Home + "/plugins/not-pinned exists: " + _rig.Home + "/plugins may hold only the plugin folders opencode-versions.json pins for version 2.4.2 (lean-worker-guard, lean-worker-reload; V3)", ex.Message, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData("--home", "")]
+    [InlineData("--home")]
+    [InlineData("--sweep")]
+    [InlineData("--home", "/x", "--bogus")]
+    [InlineData("--sweep", "--home", "/x")]
+    public async Task The_check_command_with_a_missing_or_empty_home_or_unknown_argument_is_a_usage_errorAsync(params string[] rest)
+    {
+        bool ran = false;
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+
+        int code = await Opencode2Command.RunAsync(["check", .. rest], output, error, check: _ => { ran = true; return "2.4.2"; }, sweep: _ => { ran = true; return "swept"; });
+
+        Assert.Equal(2, code);
+        Assert.Contains("Usage: LeanWorker opencode2 check --home <v2 home> [--sweep]", error.ToString(), StringComparison.Ordinal);
+        Assert.False(ran);
+        Assert.Equal(string.Empty, output.ToString());
+    }
+
+    [Fact]
+    public async Task The_check_command_with_sweep_sweeps_first_then_checks_the_same_homeAsync()
+    {
+        List<string> calls = [];
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+
+        int code = await Opencode2Command.RunAsync(["check", "--home", "/h", "--sweep"], output, error,
+            check: h => { calls.Add("check " + h); return "2.4.2"; }, sweep: h => { calls.Add("sweep " + h); return "swept-line"; });
+
+        Assert.Equal(0, code);
+        Assert.Equal(["sweep /h", "check /h"], calls, StringComparer.Ordinal);
+        Assert.Equal("swept-line\nopencode2 check: the v2 home and its global config pass for version 2.4.2 (V3)\n", output.ToString().ReplaceLineEndings("\n"));
+    }
+
+    [Fact]
+    public async Task The_check_command_without_sweep_does_not_sweepAsync()
+    {
+        bool swept = false;
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+
+        int code = await Opencode2Command.RunAsync(["check", "--home", "/h"], output, error, check: _ => "2.4.2", sweep: _ => { swept = true; return "x"; });
+
+        Assert.Equal(0, code);
+        Assert.False(swept);
+    }
+
+    [Fact]
+    public async Task Sweep_on_the_host_moves_tool_scratch_folders_out_of_the_home_and_never_deletesAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        string goBuild = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "go-build")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(goBuild, "sentinel"), "x", TestContext.Current.CancellationToken);
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".config", "uv"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".dotnet"));
+        await File.WriteAllTextAsync(Path.Combine(_rig.Home, ".config", "go"), "a file, not a folder", TestContext.Current.CancellationToken);
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        Assert.False(Directory.Exists(goBuild));
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, ".config", "uv")));
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, ".dotnet")));
+        Assert.Equal("x", await File.ReadAllTextAsync(Path.Combine(scratch, "swept", ".cache", "go-build", "sentinel"), TestContext.Current.CancellationToken));
+        Assert.True(Directory.Exists(Path.Combine(scratch, "swept", ".config", "uv")));
+        Assert.True(Directory.Exists(Path.Combine(scratch, "swept", "home", ".dotnet")));
+        Assert.True(File.Exists(Path.Combine(_rig.Home, ".config", "go")));
+        Assert.Contains("kept in the home: .config/go (not a folder, left in place)", line, StringComparison.Ordinal);
+        Assert.Contains("into " + scratch, line, StringComparison.Ordinal);
+        Assert.Contains("(nothing deleted; the check follows)", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sweep_moves_the_old_caches_even_when_the_units_own_folders_already_exist_in_the_scratch_rootAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        foreach (string unitFolder in new[] { "go-build", "uv-cache", "go-mod", "uv-python" })
+        {
+            _ = Directory.CreateDirectory(Path.Combine(scratch, unitFolder));
+        }
+
+        foreach (string old in new[] { "go-build", "uv-cache" })
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", old)).FullName;
+            await File.WriteAllTextAsync(Path.Combine(folder, "old"), old, TestContext.Current.CancellationToken);
+        }
+
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, ".cache", "go-build")));
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, ".cache", "uv-cache")));
+        Assert.Equal("go-build", await File.ReadAllTextAsync(Path.Combine(scratch, "swept", ".cache", "go-build", "old"), TestContext.Current.CancellationToken));
+        Assert.Equal("uv-cache", await File.ReadAllTextAsync(Path.Combine(scratch, "swept", ".cache", "uv-cache", "old"), TestContext.Current.CancellationToken));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(scratch, "go-build")));
+        Assert.DoesNotContain("kept in the home", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sweep_keeps_uv_and_go_build_from_both_parents_apartAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        foreach (string parent in new[] { ".config", ".cache" })
+        {
+            foreach (string name in new[] { "uv", "go-build" })
+            {
+                string folder = Directory.CreateDirectory(Path.Combine(_rig.Home, parent, name)).FullName;
+                await File.WriteAllTextAsync(Path.Combine(folder, "origin"), parent, TestContext.Current.CancellationToken);
+            }
+        }
+
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        foreach (string parent in new[] { ".config", ".cache" })
+        {
+            foreach (string name in new[] { "uv", "go-build" })
+            {
+                Assert.False(Directory.Exists(Path.Combine(_rig.Home, parent, name)));
+                Assert.Equal(parent, await File.ReadAllTextAsync(Path.Combine(scratch, "swept", parent, name, "origin"), TestContext.Current.CancellationToken));
+            }
+        }
+
+        Assert.DoesNotContain("kept in the home", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Sweep_refuses_a_scratch_root_inside_the_v2_home_and_moves_nothingAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string goBuild = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "go-build")).FullName;
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, Path.Combine(_rig.Home, "scratch")));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => Opencode2Command.SweepForHost(_rig.Home));
+
+        Assert.Contains("is inside the v2 home", ex.Message, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(goBuild));
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, "scratch")));
+    }
+
+    [Fact]
+    public async Task Sweep_on_the_host_refuses_a_home_that_is_not_runtime_jsonsAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string other = Directory.CreateDirectory(Path.Combine(_rig.Base, "other")).FullName;
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, Path.Combine(_rig.Base, "swept-scratch")));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => Opencode2Command.SweepForHost(other));
+
+        Assert.Contains("is not runtime.json's v2 home", ex.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(_rig.Base, "swept-scratch")));
     }
 
     [Fact]
@@ -150,7 +317,7 @@ public sealed class Opencode2HostEnvironmentTests : IDisposable
         using EnvScope scope = new(Injected());
         V2Home home = V2Home.Create(_rig.Home, _rig.V1Folders);
 
-        string text = UnitText.Build(home, _rig.ConfigDirectory, Path.Combine(_rig.Base, "LeanWorker"), Path.Combine(_rig.RealHome, ".nuget", "packages"));
+        string text = UnitText.Build(home, _rig.ConfigDirectory, Path.Combine(_rig.Base, "LeanWorker"), Path.Combine(_rig.RealHome, ".nuget", "packages"), Path.Combine(_rig.Base, "tool-scratch"));
 
         Assert.DoesNotContain("injected", text, StringComparison.Ordinal);
         foreach (string name in V2Home.ClearedVariables)

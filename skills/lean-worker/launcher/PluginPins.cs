@@ -6,7 +6,9 @@
 // home root
 // holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
 // lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin) plus the dotnet
-// scratch defect 1 tolerates (DotnetScratch at the root, CacheDotnetScratch under .cache, each a folder only), no ancestor
+// scratch defect 1 tolerates (DotnetScratch at the root, CacheDotnetScratch under .cache, each a folder only), the
+// tool-scratch folders the server's language tooling writes (ToolScratchFolders under .config and .cache, the #479
+// follow-up, each a folder only; CacheToolScratch adds Microsoft and lean-worker under .cache), no ancestor
 // of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
@@ -54,6 +56,12 @@ internal static class PluginPins
     /// lockfile can point anywhere, and nothing hashes <c>node_modules</c>), and no npm plugin is allowed (D16).
     /// </summary>
     public static readonly string[] ConfigFolderEntries = ["opencode.json", "service.json"];
+
+    /// <summary>
+    /// The one folder tolerated in <c>.config/opencode/</c> next to <see cref="ConfigFolderEntries"/>: <c>agent</c>,
+    /// where the v2 server reads file-form agents (<c>agent/&lt;name&gt;.md</c>). Folder only; its entries are regular files only.
+    /// </summary>
+    public const string AgentFolder = "agent";
 
     /// <summary>
     /// The only entries the v2 home root may hold (V3); any other one, of any type (<c>bunfig.toml</c>, <c>.env</c>,
@@ -105,9 +113,32 @@ internal static class PluginPins
     public const string GitConfigName = ".gitconfig";
 
     /// <summary>
-    /// The only entry <c>&lt;home&gt;/.config/</c> (the server's <c>XDG_CONFIG_HOME</c>) may hold (V3): the global config
-    /// folder <c>opencode</c>, itself closed to <see cref="ConfigFolderEntries"/>. Anything else (<c>.bunfig.toml</c>
-    /// included) refuses.
+    /// The tool-scratch folders tolerated in <c>&lt;home&gt;/.config/</c> and <c>&lt;home&gt;/.cache/</c> (#479
+    /// follow-up), each only as a folder (a file or a link of one of the names refuses like any other entry):
+    /// what the server's language tooling (go, gopls, uv) writes when it initializes on a client contact —
+    /// <c>go</c> (go's app-specific config under XDG_CONFIG_HOME), <c>goimports</c>, <c>go-build</c> (the build
+    /// cache), <c>uv</c>, <c>uv-cache</c>, <c>uv-rust</c>. The unit's environment (GOCACHE, GOMODCACHE, GOPATH,
+    /// GOENV, UV_CACHE_DIR, DOTNET_CLI_HOME under <see cref="ToolScratch.Variable"/>) now points the tooling
+    /// outside the home; these names tolerate what a server started from an older unit has already written, and
+    /// <c>opencode2 check --home &lt;home&gt; --sweep</c> moves them out. They hold no opencode config (nothing
+    /// the server reads as a project), are not walked for links, and the tool shells cannot write them (the
+    /// sandbox hides the home).
+    /// </summary>
+    public static readonly string[] ToolScratchFolders = ["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust"];
+
+    /// <summary>
+    /// The tool-scratch folders tolerated under <c>&lt;home&gt;/.cache/</c> in addition to
+    /// <see cref="CacheHomeEntries"/>: <see cref="ToolScratchFolders"/>, the dotnet scratch
+    /// <see cref="CacheDotnetScratch"/> and <c>lean-worker</c> (the folder the launcher's own v2-side tooling
+    /// keeps under the cache home).
+    /// </summary>
+    public static readonly string[] CacheToolScratch = [.. ToolScratchFolders, CacheDotnetScratch, "lean-worker"];
+
+    /// <summary>
+    /// The only entry <c>&lt;home&gt;/.config/</c> (the server's <c>XDG_CONFIG_HOME</c>) must hold (V3): the global config
+    /// folder <c>opencode</c>, itself closed to <see cref="ConfigFolderEntries"/>. Next to it the tool-scratch
+    /// folders <see cref="ToolScratchFolders"/> are tolerated (each as a folder only, #479 follow-up); anything
+    /// else (<c>.bunfig.toml</c> included) refuses.
     /// </summary>
     public static readonly string[] ConfigHomeEntries = ["opencode"];
 
@@ -401,9 +432,9 @@ internal static class PluginPins
     /// </summary>
     private static void RefuseCacheAndDataCode(V2Home home, string consequence)
     {
-        if (FirstUnlisted(home.CacheHome, CacheHomeEntries, EntryType.Directory, consequence) is { } unlisted)
+        if (FirstUnlisted(home.CacheHome, [.. CacheHomeEntries, .. CacheToolScratch], EntryType.Directory, consequence) is { } unlisted)
         {
-            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(" and the folder ", CacheHomeEntries)} (V3: bun keeps its install and transpiler caches there, code the server would load unhashed; {CacheDotnetScratch} is the dotnet scratch defect 1 tolerates), so {consequence}; remove it");
+            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(" and the folder ", CacheHomeEntries)} and the tool-scratch folders {string.Join(", ", CacheToolScratch)} (each only as a folder; V3: bun keeps its install and transpiler caches there, code the server would load unhashed; {CacheDotnetScratch} is the dotnet scratch defect 1 tolerates and the tool scratch is what the server's language tooling writes, the #479 follow-up tolerates), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
         }
 
         string cache = Path.Combine(home.CacheHome, "opencode");
@@ -471,9 +502,11 @@ internal static class PluginPins
     {
         foreach (string path in Listing(home.ConfigHome, consequence))
         {
-            if (!ConfigHomeEntries.Contains(Path.GetFileName(path), StringComparer.Ordinal))
+            string name = Path.GetFileName(path);
+            if (!ConfigHomeEntries.Contains(name, StringComparer.Ordinal)
+                && !(ToolScratchFolders.Contains(name, StringComparer.Ordinal) && Entry(path)?.Type is EntryType.Directory))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.ConfigHome)} (the server's XDG_CONFIG_HOME) may hold only {string.Join(", ", ConfigHomeEntries)} (V3), so {consequence}; remove it");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.ConfigHome)} (the server's XDG_CONFIG_HOME) may hold only {string.Join(", ", ConfigHomeEntries)} and the tool-scratch folders {string.Join(", ", ToolScratchFolders)} (each only as a folder; V3: the tool scratch is what the server's language tooling writes, the #479 follow-up tolerates), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
             }
         }
 
@@ -481,11 +514,17 @@ internal static class PluginPins
         foreach (string path in Listing(folder, consequence))
         {
             string name = Path.GetFileName(path);
+            if (string.Equals(name, AgentFolder, StringComparison.Ordinal))
+            {
+                RefuseAgentFolder(path, consequence);
+                continue;
+            }
+
             if (!ConfigFolderEntries.Contains(name, StringComparer.Ordinal))
             {
                 string note = LeftoverNote(name);
                 string action = note is "remove it" ? "remove it (move what it holds into your own notes, not into the v2 home)" : note;
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config, plugin, agent, command or tool code next to opencode.json, and the folder may hold only {string.Join(", ", ConfigFolderEntries)} (V3), so {consequence}; {action}");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: opencode would read it as config, plugin, agent, command or tool code next to opencode.json, and the folder may hold only {string.Join(", ", ConfigFolderEntries)} (V3), so {consequence}; {action} (the one tolerance: a folder named {AgentFolder} holding only the regular file {V2AgentFile.Name}.md, the server's file-form agent)");
             }
         }
 
@@ -496,6 +535,36 @@ internal static class PluginPins
         }
 
         throw new LaunchException($"{ContextLine.Escape(inside)} exists: opencode reads {ContextLine.Escape(dot)} as a second global config folder (plugins, agents, commands, config), which must be absent or empty (V3), so {consequence}; remove it");
+    }
+
+    /// <summary>
+    /// <c>.config/opencode/agent</c> must be a folder (a file or link named so refuses) holding only the regular file
+    /// <c>lean-worker.md</c> (which install and a launch write) and, as a crash's leftover, the temp name
+    /// <c>.lean-worker.md.tmp-*</c> of <see cref="V2HomeFiles.WriteAtomic"/>. Any other name refuses (an agent file can
+    /// set permissions, tools and a model); a link or a nested folder refuses like any other entry of the config walk.
+    /// </summary>
+    private static void RefuseAgentFolder(string folder, string consequence)
+    {
+        if (Entry(folder)?.Type is not EntryType.Directory)
+        {
+            throw new LaunchException($"{ContextLine.Escape(folder)} is a symlink or not a folder (V3: only the folder {AgentFolder} is tolerated next to opencode.json), so {consequence}; remove it");
+        }
+
+        const string agentFile = V2AgentFile.Name + ".md";
+        foreach (string path in Listing(folder, consequence))
+        {
+            string name = Path.GetFileName(path);
+            if (!string.Equals(name, agentFile, StringComparison.Ordinal)
+                && !name.StartsWith("." + agentFile + ".tmp-", StringComparison.Ordinal))
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the agent folder may hold only {agentFile} (V3: an agent file can set permissions, tools and a model, so a planted one is not tolerated; the launcher writes {agentFile} itself), so {consequence}; remove it");
+            }
+
+            if (Entry(path)?.Type is not EntryType.Regular)
+            {
+                throw new LaunchException($"{ContextLine.Escape(path)} is a symlink, a folder or not a regular file (V3: the agent folder holds regular files only), so {consequence}; remove it");
+            }
+        }
     }
 
     /// <summary>
