@@ -1,7 +1,9 @@
-// The file-form agent of the opencode 2 server: it reads agents from <v2 home>/.config/opencode/agent/<name>.md and a
-// run naming an agent with no such file dies server-side with `Agent not found: "lean-worker"` (the config-inline agent
-// block and the run's scratch XDG are not read by the server). `opencode2 install` seeds the file (no model line: the
-// server's default) and every run restages it with the run's model. PluginPins tolerates the folder (AgentFolder).
+// The file-form agent of the opencode 2 server: it registers agents per project directory, reading
+// <workspace>/.opencode/agent/<name>.md for a run's project scope and <v2 home>/.config/opencode/agent/<name>.md for the
+// home's own scope; a run naming an agent with no file in its scope dies server-side with `Agent not found:
+// "lean-worker"` (the config-inline agent block and the run's scratch XDG are not read by the server). `opencode2
+// install` seeds the file in the home (no model line: the server's default) and every run restages it there and into the
+// run's workspace root with the run's model. PluginPins tolerates the folder (AgentFolder).
 
 namespace LeanWorker;
 

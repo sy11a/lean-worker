@@ -49,7 +49,7 @@ internal sealed class OpencodeRuntime : IRuntime
 
         (bool providerFromUser, JsonObject? providerBlock) = AddProviderConfig(s, config);
         string xdg = InstallPlugin(s.RunDir);
-        StageAgentFile(xdg, s.Provider, s.Model, s.StageV2Home);
+        StageAgentFile(s);
         Dictionary<string, string?> env = WorkerEnv(s, xdg, config);
         WriteRecordedConfig(s, config, providerFromUser, providerBlock);
 
@@ -242,42 +242,50 @@ internal sealed class OpencodeRuntime : IRuntime
         return (providerFromUser, providerBlock);
     }
 
-    // The opencode 2 server stopped honoring the config-inline agent declaration ("Agent not
-    // found: lean-worker", seen 2026-12-19 after a server update): the v2 surface registers
-    // file-form agents from <config>/agent/<name>.md. Stage the run's agent there too — same
-    // mode/model semantics as the inline block, which stays for surfaces that still honor it.
-    // A failed stage is a launch refusal (exit 2), never a run that dies seconds in with an
-    // opaque server-side error.
-    private static void StageAgentFile(string xdg, string provider, string model, V2Home? stageV2Home)
+    // The opencode 2 server registers file-form agents per project directory ("Agent not found: lean-worker",
+    // measured 2026-12-19): a run whose workspace root is a repository dies unless <workspace>/.opencode/agent/<name>.md
+    // exists there — a file in the server home's own scope does not serve it. Stage the run's agent into the workspace
+    // root the run itself works in (the same root as Prepared.WorkingDirectory; a missing or unwritable root refuses the
+    // launch, exit 2, naming the path), and keep the verified home's restage for home-scoped runs. The run's scratch XDG
+    // agent folder is not read by the server and is no longer written; the config-inline block stays for surfaces that
+    // still honor it. The staged file is left in place after the run (idempotent overwrite on the next launch): a
+    // repository carrying opencode legs keeps a .opencode/agent/lean-worker.md marker. A failed stage is a launch
+    // refusal (exit 2), never a run that dies seconds in with an opaque server-side error.
+    private static void StageAgentFile(RunSpec s)
     {
-        // The opencode config root under XDG_CONFIG_HOME is <xdg>/opencode (the plugin goes to <xdg>/opencode/plugins).
-        string dir = Path.Combine(xdg, "opencode", PluginPins.AgentFolder);
-        string path = Path.Combine(dir, V2AgentFile.Name + ".md");
+        if (s.WorkspaceRoot is not { Length: > 0 } root)
+        {
+            throw new LaunchException("the run has no workspace root, so the agent file cannot be staged in the project (the opencode 2 server reads file-form agents from <workspace>/.opencode/agent)");
+        }
+
+        if (!Directory.Exists(root))
+        {
+            throw new LaunchException($"the workspace root {ContextLine.Escape(root)} does not exist, so the agent file cannot be staged in the project: the opencode 2 server reads file-form agents from <workspace>/.opencode/agent");
+        }
+
+        string path = Path.Combine(root, ".opencode", PluginPins.AgentFolder, V2AgentFile.Name + ".md");
         // The one text of the agent file (the model line is charset-checked there; a refusal is a LaunchException).
-        string text = V2AgentFile.Text(provider, model);
+        string text = V2AgentFile.Text(s.Provider, s.Model);
         try
         {
-            Directory.CreateDirectory(dir);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, text, Json.Utf8);
         }
         catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
         {
-            throw new LaunchException($"the agent file {path} could not be staged ({ex.GetType().Name}): the opencode 2 surface requires the file-form agent — fix the scratch config home and retry");
-        }
-
-        if (new FileInfo(path).Length is 0)
-        {
-            throw new LaunchException($"the staged agent file {path} is empty: the opencode 2 surface requires the file-form agent");
+            throw new LaunchException($"the agent file {ContextLine.Escape(path)} could not be staged in the workspace root ({ex.GetType().Name}): the opencode 2 server reads file-form agents from <workspace>/.opencode/agent — make the root writable and retry");
         }
 
         // Only a run the launcher itself drives against the v2 server (Options.Opencode2Server set) touches the live v2
-        // home; any other Prepare (v1 runs, test rigs resolving the machine's runtime.json) stays in its scratch.
-        StageInV2Home(provider, model, stageV2Home);
+        // home; any other Prepare (v1 runs, test rigs resolving the machine's runtime.json) stages nothing there.
+        StageInV2Home(s.Provider, s.Model, s.StageV2Home);
     }
 
-    // The server reads <v2 home>/.config/opencode/agent/<name>.md, not the run's scratch XDG: stage the same agent
-    // there: the home the launch itself verified (RunSpec.StageV2Home, not a second read of runtime.json). A launch with no
-    // such home (v1 runs, test rigs) stages nothing; a verified home whose staging fails is a refusal, never a silent skip.
+    // The server reads file-form agents per project scope, and the v2 home's own scope is one of them:
+    // <v2 home>/.config/opencode/agent/<name>.md serves home-scoped runs (kept), the workspace staging above serves a
+    // run whose root is a repository. The home is the one the launch itself verified (RunSpec.StageV2Home, not a second
+    // read of runtime.json). A launch with no such home (v1 runs, test rigs) stages nothing there; a verified home whose
+    // staging fails is a refusal, never a silent skip.
     private static void StageInV2Home(string provider, string model, V2Home? home)
     {
         if (home is null || !OperatingSystem.IsLinux())
