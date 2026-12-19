@@ -594,6 +594,11 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
 - **R2** At the line it posts a steering message (`ctx.session.synthetic`, `delivery: "steer"`) asking for the
   handoff (the track's handoff path from the session's metadata) and blocks every tool but reading and writing that
   path (`ctx.tool.hook("execute.before")` throws). (D11) `HX-R2-handoff-asked`
+  Amended (2026-12-19/20, sessionctl#30): the steer asks the ending session, in the handoff file it writes, for a
+  first-level `Succession: continue — <one line: the next round>` or `Succession: none` line (sessionctl WP-L4's
+  handoff shape) declaring whether mintable work remains, so the external trigger (R7) can read the declaration; it
+  counts only with R3's write evidence for exactly that file. The changed steer text ships with slice 5 of the R7
+  design (`docs/design/succession-on-exhaustion.md`); until then the steer text above stands.
 - **R1, R2 as built** (P3-12; `skills/lean-worker/opencode2/lean-worker-reload/`, a package folder embedded,
   installed, hashed and checked exactly as `lean-worker-guard`, V3):
   - *Sessions:* only root sessions (no `parentID`) whose `metadata.role` is `orchestrator`; every other session gets
@@ -735,7 +740,8 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     and no line steer for the rest of its life: a session whose metadata has `reloadFailed` is never at its line, also
     after a reload), then its metadata is re-read and written whole with `reloadFailed: {at: <ISO time>, cause}`
     (`ctx.session.update` replaces the metadata, HX-M7-plugin-api; `PATCH /api/session/<id> {metadata}` when it fails),
-    confirmed by a re-read and written again on the next drive until it holds. No retry of the succession. Then the
+    confirmed by a re-read and written again on the next drive until it holds. The plugin does not retry the
+    succession; the external trigger (R7) does (amended 2026-12-19/20, sessionctl#30). Then the
     sweep: after any R4 (this instance's own cause or another's `reloadFailed`) a shared "sweep pending" mark keeps
     the predecessor driven, unblocked throughout, until a read shows its successor at 404, not this predecessor's
     successor, archived, or with a finished step after its succession prompt. A successor created unprompted, or
@@ -943,7 +949,72 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     2, naming both numbers), so raising or lowering a line needs a reinstall; the configured value is never rewritten.
 - **R6** The battery for R1-R5: fill 39 % no reload; 41 % reload; successor alive; predecessor archived; each
   failure path of R4; what an attached TUI does (recorded here when measured). (D11, open 2) the `HX-R*` cases
-- **R7** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the
+- **R7** The external succession trigger (2026-12-19/20, sessionctl#30; design
+  `docs/design/succession-on-exhaustion.md`, its Q1-Q8 ruled by the operator). The plugin path (R1-R5) stays the
+  fast path and is not modified for it; R7 closes the states in which an exhausted owner with mintable work is
+  parked or stuck anyway (R4's park, a plugin not active or reloaded, a session the plugin does not classify, a
+  server restart before R3's drive). sessionctl's tick (the 30 s census, `lw-runs-waits` G1) drives the trigger: for
+  each track whose succession flag is on it calls `LeanWorker opencode2 succeed --track <t> [--dry-run] [--json]`
+  (exit 0 done or skipped, 2 refused, nonzero failed). The tick owns *when* only; lean-worker owns the decision and
+  every primitive (Q2, no code linking — the dependency direction is the plugin's `$LEAN_WORKER_BIN context-line`
+  call). The flag is per track (Q7), default off; the step ships disabled and the operator turns it on per track
+  after each slice's live probe. Ruled:
+  - *The signal* (all six must hold, evaluated per track from the server and the filesystem, never from a cache):
+    (1) the owner resolved per I7/K3 — the not-archived root orchestrator session of the track with the highest
+    `generation`, exactly one candidate (two live orchestrators is already a `status` fault per R4's sweep note, and
+    it refuses); a session the plugin does not classify (no `role: orchestrator`, no usable `handoff` key — the
+    design's G-c gap, Q1's #30 case) is a candidate all the same, and the verb synthesises the successor's metadata
+    from sessionctl's track registry, the handoff path from the registry too when the session names none; (2)
+    exhausted — the last finished step's fill >= the model's line, computed as R2 computes it, or
+    `metadata.reloadFailed` set, or the session blocked at the line with an ended turn; an unreadable fill or limit
+    is not exhausted (fail closed); (3) the turn ended (the newest message an `idle` one, or the session not in
+    `GET /api/session/active`); (4) the handoff present and valid per #298 and written after the crossing step —
+    R3's write evidence, a completed `write`/`edit` tool part of exactly that path after the crossing step; an mtime
+    after the session's `time.created` is no evidence on its own; (5) the handoff's first-level `Succession:` line
+    (the declaration R2's steer asks for): `continue — <one line: the next round>` or `none`, counted only when
+    (4)'s evidence holds; (6) no successor yet, by the deterministic id (I6's `ses_lw` + 24 hex of
+    SHA-256(`<track>/<run>#<generation + 1>`); `GET /api/session/<id>` answering 200 resumes the ladder at its step,
+    it does not skip).
+  - *Not candidates:* a session that ended cleanly below the line; one over the line whose handoff says
+    `Succession: none` (a parked lane stays as it is and still wakes on operator word through K3); one whose handoff
+    is stale (not written after the crossing step); an archived session; a worker run (not an orchestrator); a
+    session whose handoff is the native compaction's summary (R5's backstop, no handoff file written): that case
+    stays manual (Q6).
+  - *The ladder* (R3's identities reused, so the plugin and the verb race harmlessly: the same deterministic
+    successor id, I6; the same steer id, `msg_lw` + 24 hex of SHA-256(successor id + NUL + `succession`); the
+    server's id dedupe, `HX-R2-steer-repeat`, makes a double delivery a no-op): under the track's succession lock
+    (`<state>/tracks/<track@>.succession.lock`, exclusive `flock` through `HeldFile`, the same mechanism and folder
+    as the track lease's decision lock; it serialises two ticks and two verbs; it is not the dispatch lease — a
+    succession is not a launch, a worker still in flight keeps its lease, and the successor's later launches meet
+    the lease like any orchestrator's, with the `--after <run>` escape) the verb re-evaluates the signal
+    (`--dry-run` stops here and prints the decision and the reason), stages the agent file into the successor's
+    project scope (`V2AgentFile` — `S`'s `location.directory`, else the track's git root; the model by R3's rule,
+    Q8: the predecessor's newest finished assistant message, else the predecessor session — an operator-set track
+    model does not win), spawns `POST /api/session {id, metadata, location: {directory}, model, agent}` with
+    metadata `{track, role: orchestrator, run, owner, generation + 1, handoff, predecessor: <S.id>}` (an existing
+    id answered unchanged, I4), confirmed by `GET /api/session/<id>` (id, metadata, directory, not archived, no
+    parent), steers `POST /api/session/<id>/synthetic` with the flat `{id, text, delivery: "steer"}` body naming
+    the handoff path (and carrying the text of a wake that triggered the succession, K5's second leg), waits for
+    liveness (a finished step after the prompt that is not a failed one, #301's rule, within 10 minutes, R4's
+    clock), and only then archives the predecessor (`PATCH /api/session/<id>` `{archived: true}`, confirmed by
+    `time.archived` in a read) — archive only, no interrupt (Q5).
+  - *Failure posture:* the plugin does not retry the succession; the external trigger does (R4 as amended). A
+    create refused after 3 attempts, a steer never listed, a first step missed, or an archive refused leaves both
+    sessions as they stand — a successor is never archived empty by the verb — and the next tick resumes the ladder
+    at its step; a second consecutive missed first step raises `needs-attention`. A missing or malformed
+    `Succession:` line on a fresh, write-evidenced handoff spawns nothing and raises `needs-attention` (Q3; a spawn
+    default could loop). The loop guard refuses a succession when the predecessor's generation was created under
+    20 minutes ago or finished fewer than 10 steps, and caps the track at 6 generations per 24 h — config defaults,
+    not spec constants (Q4); tripped, it spawns nothing and raises `needs-attention`. The verb refuses to act while
+    the plugin's drive is live (no `reloadFailed` and the `no-handoff` clock not yet past is **wait**, not spawn)
+    and waits a 3-minute grace after the turn ended when `reloadFailed` is absent.
+  - *Wakes:* a wake queued for an exhausted owner with a valid handoff is itself the mintable-work signal (the
+    design's G-e gap): the verb runs first with the wake text carried into the steer, and the wake then reports
+    delivered to the successor (a 409 on its id is "accepted earlier", K2); a wake whose owner is exhausted without
+    a valid handoff stays undelivered for the handoff, as K5 rules.
+  - *State:* per attempt in `<state>/succession/<track@>.json` (`{predecessor, successor, step, attempts, at}`), a
+    cache for `status` and the notices only; every decision is re-derived from the server.
+- **R8** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the
   line of C4 in place of the absolute 300,000 tokens. (D12) `unit` (their self-tests, sy11a_tools)
 
 ## 6. Worker runs (W)
