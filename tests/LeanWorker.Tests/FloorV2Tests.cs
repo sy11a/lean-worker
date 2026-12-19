@@ -68,7 +68,8 @@ public sealed class FloorV2Tests : IDisposable
             RunDir: _runDir, Provider: "anthropic", Model: "claude-haiku-4-5", Effort: "medium", Variant: null, Tools: tools,
             Allowed: allowed ?? [], Denied: denied ?? [.. Launcher.DeniedFloor], Budget: 2m, WrapUp: false, PermissionMode: mode,
             McpConfig: null, SystemFile: null, ReplaceSystemPrompt: false, Mode: "bare", CacheTtl: "5m", KeepClaudeMd: true,
-            KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null, ProviderInfo: new Provider("anthropic", o: null));
+            KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null, ProviderInfo: new Provider("anthropic", o: null),
+            WorkspaceRoot: Directory.CreateTempSubdirectory("lw-workspace").FullName);
     }
 
     private static List<(string Action, string Resource, string Effect)> Rules(JsonArray floor) =>

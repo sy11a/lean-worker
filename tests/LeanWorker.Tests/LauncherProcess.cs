@@ -59,6 +59,9 @@ internal static class LauncherProcess
         }
 
         psi.Environment[StateDirScope.Variable] = stateDir;
+        // The machine's own runtime.json (an opencode 2 server configured) must not reach the child: with a server
+        // `status` defaults to the whole machine. A test that wants a config names its own folder below.
+        psi.Environment[ConfigDir.OverrideVariable] = Directory.CreateTempSubdirectory("lw-proc-config").FullName;
         foreach ((string name, string? value) in env)
         {
             if (value is null)

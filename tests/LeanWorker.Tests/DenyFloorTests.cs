@@ -19,7 +19,8 @@ public class DenyFloorTests
             Effort: "medium", Variant: null, Tools: tools, Allowed: allowed, Denied: denied, Budget: 2m, WrapUp: false,
             PermissionMode: "acceptEdits", McpConfig: null, SystemFile: null, ReplaceSystemPrompt: false, Mode: "bare",
             CacheTtl: "5m", KeepClaudeMd: true, KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null,
-            ProviderInfo: new Provider("anthropic", o: null));
+            ProviderInfo: new Provider("anthropic", o: null),
+            WorkspaceRoot: Directory.CreateTempSubdirectory("lw-workspace").FullName);
     }
 
     [Fact]

@@ -16,7 +16,8 @@ public class RuntimeSystemPathTests
         Effort: "medium", Variant: null, Tools: ["Read"], Allowed: [], Denied: [], Budget: 2m, WrapUp: false, PermissionMode: "acceptEdits",
         McpConfig: null, SystemFile: systemFile, ReplaceSystemPrompt: replace, Mode: "bare", CacheTtl: "5m",
         KeepClaudeMd: true, KeepMemory: true, KeepHooks: false, KeepUserEnv: false, ClaudeSettings: null,
-        ProviderInfo: new Provider("anthropic", o: null));
+        ProviderInfo: new Provider("anthropic", o: null),
+        WorkspaceRoot: Directory.CreateTempSubdirectory("lw-workspace").FullName);
     }
 
     [Fact]

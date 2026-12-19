@@ -1,6 +1,6 @@
 // Defect 1 (#19-class), the NuGet half: the sandbox's NuGet config. A dotnet restore inside a tool shell reads the
 // worktree's nuget.config and the user config at <HOME>/.nuget/NuGet/NuGet.Config; the sandbox HOME starts empty, so
-// only nuget.org is known there and a private feed (Sy11a.Analyzers) fails with NU1301 401 — which is why every gate
+// only nuget.org is known there and a private (authenticated) feed fails with NU1301 401 — which is why every gate
 // command today carries the load-bearing `-p:RestorePackagesPath=<host packages>` workaround. At sandbox setup
 // (<see cref="FloorV2.CreateSandboxFolders"/>, before the worker session exists) the launcher copies the host's
 // working user NuGet config into the per-run sandbox home, byte for byte, mode 0600 — the same discipline as the
