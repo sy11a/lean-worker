@@ -241,11 +241,15 @@ nonzero failed, `--json` result). The decision and every primitive stay in lean-
   both (its `reloadFailed` is what they key on). **The plugin yields:** from the handoff write and turn end (R3's
   trigger) it HOLDS its R3 spawn for a config-bounded window — default 90 s, three 30 s tick cadences, sized to
   cover the tick's worst-case latency (one missed census pass plus the verb's bounded run; a config number, not a
-  spec constant) — and the sizing carries a REQUIRED invariant (amended r4, the re-review 3's minor): the verb's
-  ride-out bound must be SHORTER than the hold window, config-checked where the slice finalizes the numbers —
+  spec constant) — and the sizing carries a REQUIRED invariant (amended r4, the re-review 3's minor; CORRECTED by
+  the re-review 4's follow-up 1): the invariant is **tick-latency + ride-out < hold** — each a config number,
+  checked where the slice finalizes the numbers (the revert seam's slice sets the verb's side: the ride-out bound
+  is one tick cadence, 30 s, so 30 + 30 < 90 holds on the defaults) —
   while the verb is mid-ride-out the hold stands, so the plugin cannot spawn against a mid-flight revert ("harmless
-  race" covers two spawns, not a spawn against a revert), and expiry with no park strictly implies the verb's
-  attempt is over. The hold expires with an over-line re-check only if the tick never came (the invariant is what
+  race" covers two spawns, not a spawn against a revert), and expiry with no park implies the verb's
+  attempt is over — reverted or parked — UNDER THAT INVARIANT, not unconditionally (the attempt starts at most one
+  tick latency after the trigger, the hold's start; the r4 "strictly implies" was the unconditional wording the
+  follow-up corrects). The hold expires with an over-line re-check only if the tick never came (the invariant is what
   keeps an expiry from landing mid-verb). There is no
   second re-check mechanism (the re-review's MAJOR: the plugin stores no crossing step id — `crossingOf`
   recomputes from the listing and returns -1 once it is empty — and a launcher refusal leaves no server-side
@@ -340,35 +344,61 @@ failures; 6bf9bee: 10382 passed — the commit messages' records) and the revert
    operator review). Test surface:
    `StatusSkillTextTests`-style text pins if the skill text changes. Gate: operator review of R9. **No build
    step starts before it merges.**
-1. **The revert-restart seam (R9, the primary path) — NOT BUILT, the remaining core.** The launcher-side revert
-   triple on the succession client
+1. **The revert-restart seam (R9, the primary path) — LANDED as the revert seam's slice (the #491 code slice):**
+   the launcher-side revert triple on the succession client
    (every session-scoped call under L6's project header, the project learned from a list or create answer before
    the first by-id call) — stage the listing's OLDEST ROW, whatever its type (the R9 rule as amended r3; the
    keep-handoff variant stays stated-not-built) (200, `Session.Revert
    {messageID, files: []}`) → commit (204); the busy 409 (`SessionBusyError`) ridden out on BOTH calls (retry
-   after the session goes idle, bounded); a refused COMMIT past the ride-out leaves the boundary STAGED, so its
-   rung DELETEs `…/revert` and confirms `revert` null BEFORE handing over; a refused stage needs no cleanup
-   (measured); a refused triple past that rung, or an unreadable session, hands over to the
+   after the session goes idle, bounded by ONE ride-out bound for the attempt's pre-commit phase — the invariant
+   tick-latency + ride-out < hold per follow-up 1, the verb's side set: ride-out 30 s, one tick cadence, so
+   30 + 30 < 90 holds on the defaults, and the plugin-obligations slice config-checks the relation when it
+   finalizes the hold); a refused COMMIT past the ride-out leaves the boundary STAGED, so its rung DELETEs
+   `…/revert` and confirms `revert` null BEFORE handing over; a refused stage needs no cleanup
+   (measured; the empty-listing and id-less-oldest-row cases refuse the arm loud — a shape or world error, no row
+   persisted yet, the next tick re-derives); a refused triple past that rung, or an unreadable session, hands over
+   to the
    landed fallback ladder (slices 2-4 below; a revert-caused `reloadFailed` park makes the NEXT tick enter the
    ladder directly — the revert arm not retried, r3); the verb's steer-key read goes DUAL-SHAPE in this slice
    (amended r4, the re-review 3's MAJOR): the built verb matches the unsalted `LineSteerId(sessionId)`
-   (`SessionMeta.cs:129`, used at `SuccessionPlan.cs:195,305,661` — the "blocked at line, turn ended" exhaustion
-   rung and the handoff-anchor fallback), so slice 1 makes it compute the same oldest-row salt slice 6's plugin
+   (`SessionMeta.cs:129`, used at the "blocked at line, turn ended" exhaustion rung and the handoff-anchor
+   fallback), so slice 1 makes it compute the same oldest-row salt slice 6's plugin
    build salts with (R9 (a)) and match EITHER id — the unsalted plugin of today and the salted plugin of slice 6
-   are both found, and no ordering of plugin and binary updates breaks the verb's line-steer detection; the
-   LANDED `SuccessionPlan` outcome (5aa4491) gains the
-   revert-first arm (`Revert | Spawn | Skip | Refuse`)
-   over the same read model, the same detection signal and the same `Succession:` declaration gate (Q3); the
-   commit-succeeded-prompt-failed rung (the boundary-target id and the pending-prompt fact PERSISTED in the
+   are both found, and no ordering of plugin and binary updates breaks the verb's line-steer detection (no salted
+   key is GENERATED by the launcher: the salted id is computed only to match);
+   the LANDED `SuccessionPlan` outcome (5aa4491) gains the
+   revert-first arm (`Revert | Spawn | Skip | Refuse`) — LANDED as `SuccessionKind.Revert` —
+   over the same read model, the same detection signal and the same `Succession:` declaration gate (Q3); the arm
+   REFUSES on a session the reload plugin COVERS (the re-review 4's follow-up 5, the transition rule: the plugin
+   listed active at the session's location from its pinned folder, R1's own location check, fail closed — until
+   the plugin-obligations slice deploys the hold and the revert detection, the landed fallback runs there
+   unchanged; the refusal lifts with the slice-6 deployment), and the plan's park check is NARROWED (follow-up 2):
+   a `reloadFailed` whose cause names a revert rung (`revert-stage` | `revert-commit` | `revert-prompt`, the
+   vocabulary the slice finalizes) selects the fallback directly and never another revert attempt, while an older
+   park of any other cause does not decide the arm — the verb CLEARS such a stale park once the revert has
+   committed (best-effort, noted when it fails; the (e) converse built now);
+   the commit-succeeded-prompt-failed rung (the boundary-target id and the pending-prompt fact PERSISTED in the
    succession state file BEFORE the commit and READ-BACK verified — no row on disk, no commit: a state root can
    be absent (`StateRoot` null) and `SuccessionState.WriteFile` silently skips a null path, the ladder's own
    pass-through, `SuccessionLadder.cs:115,130`; the state row authoritative for this rung, r3 — amended r4 (the
-   re-review 3's BLOCKER, the four holes): the next tick branches on the LISTING — the prompt goes ONLY IF the
+   re-review 3's BLOCKER, the four holes) and narrowed by the re-review 4's follow-up 3: the file is PER TRACK,
+   so the pending-prompt fact rides the track's row object as the `pendingPrompt` object {session, target,
+   attempt, handoff, at} BESIDE the ladder's fields (a ladder row never carries the object; every ladder write
+   retires it by dropping it — `With` does that on purpose), and the read-back verifies THIS attempt's ids — the
+   object's session, boundary target and attempt against the attempt in hand, a swallowed write or a stale row of
+   an earlier life failing it; "delete the row" removes exactly the `pendingPrompt` object, the row object
+   itself stays); the next tick branches on the LISTING — the prompt goes ONLY IF the
    boundary-target id is GONE from it (the commit happened); the target still listed means the session was never
-   reverted, no prompt goes and the row is dropped; a boundary still staged is finished (the commit retried) or
+   reverted, no prompt goes and the row is dropped (a boundary still staged is finished (the commit retried) or
    cleared first, and the row is never cleared while a boundary stands; the refused-commit rung deletes the row
-   with its clear; a `reloadFailed` park wins over a row — the park's tick drops the row and enters the ladder;
-   retry the prompt within the hold window, then park `needs-attention`).
+   with its clear); a `reloadFailed` whose cause names a revert rung wins over a row — the row is dropped and the
+   ladder runs (the narrowed precedence, follow-up 2);
+   the prompt retried within the hold window, then parked `needs-attention` WITH the row dropped (the re-review
+   4's follow-up 4, the disposition taken: a later tick must not send "continue from the handoff" into a session
+   the operator already restarted — the notice row stands for `status`, no later tick prompts off the dropped
+   row). The arm's outcomes join the verb's contract: decision "revert" over the landed eight keys (a handover to
+   the fallback prints the fallback's own object, decision "spawn", the failed rung in the reason — the tick
+   reads the last object on stdout).
    Tests:
    xUnit with fakes — the ride-out ladder (busy → idle → refused), the no-clean-up-after-a-refused-stage pin, the
    clear-before-fallback pin for a refused commit, the
@@ -477,19 +507,24 @@ failures; 6bf9bee: 10382 passed — the commit messages' records) and the revert
 7. **Live enable** (operator act, section 3.5): the flag on per train, watched for two real exhaustions; `status`
    shows succession notices.
 
-Landed: slices 2, 3's extraction, 4 and the steer text (5aa4491, 7cfcd7f, 6bf9bee). Slice 1 (the revert seam)
+Landed: slices 2, 3's extraction, 4 and the steer text (5aa4491, 7cfcd7f, 6bf9bee), and — the revert seam's slice
+(the #491 code slice, 2026-12-20) — slice 1: the revert triple's typed seams, the `SuccessionRevert` arm over the
+landed plan's new `Revert` verdict, the pending-prompt row and its resume, the dual-shape steer-key read, and the
+five re-review-4 follow-ups' dispositions (the plugin-covered refusal, the corrected invariant, the read-back's
+target check, the needs-attention park's row drop, the narrowed park precedence with the stale-park clear). Slice 1
 is NOT independent — it extends the landed `SuccessionPlan` outcome and rides the declaration gate and the verb
-contract 5aa4491 put in the tree; it lands next and nothing else is blocked on it. Slice 5 (the tick) needs
-slice 4's landed ladder and ships only the contract (already pinned). Slice 6 (the plugin obligations) needs
-slice 1's semantics — the hold window, the revert detection, the mark-clearing and the steer-key rules are R9's — and
-lands as one plugin change + pin bump; it cannot precede slice 1. Amended r4 (the re-review 3's MAJOR): slice 6's
-salted-key build additionally REQUIRES slice 1's verb-side dual-shape key read to be in the published binary
-first — the built verb matches the unsalted `LineSteerId(sessionId)` (`SessionMeta.cs:129`;
-`SuccessionPlan.cs:195,305,661`), so a salted plugin without the dual-shape verb would deafen the verb to the
-line steer (the exhaustion rung and the handoff-anchor fallback die, silently — a false green, not an error).
+contract 5aa4491 put in the tree; its tests are the tests leg's (the expected-red list is in the slice's report).
+Slice 5 (the tick) needs slice 4's landed ladder and ships only the contract (already pinned). Slice 6 (the plugin
+obligations) needs slice 1's semantics — the hold window, the revert detection, the mark-clearing and the
+steer-key rules are R9's — and lands as one plugin change + pin bump; it cannot precede slice 1. Amended r4 (the
+re-review 3's MAJOR), now SATISFIED by the revert seam's slice: slice 6's salted-key build REQUIRES the verb-side
+dual-shape key read to be in the published binary first — the built verb now matches BOTH shapes (the unsalted
+`LineSteerId(sessionId)` and the oldest-row-salted one, `SuccessionPlan`'s dual-shape index), so the incompatible
+window exists only if a salted plugin build ships before the dual-shape verb is PUBLISHED — which this ordering
+forbids (a salted plugin without the dual-shape verb would deafen the verb to the
+line steer: the exhaustion rung and the handoff-anchor fallback die, silently — a false green, not an error).
 With the verb understanding BOTH shapes from slice 1 on, every mixed ordering of binary and plugin updates stays
-consistent, and the incompatible window exists only if a salted plugin build ships before the dual-shape verb —
-which this ordering forbids. Slice 7 (live enable) needs 5 AND 6 AND
+consistent. Slice 7 (live enable) needs 5 AND 6 AND
 slice 1: the primary path must be live before the flag turns on, or enablement lights a fallback-only
 succession.
 

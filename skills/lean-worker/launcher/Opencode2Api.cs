@@ -581,13 +581,89 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     }
 
     /// <summary>
-    /// One call on session <paramref name="id"/> under <paramref name="prefix"/>, then <paramref name="suffix"/> (its
-    /// path form, escaped for the URL, and its form in messages), with <paramref name="body"/>; returns its answer.
-    /// <paramref name="expectNoContent"/> lets a 204 pass (as null) for the session-scoped calls whose 2.4.2 answer is
-    /// a 204 (the model switch of <see cref="SwitchModelAsync"/>); the PUT and the PATCH get their 204 allowance from
-    /// SendOnAsync's own method rule without passing it.
+    /// <c>POST /api/session/&lt;id&gt;/revert/stage</c> with <c>{messageID}</c> (spec R9, L5 — the #491 revert seam):
+    /// stages (or moves) the session's reversible boundary at the message <paramref name="messageId"/> names, so the
+    /// boundary drops from that message INCLUSIVE on a commit. 2.4.2 answers 200 with <c>{data: Session.Revert}</c>
+    /// — the staged boundary, read (<see cref="SessionRevert"/>). The busy 409 (<c>SessionBusyError</c>, a turn in
+    /// flight) and every other HTTP error are TYPED outcomes (<see cref="RevertResult"/>) the verb's arm branches on
+    /// and rides out — not exceptions; a refusal of the connection (exit 8) propagates as always. A refused stage
+    /// leaves nothing to clean (no staged boundary was created, the row's <c>revert</c> stays null — measured).
     /// </summary>
-    private async Task<JsonNode?> SessionCallAsync(HttpMethod method, string prefix, string id, (string Path, string Shown) suffix, JsonObject body, bool expectNoContent, CancellationToken cancellationToken)
+    public async Task<RevertResult> StageRevertAsync(string id, string messageId, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(messageId);
+        const string ShownSuffix = "/revert/stage";
+        string what = $"POST /api/session/{ContextLine.Escape(id)}{ShownSuffix}";
+        try
+        {
+            JsonNode? answer = await SessionCallAsync(HttpMethod.Post, "/api/session/", id, (ShownSuffix, ShownSuffix),
+                new JsonObject { ["messageID"] = messageId }, expectNoContent: false, cancellationToken).ConfigureAwait(false);
+            return RevertResult.Done(staged: SessionRevert.Read(Data(answer, what), what));
+        }
+        catch (LaunchException ex) when (ex is not LaunchRefusedException && ex.HttpStatus is not null)
+        {
+            return RevertSeam.Of((HttpStatusCode)ex.HttpStatus, what, ex.Tag);
+        }
+    }
+
+    /// <summary>
+    /// <c>POST /api/session/&lt;id&gt;/revert/commit</c>: commits the staged boundary — the history drops from the
+    /// boundary's target INCLUSIVE (a commit on the listing's oldest row empties the history under the SAME session
+    /// id, measured), and the commit itself clears the row's <c>revert</c> to null (no separate clear after a
+    /// success — measured). Answers 204 through the <c>expectNoContent</c> rule (L5; the one POST-family 204 besides
+    /// the model switch). The busy 409 and other errors are typed outcomes, as the stage's are.
+    /// </summary>
+    public async Task<RevertResult> CommitRevertAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        const string ShownSuffix = "/revert/commit";
+        string what = $"POST /api/session/{ContextLine.Escape(id)}{ShownSuffix}";
+        try
+        {
+            _ = await SessionCallAsync(HttpMethod.Post, "/api/session/", id, (ShownSuffix, ShownSuffix),
+                body: null, expectNoContent: true, cancellationToken).ConfigureAwait(false);
+            return RevertResult.Done();
+        }
+        catch (LaunchException ex) when (ex is not LaunchRefusedException && ex.HttpStatus is not null)
+        {
+            return RevertSeam.Of((HttpStatusCode)ex.HttpStatus, what, ex.Tag);
+        }
+    }
+
+    /// <summary>
+    /// <c>DELETE /api/session/&lt;id&gt;/revert</c>: the clear of a staged boundary (L5: 204) — the refused-commit
+    /// rung's cleanup before the fallback handover, so a boundary never stands over a spawn (a staged boundary
+    /// withholds children's finish replies). The clear appends the synthetic turn-end <c>idle</c> row to the listing
+    /// (measured). The 204 passes through <c>expectNoContent</c> like the commit's; the outcome is typed the same
+    /// way so a caller can ride a clear out and retry it (a clear that fails is retried before any fallback step).
+    /// </summary>
+    public async Task<RevertResult> ClearRevertAsync(string id, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        const string ShownSuffix = "/revert";
+        string what = $"DELETE /api/session/{ContextLine.Escape(id)}{ShownSuffix}";
+        try
+        {
+            _ = await SessionCallAsync(HttpMethod.Delete, "/api/session/", id, (ShownSuffix, ShownSuffix),
+                body: null, expectNoContent: true, cancellationToken).ConfigureAwait(false);
+            return RevertResult.Done();
+        }
+        catch (LaunchException ex) when (ex is not LaunchRefusedException && ex.HttpStatus is not null)
+        {
+            return RevertSeam.Of((HttpStatusCode)ex.HttpStatus, what, ex.Tag);
+        }
+    }
+
+    /// <summary>
+    /// One call on session <paramref name="id"/> under <paramref name="prefix"/>, then <paramref name="suffix"/> (its
+    /// path form, escaped for the URL, and its form in messages), with <paramref name="body"/> (null sends no body —
+    /// the revert commit and clear, measured 204 with an empty body on the #491 probe); returns its answer.
+    /// <paramref name="expectNoContent"/> lets a 204 pass (as null) for the session-scoped calls whose 2.4.2 answer is
+    /// a 204 (the model switch of <see cref="SwitchModelAsync"/>, the revert commit and clear of R9); the PUT and the
+    /// PATCH get their 204 allowance from SendOnAsync's own method rule without passing it.
+    /// </summary>
+    private async Task<JsonNode?> SessionCallAsync(HttpMethod method, string prefix, string id, (string Path, string Shown) suffix, JsonObject? body, bool expectNoContent, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"{method.Method} {prefix}{ContextLine.Escape(id)}{suffix.Shown}";

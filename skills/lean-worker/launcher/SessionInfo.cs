@@ -31,16 +31,27 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
             throw Bad(what, $"session {ContextLine.Escape(id)} has no time.created and time.updated");
         }
 
-        bool archived = time.TryGetPropertyValue("archived", out JsonNode? at) && at is not null;
-        if (archived && !IsNumber(at))
-        {
-            throw Bad(what, $"session {ContextLine.Escape(id)} has a time.archived that is not a number");
-        }
+        bool archived = ArchivedOf(time, what, id);
 
         JsonObject? metadata = o.TryGetPropertyValue("metadata", out JsonNode? m) && m is not null
             ? m as JsonObject ?? throw Bad(what, $"session {ContextLine.Escape(id)} has metadata that is not an object")
             : null;
-        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id), Model = ModelRef(o["model"]), ProjectId = Str(o, "projectID") };
+        JsonNode? revert = o.TryGetPropertyValue("revert", out JsonNode? rv) && rv is not null ? rv : null;
+        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id), Model = ModelRef(o["model"]), ProjectId = Str(o, "projectID"), Revert = revert };
+    }
+
+    /// <summary>
+    /// Whether <paramref name="time"/> marks the session archived: <c>time.archived</c> present (a number when set;
+    /// R3 archives by PATCH <c>{"archived": true}</c>) — a non-number value there is a shape error.
+    /// </summary>
+    private static bool ArchivedOf(JsonObject time, string what, string id)
+    {
+        if (!time.TryGetPropertyValue("archived", out JsonNode? at) || at is null)
+        {
+            return false;
+        }
+
+        return IsNumber(at) ? true : throw Bad(what, $"session {ContextLine.Escape(id)} has a time.archived that is not a number");
     }
 
     /// <summary>
@@ -76,6 +87,14 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
     /// so every session-scoped call the launcher makes carries the project it learned (see Opencode2Api).
     /// </summary>
     public string? ProjectId { get; init; }
+
+    /// <summary>
+    /// The session row's <c>revert</c> as the answer holds it, null when absent or null: non-null while a revert
+    /// boundary is STAGED on the session (R9's measured seam — "the staged boundary shows on the session row as
+    /// <c>revert</c>"; the commit clears it to null). Read leniently (the shape is not checked: every caller asks
+    /// "is a boundary standing?"), like every key the launcher reads no stricter shape of.
+    /// </summary>
+    public JsonNode? Revert { get; init; }
 
     /// <summary>
     /// "provider/model" of a model value: the text itself, or a ref {providerID, modelID|id} (or {provider: {id}, id})

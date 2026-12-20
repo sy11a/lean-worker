@@ -79,4 +79,17 @@ internal interface ISuccessionApi
     /// invents a handoff).
     /// </summary>
     Task<string?> RegisteredRootAsync(string repo, string directory);
+
+    /// <summary>
+    /// Whether the reload plugin covers a session at <paramref name="directory"/>: the plugin is listed ACTIVE there
+    /// from its pinned folder (<c>GET /api/plugin?location[directory]=&lt;directory&gt;</c>, matched by
+    /// <see cref="OrchestratorReads.ReloadProblem"/>'s rule — R1's own location check). R9's transition rule (the
+    /// re-review 4's follow-up 5): the revert arm REFUSES on a covered session until the plugin-obligations slice
+    /// deploys the arbitration hold and the revert detection — the plugin's built drive would fork the track against
+    /// a mid-flight revert, and its kept marks would block the new life — and the landed fallback runs there
+    /// unchanged. Fail closed: a cover check that cannot be read counts covered. The default (a fake that keeps no
+    /// plugin list) models covered, so the landed fakes' decisions stay the fallback's; the revert arm's tests give
+    /// a fake that answers false.
+    /// </summary>
+    Task<bool> ReloadCoversAsync(string directory, CancellationToken cancellationToken) => Task.FromResult(true);
 }

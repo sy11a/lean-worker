@@ -1,9 +1,15 @@
-// The succession decision (spec R7, design §3.1-3.2): a pure function from the ISuccessionApi read model to
-// {Spawn(plan) | Skip(reason) | Refuse(reason)} — the six-part signal, every row of it decided from what the server
-// and the filesystem hold at the moment of the call, never from a cache. Each signal is one step below; the loop
-// guard (config defaults, Q4) refuses a too-young or too-shallow predecessor's fresh spawn. A worker run, a session
-// that ended cleanly below the line, one whose handoff says none, one with a stale handoff, and an archived session
-// are the false positives: none of them spawns (design §3.1).
+// The succession decision (spec R7, design §3.1-3.2; amended by #491's R9 — the revert-restart is the PRIMARY
+// path): a pure function from the ISuccessionApi read model to {Revert(plan) | Spawn(plan) | Skip(reason) |
+// Refuse(reason)} — the six-part signal, every row of it decided from what the server and the filesystem hold at
+// the moment of the call, never from a cache. Each signal is one step below; the loop guard (config defaults, Q4)
+// refuses a too-young or too-shallow predecessor's fresh SPAWN and does not bound the revert (a revert is not a
+// spawn). When the six hold and no successor exists, the arm is chosen: a session the reload plugin covers takes
+// the fallback (R9's transition rule — the arm refuses there until the plugin-obligations slice deploys the hold
+// and the revert detection), a park whose cause names a revert rung takes the fallback (R9 (e): the park is the
+// primary path's verdict), anything else takes the revert, with the fallback's spawn plan riding along for the
+// rungs that hand over. A worker run, a session that ended cleanly below the line, one whose handoff says none,
+// one with a stale handoff, and an archived session are the false positives: none of them spawns or reverts
+// (design §3.1).
 
 using System.Globalization;
 using System.Security.Cryptography;
@@ -49,7 +55,8 @@ internal static class SuccessionPlan
             return notExhausted;
         }
 
-        // 3. The turn ended, with the grace while the plugin may still drive.
+        // 3. The turn ended, with the grace on the covered route only (the revert arm's route skips it — R9's
+        // arbitration: the verb goes first, unconditionally).
         SuccessionDecision? notEnded = await EndedAsync(api, owner, messages, now, cancellationToken).ConfigureAwait(false);
         if (notEnded is not null)
         {
@@ -78,10 +85,58 @@ internal static class SuccessionPlan
             return done;
         }
 
-        // The loop guard, on a fresh spawn only (a resume continues a succession that already exists).
-        SuccessionDecision? guarded = await GuardAsync(api, owner, track, live, messages, guard, now, cancellationToken).ConfigureAwait(false);
-        return guarded ?? new SuccessionDecision(SuccessionKind.Spawn,
-            $"all six hold ({fill.ExhaustedWhy}; the handoff {ContextLine.Escape(handoff)} is fresh and declares Succession: {declaration.Value}; no successor exists)",
+        // The arm is chosen below, on what the signal held: the park's verdict (a revert-named cause), the
+        // plugin's coverage (R9's transition rule), or the revert itself.
+        return await ArmAsync(api, owner, track, live, messages, guard, now, fill, handoff, declaration, spawn, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The arm the plan runs when the six-part signal holds, the declaration gate passed and no live successor
+    /// exists (R9's arbitration, amended by the re-review 4): a revert-named park takes the fallback (the park is
+    /// the primary path's verdict — the verb never re-attempts the revert past it, (e) as narrowed by follow-up 2),
+    /// a session the reload plugin covers takes the fallback (the transition rule, follow-up 5 — the arm refuses
+    /// there until the plugin-obligations slice deploys the hold and the revert detection), anything else takes the
+    /// revert with the fallback's spawn plan riding along. The loop guard bounds the fallback only (a revert is not
+    /// a spawn).
+    /// </summary>
+    private static async Task<SuccessionDecision> ArmAsync(ISuccessionApi api, TrackCandidate owner, string track, List<SessionInfo> live,
+        IReadOnlyList<JsonObject> messages, SuccessionGuard guard, long now, FillRead fill, string handoff, SuccessionDeclaration declaration,
+        SuccessionSpawn spawn, CancellationToken cancellationToken)
+    {
+        // (e), r3 — the park precedence NARROWED by the re-review 4's follow-up 2: a park whose CAUSE names a revert
+        // rung is the primary path's verdict — the tick selects the fallback spawn directly and never re-attempts
+        // the revert. An older park whose cause names no revert rung (a no-handoff park from an earlier life) does
+        // not decide the arm; the verb clears such a park once a revert has committed (the stale-park clear).
+        if (owner.ReloadFailed && SuccessionRevert.NamesRevertRung(owner.ReloadFailedCause))
+        {
+            SuccessionDecision? parked = await GuardAsync(api, owner, track, live, messages, guard, now, cancellationToken).ConfigureAwait(false);
+            return parked ?? new SuccessionDecision(SuccessionKind.Spawn,
+                $"all six hold ({fill.ExhaustedWhy}); reloadFailed names the revert rung \"{ContextLine.Escape(owner.ReloadFailedCause ?? "unknown")}\" (R9 (e)): the park is the primary path's verdict, so the fallback ladder runs and the revert is not re-attempted",
+                NeedsAttention: false, Resume: false, spawn);
+        }
+
+        // R9's transition rule (the re-review 4's follow-up 5): the revert arm REFUSES on a session the reload
+        // plugin covers — the plugin listed active at the session's location from its pinned folder (R1's own
+        // location check; the check fails closed). Until the plugin-obligations slice deploys the arbitration hold
+        // and the revert detection, the plugin's built drive would fork the track against a mid-flight revert and
+        // its kept marks would block the new life; the landed fallback (the loop guard, then the spawn ladder)
+        // runs there unchanged, the deterministic ids keeping the verb-plugin race harmless on the fallback. The
+        // refusal lifts with the slice-6 deployment (the design's dependency line).
+        if (await api.ReloadCoversAsync(owner.Info.Directory, cancellationToken).ConfigureAwait(false))
+        {
+            SuccessionDecision? guarded = await GuardAsync(api, owner, track, live, messages, guard, now, cancellationToken).ConfigureAwait(false);
+            return guarded ?? new SuccessionDecision(SuccessionKind.Spawn,
+                $"all six hold ({fill.ExhaustedWhy}; the handoff {ContextLine.Escape(handoff)} is fresh and declares Succession: {declaration.Value}; no successor exists); "
+                + "the reload plugin covers the session, so the revert arm refuses (R9's transition rule: the plugin-obligations slice deploys the hold and the revert detection) and the fallback ladder runs",
+                NeedsAttention: false, Resume: false, spawn);
+        }
+
+        // The primary path (R9): the same signal, the same handoff, no spawn — the session is its own successor and
+        // the fallback's spawn plan rides along for the rungs that hand over. The loop guard does not bound the
+        // revert (not a spawn: no generation minted, no cap consumed; Q11 holds the revert's own loop bound).
+        return new SuccessionDecision(SuccessionKind.Revert,
+            $"all six hold ({fill.ExhaustedWhy}; the handoff {ContextLine.Escape(handoff)} is fresh and declares Succession: {declaration.Value}; no successor exists); "
+            + "the reload plugin does not cover the session, so the revert-restart runs (R9: stage the listing's oldest row, commit, and prompt the same session from the handoff)",
             NeedsAttention: false, Resume: false, spawn);
     }
 
@@ -235,8 +290,13 @@ internal static class SuccessionPlan
     }
 
     /// <summary>
-    /// 3. The turn ended (the newest message an idle one, or the session not active), with the 3-minute grace after
-    /// it while reloadFailed is absent (R7: the plugin may still be driving).
+    /// 3. The turn ended (the newest message an idle one, or the session not active). The 3-minute grace after it
+    /// (R7: the plugin may still be driving) holds the fallback's spawn path only: a parked session skips it (R4
+    /// has fired — <see cref="GraceOf"/>'s early-out), and so does the route the revert arm decides on — R9's
+    /// arbitration runs the verb first, unconditionally, its triple on the tick's first pass after the turn end
+    /// (a grace-wait would outlast the plugin's hold and bend the sizing invariant's premise). The grace therefore
+    /// runs only when the plugin covers the session — the route R9's transition rule sends to the fallback —
+    /// unchanged from the pre-revert behavior; an un-parked, uncovered session goes straight to the arm selection.
     /// </summary>
     private static async Task<SuccessionDecision?> EndedAsync(ISuccessionApi api, TrackCandidate owner, IReadOnlyList<JsonObject> messages, long now, CancellationToken cancellationToken)
     {
@@ -245,12 +305,19 @@ internal static class SuccessionPlan
             return SuccessionDecision.Skip("the turn has not ended (the newest message is not idle and the session is active)");
         }
 
+        if (owner.ReloadFailed || !await api.ReloadCoversAsync(owner.Info.Directory, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
+        }
+
         return GraceOf(owner, messages, now);
     }
 
     /// <summary>
     /// The grace after the turn ended (R7): none when reloadFailed is set (R4 has fired; this is the gap the trigger
-    /// exists for), otherwise the turn's end has to be 3 minutes past. Null: the grace is done.
+    /// exists for), otherwise the turn's end has to be 3 minutes past. Null: the grace is done. Reached from
+    /// <see cref="EndedAsync"/> on the covered route only — the revert arm's route and the park skip the grace
+    /// before this runs.
     /// </summary>
     private static SuccessionDecision? GraceOf(TrackCandidate owner, IReadOnlyList<JsonObject> messages, long now)
     {
@@ -302,7 +369,7 @@ internal static class SuccessionPlan
                 : $"no handoff file at {ContextLine.Escape(handoff)} yet (nothing written, or it reads back empty)"));
         }
 
-        int steerAt = IndexOfId(messages, SessionMeta.LineSteerId(owner.Info.Id));
+        int steerAt = LineSteerIndexOf(messages, owner.Info.Id);
         int anchor = fill.Crossing >= 0 ? fill.Crossing : steerAt;
         if (anchor < 0)
         {
@@ -656,9 +723,29 @@ internal static class SuccessionPlan
 
     /// <summary>
     /// Whether the line steer the plugin posts at the context line is listed among the messages (the session was
-    /// blocked at its line).
+    /// blocked at its line) — under EITHER key shape (R9 (a)'s transition rule, the re-review 3's MAJOR): the
+    /// unsalted <see cref="SessionMeta.LineSteerId(string)"/> the current plugin posts, or the oldest-row-salted
+    /// shape a slice-6 plugin build posts. No salted key is generated here: the salted id is computed only to match.
     /// </summary>
-    private static bool LineSteerListed(IReadOnlyList<JsonObject> messages, string sessionId) => IndexOfId(messages, SessionMeta.LineSteerId(sessionId)) >= 0;
+    private static bool LineSteerListed(IReadOnlyList<JsonObject> messages, string sessionId) => LineSteerIndexOf(messages, sessionId) >= 0;
+
+    /// <summary>
+    /// The index of the line steer in a message read under either key shape (-1: none listed). The salted candidate
+    /// is computed only against the listing's OLDEST row (the life the salt names is the one this listing is of),
+    /// and only when the unsalted id is not listed.
+    /// </summary>
+    private static int LineSteerIndexOf(IReadOnlyList<JsonObject> messages, string sessionId)
+    {
+        int plain = IndexOfId(messages, SessionMeta.LineSteerId(sessionId));
+        if (plain >= 0 || messages.Count is 0)
+        {
+            return plain;
+        }
+
+        return Json.Str(messages[0], "id") is { Length: > 0 } oldest
+            ? IndexOfId(messages, SessionMeta.SaltedLineSteerId(sessionId, oldest))
+            : -1;
+    }
 
     private static int IndexOfId(IReadOnlyList<JsonObject> messages, string id)
     {

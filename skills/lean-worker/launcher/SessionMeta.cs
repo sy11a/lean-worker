@@ -125,8 +125,31 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
     /// <summary>
     /// The id of the line steer the reload plugin posts at the context line (R2): <see cref="MessageIdPrefix"/> + 24
     /// hex of SHA-256 of the session id NUL <c>line</c>. A session whose messages list it was blocked at its line.
+    /// This is the UNSALTED shape — the first life's key, the current plugin's. The salted shape of a later life is
+    /// <see cref="SaltedLineSteerId"/>; the verb matches BOTH (R9 (a)'s transition rule).
     /// </summary>
     public static string LineSteerId(string sessionId) => MessageIdPrefix + HashNull(sessionId, "line");
+
+    /// <summary>
+    /// The id of the line steer of a life whose oldest row is <paramref name="oldestRowId"/> (R9 (a), the salted
+    /// shape): <see cref="MessageIdPrefix"/> + 24 hex of SHA-256 of the session id NUL <c>line</c> NUL the oldest-row
+    /// id — the same three-part shape the post-revert prompt id of R9 (c) salts with. It CHANGES across a revert (a
+    /// commit on the oldest row empties the listing; the new life's oldest row is a new row), so the new life's
+    /// handoff steer is not dropped as a duplicate of the previous life's. The LAUNCHER never generates this key (no
+    /// steer is posted under it — the plugin-obligations slice's build posts the salted ones); the verb computes it
+    /// only to MATCH a listed steer, both shapes at once, so a salted plugin and the current plugin are both found
+    /// (R9 (a)'s transition rule, the design's dependency line: no salted plugin build before this read is published).
+    /// </summary>
+    public static string SaltedLineSteerId(string sessionId, string oldestRowId) => MessageIdPrefix + HashNull(sessionId, "line\0" + oldestRowId);
+
+    /// <summary>
+    /// The id of the post-revert succession prompt (R9 (c)): <see cref="MessageIdPrefix"/> + 24 hex of SHA-256 of the
+    /// session id NUL <c>succession</c> NUL the boundary target — the session is its own successor, no separate
+    /// successor id enters the hash, and the salt is the boundary target the stage call itself names (the REVERTED
+    /// life's oldest row). It differs per life (each life stages on its own oldest row), so a second revert-restart
+    /// never reuses a prompt id an earlier life already delivered.
+    /// </summary>
+    public static string RevertPromptId(string sessionId, string boundaryTarget) => MessageIdPrefix + HashNull(sessionId, "succession\0" + boundaryTarget);
 
     private static string Hash(string track, string run)
     {

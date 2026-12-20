@@ -1,18 +1,35 @@
-// `LeanWorker opencode2 succeed --track <t> [--dry-run] [--json]` (spec R7, design §3.3-3.4): the external
-// succession trigger the tick calls. It re-evaluates the six-part signal under the track's succession lock
-// (<state>/tracks/<track@>.succession.lock, HeldFile's exclusive open — the dispatch lease's decision-lock pattern,
-// the same folder, the same mechanism; it serialises two ticks and two verbs, and it is not the dispatch lease: a
-// succession is not a launch and never takes or refuses on one), and — without --dry-run, on a decision to spawn —
-// drives the spawn ladder (slice 3, SuccessionLadder): the agent staged into the successor's project scope, the
-// successor spawned by its deterministic id, the synthetic steer carrying the handoff pointer and the next round,
-// the successor's first step waited for (#301's rule, 10 minutes), and only then the predecessor archived (Q5:
-// archive only, an interrupt for a demonstrably running turn — the #300 path). Exit codes: 0 done or skipped (a
-// skip is the done state: nothing to act on, or the plugin path got there first), 2 refused or failed — the
-// decision's refuse, a usage error, or a failed ladder step, whose reason and notice the state row carries
-// (<state>/succession/<track@>.json) and whose exit is 2 with the reason (the tick's slice-4 contract reads both as
-// a failure and resumes the ladder on the next tick; the plugin does not retry, R4 as amended). --json prints the
-// decision object on stdout in every decided case and keeps the exit; the ladder's plain result line is suppressed
-// there, its failures still go to stderr. The reason names the rule, never a file's content.
+// `LeanWorker opencode2 succeed --track <t> [--dry-run] [--json]` (spec R7, design §3.3-3.4; amended by #491's R9 —
+// the revert-restart is the PRIMARY path): the external succession trigger the tick calls. It re-evaluates the
+// six-part signal under the track's succession lock (<state>/tracks/<track@>.succession.lock, HeldFile's exclusive
+// open — the dispatch lease's decision-lock pattern, the same folder, the same mechanism; it serialises two ticks
+// and two verbs, and it is not the dispatch lease: a succession is not a launch and never takes or refuses on one),
+// and decides:
+//
+//   - revert (the PRIMARY arm, spec R9): the six hold, the declaration gate passed, no successor exists, and the
+//     reload plugin does NOT cover the session (R9's transition rule — the arm REFUSES on a covered session until
+//     the plugin-obligations slice deploys the hold and the revert detection; the check is R1's location check,
+//     fail closed). The arm persists the authoritative pending-prompt row (verified on disk, THIS attempt's ids),
+//     stages the boundary on the listing's OLDEST ROW whatever its type, commits (the history empties under the
+//     same session id), and prompts the same session from the handoff with the id salted with the boundary target.
+//     The busy 409 is a typed outcome ridden out, bounded by the ride-out (tick latency + ride-out < hold, R9's
+//     invariant); every refused rung hands over to the landed fallback ladder below with the plan's spawn plan —
+//     a refused commit first clears the staged boundary and confirms `revert` null, and the handover retires the
+//     row. The next tick resumes the commit-succeeded-prompt-failed rung off the authoritative row, prompt only if
+//     the boundary target is gone from the listing, past the retries parking needs-attention and dropping the row.
+//   - spawn (the FALLBACK, R3/R7): drives the spawn ladder (SuccessionLadder): the agent staged into the successor's
+//     project scope, the successor spawned by its deterministic id, the synthetic steer carrying the handoff pointer
+//     and the next round, the successor's first step waited for (#301's rule, 10 minutes), and only then the
+//     predecessor archived (Q5: archive only, an interrupt for a demonstrably running turn — the #300 path).
+//   - skip or refuse: nothing to act on, or the guard's refusal.
+//
+// Exit codes: 0 done or skipped (a skip is the done state: nothing to act on, or the plugin path got there first),
+// 2 refused or failed — the decision's refuse, a usage error, a failed ladder step, or a failed revert rung whose
+// reason and notice the state row carries (<state>/succession/<track@>.json). --json prints the decision object on
+// stdout in every decided case and keeps the exit; the arms' plain result lines are suppressed there, their failures
+// still go to stderr, and a revert arm that hands over to the fallback prints the fallback's own decision object
+// (decision "spawn", the failed rung in the reason — the tick reads the last object on stdout). The decision
+// vocabulary is "spawn" | "skip" | "refuse" | "revert" over the landed eight keys. The reason names the rule, never
+// a file's content.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -60,6 +77,12 @@ internal static class SuccessionCommand
         /// <see cref="SuccessionLadder.Timing.Default"/>.
         /// </summary>
         public SuccessionLadder.Timing? Timing { get; init; }
+
+        /// <summary>
+        /// The revert arm's waits (the ride-out bound and its poll, the prompt retries — a rig passes shorter ones,
+        /// never through the environment); null: <see cref="SuccessionRevert.Timing.Default"/>.
+        /// </summary>
+        public SuccessionRevert.Timing? RevertTiming { get; init; }
     }
 
     /// <summary>
@@ -115,9 +138,13 @@ internal static class SuccessionCommand
     }
 
     /// <summary>
-    /// The decision under the track's succession lock, then the acting on it (a print, or the ladder): the lock is
-    /// released when both are done, and the kernel frees it when a holder dies, so a verb killed in the ladder
-    /// never holds a tick back.
+    /// The decision under the track's succession lock, then the acting on it (a print, the revert arm, or the
+    /// ladder): the lock is released when both are done, and the kernel frees it when a holder dies, so a verb
+    /// killed in an arm never holds a tick back. The pending-prompt rung's resume (R9 (d)) runs BEFORE the plan —
+    /// on the emptied session the plan's own signal no longer holds, and the row is the state bullet's ONE
+    /// authoritative exception; it branches on the listing (prompt only if the boundary target is gone), never on
+    /// the row alone. A row that it drops (no boundary, a revert-named park, a gone session) lets the ordinary
+    /// re-derived arms decide; a row it acts on returns the exit.
     /// </summary>
     private static async Task<int> DecideAsync(string track, bool dryRun, bool json, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
     {
@@ -125,8 +152,22 @@ internal static class SuccessionCommand
         try
         {
             held = await TakeLockAsync(host.Env, track, host.Clock).ConfigureAwait(false);
+            string? statePath = StatusIndex.StateRoot(host.Env) is { } state ? SuccessionState.PathFor(state, track) : null;
+
+            if (statePath is { } path && SuccessionState.ReadFile(path)?.PendingPrompt is { } pending)
+            {
+                int? resumed = await SuccessionRevert.ResumeAsync(
+                    new SuccessionRevert.Run(client, read, Spawn: null, track, path, host.Clock,
+                        host.RevertTiming ?? SuccessionRevert.Timing.Default, output, error, Json: json, DryRun: dryRun),
+                    pending, CancellationToken.None).ConfigureAwait(false);
+                if (resumed is { } exit)
+                {
+                    return exit;
+                }
+            }
+
             SuccessionDecision decision = await SuccessionPlan.DecideAsync(read, track, SuccessionGuard.Default, host.Clock, CancellationToken.None).ConfigureAwait(false);
-            return await ActAsync(decision, track, dryRun, json, host, client, read, output, error).ConfigureAwait(false);
+            return await ActAsync(decision, track, dryRun, json, statePath, host, client, read, output, error).ConfigureAwait(false);
         }
         finally
         {
@@ -139,10 +180,13 @@ internal static class SuccessionCommand
 
     /// <summary>
     /// The acting on the decision: a refusal's line (plain) and exit 2, the decision's print (--json: the tick's
-    /// object; plain: a dry-run's or a skip's line), and — a real spawn — the ladder, whose result line is the
-    /// run's own output and whose failed step exits 2 with its reason.
+    /// object; plain: a dry-run's or a skip's line), a real revert — the arm, whose result line is the run's own
+    /// output and whose failed rungs exit 2 — and — a real spawn — the ladder, whose result line is the run's own
+    /// output and whose failed step exits 2 with its reason. The arm's handover to the fallback (a refused triple
+    /// past its rungs) prints the fallback's own decision object under --json (the tick reads the last object on
+    /// stdout) and runs the landed ladder unchanged.
     /// </summary>
-    private static async Task<int> ActAsync(SuccessionDecision decision, string track, bool dryRun, bool json, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
+    private static async Task<int> ActAsync(SuccessionDecision decision, string track, bool dryRun, bool json, string? statePath, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
     {
         if (decision.Kind is SuccessionKind.Refuse && !json)
         {
@@ -150,7 +194,7 @@ internal static class SuccessionCommand
             return 2;
         }
 
-        if (json || decision.Kind is not SuccessionKind.Spawn || dryRun)
+        if (json || decision.Kind is not (SuccessionKind.Spawn or SuccessionKind.Revert) || dryRun)
         {
             await output.WriteLineAsync(json ? decision.ToJson(track, dryRun).ToJsonString() : Line(track, dryRun, decision)).ConfigureAwait(false);
         }
@@ -162,15 +206,63 @@ internal static class SuccessionCommand
             return 2;
         }
 
-        if (decision.Kind is not SuccessionKind.Spawn || dryRun)
+        if (decision.Kind is not (SuccessionKind.Spawn or SuccessionKind.Revert) || dryRun)
         {
             return 0;
+        }
+
+        if (decision.Kind is SuccessionKind.Revert)
+        {
+            return await RevertAsync(decision, track, json, statePath, host, client, read, output, error).ConfigureAwait(false);
         }
 
         // The ladder (slice 3), still under the decision's lock: the steps re-derive everything from the server, so
         // a verb killed between steps is the next tick's resume at its step.
         return await SuccessionLadder.RunAsync(new SuccessionLadder.Run(client, read, decision.Spawn!, track, host.Env, host.Clock,
             host.Timing ?? SuccessionLadder.Timing.Default, json ? TextWriter.Null : output, error), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The primary path's acting (R9): the arm runs the triple; a rung that hands over runs the landed fallback
+    /// ladder on the plan's spawn plan, unchanged (the deterministic ids make any plugin crossing harmless on the
+    /// fallback), with the fallback's own decision object printed first under --json.
+    /// </summary>
+    private static async Task<int> RevertAsync(SuccessionDecision decision, string track, bool json, string? statePath, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
+    {
+        SuccessionRevert.ArmResult arm = await SuccessionRevert.RunAsync(new SuccessionRevert.Run(client, read, decision.Spawn, track, statePath,
+            host.Clock, host.RevertTiming ?? SuccessionRevert.Timing.Default, json ? TextWriter.Null : output, error),
+            CancellationToken.None).ConfigureAwait(false);
+        if (!arm.FellBack)
+        {
+            return arm.Exit;
+        }
+
+        if (json)
+        {
+            await output.WriteLineAsync(FallbackJson(track, decision.Spawn!, arm.Reason).ToJsonString()).ConfigureAwait(false);
+        }
+
+        return await SuccessionLadder.RunAsync(new SuccessionLadder.Run(client, read, decision.Spawn!, track, host.Env, host.Clock,
+            host.Timing ?? SuccessionLadder.Timing.Default, json ? TextWriter.Null : output, error), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The fallback's decision object when the revert arm hands over to the ladder: decision "spawn", the failed
+    /// rung in the reason (the tick reads the last object on stdout; the same eight keys).
+    /// </summary>
+    private static JsonObject FallbackJson(string track, SuccessionSpawn spawn, string reason)
+    {
+        return new JsonObject
+        {
+            ["track"] = track,
+            ["decision"] = "spawn",
+            ["reason"] = reason,
+            ["predecessor"] = spawn.PredecessorId,
+            ["successor"] = spawn.SuccessorId,
+            ["resume"] = false,
+            ["needsAttention"] = false,
+            ["dryRun"] = false,
+        };
     }
 
     /// <summary>
@@ -187,6 +279,7 @@ internal static class SuccessionCommand
                     $"would resume the ladder of successor {d.Spawn!.SuccessorId} (generation {d.Spawn.Meta.Generation}): {d.Reason}")
                 : string.Create(CultureInfo.InvariantCulture,
                     $"would spawn successor {d.Spawn!.SuccessorId} (generation {d.Spawn.Meta.Generation}) from {d.Spawn.PredecessorId} with handoff {ContextLine.Escape(d.Spawn.HandoffPath)}: {d.Reason}")),
+            SuccessionKind.Revert => prefix + $"would revert session {d.Spawn!.PredecessorId} in place (R9: stage the listing's oldest row, commit, and prompt the same session from the handoff {ContextLine.Escape(d.Spawn.HandoffPath)}): {d.Reason}",
             SuccessionKind.Skip => prefix + "skip: " + d.Reason,
             _ => prefix + "refused: " + d.Reason,
         };
@@ -292,7 +385,10 @@ internal static class SuccessionCommand
     /// The read model of this host: the verified connection's calls, the context line (the same reader the plugin
     /// drives through <c>context-line --model … --json</c>, unreadable failing closed to null), #298's handoff read,
     /// and the track registry (repositories.json, keyed by the track's repo part; a registry that cannot be read is
-    /// an unregistered repo, and the plan refuses rather than inventing a handoff).
+    /// an unregistered repo, and the plan refuses rather than inventing a handoff). The plugin-cover check is R1's
+    /// own location check (<c>GET /api/plugin?location[directory]=&lt;directory&gt;</c>, matched against the reload
+    /// plugin's pinned folder in the v2 home) — R9's transition rule reads it fail closed: a list that cannot be
+    /// read counts covered, and the revert arm refuses there.
     /// </summary>
     private sealed class RealApi(Opencode2Api client, Host host, V2Home home) : ISuccessionApi
     {
@@ -334,6 +430,21 @@ internal static class SuccessionCommand
         }
 
         public SuccessionHandoffRead ReadHandoff(string path) => SuccessionHandoff.Read(path, host.Places ?? PlacesForHost(home));
+
+        public async Task<bool> ReloadCoversAsync(string directory, CancellationToken cancellationToken)
+        {
+            try
+            {
+                JsonNode? answer = await client.GetAsync(OrchestratorReads.PluginsPath(directory), "GET /api/plugin (location)", cancellationToken).ConfigureAwait(false);
+                return OrchestratorReads.ReloadProblem(answer, directory, home.Root) is null;
+            }
+            catch (Exception ex) when (ex is LaunchException or HttpRequestException or IOException or TaskCanceledException)
+            {
+                // Fail closed (R9's transition rule): a plugin list that cannot be read counts covered, and the
+                // revert arm refuses there — no revert runs where the launcher cannot see the plugin.
+                return true;
+            }
+        }
 
         public async Task<string?> RegisteredRootAsync(string repo, string directory)
         {

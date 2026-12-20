@@ -1088,11 +1088,12 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     cache for `status` and the notices only; every decision is re-derived from the server (amended r3 — ONE
     exception: R9's pending-prompt rung, below, persists the boundary-target id and the pending-prompt fact BEFORE
     the revert commit, and that row is AUTHORITATIVE, not a cache, until the rung retires it — amended r4 (the
-    re-review 3's BLOCKER), a row retires three ways and no fourth: the prompt sent and the row cleared (the
-    commit happened), the commit proven never to have happened (the target still listed) with the row dropped,
-    or the (e) park winning with the row dropped — and the commit itself does not happen unless the row is
-    verified on disk first (the rung below): its input is un-derivable after the commit, because the staged-on
-    row is gone from the listing).
+    re-review 3's BLOCKER), a row retires FOUR ways (the fourth added by the re-review 4's follow-up 4, the
+    disposition taken): the prompt sent and the row cleared (the commit happened), the commit proven never to have
+    happened (the target still listed) with the row dropped, the (e) park winning with the row dropped, or the
+    prompt parked needs-attention past its retries with the row dropped — and the commit itself does not happen
+    unless the row is verified on disk first (the rung below): its input is un-derivable after the commit, because
+    the staged-on row is gone from the listing).
 - **R8** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the
   line of C4 in place of the absolute 300,000 tokens. (D12) `unit` (their self-tests, sy11a_tools)
 - **R9** In-session revert-restart succession — the PRIMARY path (operator ruling 2026-12-20, #491; measured seam:
@@ -1204,12 +1205,12 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   serve, because the revert keeps id AND generation. The line steer AND the fail-cause and `reloadFailed` marker
   keys all salt with it (a per-cause key in a new life must not collide with the old life's delivered id), so the
   new life's handoff steer cannot be silently dropped as a duplicate of the previous life's. Amended r4 (the
-  re-review 3's MAJOR): the BUILT verb still matches the unsalted `LineSteerId(sessionId)` (`SessionMeta.cs:129`,
-  used at `SuccessionPlan.cs:195,305,661`), so the verb's side of this rule is the TRANSITION rule — it computes
-  the same oldest-row salt and matches BOTH shapes (the unsalted id and the salted one) from the revert seam's
-  slice on, so a salted plugin build never lands against a verb that cannot find the line steer (the owning
-  slices and the window are the design's; the dependency line forbids a salted plugin build before the
-  dual-shape verb is published). The one-row
+   re-review 3's MAJOR), SATISFIED by the revert seam's slice: the verb's side of this rule is the TRANSITION rule —
+   it computes the same oldest-row salt and matches BOTH shapes (the unsalted `LineSteerId(sessionId)` of
+   `SessionMeta.cs:129`, the current plugin's, and the salted one) from the revert seam's slice on — the plan's
+   dual-shape index matches either listed steer, and the launcher GENERATES no salted key (it computes the salted
+   id only to match; the plugin-obligations slice's build posts the salted ones) — so a salted plugin build never
+   lands against a verb that cannot find the line steer (the owning
   oldest-first fetch that reads it is the plugin-obligations slice's pin (the route's `order`/`limit` parameters
   are measured in use, R2's reads);
   (b) R2's one-steer-per-life assumption breaks under R9 and is restated, not kept: a life is the stretch between
@@ -1223,17 +1224,31 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   (r3, the re-review's MAJOR: after the commit the listing no longer carries that row, so a verb process that
   dies between commit and prompt would leave an empty session with no prompt and no park, the next tick unable
   to recompute the id or to see exhaustion; the state row is authoritative for this rung, the state bullet's one
-  exception) — and the persist is VERIFIED before the commit, amended r4 (the re-review 3's BLOCKER: the row is
-  the rung's only authority, so the commit does not happen without it on disk; a state root can be ABSENT —
-  `StateRoot` null, the path null — and `SuccessionState.WriteFile` silently skips a null path, the ladder's own
-  pass-through, `SuccessionLadder.cs:115,130`): the verb reads the row back, and if it cannot be persisted it
-  REFUSES the commit, clears the staged boundary by the refused-commit rung's clear-before-fallback (above) and
-  hands over to the fallback. The NEXT TICK reads the row AND the message listing, and branches on the
+  exception) — and the persist is VERIFIED before the commit, amended r4 (the re-review 3's BLOCKER) and narrowed
+  by the re-review 4's follow-up 3: the row is the rung's only authority, so the commit does not happen without it
+  on disk; a state root can be ABSENT — `StateRoot` null, the path null — and `SuccessionState.WriteFile` silently
+  skips a null path, the ladder's own pass-through, `SuccessionLadder.cs:115,130`; the file is PER TRACK (one row
+  object per track: the pending-prompt fact rides it as the `pendingPrompt` object — {session, target, attempt,
+  handoff, at} — beside the ladder's fields, which name the same session for predecessor and successor and step
+  `pending-prompt`; a ladder row never carries the object, and every ladder write retires it by dropping it), so
+  the read-back verifies THIS attempt's ids — the object's session, boundary target and attempt (the prompt id
+  this attempt derives) all match the attempt in hand: a swallowed write leaves whatever the file held before (a
+  ladder row, an earlier attempt's row) and fails the check, as a stale row of a different life does. "Delete the
+  row" (the rung's retirement) removes exactly the `pendingPrompt` object; the row object itself stays (the
+  ladder's cache carrier), and the arm's invariant is that no fallback handover leaves one behind: the row
+  survives the arm ONLY in its authoritative pending-prompt state. The verb reads the row back, and if it cannot
+  be persisted it REFUSES the commit and hands over to the fallback with no clear — the persist precedes the
+  STAGE, so at persist-failure time nothing is staged and there is no boundary to clean (the clear-before-fallback
+  is the refused-commit rung's alone; amended 2026-12-20, #491's slice-1 report: the built persist rung hands over
+  before anything is created). The NEXT TICK reads the row AND the message listing, and branches on the
   boundary-target id (amended r4, the same BLOCKER — the r3 text sent the prompt off the row alone, which fires
   "continue from the handoff" into a session the commit never reverted, still at its line): the prompt is sent
   ONLY IF the target id is GONE from the listing (the commit happened) — then the prompt (same
   id, idempotent by the server's dedupe) is sent and the row cleared, the verb retrying it within the same hold
-  window and past the window parking `needs-attention` (the session idles empty, the handoff file keeps the
+  window and past the window parking `needs-attention` — with the row NOT surviving the park (the re-review 4's
+  follow-up 4, the disposition taken: a later tick must not send "continue from the handoff" into a session the
+  operator already restarted; the notice row stands for `status` and no later tick prompts off the dropped row;
+  the session idles empty, the handoff file keeps the
   declaration, and an operator word or a wake restarts it — the probe's third prompt shows the session accepts
   one). If the target id is STILL LISTED, the commit never happened — the session was never reverted and no
   prompt goes: if a boundary is still STAGED on that row (`revert` non-null — the verb died between the stage
@@ -1243,10 +1258,17 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   same tick) or CLEARs the boundary, and only then drops the row: the row is never cleared while a boundary
   stands. With no boundary staged, the row is dropped outright and the ordinary re-derived arms take over (the
   state bullet's rule resumes; the session still reads as exhausted at its line). PRECEDENCE (r4, the BLOCKER's
-  last hole): a row saying "prompt" beside a `reloadFailed` park saying "spawn" — the park wins; the row is
-  dropped on the park and the parked owner's next tick enters the ladder, the arm (e) already states (the
-  refused-commit rung deletes its row as it clears, above; a stale row still read beside a park is dropped, not
-  acted on). No
+  last hole; NARROWED by the re-review 4's follow-up 2): a row saying "prompt" beside a `reloadFailed` park
+  saying "spawn" — the park wins ONLY when its cause names a revert rung (the vocabulary the revert seam's slice
+  finalizes: `revert-stage`, `revert-commit`, `revert-prompt`); the row is dropped on that park and the parked
+  owner's next tick enters the ladder, the arm (e) already states. A park of any OTHER cause — an older life's
+  `no-handoff` park, say — does NOT drop the row of a commit that already happened: the row's arm proceeds (the
+  prompt if the target is gone) and the verb CLEARS the older park once the revert has committed (the stale-park
+  clear: the new life must not carry a park that says "spawn" beside a session that continued in place; the clear
+  is best-effort while the metadata-survival gate is open, noted when it fails, never fatal) — the arm (e)'s
+  converse, built in the revert seam's slice instead of waiting for the gate to close. (The
+  refused-commit rung deletes its row as it clears, above; a stale row still read beside a revert-named park is
+  dropped, not acted on.) No
   derive-from-what-survives alternative is taken: the session id alone cannot serve (the prompt id must differ
   per life, and the only life-varying server state is the very row the commit removes — r2's self-reference).
   (e) `metadata.reloadFailed`'s applicability is decided here by recommendation: yes — a revert-caused fallback
@@ -1259,7 +1281,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   design's Q9); and
   once the metadata-survival gate closes, the slice decides the converse: a SUCCESSFUL revert must not carry a
   stale `reloadFailed` from the previous life into the new one — if metadata survives the commit, the verb
-  clears it.
+  clears it. (The revert seam's slice BUILDS the clear already, best-effort and noted when it fails — the
+  re-review 4's follow-up 2: an older life's park must not ride into a life that continued in place; the gate
+  still measures whether metadata survives at all, and the clear is harmless when it does not.)
   Plugin-side obligations — they get their OWN slice in the design's amended order (the plugin-text/pins slice,
   the old slice 5's shape), not "a later slice". Amended r2 (the re-review found the r1 wording — the #304
   extension alone — insufficient: the built code does the opposite of "rebuilds from the empty read"), the slice's
@@ -1292,21 +1316,40 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   the plugin's hold expiring inside the verb's grace — and an unimplementable re-check; the plugin-obligations
   slice implements this text and finalizes the numbers):** R3's drive must not race the primary path — a
   successor spawned before the revert can run forks the track, under a boundary that also suppresses the
-  children's replies. The order is fixed and one-sided: **the verb goes first, unconditionally.**
+  children's replies. Amended by the re-review 4's follow-up 5 (the TRANSITION rule, built in the revert seam's
+  slice): until the plugin-obligations slice deploys the hold and the revert detection, the verb's revert arm
+  REFUSES on a session the reload plugin COVERS — the plugin listed active at the session's location from its
+  pinned folder (R1's own location check, `GET /api/plugin?location[directory]=<directory>` matched by the
+  launcher's `OrchestratorReads.ReloadProblem` rule; the check FAILS CLOSED, a list that cannot be read counting
+  covered). There the plugin's built drive runs with no hold and no revert detection: a spawn against a
+  mid-flight revert forks the track (the very race the hold exists for), and the plugin's kept marks — `atLine`,
+  the steer keys, the hooks' marks — would block or deafen the new life. On such a session the landed fallback
+  (R3/R7's spawn ladder) runs unchanged — the deterministic ids keep the verb-plugin race harmless on the
+  fallback, where two spawns are the "harmless race" case — and the refusal lifts with the slice-6 deployment
+  (the design's dependency line; the verb's refusal vocabulary names it). The order is fixed and one-sided: **the verb goes first, unconditionally.**
   - *The verb's half:* the revert arm (R7 as amended above) skips the 3-minute turn-end grace and waits on
     nothing of the plugin's — it runs the triple on the tick's first pass after the turn end (stage and commit
-    measured in single-digit milliseconds).
+    measured in single-digit milliseconds). Built (amended 2026-12-20, #491's slice-1 report): the plan decides
+    the skip at its turn-end check, before any arm is chosen — a fresh turn end with no park and no plugin cover
+    goes straight to the arm selection (that route IS the revert arm's: uncovered, it never selects the
+    fallback), while the covered route keeps the grace for the fallback's spawn path unchanged.
   - *The plugin's half:* from the handoff write and turn end (R3's trigger) the plugin HOLDS its R3 spawn for a
     config-bounded window — default 90 s, three 30 s tick cadences (lw-runs-waits G1), sized to cover the tick's
     worst-case latency (one missed census pass — the turn ends just after one — plus the verb's bounded run,
     ride-out included; the sizing is the plugin-obligations slice's number to finalize) — read from the
-    environment the way `LEAN_WORKER_RELOAD_WAIT_SECONDS` is. Amended r4 (the re-review 3's minor): the sizing is
-    a REQUIRED invariant, not a hope — the verb's ride-out bound must be SHORTER than the hold window (the
-    relation config-checked where the slice finalizes the numbers), so that while the verb is inside its ride-out
-    the hold still stands and the plugin cannot spawn against a mid-flight revert ("harmless race" covers two
+    environment the way `LEAN_WORKER_RELOAD_WAIT_SECONDS` is. Amended r4 (the re-review 3's minor) and CORRECTED
+    by the re-review 4's follow-up 1: the sizing is a REQUIRED invariant, not a hope, and the invariant is
+    **tick-latency + ride-out < hold** — each a config number, the relation config-checked where the slice
+    finalizes the numbers (the revert seam's slice sets the verb's side: the ride-out bound is one tick cadence,
+    30 s, so tick latency 30 s + ride-out 30 s = 60 s stands under the default hold 90 s). It is the invariant —
+    not wording alone — that makes the ordering sound: the verb's attempt begins at most one tick latency after
+    the trigger (the hold's start) and its ride-out is bounded, so while the attempt is inside its ride-out the
+    hold still stands and the plugin cannot spawn against a mid-flight revert ("harmless race" covers two
     spawns, not a spawn against a revert — a stage refused with 409 leaves no boundary and no park, and a spawn
-    then forks the track); expiry with no park then strictly implies the verb's attempt is OVER — reverted (the
-    detection stands the plugin down) or parked (`reloadFailed`) — never mid-flight. The hold is a spawn gate
+    then forks the track); expiry with no park therefore implies the attempt is over — reverted (the
+    detection stands the plugin down) or parked (`reloadFailed`) — never mid-flight, UNDER THAT INVARIANT (the
+    r4 "strictly implies" was unconditional, which is exactly the hole the tick-latency term fills). The hold is
+    a spawn gate
     only: it sets no clock R7
     reads. Every drive and check read inside the window doubles as the revert detection (the obligations block
     below), so an early revert is stood down at once, not only at expiry.

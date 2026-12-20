@@ -50,13 +50,19 @@ internal static class Opencode2Command
                               pinned in the create body and switched once more on the session after it, and prints the
                               session id and the TUI command <v2 home>/bin/opencode --server <url> -s <id>; refused
                               (exit 2) while the track has a live orchestrator session; starts no binary itself
-          succeed --track <t> the external succession trigger (spec R7, design §3.4; the tick drives it): re-evaluates
-                              the six-part signal under the track's succession lock and decides spawn, skip or refuse.
-                              --dry-run stops at the decision and prints it; --json shapes it for the tick
-                              ({track, decision, reason, predecessor, successor, resume, needsAttention, dryRun});
-                              exit 0 done or skipped, 2 refused (a refusal exits 2 with --json too: the decision object
-                              still prints). Without --dry-run the spawn ladder ships with the next slice: a decision
-                              to spawn refuses (exit 2) until then
+          succeed --track <t> the external succession trigger (spec R7/R9, design §3.4; the tick drives it):
+                              re-evaluates the six-part signal under the track's succession lock and decides
+                              revert (the PRIMARY arm: the pending-prompt row persisted and verified, stage on the
+                              listing's oldest row, commit, and the same session prompted from the handoff — the
+                              plugin-covered refusal of R9's transition rule apart: the arm refuses where
+                              lean-worker-reload is listed active until the plugin-obligations slice deploys the
+                              hold and the revert detection, and the fallback runs there), spawn (the FALLBACK
+                              ladder), skip or refuse. --dry-run stops at the decision (a standing pending-prompt
+                              row is decided, not acted on) and prints it; --json shapes it for the tick
+                              ({track, decision "spawn"|"skip"|"refuse"|"revert", reason, predecessor, successor,
+                              resume, needsAttention, dryRun}; a revert arm that hands over to the fallback prints
+                              the fallback's own object — the tick reads the last one); exit 0 done or skipped, 2
+                              refused or failed (the decision object still prints with --json)
         """;
 
     /// <summary>
