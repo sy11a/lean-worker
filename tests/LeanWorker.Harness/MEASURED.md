@@ -857,11 +857,13 @@ file stay. `HX_P5_denied_call_hooks` and `HX_P5_tool_names` also call the tool, 
 of the project), so neither showed a real worktree kept. The guard runner's `#239` case checks the same refusal under
 every profile floor of its fixture (bash, bypass, search, noshell).
 
-## HX-S5-succession-declaration-steer (R7 slice 5, gate pending)
+## HX-R2-succession-declaration-steer (the declaration steer; renamed in place by the #491 review amendment — was `HX-S5-succession-declaration-steer` (corrected r2: the r1 text said `HX-S6-succession-declaration-steer`, which no committed file ever carried), rule-keyed per H5 to end the double use of `HX-S5` with `HX-S5-fresh-db`; gate pending)
 
-Slice 5 of the R7 design (`docs/design/succession-on-exhaustion.md`): the reload plugin's line steer (R2, slice 5's
-one changed string, plugin version 1.1.0, pin updated in `opencode-versions.json`) asks the ending session, in the
-handoff file it writes, for the first-level `Succession: continue — <one line: the next round>` or `Succession: none`
+The R7 design's plugin steer-text slice (shipped, 6bf9bee — the #491 renumber had called it slice 6; the #491
+review re-shaped the slice list): the reload
+plugin's line steer (R2, the one changed string, plugin version 1.1.0, pin updated in `opencode-versions.json`)
+asks the ending session, in the handoff file it writes, for the first-level `Succession: continue — <one line: the
+next round>` or `Succession: none`
 line (sessionctl WP-L4's shape). The gate is a **live probe the operator runs** — never against a live train:
 
 Run: a scratch v2 home (`opencode2 install`), a scratch repo and a scratch track, a low line through a scratch
@@ -870,6 +872,91 @@ the session writes carries the first-level `Succession:` line, and `opencode2 su
 `continue` (with the next round) spawns, `none` skips, a missing or malformed line with a fresh, write-evidenced
 handoff is `needs-attention` (Q3). Not yet run: the steer text ships with this slice; the probe records its
 observations here when the operator runs it.
+
+## HX-R9-revert-restart-probe (#491 slice 0, the R9 seam; live probe, not yet a MeasureCases case; renamed in place by the #491 review amendment — was `HX-S0-revert-restart-probe`, rule-keyed per H5)
+
+Run (2026-12-20 18:38 CET, the fleet 2.4.2 server, pid 66030, `http://127.0.0.1:8793`; scratch session
+`ses_probe_rev_20261220_183735` in `/tmp/opencode/revert-probe-20261220-183735/`, its `probe.sh`, per-call `raw/`
+bodies and `raw/calls.tsv` timings left in place, 28 calls (the tsv is 33 lines, 5 of them `WAIT` rows — count
+corrected r2); the session archived afterwards, the auth header file
+deleted after use): a scratch session with two prompted turns (ALPHA, BRAVO), then the revert triple —
+`POST /api/session/<id>/revert/stage` on the FIRST user message (200, `{data: {messageID, files: []}}`, no
+`partID`, no `snapshot`), `POST …/revert/commit` (204) — then a third prompt (CHARLIE) in the same session, a
+second stage plus `DELETE …/revert` (the clear), a stage 4 ms into an in-flight turn (DELTA), and the archive.
+**The evidence is copied into the tree** (`tests/LeanWorker.Harness/fixtures/revert-probe-20261220/`: the probe's
+`report.md` and `raw/calls.tsv`, copied 2026-12-20 by the #491 review amendment) so a reboot cannot lose it — the
+`/tmp` run tree above is the original location, not the record.
+- **Boundary semantics:** the boundary drops from the target message INCLUSIVE and keeps strictly before it.
+  Commit on the first user message: the message listing went **6 → 0** (both turns, user + assistant + `idle`
+  each), the session id and `time.created` survived (r2: "metadata" deleted — the probe's create carried none),
+  `revert` cleared to null on the row (no separate
+  clear after a success), and CHARLIE ran in-session right after — the "continue from the handoff" property at
+  the API level. The staged boundary alone changed nothing (listing 6 → 6, only `time.updated` moved).
+- **Metadata survival: OPEN, not measured (the #491 review).** The probe's create body was `{id, location}` only,
+  so the session carried NO metadata to keep — the survival the snapshots show is the id and `time.created`
+  (plus the trivial `location`), nothing more. That role, handoff and generation survive a commit intact is
+  unmeasured, and it is
+  a gate item of `HX-R9-revert-restart` (the seam's live case): a metadata-carrying scratch session must survive
+  the commit with those keys intact before the seam ships.
+- **Synthetic-id staging: OPEN, not measured (r3, the re-review's BLOCKER).** The probe staged only USER rows
+  (the first user message, then DELTA's in-flight window); that `revert/stage` accepts a SYNTHETIC message id —
+  the rule's real target, since a second life's oldest row is the synthetic succession prompt (`type:
+  "synthetic"`, this file's HX-K5 entry) — is unmeasured, and it is a gate item of `HX-R9-revert-restart`, which
+  stages a synthetic-targeted boundary (the real flow always produces one).
+- **Switch-row staging: OPEN, not measured (r4, the re-review 3's MAJOR).** The HX-M7-session-config (d) record
+  (earlier in this file) shows
+  `agent-switched` and `model-switched` rows AHEAD of the first user message, and the #490 orchestrator start
+  switches the model right after create — so a REAL first life's oldest row is often a switch row, not a user or
+  synthetic one. That the stage and commit accept one, and what a commit on a switch row does to the session's
+  pinned model or agent (whether the commit undoes them — the metadata gate above covers only role, handoff and
+  generation), is unmeasured, and it is a gate item of `HX-R9-revert-restart` too: the gate stages on the
+  session's REAL first-life oldest row and reads the session row's `model` and `agent` after the commit.
+- **Busy:** the stage 4 ms into DELTA's turn answered **409** `{"_tag":"SessionBusyError","sessionID":…,
+  "message":"Session is busy: …"}` — the openapi fixture's `SessionBusyErrorEncoded` shape exactly; the turn was
+  undisturbed (its user and assistant rows landed normally) and a later stage in the same session succeeded. A
+  refused stage leaves nothing to clean (the row's `revert` stays null).
+- **Message shapes:** every turn end appends an `idle` row (with the turn's `outcome`), and the revert CLEAR
+  appends one too — a synthetic turn-end row created inside the DELETE window (`outcome: "succeeded"`); a
+  message-list diff around `revert` calls must expect it. Plain prompt answers carry `delivery: "steer"` (the
+  field does not by itself mean the synthetic steer route). A `finish: "error"` step is a finished step with
+  `tokens: null`: the meter returns null (no fill, never an error) and does not skip to older steps — an errored
+  final turn hides their fill. (The shape — `finish: "error"`, `tokens: null` — is measured; the fill-hiding
+  consequence is read from `OrchestratorReads`' code, not observed with real usage: the probe's turns produced
+  none.) In-flight assistant rows can lag out of a listing (DELTA's assistant row was
+  absent from a listing fetched ~76 ms after its `time.created` and present in the settled read). Archival lives
+  in `time.archived` (epoch on the row, no boolean) and was accepted while a turn was in flight (204; the turn
+  continued and completed after the archive).
+- **Fill after the commit:** structurally recomputed — the meter's only input is the message list
+  (`OrchestratorReads`' newest finished assistant step), and that list shrank to empty at the commit; the row's
+  cumulative `tokens` field stayed all-zero across every snapshot — which decides nothing by itself, since no
+  turn produced usage (the zeros cannot distinguish carryover from its absence; the field's behavior across a
+  commit is folded into the open measurement below). On the model: the SESSION ROW carries the pinned model —
+  and the agent — and a switch call flips the row's fields (71de1fc's live proof: "create carries the model, the
+  switch answers 204 and the row flips"; the switch rows stand ahead of the user message in the
+  HX-M7-session-config (d)
+  listing), while the assistant messages each carry their own model fields — amended r4 (the re-review 3's
+  MAJOR: "the model lives on assistant messages, never on the row" was too broad; the probe's snapshots cannot
+  split the two because the probe set no model and never switched one).
+- **Open measurement:** the provider-reported context drop of the first post-commit model call. Every turn of
+  the probe ran on the server default `opencode/deepseek-v4.1-flash-free` (the create named no model) and was
+  refused in-band with 429 `provider.free-limit` (`retryAfterMs` ~66 min) — no turn produced usage (`tokens: null`
+  everywhere, row `cost` 0), so the usage-level half of the recompute question is open by one measurement: two
+  usage-bearing turns → stage the listing's OLDEST ROW, whatever its type (a fresh probe life's oldest row is
+  its first user message, unless the start's model switch puts the switch row ahead of it — the OPEN item
+  above; r4, the re-review 3's minor) → commit → one more turn → compare the new step's token sum (five fields
+  over `min(limit.input, limit.context)`) with the pre-commit steps'. The probe script is reusable as-is; only
+  the free-tier assumption changes. `GET /api/model?location[directory]=<scratch>` answered `{data: []}` for the
+  fresh location (the catalog fills in stages, HX-M6-model-limits), so the divisor was unavailable either way.
+- **The operator's TUI gate stands:** what is shown is API-level self-consistency (empty listing, fresh ids
+  after, `revert` cleared, a coherent session row, the busy/idle transitions recorded; no `snapshot` data ever
+  surfaced for a TUI to reconcile against). What is NOT shown: how a TUI client attached across a commit renders
+  the truncation (stale parts, scrollback, the staged banner) — that needs a TUI session attached across a
+  commit, which this probe deliberately did not do (scratch session, no client attached).
+
+The assertions port into a harness case with the R9 implementation slice (its gate, `HX-R9-revert-restart` —
+renamed from `HX-S1-revert-restart` by the #491 review amendment, rule-keyed per H5 — replays
+this probe against the real server on a METADATA-CARRYING scratch session: this probe's session carried none,
+so metadata survival is part of the gate).
 
 ## Measuring on a live machine
 

@@ -614,8 +614,22 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   Amended (2026-12-19/20, sessionctl#30): the steer asks the ending session, in the handoff file it writes, for a
   first-level `Succession: continue — <one line: the next round>` or `Succession: none` line (sessionctl WP-L4's
   handoff shape) declaring whether mintable work remains, so the external trigger (R7) can read the declaration; it
-  counts only with R3's write evidence for exactly that file. The changed steer text ships with slice 5 of the R7
-  design (`docs/design/succession-on-exhaustion.md`); until then the steer text above stands.
+  counts only with R3's write evidence for exactly that file. The changed steer text SHIPPED (commit 6bf9bee — the
+  slice the R7 design carried as slice 5 and the #491 amendment renumbered slice 6, the declaration steer serving
+  both succession paths; plugin version 1.1.0, `PluginPins` recomputed), and the steer text above is superseded by
+  the shipped one.
+  Amended (2026-12-20, #491): after the handoff the succession itself is R9's in-session revert-restart (the
+  primary). R2's detection is unchanged; its one-steer-per-life rule is restated, because the plugin's built
+  assumption "one generation is one session" breaks under R9: a revert-restart starts a NEW session life under the
+  SAME id, so a life is the stretch between reverts, not a session id. The trigger marks do not survive a revert
+  (R9's plugin-side obligation — the full clearing list and the revert detection, of which the #304 clock rule is
+  only the shared-clocks part: the next check rebuilds from the empty read, so the new life
+  is not at its line until a new crossing), and a NEW crossing in the same id is a new line event whose steer id
+  salts the key with the CURRENT life's OLDEST-ROW id — the message listing's oldest row, whatever its type
+  (R9's steer-key rule (a), r2 — the server's `sha(sessionID, key)` dedupe may outlast the revert; unmeasured;
+  retargeted r3, the re-review's BLOCKER: not "first user message" — the succession prompt is delivered by the
+  synthetic route and a fresh life's oldest row IS that synthetic prompt, so no user row exists to salt with),
+  so the second life's handoff steer cannot be silently dropped as a duplicate of the first life's.
 - **R1, R2 as built** (P3-12; `skills/lean-worker/opencode2/lean-worker-reload/`, a package folder embedded,
   installed, hashed and checked exactly as `lean-worker-guard`, V3):
   - *Sessions:* only root sessions (no `parentID`) whose `metadata.role` is `orchestrator`; every other session gets
@@ -692,6 +706,24 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
 - **R3** When the handoff file is written it creates the successor (I6), prompts it with the handoff path and
   waits for the successor's first finished step (`ctx.session.create` with `metadata`, then `.prompt`). Only then it
   archives the predecessor (`PATCH /api/session/<id>` `{archived: true}`). (D11) `HX-R3-succession`
+  Amended (2026-12-20, #491): R3's spawn succession — and R7's ladder below — is the FALLBACK path, taken when the
+  revert triple of R9 (the primary) fails: a stage or commit refused past the busy 409's ride-out, or the session
+  unreadable — and taken only after R9's clear-before-fallback rung has removed a boundary a refused commit left
+  staged (a refused commit leaves the boundary standing, and children's replies are withheld while it does; the
+  suppression must not outlive the primary path). The PLUGIN-side fires only once R9's arbitration hold has
+  expired and its revert detection found no collapse (R9's rule, r2 — the plugin holds its spawn for the revert
+  window first, or the successor forks the track before any revert can run); after a revert-caused
+  `reloadFailed` park the plugin never fires — it stands down and the tick runs the ladder (the arbitration,
+  r2). Same detection signal, same handoff. The declaration gate: the PLUGIN has none today — it spawns on
+  write plus turn end — so the plugin-obligations slice ADDS it to the plugin's spawn: before the hold's spawn
+  decision the plugin reads the `Succession:` line from the handoff file it just steered for (the same #298
+  safe-read the trigger's read-back already makes, the plugin's own write evidence anchoring it), and
+  `Succession: none` — and a missing or malformed line, Q3's default — spawns nothing (a `none` session stays
+  the parked lane it declared: no spawn, no park, the drive ends — and a drive ended at this gate is a FIRED
+  drive deciding NO `no-handoff` park either, R9's fired-held-drive rule, r3: the fired drive is its own
+  handoff evidence, so the built 10-minute check must not catch the session after the gate ends its drive).
+  R4's wording stands (the plugin does not
+  retry the succession; the external trigger does).
 - **R4** A failure in R2 or R3 (no handoff in 10 minutes, successor create or first step failed) unblocks the
   predecessor and writes `reloadFailed: {at, cause}` into the predecessor's `metadata`; `status` shows it. (A
   plugin's own `rpc.<id>.<event>` events are not used: on 2.4.2 `ctx.rpc` offers only `register`, and no publish
@@ -880,6 +912,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
       cause and no sweep, the succession clocks (trigger, successor, #302's `rereadFailedAt`, #303's `sweepSince`)
       start again (logged), so a session rebuilt below its line by a compaction does not inherit an old trigger.
       This also restarts a trigger clock another instance set in the same life before a reload (longer, not shorter).
+      (#491: the same non-inheritance is R9's plugin-side obligation for a REVERTED session — after a revert commit
+      the next check rebuilds from the empty read; the design's plugin-obligations slice lands it, with the
+      arbitration hold, the spawn re-check and the steer-key regeneration.)
     - *#305 (R3):* before the straight-to-archive path (first step seen) archives the predecessor, one read of the
       successor (no message read): 404, archived, or not this predecessor's successor takes the confirmation's path
       (`successor-create`, the predecessor unblocked and kept live, the sweep as after any R4); a failed read archives
@@ -967,10 +1002,16 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
 - **R6** The battery for R1-R5: fill 39 % no reload; 41 % reload; successor alive; predecessor archived; each
   failure path of R4; what an attached TUI does (recorded here when measured). (D11, open 2) the `HX-R*` cases
 - **R7** The external succession trigger (2026-12-19/20, sessionctl#30; design
-  `docs/design/succession-on-exhaustion.md`, its Q1-Q8 ruled by the operator). The plugin path (R1-R5) stays the
-  fast path and is not modified for it; R7 closes the states in which an exhausted owner with mintable work is
-  parked or stuck anyway (R4's park, a plugin not active or reloaded, a session the plugin does not classify, a
-  server restart before R3's drive). sessionctl's tick (the 30 s census, `lw-runs-waits` G1) drives the trigger: for
+  `docs/design/succession-on-exhaustion.md`, its Q1-Q8 ruled by the operator; amended 2026-12-20, #491: the spawn
+  ladder demotes to the FALLBACK succession — the primary is R9's in-session revert-restart, and this ladder is
+  taken when the revert triple fails or the states below leave the revert path unrunnable; Q5 as amended: the
+  predecessor's end is the revert-restart itself when the triple succeeds, the archive otherwise). The plugin path
+  (R1-R5) stays the fast path; the #491 arbitration adds ONE obligation to it — R3's spawn holds for the revert
+  window and re-checks before spawning (R9's rule; the design's plugin-obligations slice lands it) — and R7 closes
+  the states in which an exhausted owner with
+  mintable work is parked or stuck anyway (R4's park, a plugin not active or reloaded, a session the plugin does not
+  classify, a server restart before R3's drive) when the revert did not or could not run. sessionctl's tick (the
+  30 s census, `lw-runs-waits` G1) drives the trigger: for
   each track whose succession flag is on it calls `LeanWorker opencode2 succeed --track <t> [--dry-run] [--json]`
   (exit 0 done or skipped, 2 refused, nonzero failed). The tick owns *when* only; lean-worker owns the decision and
   every primitive (Q2, no code linking — the dependency direction is the plugin's `$LEAN_WORKER_BIN context-line`
@@ -1022,17 +1063,309 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     `Succession:` line on a fresh, write-evidenced handoff spawns nothing and raises `needs-attention` (Q3; a spawn
     default could loop). The loop guard refuses a succession when the predecessor's generation was created under
     20 minutes ago or finished fewer than 10 steps, and caps the track at 6 generations per 24 h — config defaults,
-    not spec constants (Q4); tripped, it spawns nothing and raises `needs-attention`. The verb refuses to act while
-    the plugin's drive is live (no `reloadFailed` and the `no-handoff` clock not yet past is **wait**, not spawn)
-    and waits a 3-minute grace after the turn ended when `reloadFailed` is absent.
+    not spec constants (Q4); tripped, it spawns nothing and raises `needs-attention` (#491: the guard bounds the
+    spawn ladder only — R9's revert-restart is not a spawn: it keeps the session id and generation and does not
+    consume the cap. Two consequences stated by the #491 review: the revert-restart itself has no loop bound yet —
+    a session that re-exhausts at once after each revert could revert for ever; the bound is the design's Q11,
+    pending the operator. And a fallback that follows a revert measures the guard's age from the session's
+    ORIGINAL `time.created`, which a revert keeps (measured), so a freshly reverted session that re-exhausts
+    reads as too young and the guard refuses the spawn). The verb refuses to act while
+    the plugin's drive is live (no `reloadFailed` and the `no-handoff` clock not yet past is **wait**, not spawn
+    — the 10-minute `no-handoff` clock is RULED for the verb but UNBUILT in it, the design's marker verbatim: as
+    built code the clock exists only in the plugin's drive, r4)
+    and waits a 3-minute grace after the turn ended when `reloadFailed` is absent — a posture that governs the
+    FALLBACK (spawn) arm only. Amended (r2, the re-review's BLOCKER: the r1 text let the plugin's 90 s hold expire
+    inside this 3-minute grace, so the plugin spawned the successor before the revert could run — the very fork
+    the hold was meant to prevent): R9's revert arm skips the grace entirely — the grace guards against racing a
+    live turn, and at R9's trigger the handoff is written and the turn has already ended — and never waits on the
+    plugin's drive: the tick's first `succeed` after the turn end runs the triple at once. The verb goes first,
+    unconditionally; the plugin yields the window instead (R9's hold and re-check, the arbitration below).
   - *Wakes:* a wake queued for an exhausted owner with a valid handoff is itself the mintable-work signal (the
     design's G-e gap): the verb runs first with the wake text carried into the steer, and the wake then reports
     delivered to the successor (a 409 on its id is "accepted earlier", K2); a wake whose owner is exhausted without
     a valid handoff stays undelivered for the handoff, as K5 rules.
   - *State:* per attempt in `<state>/succession/<track@>.json` (`{predecessor, successor, step, attempts, at}`), a
-    cache for `status` and the notices only; every decision is re-derived from the server.
+    cache for `status` and the notices only; every decision is re-derived from the server (amended r3 — ONE
+    exception: R9's pending-prompt rung, below, persists the boundary-target id and the pending-prompt fact BEFORE
+    the revert commit, and that row is AUTHORITATIVE, not a cache, until the rung retires it — amended r4 (the
+    re-review 3's BLOCKER), a row retires three ways and no fourth: the prompt sent and the row cleared (the
+    commit happened), the commit proven never to have happened (the target still listed) with the row dropped,
+    or the (e) park winning with the row dropped — and the commit itself does not happen unless the row is
+    verified on disk first (the rung below): its input is un-derivable after the commit, because the staged-on
+    row is gone from the listing).
 - **R8** Claude windows keep handoff-and-relaunch through `idle-handoff` and `relaunch` (sy11a_tools), with the
   line of C4 in place of the absolute 300,000 tokens. (D12) `unit` (their self-tests, sy11a_tools)
+- **R9** In-session revert-restart succession — the PRIMARY path (operator ruling 2026-12-20, #491; measured seam:
+  MEASURED.md `HX-R9-revert-restart-probe` (renamed in place from `HX-S0-revert-restart-probe` by the #491 review
+  amendment), the live 2.4.2 probe on the scratch session `ses_probe_rev_20261220_183735`; the probe's report and
+  `raw/calls.tsv` are kept in the tree beside the case,
+  `tests/LeanWorker.Harness/fixtures/revert-probe-20261220/` — a reboot must not lose the evidence; the original
+  run tree lived under `/tmp/opencode/revert-probe-20261220-183735/`). At the context line
+  the ending session writes the handoff as today (R2's steer; the `Succession:` declaration gate applies unchanged,
+  Q3), then the succession side of the launcher truncates the SAME session in place: `POST
+  /api/session/<id>/revert/stage` with the OLDEST ROW of the session's message listing as `{messageID}`, whatever
+  its type — amended r3 (the re-review's BLOCKER): NOT "the first user message". The succession prompt is
+  delivered by the synthetic route (below; MEASURED.md records the delivered item as `type: "synthetic"`), so a
+  second life has NO user row to stage on, and under the old wording an operator-typed message would silently
+  become the revert's target while the synthetic prompt and its work survived it. That `revert/stage` accepts a
+  SYNTHETIC message id is an OPEN measurement — the probe staged only user rows — and a gate item of
+  `HX-R9-revert-restart`, which stages a synthetic-targeted boundary (the real flow always produces one); and a
+  SWITCH row is OPEN the same way (amended r4, the re-review 3's MAJOR): MEASURED.md records `agent-switched` and
+  `model-switched` rows AHEAD of the first user message (the HX-M7-session-config (d) listing), and the #490 orchestrator start
+  switches the model right after create — so a REAL first life's oldest row is often a switch row, neither user
+  nor synthetic. That the stage and commit accept one, and what a commit on a switch row does to the session's
+  pinned model or agent (whether the commit undoes them — the metadata gate below covers only role, handoff and
+  generation), is unmeasured, and it is a gate item of `HX-R9-revert-restart` too: the gate stages on the
+  session's REAL first-life oldest row and reads the session row's `model` and `agent` after the commit. The
+  stage itself answers (200,
+  `{data: Session.Revert {messageID, files: []}}` — the staged boundary shows on the session row as `revert`; no
+  `partID`/`snapshot` machinery appeared without file state worth snapshotting), then `POST
+  /api/session/<id>/revert/commit` (204). The boundary drops from the target message INCLUSIVE and keeps strictly
+  before it, so a commit on the oldest row empties the history under the SAME session id (the probe's oldest row
+  was its first user message) — measured: the
+  six-row two-turn history shrank to an empty listing, and the row kept its id and `time.created`, with
+  `revert` cleared to null by the commit itself (no separate clear after a success). The row's METADATA survival
+  is an OPEN measurement, not a claimed one: the probe's create body was `{id, location}` only, so the session
+  carried no metadata to keep — that role, handoff and generation survive a commit intact is unmeasured, and it
+  is a gate item of the seam's live case (`HX-R9-revert-restart`, the implementation slice): a
+  metadata-carrying scratch session must survive the commit with those keys intact before the seam ships (the
+  path reads them back for everything else). What is EXPECTATION, not measurement: nothing in the triple's
+  mechanics touches the track's lease, the wake routing (K3) or the operator's window — no spawn, no archive, the
+  same id — so they are expected to carry over unchanged; the probe observed none of them (no lease holder, no
+  wake, no attached client in the scratch run), and the window claim additionally awaits the open TUI gate (a TUI
+  client attached across a commit was deliberately not run — MEASURED.md's entry). A revert-restart is not a
+  spawn, and R7's loop guards bound the FALLBACK only. The session
+  stays usable: the succession prompt — the R3/R7 steer text naming the handoff path ("continue from the handoff")
+  — is delivered to the same session as its fresh first prompt, its synthetic id `msg_lw` + 24 hex of
+  SHA-256(session id + NUL + `succession` + NUL + the REVERTED life's OLDEST-ROW id, whatever its type) — the
+  session is its own successor, and the salt is the boundary target the stage call itself names (`{messageID}`),
+  read from the same listing the steer keys' component (a) comes from — and the probe ran a third prompt
+  in-session right after a commit, which is that property at the API level (the steer/synthetic route itself is
+  measured, P3-12); a
+  SECOND revert-restart of the same session must not reuse a prompt id an earlier life already delivered — each
+  life's revert stages on its own oldest row, so each life's prompt id differs. The NEW life's own
+  oldest-row id cannot serve here (r2): the fresh prompt itself is about to become that row (in a fresh life it
+  IS the listing's first and oldest row), so the id would be self-referential — the verb salts with the boundary
+  target it read from the listing to stage, and PERSISTS it before the commit (r3, below), and keeps it for the
+  retries (the commit-succeeded-prompt-failed rung).
+  A keep-handoff variant is stated here, not built: if a variant wants the turn that carried the handoff to
+  survive, the boundary must target the first message AFTER that turn (the boundary keeps everything strictly
+  before the target; targeting the handoff turn's own user message would drop it) — the full-restart flavor above
+  is the recommended default (the design's Q10, open for the operator). Failure posture: the busy 409
+  (`SessionBusyError`,
+  the body `_tag`/`sessionID`/`message`, matching the openapi fixture's `SessionBusyErrorEncoded`) is ridden out,
+  not fatal — the refused call is retried after the session goes idle, and the attempt itself does not disturb a
+  running turn; the openapi fixture lists the 409 for the COMMIT as well as the stage (L5). A refused STAGE
+  leaves nothing to clean (no staged boundary was created, the row's `revert` stays null — measured). A refused
+  COMMIT leaves the boundary STAGED, and a staged boundary withholds children's finish replies (below) — so its
+  failure rung DELETEs `…/revert` (the clear, 204; the call appends the synthetic `idle` row) and confirms
+  `revert` back to null BEFORE the fallback handover, so the suppression is not left standing indefinitely, and
+  DELETES the pending-prompt row with the clear (amended r4, the re-review 3's BLOCKER: a row left standing would
+  say "prompt" while the `reloadFailed` park the fallback writes says "spawn" — the park wins, the precedence at
+  (d) below; the handover to the fallback retires the row); a
+  clear that fails is retried before any fallback step. The FALLBACK (the R3/R7 spawn ladder) is taken when the
+  revert triple fails past that rung: a stage or commit refused past the
+  ride-out, or the session unreadable — same detection signal, same handoff; the declaration gate applies on both
+  sides (the verb has it built, 5aa4491; the plugin's is added by the plugin-obligations slice — the R3
+  amendment), and after the park the TICK ALONE runs the ladder, the plugin standing down (the arbitration
+  below, r2) — the parked owner's next tick enters the ladder DIRECTLY: the verb does not re-attempt the revert
+  once `reloadFailed` names a revert rung ((e), r3 — otherwise the next tick could re-attempt the revert
+  indefinitely). The measured
+  side semantics this rule rests on (2.4.2, the probe): every turn end appends an `idle` message row (carrying the
+  turn's `outcome`), and the revert clear (`DELETE /api/session/<id>/revert`, which discards a staged boundary)
+  appends one too — a synthetic turn-end row; message-list diffs around `revert` calls must expect it (harmless to
+  the meter and to succession's finished-step scan, which filter on `type: "assistant"`); a `finish: "error"` step
+  counts as a finished step with `tokens: null` — the SHAPE is measured; the fill-hiding consequence (the meter
+  returns null on it, never skipping over it to an older step, so an errored final turn shows no fill even when
+  older steps had usage) is READ FROM `OrchestratorReads`' code, not observed with real usage (the probe's turns
+  produced none — the implementation slice's usage-bearing live probe closes it);
+  archival lives in `time.archived` (no boolean on the row) and is accepted while a turn is in flight; in-flight
+  assistant rows can lag out of the message listing (a poller must not conclude "no assistant row yet ⇒ turn not
+  started" from a single listing); and while a boundary is staged, a child session WITHHOLDS its finish reply to
+  this session — the openapi create-body docstring (a docstring, not a probe observation) says only "unless the
+  parent has a staged revert": the reply is withheld while the boundary stands, not deferred, and may be LOST
+  across the stage-to-commit window. That loss is exactly why the refused-commit rung clears the boundary before
+  any fallback (above), and a revert-restart on a session with attached workers holds the window only as long as
+  the ride-out requires.
+  The state that survives the same id — what this rule must assume across a revert, each with its status:
+  (a) the steer dedupe keys are `sha(sessionID, key)` (`msg_lw` + 24 hex of SHA-256(session id + NUL + key)) and
+  the server dedupes by id (`HX-R2-steer-repeat`); whether a dedupe entry OUTLASTS a revert is UNMEASURED — open,
+  into the slice-1 gate's observation (closed by slice 6's gate). The mitigation, amended r2 (the re-review found
+  both r1 replacements non-deterministic across restarts and instances — the reverted turn's message id is gone
+  from the listing after the commit, and an in-memory ordinal resets on a server restart): the post-revert keys
+  salt with a SERVER-READABLE component that CHANGES across the revert — the CURRENT life's OLDEST ROW of the
+  message listing, WHATEVER ITS TYPE (amended r3, the re-review's BLOCKER: "FIRST USER MESSAGE" named a row a
+  fresh life does not have — its oldest row is the synthetic succession prompt itself), read fresh from the
+  server by whichever side computes a key (the
+  plugin in its check's read, the verb in its own): it changes on every revert (a commit on the oldest row
+  empties the listing; the new life's oldest row — the synthetic prompt, or an operator message typed ahead of
+  it — is a new row), it is deterministic across plugin
+  instances, plugin reloads and server restarts (it is server state, not memory), and the generation cannot
+  serve, because the revert keeps id AND generation. The line steer AND the fail-cause and `reloadFailed` marker
+  keys all salt with it (a per-cause key in a new life must not collide with the old life's delivered id), so the
+  new life's handoff steer cannot be silently dropped as a duplicate of the previous life's. Amended r4 (the
+  re-review 3's MAJOR): the BUILT verb still matches the unsalted `LineSteerId(sessionId)` (`SessionMeta.cs:129`,
+  used at `SuccessionPlan.cs:195,305,661`), so the verb's side of this rule is the TRANSITION rule — it computes
+  the same oldest-row salt and matches BOTH shapes (the unsalted id and the salted one) from the revert seam's
+  slice on, so a salted plugin build never lands against a verb that cannot find the line steer (the owning
+  slices and the window are the design's; the dependency line forbids a salted plugin build before the
+  dual-shape verb is published). The one-row
+  oldest-first fetch that reads it is the plugin-obligations slice's pin (the route's `order`/`limit` parameters
+  are measured in use, R2's reads);
+  (b) R2's one-steer-per-life assumption breaks under R9 and is restated, not kept: a life is the stretch between
+  reverts, not a session id (R2's amendment above);
+  (c) the post-commit succession prompt's id derives from the session's OWN id — the session is its own
+  successor, no separate successor id enters the hash — salted with the reverted life's oldest-row id (the
+  boundary target, whatever its type — r2, retargeted r3 with (a) above);
+  (d) the commit-succeeded-prompt-failed rung is its own rung: past a successful commit the session is empty and
+  no longer reads as exhausted, so neither the busy ride-out nor the fallback's signal covers it — the verb
+  PERSISTS the boundary-target id and the pending-prompt fact in the succession state file BEFORE the commit
+  (r3, the re-review's MAJOR: after the commit the listing no longer carries that row, so a verb process that
+  dies between commit and prompt would leave an empty session with no prompt and no park, the next tick unable
+  to recompute the id or to see exhaustion; the state row is authoritative for this rung, the state bullet's one
+  exception) — and the persist is VERIFIED before the commit, amended r4 (the re-review 3's BLOCKER: the row is
+  the rung's only authority, so the commit does not happen without it on disk; a state root can be ABSENT —
+  `StateRoot` null, the path null — and `SuccessionState.WriteFile` silently skips a null path, the ladder's own
+  pass-through, `SuccessionLadder.cs:115,130`): the verb reads the row back, and if it cannot be persisted it
+  REFUSES the commit, clears the staged boundary by the refused-commit rung's clear-before-fallback (above) and
+  hands over to the fallback. The NEXT TICK reads the row AND the message listing, and branches on the
+  boundary-target id (amended r4, the same BLOCKER — the r3 text sent the prompt off the row alone, which fires
+  "continue from the handoff" into a session the commit never reverted, still at its line): the prompt is sent
+  ONLY IF the target id is GONE from the listing (the commit happened) — then the prompt (same
+  id, idempotent by the server's dedupe) is sent and the row cleared, the verb retrying it within the same hold
+  window and past the window parking `needs-attention` (the session idles empty, the handoff file keeps the
+  declaration, and an operator word or a wake restarts it — the probe's third prompt shows the session accepts
+  one). If the target id is STILL LISTED, the commit never happened — the session was never reverted and no
+  prompt goes: if a boundary is still STAGED on that row (`revert` non-null — the verb died between the stage
+  and the commit; under a staged boundary the synthetic route does not even start the agent — the openapi
+  fixture's create-body docstring, "Starts the agent unless … the session has a staged revert"), the tick
+  FINISHES the run (it retries the commit — the stage is done; on success the prompt arm above proceeds in the
+  same tick) or CLEARs the boundary, and only then drops the row: the row is never cleared while a boundary
+  stands. With no boundary staged, the row is dropped outright and the ordinary re-derived arms take over (the
+  state bullet's rule resumes; the session still reads as exhausted at its line). PRECEDENCE (r4, the BLOCKER's
+  last hole): a row saying "prompt" beside a `reloadFailed` park saying "spawn" — the park wins; the row is
+  dropped on the park and the parked owner's next tick enters the ladder, the arm (e) already states (the
+  refused-commit rung deletes its row as it clears, above; a stale row still read beside a park is dropped, not
+  acted on). No
+  derive-from-what-survives alternative is taken: the session id alone cannot serve (the prompt id must differ
+  per life, and the only life-varying server state is the very row the commit removes — r2's self-reference).
+  (e) `metadata.reloadFailed`'s applicability is decided here by recommendation: yes — a revert-caused fallback
+  parks the predecessor with the same `reloadFailed {at, cause}` write R4 uses (the cause naming the revert rung;
+  the implementation slice finalizes the vocabulary), so `status` shows the park and the trigger's exhausted test
+  sees it, AND the park decides the owner's NEXT arm (r3, the re-review's minor): a `reloadFailed` whose cause
+  names a revert rung makes the next tick select the SPAWN — the R7 fallback ladder directly, at its step — and
+  never another revert attempt (the park is the primary path's verdict; a revert retry after it could otherwise
+  repeat indefinitely); named OPEN for the operator with the park semantics of a revert failure (beside the
+  design's Q9); and
+  once the metadata-survival gate closes, the slice decides the converse: a SUCCESSFUL revert must not carry a
+  stale `reloadFailed` from the previous life into the new one — if metadata survives the commit, the verb
+  clears it.
+  Plugin-side obligations — they get their OWN slice in the design's amended order (the plugin-text/pins slice,
+  the old slice 5's shape), not "a later slice". Amended r2 (the re-review found the r1 wording — the #304
+  extension alone — insufficient: the built code does the opposite of "rebuilds from the empty read"), the slice's
+  clearing duty is stated EXACTLY. On the revert signal (below) the plugin clears, per session: `atLine` (set
+  once and never cleared by a check today, so tools stay blocked for a life that is over) and its `lineSince`; the
+  cached `step` and the `fill` computed from it (a kept `step` with no finished step in the new life's listing
+  fails every check `step-read`); the held `failure` (any block cause, `step-read` included); the steer keys'
+  `steered` and `pending` marks (a kept `line` key would skip the new life's steer, or re-post the old one);
+  the hooks' write and end marks `writeSeq`/`endSeq`/`written` (today `triggered` accepts them alone —
+  `(write >= 0 || st.writeSeq > 0) && (readEnded || hookEnded)` — so a kept pair can spawn, or re-post the
+  steer, after the revert); the crossing and line times `crossingCreated`/`steerCreated`; and the shared
+  succession marks `decided`/`successor` with the succession clocks (`triggerAt`, `successorAt`,
+  `rereadFailedAt`, `sweepSince` — the #304 clock list, which the r1 text named alone: part of this duty, not
+  the duty). The REVERT DETECTION's READ COST, stated honestly (amended r3, the re-review's minor — "needs no new
+  read" was inaccurate): recording the life's oldest-row id when the state is built needs ONE EXTRA oldest-row
+  fetch — a check reads newest-first and can stop before the oldest row (its window closes on the NEWEST FINISHED
+  step, plugin:1743; the cached-step hold test is the separate whole-read fallback, plugin:1749-1753 — amended
+  r4, the re-review 3's minor), so the build-time record is not free; it is the one-row oldest-first fetch (a)'s
+  pin, already owned. After a revert the detection adds nothing: the cached step the read no longer holds (the
+  old life's, kept in state) already forces the whole listing read (plugin:1749-1753). On a drive or check the plugin reads the message listing
+  anyway — a COLLAPSED listing (the history emptied by a commit on the oldest row), or a listing whose
+  OLDEST-ROW id differs from the life the state was built for (the id recorded when the state is built —
+  the same component the steer keys salt with, (a)), while `atLine`/`step` was set, IS the revert signal; the
+  plugin then clears the enumerated state and rebuilds from the empty read (the new life is not at its line
+  until a new crossing). The remaining obligations: the steer-key regeneration component (a), the R2-per-life
+  restatement (b), the arbitration hold and re-check of the rule below, the FIRED-held-drive `no-handoff`
+  suppression (the rule below; it guards the `Succession: none` arm too), and the declaration gate added to the
+  plugin's spawn (the R3 amendment — the plugin today has none).
+  **Arbitration with the plugin's spawn (R3) — amended r2 (2026-12-20, #491; the re-review found the r1 fork —
+  the plugin's hold expiring inside the verb's grace — and an unimplementable re-check; the plugin-obligations
+  slice implements this text and finalizes the numbers):** R3's drive must not race the primary path — a
+  successor spawned before the revert can run forks the track, under a boundary that also suppresses the
+  children's replies. The order is fixed and one-sided: **the verb goes first, unconditionally.**
+  - *The verb's half:* the revert arm (R7 as amended above) skips the 3-minute turn-end grace and waits on
+    nothing of the plugin's — it runs the triple on the tick's first pass after the turn end (stage and commit
+    measured in single-digit milliseconds).
+  - *The plugin's half:* from the handoff write and turn end (R3's trigger) the plugin HOLDS its R3 spawn for a
+    config-bounded window — default 90 s, three 30 s tick cadences (lw-runs-waits G1), sized to cover the tick's
+    worst-case latency (one missed census pass — the turn ends just after one — plus the verb's bounded run,
+    ride-out included; the sizing is the plugin-obligations slice's number to finalize) — read from the
+    environment the way `LEAN_WORKER_RELOAD_WAIT_SECONDS` is. Amended r4 (the re-review 3's minor): the sizing is
+    a REQUIRED invariant, not a hope — the verb's ride-out bound must be SHORTER than the hold window (the
+    relation config-checked where the slice finalizes the numbers), so that while the verb is inside its ride-out
+    the hold still stands and the plugin cannot spawn against a mid-flight revert ("harmless race" covers two
+    spawns, not a spawn against a revert — a stage refused with 409 leaves no boundary and no park, and a spawn
+    then forks the track); expiry with no park then strictly implies the verb's attempt is OVER — reverted (the
+    detection stands the plugin down) or parked (`reloadFailed`) — never mid-flight. The hold is a spawn gate
+    only: it sets no clock R7
+    reads. Every drive and check read inside the window doubles as the revert detection (the obligations block
+    below), so an early revert is stood down at once, not only at expiry.
+  - *The re-check:* there is no second mechanism — the hold's expiry re-check IS the revert detection of the
+    plugin-obligations block. The r1 wording is dropped as unimplementable: the plugin stores no crossing step id
+    (it keeps `crossingCreated`, a time — `crossingOf` recomputes from the listing and returns -1 once the
+    listing is empty, so "the crossing step's message id no longer listed" is not computable across a revert, a
+    reload or a restart); "the fill recomputing below the line" has no fill to recompute on an empty history; and
+    a launcher refusal leaves NO server-side trace the plugin could read. What the plugin reads is its own
+    listing: a COLLAPSED listing, or a changed oldest-row id (whatever its type), while `atLine`/`step` was set
+    IS the revert signal — the primary ran; the plugin clears the enumerated state, rebuilds from the empty read, and never
+    spawns: the session continues in place.
+  - *The hold expires with an over-line listing only if the tick never came* — amended r4 (the re-review 3's
+    minor): the r3 parenthetical "(or the verb is still inside its bounded ride-out)" is GONE, the ride-out <
+    hold invariant above rules it out, and "no park ⇒ spawn" is sound only with it ruled out ("harmless race"
+    covers two spawns, not a spawn against a revert). The branch splits by the park. The verb having attempted and failed past the
+    ride-out has already written `reloadFailed` (the (e) park), and a `reloadFailed` the plugin reads stands it
+    down exactly as it does today — it abandons, unblocks, never spawns (R4's rule, applied to the fallback: the
+    plugin does not retry the succession; the external trigger does): the TICK ALONE runs the fallback ladder
+    then, and R7's waits key on `reloadFailed`'s absence, so the park lifts them and the next tick passes. With
+    NO park — the tick never came at all (sessionctl down; the invariant is what makes this the only no-park
+    case) — the plugin's spawn proceeds at expiry, R3's built
+    behavior delayed by the hold; the tick, when it returns, finds the successor by the signal's sixth part and
+    resumes the ladder at its step. The deterministic ids make either crossing order a harmless race.
+  - *A staged boundary still on the row (`revert` non-null) holds the spawn past the window's end until it is
+    committed or cleared (a revert mid-flight; spawning under a staged boundary would suppress child replies).*
+  - *A FIRED, held drive decides NO `no-handoff` park (amended r3, the re-review's MAJOR):* the hold — and a
+    staged boundary holding the spawn — is the plugin's OWN spawn gate, and the drive it belongs to has FIRED
+    (the handoff write plus the turn end the trigger exists for), so the handoff-existence clock is satisfied by
+    the drive's own handoff evidence: while the hold stands (or a boundary holds the spawn), the drive must not
+    fall through to the built 10-minute `no-handoff` check (the built code's fall-through, plugin:2514-2536) and
+    write `reloadFailed`. With a handoff written near minute 9 of that clock, the hold (or a held boundary) runs
+    past it, and the built fall-through would park the session mid-flight of the primary path — contradicting
+    the terminal states below, and a park the revert detection may never get to stand down. The same suppression
+    covers the `Succession: none` arm (the R3 amendment's gate: its "no park" below needs it — a drive ended at
+    that gate is a fired drive too). The suppression is the plugin-obligations slice's code.
+  - *No cycle remains:* the verb never waits on the plugin (no grace, no drive wait on the revert arm), and the
+    plugin's wait is bounded — the hold is a config number that expires on its own, and every expiry path lands
+    in one of three terminal states: revert detected (stand down), park read (stand down, the tick takes over),
+    over-line with no park (spawn) — the fired-held-drive suppression above being what keeps a held drive from
+    adding a fourth (`no-handoff` parked while the primary is mid-flight). The revert-restart itself has no loop
+    bound yet (a revert neither increments
+    the generation nor consumes R7's cap — the design's Q11, pending the operator), and a fallback that follows a
+    revert measures R7's guard age from the session's original `time.created`, which the revert keeps (measured).
+  Fill after the commit: structurally recomputed — the meter's only input is the
+  message list (C1's newest finished step), and that list shrank to empty at the commit; the row's cumulative
+  `tokens` field stayed all-zero across every probe snapshot, which decides nothing by itself — no turn produced
+  usage, so those zeros cannot distinguish carryover from its absence, and the field's behavior across a commit
+  is folded into the open measurement below (C1's rule that the cumulative field is never the fill stands); that
+  the provider-reported context total of the NEXT completed model call drops
+  accordingly remains an OPEN measurement — every probe turn hit the free gateway's in-band 429
+  `provider.free-limit` and produced no usage (`tokens: null` everywhere) — the implementation slice's live
+  probe closes it with a usage-bearing turn (two turns with usage, stage the listing's OLDEST ROW whatever its
+  type — a fresh probe life's oldest row is its first user message, unless the start's model switch puts the
+  switch row ahead of it, the OPEN item at the stage rule; r4 — commit, one more turn,
+  compare the new step's token sum). Every session-scoped call of the triple carries the project header (L6),
+  like every session call. Whether the primary path needs a per-track flag of its own is the design's Q9.
+  (2026-12-20, #491) `HX-R9-revert-restart` (live gate), the harness case with
+  the implementation slice.
 
 ## 6. Worker runs (W)
 
@@ -1434,6 +1767,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   predecessor first, is in the handoff the successor reads. (D15, open 3) `HX-K5-wake-succession`
   Measured on 2.4.2 (#181): to an idle live session, one turn; the same id again, no second turn; the same id to
   another session, 409 `ConflictError`; to an archived session, 200, a turn runs, and it stays archived.
+  Amended (2026-12-20, #491): under the primary path (R9) the session id never changes, so a wake arriving while a
+  revert-restart runs is delivered to the same session — no successor exists and K2's 409-changed-owner rerouting
+  arises on the fallback ladder only.
 - **K6** The skill text tells orchestrators: launch, end the turn, be woken. `status --wait` is documented for
   scripts only. (D15) `doc`
 
@@ -2340,6 +2676,16 @@ the password file read.
   among its errors — measured on 2.4.2; `POST /api/session/<id>/revert/commit`, `session.revert.commit`, answers 204
   (409 on busy) — measured on 2.4.2; `DELETE /api/session/<id>/revert`, `session.revert.clear`, answers 204 and
   clears a staged revert — measured on 2.4.2.
+- **L6** Every session-scoped read and write carries the project context: the `x-opencode-project` header with the
+  project id learned from the answers that name one (the create answer's `projectID`, the session lists' rows).
+  A by-id read without it answers a scaffold row on 2.4.2 (null metadata, null location, no permissions; measured
+  live 2026-12-20; the #491 probe did NOT re-test the un-headered lookup — its report says so — it carried the
+  header on every session-scoped call instead). The launcher does this for every call made on the learned project
+  map (#490: the map crosses client instances and the raw path scopes by the path's session); the bare by-id
+  lookup of an id the map has never learned stays unscoped (71de1fc's own follow-up note) — so a client that
+  starts from a bare id (the succession verb among them, R9's revert triple included) must learn the project from
+  a list or create answer before its first by-id call. (2026-12-20, #490/#491) `unit` (Opencode2ProjectScopeTests;
+  the probe carried the header on every session-scoped call)
 
 ## 10. Versions (V)
 
@@ -2511,7 +2857,15 @@ the password file read.
 Case ids in use, by phase: phase 1: `HX-H2-v1-untouched`, `HX-H3-contract`, `HX-S3-info`, `HX-S5-fresh-db`,
 `HX-S6-restart-in-flight`, `HX-L3-client-dies`, `HX-T3-states`, the succession primitives of `HX-R3-succession`
 and `HX-K5-wake-succession` (by API, before the plugin exists); phase 2: `HX-C1-fill-cached`, `HX-C5-unknown-limit`,
-`HX-C6-no-usage`; phase 3: the rest.
+`HX-C6-no-usage`; phase 3: the rest, the succession gates named explicitly — the R9 primary path's
+`HX-R9-revert-restart-probe` (the live probe record), `HX-R9-revert-restart` (the seam's live gate, the
+implementation slice's case) and `HX-R9-plugin-obligations` (the plugin-obligations slice's live gate, planned),
+the R7 fallback's `HX_R7_verb_*` (the ladder smoke, built under the legacy name
+`HX_S3_verb_*`, `SuccessionSlice3Cases.cs`), `HX-R7-decision-dry-run`, `HX-R7-agent-stage` and `HX-R7-tick`
+(planned), and the R2 declaration steer's `HX-R2-succession-declaration-steer` (the operator's live probe,
+pending). (2026-12-20, #491: the succession gate names are rule-keyed per H5 — the design's earlier
+slice-numbered `HX-S1..S6` shift collided with the S section's own case ids and is withdrawn; the built
+`HX_S3_verb_*` names stand until a code slice renames them.)
 
 ## 12. Phases
 
@@ -2817,7 +3171,11 @@ map of Z64, the repository's file only) and the presets' `sandboxed` (Z66's meas
 - **Z44** `status` finds workers by the run index and by `parentID`; their rows do not change. K3, R1 and the reload
   plugin's scan look at roots only; C1 counts the run's own session. At a succession the predecessor is archived as
   built, unless the measurement shows that archiving stops or hides a running child: then the archive waits for the
-  track's running workers and the handoff names them. (D33) `unit`, `HX-R-child-adopt`
+  track's running workers and the handoff names them. (#491: on the primary path, R9, nothing is archived — the
+  same session continues in place; while a boundary is staged a child withholds its finish reply — the create
+  body's docstring, so withheld rather than deferred, and the reply may be LOST across the stage-to-commit
+  window, which is why R9's failure rung clears a staged boundary before any fallback.) (D33) `unit`,
+  `HX-R-child-adopt`
 - **Z45** If a case fails, #322 closes as measured on 2.4.2 with the evidence; workers stay root sessions. v2 only.
   (D33) `doc`
 
