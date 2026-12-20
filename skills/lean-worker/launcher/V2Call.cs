@@ -36,13 +36,22 @@ internal static class V2Call
 
     /// <summary>
     /// A request to <paramref name="pathAndQuery"/> on <paramref name="url"/> with the password (Basic) and, when
-    /// <paramref name="body"/> is given, its JSON; no other header (2.4.2 ignores <c>x-opencode-directory</c>).
+    /// <paramref name="body"/> is given, its JSON; no header beyond the project context <paramref name="project"/>
+    /// gives (<c>x-opencode-project</c>, the header a session-scoped read needs; 2.4.2 ignores
+    /// <c>x-opencode-directory</c>, so that one is never sent).
     /// </summary>
-    public static HttpRequestMessage Request(HttpMethod method, Uri url, string pathAndQuery, string password, JsonObject? body)
+    public static HttpRequestMessage Request(HttpMethod method, Uri url, string pathAndQuery, string password, JsonObject? body, string? project = null)
     {
         HttpRequestMessage request = new(method, new Uri(url, pathAndQuery));
         request.Options.Set(ListenerCheck.LastFinding.Key, new ListenerCheck.LastFinding());
         request.Headers.Authorization = ServerProbe.Basic(password);
+        if (!string.IsNullOrEmpty(project))
+        {
+            // The project context a session-scoped read needs (measured live 2026-12-20: without it the by-id reads
+            // answer a scaffold row with null metadata/location/permissions; the create and the session lists do not
+            // need it, and their answers are where the launcher learns a session's projectID from).
+            request.Headers.Add("x-opencode-project", project);
+        }
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         if (body is not null)
         {

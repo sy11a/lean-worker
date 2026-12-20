@@ -40,7 +40,7 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
         JsonObject? metadata = o.TryGetPropertyValue("metadata", out JsonNode? m) && m is not null
             ? m as JsonObject ?? throw Bad(what, $"session {ContextLine.Escape(id)} has metadata that is not an object")
             : null;
-        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id), Model = ModelRef(o["model"]) };
+        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id), Model = ModelRef(o["model"]), ProjectId = Str(o, "projectID") };
     }
 
     /// <summary>
@@ -68,6 +68,14 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
     /// ignored, and so is a model of no known shape.
     /// </summary>
     public string? Model { get; init; }
+
+    /// <summary>
+    /// The session's project ("projectID" of the answer, an opaque string the server scopes session reads by), null
+    /// when the answer names none. Measured live 2026-12-20 (the fleet 2.4.2 after the reinstall): a session-scoped
+    /// read without the project context answers a scaffold row with null metadata, null location and no permissions,
+    /// so every session-scoped call the launcher makes carries the project it learned (see Opencode2Api).
+    /// </summary>
+    public string? ProjectId { get; init; }
 
     /// <summary>
     /// "provider/model" of a model value: the text itself, or a ref {providerID, modelID|id} (or {provider: {id}, id})

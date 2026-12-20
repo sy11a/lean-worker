@@ -7,6 +7,13 @@
 // Sessions are placed by the create body's location: {directory} only; 2.4.2 ignores the x-opencode-directory header
 // and a location[directory] query (MEASURED.md, G2), so neither is sent.
 //
+// Session-scoped reads are project-scoped (measured live on the fleet 2.4.2, 2026-12-20): a by-id read without the
+// project context answers a scaffold row with null metadata, null location and no permissions, which the confirm and
+// the guard rightly refuse. Every answer that names a session's projectID (the create, the get, the session lists)
+// teaches the map (_projects), and every session-scoped call (the by-id get, the session calls, the message pages,
+// the interrupt) sends x-opencode-project with what it learned; a call on a session of no known project goes without
+// the header, the pre-scoping shape. The create and the list endpoints need no project context and send none.
+//
 // Failures: no answer in time, a connection that fails or cannot be verified, or a refused password (401, 403) is exit 8
 // (LaunchRefusedException, as S4); any other HTTP error or an answer of another shape is exit 2 (LaunchException).
 
@@ -39,6 +46,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     private readonly TimeSpan _timeout;
     private readonly SocketsHttpHandler? _own;
     private readonly HttpClient _client;
+    private readonly Dictionary<string, string> _projects = new(StringComparer.Ordinal);
 
     /// <summary>
     /// A client of <paramref name="server"/> with <paramref name="timeout"/> per call (null: <see cref="DefaultTimeout"/>).
@@ -66,6 +74,27 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     }
 
     /// <summary>
+    /// The project context of <paramref name="id"/> as learned from the answers (null when none was seen for it: a
+    /// session-scoped call then goes without the header, the pre-scoping shape).
+    /// </summary>
+    private string? ProjectOf(string id) => _projects.TryGetValue(id, out string? project) ? project : null;
+
+    /// <summary>
+    /// <see cref="SessionInfo.Read"/> that remembers the answer's project (<see cref="SessionInfo.ProjectId"/>):
+    /// every session the launcher reads from any answer teaches the map a session-scoped call later sends.
+    /// </summary>
+    private SessionInfo ReadSession(JsonNode? node, string what)
+    {
+        SessionInfo session = SessionInfo.Read(node, what);
+        if (session.ProjectId is { Length: > 0 } project)
+        {
+            _projects[session.Id] = project;
+        }
+
+        return session;
+    }
+
+    /// <summary>
     /// <c>POST /api/session</c> with <c>{id, metadata, location: {directory}}</c> and nothing else (I4); returns the
     /// session the answer holds. An existing id is answered with that session unchanged, so the caller confirms it
     /// (<see cref="ConfirmAsync"/>).
@@ -73,7 +102,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, CancellationToken cancellationToken)
     {
         JsonNode? data = await PostSessionAsync(id, meta, directory, worker: null, agent: null, provider: null, model: null, cancellationToken).ConfigureAwait(false);
-        return SessionInfo.Read(data, CreateWhat);
+        return ReadSession(data, CreateWhat);
     }
 
     /// <summary>
@@ -86,7 +115,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, string? agent, string? provider, string? model, CancellationToken cancellationToken)
     {
         JsonNode? data = await PostSessionAsync(id, meta, directory, worker: null, agent, provider, model, cancellationToken).ConfigureAwait(false);
-        return SessionInfo.Read(data, CreateWhat);
+        return ReadSession(data, CreateWhat);
     }
 
     /// <summary>
@@ -96,7 +125,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
     {
         JsonNode? data = await PostSessionAsync(id, meta, directory, worker, agent: null, provider: null, model: null, cancellationToken).ConfigureAwait(false);
-        return SessionInfo.Read(data, CreateWhat);
+        return ReadSession(data, CreateWhat);
     }
 
     private const string CreateWhat = "POST /api/session";
@@ -131,7 +160,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
             body["model"] = new JsonObject { ["id"] = model, ["providerID"] = provider };
         }
 
-        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session", body, CreateWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session", body, CreateWhat, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         return Data(answer, CreateWhat);
     }
 
@@ -141,7 +170,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public async Task<SessionInfo?> GetSessionAsync(string id, CancellationToken cancellationToken)
     {
         (bool found, JsonNode? data, string what) = await SessionDataAsync(id, cancellationToken).ConfigureAwait(false);
-        return found ? SessionInfo.Read(data, what) : null;
+        return found ? ReadSession(data, what) : null;
     }
 
     /// <summary>
@@ -152,7 +181,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"GET /api/session/{ContextLine.Escape(id)}";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
         return answer is null ? (false, null, what) : (true, Data(answer, what), what);
     }
 
@@ -161,7 +190,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(pathAndQuery);
         ArgumentNullException.ThrowIfNull(what);
-        return await SendAsync(HttpMethod.Get, pathAndQuery, body: null, what, notFoundIsNull: true, cancellationToken).ConfigureAwait(false);
+        return await SendAsync(HttpMethod.Get, pathAndQuery, body: null, what, notFoundIsNull: true, cancellationToken: cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -187,8 +216,17 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
             ? $"?parentID=null&archived={(archived ? "true" : "false")}&limit={limit}"
             : $"?cursor={Uri.EscapeDataString(cursor)}&limit={limit}";
         string what = archived ? "GET /api/session (archived root sessions)" : "GET /api/session (root sessions not archived)";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
-        return SessionPage.Read(answer, what);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
+        SessionPage page = SessionPage.Read(answer, what);
+        foreach (SessionInfo session in page.Sessions)
+        {
+            if (session.ProjectId is { Length: > 0 } project)
+            {
+                _projects[session.Id] = project;
+            }
+        }
+
+        return page;
     }
 
     /// <summary>
@@ -216,7 +254,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
 
         (bool found, JsonNode? data, string what) = await SessionDataAsync(id, cancellationToken).ConfigureAwait(false);
         SessionInfo confirmed = found
-            ? SessionInfo.Read(data, what)
+            ? ReadSession(data, what)
             : throw new LaunchException($"the opencode 2 session {id} was created but GET /api/session/{id} does not find it");
         string? problem = Mismatch(confirmed, id, meta, directory)
             ?? (floor is not null && !SameRules(data?["permissions"], floor) ? "its permissions are not the floor sent (spec P1)" : null);
@@ -262,7 +300,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     public async Task<JsonArray> PluginsAsync(CancellationToken cancellationToken)
     {
         const string what = "GET /api/plugin";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/plugin", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/plugin", body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         return Data(answer, what) as JsonArray ?? throw SessionInfo.Bad(what, "data is not an array");
     }
 
@@ -275,7 +313,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         ArgumentNullException.ThrowIfNull(directory);
         const string what = "GET /api/plugin (location)";
         string path = "/api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(directory);
-        JsonNode? answer = await SendAsync(HttpMethod.Get, path, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, path, body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         JsonArray plugins = Data(answer, what) as JsonArray ?? throw SessionInfo.Bad(what, "data is not an array");
         string? location = answer is JsonObject o && o["location"] is JsonObject l ? Json.Str(l, "directory") : null;
         return (location, plugins);
@@ -300,7 +338,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         string query = $"?order=asc&limit={limit}";
         for (int page = 0; page < MaxMessagePages; page++)
         {
-            JsonNode? answer = await SendAsync(HttpMethod.Get, path + query, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+            JsonNode? answer = await SendAsync(HttpMethod.Get, path + query, body: null, what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
             if (Data(answer, what) is not JsonArray items)
             {
                 throw SessionInfo.Bad(what, "data is not an array");
@@ -327,7 +365,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     public async Task<long> ServerPidAsync(CancellationToken cancellationToken)
     {
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         return PidOf(answer);
     }
 
@@ -348,7 +386,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     private async Task<long> HolderPidAsync(HttpClient fresh, CancellationToken cancellationToken)
     {
-        (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, project: null, cancellationToken).ConfigureAwait(false);
         long said = PidOf(answer);
 
         // Both refusals are definitive (the message names the reason, #332): the connection's own check passed.
@@ -395,7 +433,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         const string what = "GET /api/session/active";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/active", body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/active", body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         return Data(answer, what) is JsonObject active
             ? active.ContainsKey(id)
             : throw SessionInfo.Bad(what, "data is not an object");
@@ -406,7 +444,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"POST /api/session/{ContextLine.Escape(id)}/interrupt";
-        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session/" + Uri.EscapeDataString(id) + "/interrupt", [], what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session/" + Uri.EscapeDataString(id) + "/interrupt", [], what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
         return answer?["interrupted"] is JsonValue v && v.TryGetValue(out bool interrupted)
             ? interrupted
             : throw SessionInfo.Bad(what, "no interrupted flag");
@@ -449,7 +487,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"{method.Method} {prefix}{ContextLine.Escape(id)}{suffix.Shown}";
-        JsonNode? answer = await SendAsync(method, prefix + Uri.EscapeDataString(id) + suffix.Path, body, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(method, prefix + Uri.EscapeDataString(id) + suffix.Path, body, what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
         return answer;
     }
 
@@ -470,7 +508,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         List<string> children = [];
         for (int page = 0; page < MaxMessagePages; page++)
         {
-            JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
+            JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
             SessionPage sessions = SessionPage.Read(answer, what);
             children.AddRange(sessions.Sessions.Select(s => s.Id));
             if (sessions.Next is not { } next || sessions.Sessions.Count is 0)
@@ -548,20 +586,20 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// HX-M7-session-config; to any other call a 204 is an error, so a get never reads it as "not found"); any other
     /// status is a <see cref="LaunchException"/> with its <see cref="LaunchException.HttpStatus"/>.
     /// </summary>
-    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, CancellationToken cancellationToken) =>
-        (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, cancellationToken).ConfigureAwait(false)).Answer;
+    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, string? project = null, CancellationToken cancellationToken = default) =>
+        (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, project, cancellationToken).ConfigureAwait(false)).Answer;
 
     /// <summary>
     /// <see cref="SendAsync"/> on <paramref name="client"/>, with the holders the listener check saw when it opened a
     /// connection for this request (null when none was opened for it).
     /// </summary>
     private async Task<(JsonNode? Answer, IReadOnlyList<int>? Holders)> SendOnAsync(HttpClient client, HttpMethod method, string pathAndQuery, JsonObject? body, string what,
-                                                                                   bool notFoundIsNull, CancellationToken cancellationToken)
+                                                                                   bool notFoundIsNull, string? project, CancellationToken cancellationToken)
     {
         string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_timeout);
-        using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body);
+        using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body, project);
         V2Call.Answer answer = await V2Call.SendAsync(client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<int>? holders = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last.Holders : null;
         bool noContent = method == HttpMethod.Put || method == HttpMethod.Patch;
