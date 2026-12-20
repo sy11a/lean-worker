@@ -9,10 +9,14 @@
 //
 // Session-scoped reads are project-scoped (measured live on the fleet 2.4.2, 2026-12-20): a by-id read without the
 // project context answers a scaffold row with null metadata, null location and no permissions, which the confirm and
-// the guard rightly refuse. Every answer that names a session's projectID (the create, the get, the session lists)
-// teaches the map (_projects), and every session-scoped call (the by-id get, the session calls, the message pages,
-// the interrupt) sends x-opencode-project with what it learned; a call on a session of no known project goes without
-// the header, the pre-scoping shape. The create and the list endpoints need no project context and send none.
+// the guard rightly refuse. Every answer that names a session's projectID (the create, the get, the confirm, the
+// state read, the session lists and their rows) teaches the map (_projects), and every session-scoped call (the
+// by-id get, the session calls, the message pages, the interrupt) sends x-opencode-project with what it learned; a
+// call on a session of no known project goes without the header, the pre-scoping shape. The create and the list
+// endpoints need no project context and send none. The map belongs to one instance, so a session learned or held
+// elsewhere is seeded here (Seed) — the create confirmed on another instance (the worker run's follower, stop and
+// final turn), a watch action's fresh connection (its target row), the succession's candidate — and the raw by-id
+// read carries the map's entry for the path's session.
 //
 // Failures: no answer in time, a connection that fails or cannot be verified, or a refused password (401, 403) is exit 8
 // (LaunchRefusedException, as S4); any other HTTP error or an answer of another shape is exit 2 (LaunchException).
@@ -80,17 +84,71 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     private string? ProjectOf(string id) => _projects.TryGetValue(id, out string? project) ? project : null;
 
     /// <summary>
+    /// Teaches the map what another instance knows (<see cref="SessionInfo.ProjectId"/> of a session created and
+    /// confirmed elsewhere) or what the caller holds (a watch action's target row, the succession's candidate): the
+    /// session-scoped calls on this instance carry it from the first one on, so a fresh instance's reads of a
+    /// session it never saw are scoped like the creating instance's (the worker run's create+confirm live on one
+    /// instance, the follower, the stop and the final turn on another; the watch actions open a fresh connection per
+    /// action). A project the caller holds fills only a gap in the map — what an answer taught stays (the answer is
+    /// the fresher word) — and a session that names no project seeds nothing.
+    /// </summary>
+    public void Seed(string id, string? project)
+    {
+        if (project is not { Length: > 0 } || _projects.ContainsKey(id))
+        {
+            return;
+        }
+
+        _projects[id] = project;
+    }
+
+    /// <summary>
+    /// The map's lesson from a read session: its answer names its project, and the session-scoped calls later send it.
+    /// </summary>
+    private void Learn(SessionInfo session)
+    {
+        if (session.ProjectId is not { Length: > 0 } project)
+        {
+            return;
+        }
+
+        _projects[session.Id] = project;
+    }
+
+    /// <summary>
+    /// The lenient lesson of an answer's data the launcher reads in no stricter shape (the state read, a raw by-id
+    /// answer): the Session.Info shape's id and projectID, when both are strings, teach the map.
+    /// </summary>
+    private void Learn(JsonNode? data)
+    {
+        if (data is not JsonObject o || Json.Str(o, "id") is not { Length: > 0 } id || Json.Str(o, "projectID") is not { Length: > 0 } project)
+        {
+            return;
+        }
+
+        _projects[id] = project;
+    }
+
+    /// <summary>
+    /// The rows of a listing teach the map (the children of <see cref="ChildSessionsAsync"/> included: their message
+    /// reads are session-scoped too).
+    /// </summary>
+    private void Learn(SessionPage page)
+    {
+        foreach (SessionInfo session in page.Sessions)
+        {
+            Learn(session);
+        }
+    }
+
+    /// <summary>
     /// <see cref="SessionInfo.Read"/> that remembers the answer's project (<see cref="SessionInfo.ProjectId"/>):
     /// every session the launcher reads from any answer teaches the map a session-scoped call later sends.
     /// </summary>
     private SessionInfo ReadSession(JsonNode? node, string what)
     {
         SessionInfo session = SessionInfo.Read(node, what);
-        if (session.ProjectId is { Length: > 0 } project)
-        {
-            _projects[session.Id] = project;
-        }
-
+        Learn(session);
         return session;
     }
 
@@ -181,7 +239,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"GET /api/session/{ContextLine.Escape(id)}";
-        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session/" + Uri.EscapeDataString(id), body: null, what, notFoundIsNull: true, project: ProjectOf(id), cancellationToken: cancellationToken).ConfigureAwait(false);
         return answer is null ? (false, null, what) : (true, Data(answer, what), what);
     }
 
@@ -191,6 +249,32 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         ArgumentNullException.ThrowIfNull(pathAndQuery);
         ArgumentNullException.ThrowIfNull(what);
         return await SendAsync(HttpMethod.Get, pathAndQuery, body: null, what, notFoundIsNull: true, cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The session id a raw by-id path names (<c>/api/session/&lt;id&gt;</c>, its escaped form undone, taken before
+    /// its subpaths), when it is a session id ("ses..."), else null: the <c>/api/session/active</c> route and every
+    /// other raw path name no session and go without the project context.
+    /// </summary>
+    private static string? SessionOfRawPath(string pathAndQuery)
+    {
+        const string Prefix = "/api/session/";
+        string path = pathAndQuery;
+        int query = path.IndexOf('?', StringComparison.Ordinal);
+        if (query >= 0)
+        {
+            path = path[..query];
+        }
+
+        if (!path.StartsWith(Prefix, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        string rest = Uri.UnescapeDataString(path[Prefix.Length..]);
+        int slash = rest.IndexOf('/', StringComparison.Ordinal);
+        string id = slash >= 0 ? rest[..slash] : rest;
+        return id.StartsWith("ses", StringComparison.Ordinal) ? id : null;
     }
 
     /// <inheritdoc/>
@@ -218,14 +302,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         string what = archived ? "GET /api/session (archived root sessions)" : "GET /api/session (root sessions not archived)";
         JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
         SessionPage page = SessionPage.Read(answer, what);
-        foreach (SessionInfo session in page.Sessions)
-        {
-            if (session.ProjectId is { Length: > 0 } project)
-            {
-                _projects[session.Id] = project;
-            }
-        }
-
+        Learn(page);
         return page;
     }
 
@@ -322,9 +399,18 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <inheritdoc/>
     public async Task<SessionState?> SessionStateAsync(string id, CancellationToken cancellationToken)
     {
-        // The same GET as GetSessionAsync, read for the follower's fields (outcome, time.busy, time.idle).
+        // The same GET as GetSessionAsync, read for the follower's fields (outcome, time.busy, time.idle); the
+        // answer is the Session.Info shape, so its projectID is learned like the other reads' (SessionState.Read
+        // checks the shape strictly; this reads the two keys off it again, leniently).
         (bool Found, JsonNode? Data, string What) answer = await SessionDataAsync(id, cancellationToken).ConfigureAwait(false);
-        return answer.Found ? SessionState.Read(answer.Data, answer.What) : null;
+        if (!answer.Found)
+        {
+            return null;
+        }
+
+        SessionState state = SessionState.Read(answer.Data, answer.What);
+        Learn(answer.Data);
+        return state;
     }
 
     /// <inheritdoc/>
@@ -338,7 +424,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         string query = $"?order=asc&limit={limit}";
         for (int page = 0; page < MaxMessagePages; page++)
         {
-            JsonNode? answer = await SendAsync(HttpMethod.Get, path + query, body: null, what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
+            JsonNode? answer = await SendAsync(HttpMethod.Get, path + query, body: null, what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken: cancellationToken).ConfigureAwait(false);
             if (Data(answer, what) is not JsonArray items)
             {
                 throw SessionInfo.Bad(what, "data is not an array");
@@ -386,7 +472,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     private async Task<long> HolderPidAsync(HttpClient fresh, CancellationToken cancellationToken)
     {
-        (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, project: null, cancellationToken).ConfigureAwait(false);
+        (JsonNode? answer, IReadOnlyList<int>? holders) = await SendOnAsync(fresh, HttpMethod.Get, "/api/info", body: null, InfoWhat, notFoundIsNull: false, project: null, cancellationToken: cancellationToken).ConfigureAwait(false);
         long said = PidOf(answer);
 
         // Both refusals are definitive (the message names the reason, #332): the connection's own check passed.
@@ -444,7 +530,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"POST /api/session/{ContextLine.Escape(id)}/interrupt";
-        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session/" + Uri.EscapeDataString(id) + "/interrupt", [], what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session/" + Uri.EscapeDataString(id) + "/interrupt", [], what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken: cancellationToken).ConfigureAwait(false);
         return answer?["interrupted"] is JsonValue v && v.TryGetValue(out bool interrupted)
             ? interrupted
             : throw SessionInfo.Bad(what, "no interrupted flag");
@@ -460,14 +546,14 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(value);
         _ = await SessionCallAsync(HttpMethod.Put, "/api/experimental/session/", id, ("/instructions/entries/" + Uri.EscapeDataString(key), "/instructions/entries/" + ContextLine.Escape(key)),
-            new JsonObject { ["value"] = value }, cancellationToken).ConfigureAwait(false);
+            new JsonObject { ["value"] = value }, expectNoContent: false, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public async Task PatchSessionAsync(string id, JsonObject body, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(body);
-        _ = await SessionCallAsync(HttpMethod.Patch, "/api/session/", id, (string.Empty, string.Empty), body, cancellationToken).ConfigureAwait(false);
+        _ = await SessionCallAsync(HttpMethod.Patch, "/api/session/", id, (string.Empty, string.Empty), body, expectNoContent: false, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -476,18 +562,36 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         ArgumentNullException.ThrowIfNull(inputId);
         ArgumentNullException.ThrowIfNull(text);
         _ = await SessionCallAsync(HttpMethod.Post, "/api/session/", id, ("/synthetic", "/synthetic"),
-            new JsonObject { ["id"] = inputId, ["text"] = text, ["delivery"] = "steer" }, cancellationToken).ConfigureAwait(false);
+            new JsonObject { ["id"] = inputId, ["text"] = text, ["delivery"] = "steer" }, expectNoContent: false, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// <c>POST /api/session/&lt;id&gt;/model</c> with <c>{model: {id, providerID}}</c> (#490, 2.4.2's
+    /// <c>session.switchModel</c>): the model the session uses from its next model call on. 2.4.2 answers 204 — the
+    /// one POST whose 204 is expected (the caller's <c>expectNoContent</c> rule); any other status (a 404, a 400) is
+    /// the usual refusal with the endpoint named. The <c>variant</c> key is not sent.
+    /// </summary>
+    public async Task SwitchModelAsync(string id, string provider, string model, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(provider);
+        ArgumentNullException.ThrowIfNull(model);
+        _ = await SessionCallAsync(HttpMethod.Post, "/api/session/", id, ("/model", "/model"),
+            new JsonObject { ["model"] = new JsonObject { ["id"] = model, ["providerID"] = provider } }, expectNoContent: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// One call on session <paramref name="id"/> under <paramref name="prefix"/>, then <paramref name="suffix"/> (its
     /// path form, escaped for the URL, and its form in messages), with <paramref name="body"/>; returns its answer.
+    /// <paramref name="expectNoContent"/> lets a 204 pass (as null) for the session-scoped calls whose 2.4.2 answer is
+    /// a 204 (the model switch of <see cref="SwitchModelAsync"/>); the PUT and the PATCH get their 204 allowance from
+    /// SendOnAsync's own method rule without passing it.
     /// </summary>
-    private async Task<JsonNode?> SessionCallAsync(HttpMethod method, string prefix, string id, (string Path, string Shown) suffix, JsonObject body, CancellationToken cancellationToken)
+    private async Task<JsonNode?> SessionCallAsync(HttpMethod method, string prefix, string id, (string Path, string Shown) suffix, JsonObject body, bool expectNoContent, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(id);
         string what = $"{method.Method} {prefix}{ContextLine.Escape(id)}{suffix.Shown}";
-        JsonNode? answer = await SendAsync(method, prefix + Uri.EscapeDataString(id) + suffix.Path, body, what, notFoundIsNull: false, project: ProjectOf(id), cancellationToken).ConfigureAwait(false);
+        JsonNode? answer = await SendAsync(method, prefix + Uri.EscapeDataString(id) + suffix.Path, body, what, notFoundIsNull: false, project: ProjectOf(id), expectNoContent, cancellationToken).ConfigureAwait(false);
         return answer;
     }
 
@@ -510,6 +614,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
         {
             JsonNode? answer = await SendAsync(HttpMethod.Get, "/api/session" + query, body: null, what, notFoundIsNull: false, cancellationToken: cancellationToken).ConfigureAwait(false);
             SessionPage sessions = SessionPage.Read(answer, what);
+            Learn(sessions);
             children.AddRange(sessions.Sessions.Select(s => s.Id));
             if (sessions.Next is not { } next || sessions.Sessions.Count is 0)
             {
@@ -583,26 +688,31 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <summary>
     /// One call: the parsed JSON answer of a 200, null for a 404 when <paramref name="notFoundIsNull"/>, and null for a
     /// 204 only on a PUT or a PATCH (the calls whose 2.4.2 answer is 204: the instruction entry, the session PATCH of
-    /// HX-M7-session-config; to any other call a 204 is an error, so a get never reads it as "not found"); any other
+    /// HX-M7-session-config) or when the caller expects the 204 (<paramref name="expectNoContent"/>, #490's model
+    /// switch, <c>session.switchModel</c>; to any other call a 204 is an error, so a get never reads it as "not
+    /// found"); any other
     /// status is a <see cref="LaunchException"/> with its <see cref="LaunchException.HttpStatus"/>.
     /// </summary>
-    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, string? project = null, CancellationToken cancellationToken = default) =>
-        (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, project, cancellationToken).ConfigureAwait(false)).Answer;
+    private async Task<JsonNode?> SendAsync(HttpMethod method, string pathAndQuery, JsonObject? body, string what, bool notFoundIsNull, string? project = null, bool expectNoContent = false, CancellationToken cancellationToken = default) =>
+        (await SendOnAsync(_client, method, pathAndQuery, body, what, notFoundIsNull, project, expectNoContent, cancellationToken).ConfigureAwait(false)).Answer;
 
     /// <summary>
     /// <see cref="SendAsync"/> on <paramref name="client"/>, with the holders the listener check saw when it opened a
     /// connection for this request (null when none was opened for it).
     /// </summary>
     private async Task<(JsonNode? Answer, IReadOnlyList<int>? Holders)> SendOnAsync(HttpClient client, HttpMethod method, string pathAndQuery, JsonObject? body, string what,
-                                                                                   bool notFoundIsNull, string? project, CancellationToken cancellationToken)
+                                                                                   bool notFoundIsNull, string? project, bool expectNoContent = false, CancellationToken cancellationToken = default)
     {
         string down = ServerProbe.DownMessage(_server.Url, _server.Unit);
         using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         cts.CancelAfter(_timeout);
-        using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body, project);
+        // The project the caller gave wins (the session-scoped calls pass it); a raw by-id read (/api/session/<id>,
+        // M2's watch re-check after the caller's Seed) takes the map's entry for the path's session; every other
+        // call goes without the header.
+        using HttpRequestMessage request = V2Call.Request(method, _server.Url, pathAndQuery, _server.Password, body, project ?? ProjectOf(SessionOfRawPath(pathAndQuery) ?? string.Empty));
         V2Call.Answer answer = await V2Call.SendAsync(client, request, down, what + ": ", _timeout, MaxBody, cts.Token, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<int>? holders = request.Options.TryGetValue(ListenerCheck.LastFinding.Key, out ListenerCheck.LastFinding? last) ? last.Holders : null;
-        bool noContent = method == HttpMethod.Put || method == HttpMethod.Patch;
+        bool noContent = expectNoContent || method == HttpMethod.Put || method == HttpMethod.Patch;
         if ((notFoundIsNull && answer.Status is HttpStatusCode.NotFound) || (noContent && answer.Status is HttpStatusCode.NoContent))
         {
             return (null, holders);

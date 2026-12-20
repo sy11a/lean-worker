@@ -30,6 +30,15 @@ internal interface ISuccessionApi
     Task<SessionInfo?> GetSessionAsync(string id, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Teaches the connection the project context the caller holds for session <paramref name="id"/> (signals 1 and
+    /// 6 ask it for the successor's deterministic id: an archived successor is in no live list, and its project is
+    /// the candidate's own answer's — the spawn ran in the predecessor's project), so the read that follows is
+    /// scoped. The real server keeps the learned map; this default models a fake that keeps none: its reads go
+    /// without the header, the pre-scoping shape.
+    /// </summary>
+    void Seed(string id, string? project) => _ = (id, project);
+
+    /// <summary>
     /// <c>GET /api/session/&lt;id&gt;/message</c>, every page, oldest first: the fill and the crossing step, the
     /// handoff's write evidence, the ended turn, the finished steps the loop guard counts.
     /// </summary>

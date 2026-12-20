@@ -19,9 +19,10 @@ internal sealed class FakeV2Server : HttpMessageHandler
     public const string Url = "http://127.0.0.1:4296";
 
     /// <summary>
-    /// One request as the server saw it.
+    /// One request as the server saw it; <paramref name="Project"/> is the <c>x-opencode-project</c> header's value,
+    /// null when the request sent none (the create and the session lists carry none).
     /// </summary>
-    internal sealed record Seen(string Method, string PathAndQuery, string? Body, bool DirectoryHeader, string? Authorization);
+    internal sealed record Seen(string Method, string PathAndQuery, string? Body, bool DirectoryHeader, string? Authorization, string? Project);
 
     public string Version { get; set; } = "2.4.2";
 
@@ -131,6 +132,12 @@ internal sealed class FakeV2Server : HttpMessageHandler
     private readonly Dictionary<string, ArchiveEffect> _patched = new(StringComparer.Ordinal);
 
     /// <summary>
+    /// What <c>POST /api/session/&lt;id&gt;/model</c> (#490, 2.4.2's <c>session.switchModel</c>) answers (default 204;
+    /// the body is kept in <see cref="Requests"/>).
+    /// </summary>
+    public HttpStatusCode SwitchStatus { get; set; } = HttpStatusCode.NoContent;
+
+    /// <summary>
     /// The list route ignores the archived filter (it lists archived sessions too).
     /// </summary>
     public bool IgnoreFilters { get; set; }
@@ -195,7 +202,8 @@ internal sealed class FakeV2Server : HttpMessageHandler
         Uri uri = request.RequestUri!;
         lock (Requests)
         {
-            Requests.Add(new Seen(request.Method.Method, uri.PathAndQuery, body, request.Headers.Contains("x-opencode-directory"), request.Headers.Authorization?.ToString()));
+            Requests.Add(new Seen(request.Method.Method, uri.PathAndQuery, body, request.Headers.Contains("x-opencode-directory"), request.Headers.Authorization?.ToString(),
+                request.Headers.TryGetValues("x-opencode-project", out IEnumerable<string>? project) ? project.FirstOrDefault() : null));
         }
 
         if (Before is not null && await Before(request, cancellationToken) is { } early)
@@ -213,6 +221,8 @@ internal sealed class FakeV2Server : HttpMessageHandler
             ("GET", "/api/session/active") when Events is not null => Answer(HttpStatusCode.OK, "{\"data\":{}}"),
             ("POST", _) when Events is not null && path.EndsWith("/interrupt", StringComparison.Ordinal) => Answer(HttpStatusCode.OK, "{\"interrupted\":false}"),
             ("POST", "/api/session") => Create(body),
+            ("POST", _) when path.StartsWith("/api/session/", StringComparison.Ordinal) && path.EndsWith("/model", StringComparison.Ordinal) =>
+                SwitchStatus is HttpStatusCode.NoContent ? new HttpResponseMessage(SwitchStatus) : Answer(SwitchStatus, "{}"),
             ("GET", "/api/session") => List(Query(uri.Query)),
             ("GET", _) when path.StartsWith("/api/session/", StringComparison.Ordinal) => Get(Uri.UnescapeDataString(path["/api/session/".Length..])),
             ("PATCH", _) when AnswersPatch && path.StartsWith("/api/session/", StringComparison.Ordinal) => Patch(Uri.UnescapeDataString(path["/api/session/".Length..]), body),

@@ -90,7 +90,9 @@ public sealed class OrchestratorRelistTests : IDisposable
         Assert.NotEqual(otherId, id, StringComparer.Ordinal);
         Assert.Equal(2, _rig.Server.Lists.Count);
         // #285: a refusal ends with the archive and its read-back.
-        Assert.Equal(ListTrack, _rig.Calls()[^(refused ? 3 : 1)]);
+        // #490: a start that goes on ends with the model switch, after the list; a refused one never switches.
+        Assert.Equal(ListTrack, _rig.Calls()[^(refused ? 3 : 2)]);
+        Assert.Equal(refused ? 0 : 1, _rig.Calls().Count(c => c.EndsWith("/model", StringComparison.Ordinal)));
         await _rig.AssertLockFreeAsync();
         if (!refused)
         {

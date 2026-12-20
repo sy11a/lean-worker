@@ -29,6 +29,13 @@ internal sealed record ServerSession(string Id)
 
     public string? Directory { get; init; }
 
+    /// <summary>
+    /// The session's project ("projectID", the opaque string the server scopes session reads by), lenient like the
+    /// record's other keys: null when the answer names none. A watch action seeds it for its target
+    /// (<see cref="IStatusServer.Seed(string, string?)"/>), so the action's fresh connection reads scoped.
+    /// </summary>
+    public string? Project { get; init; }
+
     public bool Archived { get; init; }
 
     /// <summary>
@@ -99,6 +106,7 @@ internal sealed record ServerSession(string Id)
         ServerSession s = new(id)
         {
             Directory = o["location"] is JsonObject location ? Str(location, "directory", MaxPath) : null,
+            Project = Str(o, "projectID", MaxId),
             Archived = time is not null && Number(time["archived"]) is not null,
             Busy = Number(time?["busy"]),
             Idle = Number(time?["idle"]),

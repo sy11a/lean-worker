@@ -1,5 +1,6 @@
-// `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (spec I2, I3, I6, plan G6, G7): starts an
-// opencode 2 orchestrator by creating its session, never a binary. The track is --track, else the repository's name
+// `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>] [--model <providerID>/<modelID>]` (spec I2, I3,
+// I6, plan G6, G7): starts an opencode 2 orchestrator by creating its session, never a binary. The track is --track,
+// else the repository's name
 // (I2: the main worktree's directory name, the same from a linked worktree). The checks of a v2 launch run first (the
 // v2 home, the password file, the verified server, V1, V3: exit 2, 8 or 9), then R1 (P3-12): the version entry pins
 // lean-worker-reload and GET /api/plugin lists it active, for the default location and for the git root the session is
@@ -8,10 +9,15 @@
 // orchestrator record of the track (T5, <state>/orchestrators/<track@>.json, ClaudeRecordSource.TrackHolder: the reader's
 // pid rule), checked before the server is reached; so does a record of the track that cannot be judged (#354: cannot be
 // read, no usable record, a pid that cannot be checked; fails closed, the message names the file). Else the session is
-// created with metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current directory's
-// git root (location.directory), confirmed with a get, the git root's plugin list checked again, and its id and the TUI
-// line are printed. A failure after the create (the confirm's GET failing or finding nothing, #355; the plugin check;
-// the second list) archives the start's own session, confirmed by reading it back (#285; else "archive it by hand"),
+// created with metadata {track, role: orchestrator, run, owner: track, generation: 1, handoff} in the current
+// directory's git root (location.directory) and the body's model pinned (#490: --model <providerID>/<modelID>, else
+// the git root's profiles.json default profile's model when that profile's runtime is opencode; a start never creates
+// an unpinned session — the unpinned session is the bug #490 fixes), confirmed with a get, the git root's plugin list
+// checked again, and the same model switched once more on the session (POST /api/session/<id>/model, 2.4.2's
+// session.switchModel, answered 204; idempotent — the server applies it from the session's next model call on), and
+// its id and the TUI line are printed. A failure after the create (the confirm's GET failing or finding nothing,
+// #355; the plugin check; the second list; the model switch) archives the start's own session, confirmed by reading
+// it back (#285; else "archive it by hand"),
 // and refuses; a confirm that finds a session not this start's archives nothing (whether the session asked for is
 // this start's own, mangled by the server, or another session's cannot be told: "check it and archive it by hand"):
 // exit
@@ -30,12 +36,13 @@
 
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text.Json.Nodes;
 
 namespace LeanWorker;
 
 internal static class OrchestratorCommand
 {
-    public const string Usage = "usage: LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]";
+    public const string Usage = "usage: LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>] [--model <providerID>/<modelID>]";
 
     /// <summary>
     /// The handoff file of a track when --handoff is not given, under the git root (G6).
@@ -99,13 +106,18 @@ internal static class OrchestratorCommand
         try
         {
             host ??= ForHost();
-            (string? trackOption, string? handoffOption) = Parse(args);
+            (string? trackOption, string? handoffOption, string? modelOption) = Parse(args);
             string cwd = host.WorkingDirectory;
             string root = (await Git.RunAsync(cwd, "rev-parse", "--show-toplevel").ConfigureAwait(false))?.Trim() is { Length: > 0 } top
                 ? Path.GetFullPath(top)
                 : throw new LaunchException($"{ContextLine.Escape(cwd)} is not inside a git repository; an orchestrator session is placed in its git root");
             string track = trackOption ?? await DefaultTrackAsync(cwd).ConfigureAwait(false);
             string handoff = handoffOption is null ? Path.Combine(root, DefaultHandoff) : Path.GetFullPath(handoffOption, cwd);
+
+            // #490: the model the session is pinned to, resolved with the other pre-checks, before any server call and
+            // before the track lock: the --model parts, else the git root's profiles.json default profile's model (an
+            // opencode-runtime profile only). A start without a resolvable model refuses; it never starts unpinned.
+            (string provider, string model) = await ResolveModelAsync(modelOption, root).ConfigureAwait(false);
             RefuseClaudeHolder(host, track);
             (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
             OpencodeVersion entry = ReloadEntry(host, server);
@@ -115,7 +127,7 @@ internal static class OrchestratorCommand
             // a refusal here creates no session.
             await V2WorkerChecks.CheckPluginsAtAsync(server, home, entry, root, V2WorkerChecks.ReloadName, CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api api = new(server);
-            SessionInfo session = await CreateHeldAsync(host, api, new Checked(server, home, entry, root), track, handoff).ConfigureAwait(false);
+            SessionInfo session = await CreateHeldAsync(host, api, new Checked(server, home, entry, root), track, handoff, provider, model).ConfigureAwait(false);
             await output.WriteLineAsync($"opencode2 orchestrator: session {session.Id} (track {track}, generation 1, handoff {ContextLine.Escape(handoff)}, directory {ContextLine.Escape(root)})").ConfigureAwait(false);
             await output.WriteLineAsync(TuiLine(home, server.Url, session.Id)).ConfigureAwait(false);
             return 0;
@@ -152,9 +164,12 @@ internal static class OrchestratorCommand
     /// <see cref="LaunchException.NotAskedFor"/>) is not archived (it may be a live one) and the start is refused;
     /// whether the session asked for is this start's own, mangled by the server, or another session's cannot be told (a
     /// mismatch under the start's own random id may be its own session), so the refusal says so and to check it and
-    /// archive it by hand, instead of stating "not this start's session".
+    /// archive it by hand, instead of stating "not this start's session". The create carries the start's model
+    /// (<paramref name="provider"/>, <paramref name="model"/>, #490), and after the checks the same model is switched
+    /// once more on the session (<see cref="SwitchAfterCreateAsync"/>: belt-and-braces on the create's pin), its
+    /// failure archived and refused like the other steps'.
     /// </summary>
-    private static async Task<SessionInfo> CreateHeldAsync(Host host, Opencode2Api api, Checked at, string track, string handoff)
+    private static async Task<SessionInfo> CreateHeldAsync(Host host, Opencode2Api api, Checked at, string track, string handoff, string provider, string model)
     {
         FileStream? held = await TrackLockAsync(host, track).ConfigureAwait(false);
         try
@@ -163,12 +178,13 @@ internal static class OrchestratorCommand
             await RefuseOpencodeHolderAsync(api, track).ConfigureAwait(false);
             SessionMeta meta = SessionMeta.ForOrchestrator(track, NewRunId(host.Clock), generation: 1, handoff);
             string id = meta.SessionId();
-            SessionInfo created = await api.CreateSessionAsync(id, meta, at.Root, CancellationToken.None).ConfigureAwait(false);
+            SessionInfo created = await api.CreateSessionAsync(id, meta, at.Root, agent: null, provider, model, CancellationToken.None).ConfigureAwait(false);
             SessionInfo session = await SessionSteps.ConfirmOrArchiveAsync(api, created, id, meta, at.Root,
                 $"whether the session asked for ({ContextLine.Escape(id)}) is this start's own, mangled by the server, or another session's cannot be told; check it and archive it by hand",
                 "and no orchestrator was started", CancellationToken.None).ConfigureAwait(false);
             await CheckAfterCreateAsync(api, at.Server, at.Home, at.Entry, at.Root, session.Id).ConfigureAwait(false);
             await RefuseOlderHolderAsync(api, track, session).ConfigureAwait(false);
+            await SwitchAfterCreateAsync(api, provider, model, session.Id).ConfigureAwait(false);
             return session;
         }
         finally
@@ -177,6 +193,27 @@ internal static class OrchestratorCommand
             {
                 await held.DisposeAsync().ConfigureAwait(false);
             }
+        }
+    }
+
+    /// <summary>
+    /// #490, belt-and-braces on the create body's model: the same model switched once more on the confirmed session
+    /// (<see cref="Opencode2Api.SwitchModelAsync"/>, 2.4.2's <c>session.switchModel</c>, answered 204; the server
+    /// applies it from the session's next model call on, so the switch is idempotent). It runs last of the steps after
+    /// the create, after <see cref="SessionSteps.ConfirmOrArchiveAsync"/> has guaranteed the session is this start's
+    /// own (#355, #366) and <see cref="CheckAfterCreateAsync"/>/<see cref="RefuseOlderHolderAsync"/>; a failure
+    /// archives the start's own session and refuses, as every step after the create does.
+    /// </summary>
+    private static async Task SwitchAfterCreateAsync(Opencode2Api api, string provider, string model, string sessionId)
+    {
+        try
+        {
+            await api.SwitchModelAsync(sessionId, provider, model, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (SessionSteps.Failure(ex))
+        {
+            throw await ArchivedRefusalAsync(api, ex, sessionId,
+                archived => $"after the model switch, the new orchestrator session {ContextLine.Escape(sessionId)} {archived}").ConfigureAwait(false);
         }
     }
 
@@ -382,6 +419,77 @@ internal static class OrchestratorCommand
     }
 
     /// <summary>
+    /// The model a start pins its session to (#490), resolved with the other pre-checks, before any server call and
+    /// the track lock taken: <paramref name="option"/> (<c>--model</c>) split on its first <c>/</c> into
+    /// <c>&lt;providerID&gt;/&lt;modelID&gt;</c>, both parts required; without the option the git root's
+    /// <c>.lean-worker/profiles.json</c> (<paramref name="root"/>) <c>defaultProfile</c>'s <c>model</c>, used only
+    /// when that profile's <c>runtime</c> is <c>opencode</c> (a claude-runtime profile cannot name an opencode
+    /// model). Each refusal is exit 2 and names --model: a missing profiles.json, a missing or unresolvable default
+    /// (no <c>defaultProfile</c>, the named profile not in <c>profiles</c>, no <c>model</c> key), a default whose
+    /// <c>runtime</c> is not <c>opencode</c>, a model that is a chain (a supported profile shape, named as one — the
+    /// start never picks a chain entry), and a model string without a <c>/</c> (or with an empty part). A start
+    /// never creates an unpinned session: the unpinned session is the bug #490 fixes. The body's <c>variant</c> key
+    /// stays unsent (a null part sends no key).
+    /// </summary>
+    internal static async Task<(string Provider, string Model)> ResolveModelAsync(string? option, string root)
+    {
+        if (option is not null)
+        {
+            return SplitModel(option, "--model");
+        }
+
+        string path = Path.Combine(root, ".lean-worker", "profiles.json");
+        if (!File.Exists(path))
+        {
+            throw new LaunchException($"no --model given and {ContextLine.Escape(path)} does not exist: pass --model <providerID>/<modelID>");
+        }
+
+        JsonObject doc;
+        try
+        {
+            doc = Json.ParseLenient(await File.ReadAllTextAsync(path, CancellationToken.None).ConfigureAwait(false)).AsObject();
+        }
+        catch (Exception ex)
+        {
+            throw new LaunchException($"no --model given and {ContextLine.Escape(path)} is not readable profiles.json ({ContextLine.Escape(ex.Message)}): pass --model <providerID>/<modelID>");
+        }
+
+        string? name = Json.Str(doc, "defaultProfile")
+            ?? throw new LaunchException($"no --model given and {ContextLine.Escape(path)} names no defaultProfile: pass --model <providerID>/<modelID>");
+        JsonObject? profile = (doc["profiles"] as JsonObject)?[name] as JsonObject
+            ?? throw new LaunchException($"no --model given and the default profile \"{ContextLine.Escape(name)}\" is not found in {ContextLine.Escape(path)}: pass --model <providerID>/<modelID>");
+        string? runtime = Json.Str(profile, "runtime");
+        if (!string.Equals(runtime, "opencode", StringComparison.Ordinal))
+        {
+            throw new LaunchException($"no --model given and the default profile \"{ContextLine.Escape(name)}\" of {ContextLine.Escape(path)} runs the {ContextLine.Escape(runtime ?? "unknown")} runtime, "
+                                      + "whose model is not an opencode model: pass --model <providerID>/<modelID>");
+        }
+
+        return SplitModel(Json.Str(profile, "model")
+                          ?? throw new LaunchException(profile["model"] is JsonArray
+                              // A model that is a chain (a supported profile shape, RoleLaunch's ProfileChain) is refused
+                              // named as one: the start pins one model, it never picks a chain entry (the review's 7a).
+                              ? $"no --model given and the default profile \"{ContextLine.Escape(name)}\" of {ContextLine.Escape(path)} names a model chain, not a single model to pin: pass --model <providerID>/<modelID> or pick a single-model default profile"
+                              : $"no --model given and the default profile \"{ContextLine.Escape(name)}\" of {ContextLine.Escape(path)} names no model: pass --model <providerID>/<modelID>"),
+            $"the default profile \"{ContextLine.Escape(name)}\" of {ContextLine.Escape(path)}");
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> split on its first <c>/</c> into <c>&lt;providerID&gt;/&lt;modelID&gt;</c>, both parts
+    /// required: a value without a <c>/</c>, or with an empty part, is refused (exit 2). The refusal names --model
+    /// (what to pass) with <paramref name="source"/> naming where the value came from.
+    /// </summary>
+    private static (string Provider, string Model) SplitModel(string value, string source)
+    {
+        int slash = value.IndexOf('/', StringComparison.Ordinal);
+        string provider = slash < 0 ? string.Empty : value[..slash];
+        string model = slash < 0 || slash + 1 >= value.Length ? string.Empty : value[(slash + 1)..];
+        return provider.Length > 0 && model.Length > 0
+            ? (provider, model)
+            : throw new LaunchException($"{source} needs a model as <providerID>/<modelID>, split on its first '/', both parts non-empty, but it is \"{ContextLine.Escape(value)}\": pass --model <providerID>/<modelID>");
+    }
+
+    /// <summary>
     /// The command that opens <paramref name="sessionId"/> in the TUI of the v2 home (2.4.2: no attach, G7/A4).
     /// </summary>
     public static string TuiLine(V2Home home, Uri url, string sessionId)
@@ -401,10 +509,11 @@ internal static class OrchestratorCommand
         return string.Create(CultureInfo.InvariantCulture, $"{clock.GetUtcNow():yyyyMMdd-HHmmss}-orchestrator-{RandomNumberGenerator.GetHexString(8, lowercase: true)}");
     }
 
-    private static (string? Track, string? Handoff) Parse(string[] args)
+    private static (string? Track, string? Handoff, string? Model) Parse(string[] args)
     {
         string? track = null;
         string? handoff = null;
+        string? model = null;
         for (int i = 0; i < args.Length; i += 2)
         {
             string? value = i + 1 < args.Length && args[i + 1].Length > 0 ? args[i + 1] : null;
@@ -424,11 +533,17 @@ internal static class OrchestratorCommand
                         break;
                     }
 
+                case "--model" when model is null && value is not null:
+                    {
+                        model = value;
+                        break;
+                    }
+
                 default:
                     throw new LaunchException(Usage);
             }
         }
 
-        return (track, handoff);
+        return (track, handoff, model);
     }
 }

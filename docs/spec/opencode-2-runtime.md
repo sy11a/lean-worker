@@ -163,12 +163,29 @@ harness case id (`HX-...`, section 11) or `unit` (a test in `tests/LeanWorker.Te
   On disk (T6) the `/` is written as `@`. (D6) `unit`
 - **I2** An orchestrator's track is the name of the git repository it is started in (the main worktree's directory
   name, the same from a linked worktree), unless `--track <name>` is given. An opencode orchestrator is started by
-  `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>]` (plan G7): after the checks of a v2 launch
+  `LeanWorker opencode2 orchestrator [--track <t>] [--handoff <path>] [--model <providerID>/<modelID>]` (plan G7):
+  after the checks of a v2 launch
   (S4, V1, V3) and I3 it creates the session (I4's shape with `role: orchestrator`, `owner` = its own track,
   `generation` 1, `handoff` = the absolute `--handoff`, default `<git root>/.lean-worker/handoff.md`, and `run` = the
   start's UTC time, `-orchestrator-` and 8 random hex digits) in the current directory's git root, confirms it with
   `GET /api/session/<id>`, and prints the id and the TUI command `<v2 home>/bin/opencode --server <url> -s <id>`
   (2.4.2 has no `attach`, `HX-M7-attach`); it starts no binary itself. (D6) `unit`
+  As built (#490, 2026-12-20): the session is never created unpinned — the unpinned session runs the server's global
+  default, which is the bug #490 fixes. The start takes `--model <providerID>/<modelID>`, split on the FIRST `/`
+  into provider id and model id, both parts required: a value without `/` (or with an empty part) is refused (exit 2)
+  before any server call; the body's `variant` key stays unsent (a null part sends no key). Without the option the
+  model comes from `<git root>/.lean-worker/profiles.json`: `defaultProfile` → `profiles[<name>].model`, used only
+  when that profile's `runtime` is `opencode` (a claude-runtime profile cannot name an opencode model). Each refusal
+  is exit 2 and names `--model`: a missing profiles.json, a missing or unresolvable default (no `defaultProfile`, the
+  named profile not found in `profiles`, no `model` key, profiles.json not readable), a default whose `runtime` is
+  not `opencode`, and a model string without `/`. The resolution runs with the other pre-checks — before the server
+  is reached and before the track lock is taken. The create pins the model in its body
+  (`model: {id, providerID}`, the R7 create shape without `agent`: the orchestrator resolves its agent from the
+  home-side file as before), and the two calls stand in this order: the create's pin, then — after the confirm
+  (#355/#366) and the plugin check and the second list (#228) — the post-create switch of the same model
+  (`POST /api/session/<id>/model`, `session.switchModel`, answered 204, L5), idempotent (the server applies it from
+  the session's next model call on), belt-and-braces on the pin; its failure archives the new session and refuses,
+  as every step after the create does.
 - **I3** Starting an orchestrator under a track that already has a live orchestrator session is refused (exit 2).
   Live: an opencode session with that track's metadata and `role: orchestrator` that is not archived (2.4.2 has no
   `lost` state: `outcome` is `succeeded`, `failed` or `interrupted`), or a Claude record (T5) that is `running` by
@@ -2310,6 +2327,19 @@ the password file read.
   timeout alike (W5); `{interrupted: false}`, or an interrupt that fails, goes straight to the wait. Every step of the
   stop (interrupt, SIGTERM, SIGKILL) is appended to `stderr.txt.launcher` in the run dir, with the follower's own steps
   (stream drops, reconnects, restarts).
+- **L5** The measured model and revert surface of a session on 2.4.2 (2026-12-20, #490; each operationId measured on
+  the 2.4.2 server, the OpenAPI of the version), session-scoped like every session call (the project header of the
+  client). `POST /api/session/<id>/model`, `session.switchModel`, body `{model: Model.Ref}` (required; `Model.Ref` =
+  `{id (required), providerID (required), variant?}`, `additionalProperties: false`), answers 204 and "change[s] the
+  model the session uses from its next model call on" (errors 400, 401, 404) — measured on 2.4.2 (live 204), used by
+  the launcher as of #490: the create bodies carry `model` (I4, R7) and the orchestrator start switches the session
+  once more after the create (I2). The revert routes are measured on 2.4.2 and NOT used by the launcher — the seam
+  the revert issue (#491) builds on: `POST /api/session/<id>/revert/stage`, `session.revert.stage`, body
+  `{messageID (required), files?: bool|null}` (`additionalProperties: false`), answers 200 `{data: Session.Revert}`
+  ("stage or move a reversible session boundary and optionally apply its file changes") with 409 `SessionBusyError`
+  among its errors — measured on 2.4.2; `POST /api/session/<id>/revert/commit`, `session.revert.commit`, answers 204
+  (409 on busy) — measured on 2.4.2; `DELETE /api/session/<id>/revert`, `session.revert.clear`, answers 204 and
+  clears a staged revert — measured on 2.4.2.
 
 ## 10. Versions (V)
 

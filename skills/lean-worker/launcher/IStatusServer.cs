@@ -18,6 +18,15 @@ internal interface IStatusServer : IDisposable
     Task<JsonNode?> GetAsync(string pathAndQuery, string what, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Teaches the connection the project context the caller holds for session <paramref name="id"/> (the watch
+    /// action's target: its row's answer named it, and the action's fresh connection learned nothing), so the
+    /// session-scoped reads that follow on it are scoped (M2's re-check, the interrupt, the steer). The real server
+    /// keeps the learned map; this default models a fake that keeps none: its reads go without the header, the
+    /// pre-scoping shape.
+    /// </summary>
+    void Seed(string id, string? project) => _ = (id, project);
+
+    /// <summary>
     /// <c>GET /api/event</c>, as <see cref="ISessionApi.EventsAsync"/>.
     /// </summary>
     IAsyncEnumerable<JsonObject> EventsAsync(CancellationToken cancellationToken);

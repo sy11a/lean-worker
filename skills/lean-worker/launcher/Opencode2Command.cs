@@ -20,7 +20,7 @@ internal static class Opencode2Command
                LeanWorker opencode2 unit [--output <file>]
                LeanWorker opencode2 unit --sweep-timer
                LeanWorker opencode2 check --home <v2 home> [--sweep]
-               LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]
+               LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>] [--model <providerID>/<modelID>]
                LeanWorker opencode2 succeed --track <repo>[/<name>] [--dry-run] [--json]
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
@@ -44,9 +44,12 @@ internal static class Opencode2Command
                               then the check runs as without the flag.
           orchestrator        starts an orchestrator: after the checks of a v2 launch (exit 2, 8 or 9), creates its
                               session on the server (track: --track, else the repository's name; handoff: --handoff,
-                              else <git root>/.lean-worker/handoff.md) in the git root, and prints the session id and
-                              the TUI command <v2 home>/bin/opencode --server <url> -s <id>; refused (exit 2) while
-                              the track has a live orchestrator session; starts no binary itself
+                              else <git root>/.lean-worker/handoff.md; model: --model <providerID>/<modelID>, else the
+                              git root's profiles.json default profile's model when its runtime is opencode — no
+                              resolvable model refuses, exit 2, before the server and the track lock) in the git root,
+                              pinned in the create body and switched once more on the session after it, and prints the
+                              session id and the TUI command <v2 home>/bin/opencode --server <url> -s <id>; refused
+                              (exit 2) while the track has a live orchestrator session; starts no binary itself
           succeed --track <t> the external succession trigger (spec R7, design §3.4; the tick drives it): re-evaluates
                               the six-part signal under the track's succession lock and decides spawn, skip or refuse.
                               --dry-run stops at the decision and prints it; --json shapes it for the tick

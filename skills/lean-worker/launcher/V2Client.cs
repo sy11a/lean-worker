@@ -43,6 +43,13 @@ internal sealed class V2Client
     private readonly string _logPath;
     private readonly object _logGate = new();
 
+    /// <summary>
+    /// The create's confirmed session (2026-12-20 review's MAJOR): its <see cref="SessionInfo.ProjectId"/> seeds the
+    /// fresh <see cref="Opencode2Api"/> the follower, the stop and the final turn run on — instances that never saw
+    /// the create answer.
+    /// </summary>
+    private SessionInfo? _session;
+
     private V2Client(V2Connection server, string ownerTrack, string sessionId, RunSpec spec, string workingDirectory, Prepared client, string logPath)
     {
         _server = server;
@@ -416,7 +423,7 @@ internal sealed class V2Client
 
         notes.Add(SessionNote());
         live?.SessionCreated(_sessionId);
-        using Opencode2Api api = new(_server);
+        using Opencode2Api api = SeededApi();
         V2Drive? drive = null;
         void RequestStop(WorkerStop reason) => drive?.Request(reason);
         SessionFollower follower = Follower(api, meter, outcome, live, reason => RequestStop(reason));
@@ -643,11 +650,27 @@ internal sealed class V2Client
         // #234: the private git dir copy of a git-writing profile (made before the session exists; null when there is
         // nothing to copy), with the pin and the launch-time branch sha resolved here, before the worker runs.
         ImportPlan = FloorV2.GitWritable(_spec) ? await GitImport.PlanAsync(sandbox).ConfigureAwait(false) : null;
-        string id = await Opencode2Runtime.CreateWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
+        _session = await Opencode2Runtime.CreateConfirmedWorkerSessionAsync(_server, _ownerTrack, _spec.RunDir, _workingDirectory,
             body, instructions, _spec.Generation, CancellationToken.None).ConfigureAwait(false);
-        _ = string.Equals(id, _sessionId, StringComparison.Ordinal)
-            ? id
-            : throw new LaunchException($"the opencode 2 session {ContextLine.Escape(id)} is not {_sessionId}, the one the run client names");
+        _ = string.Equals(_session.Id, _sessionId, StringComparison.Ordinal)
+            ? _session.Id
+            : throw new LaunchException($"the opencode 2 session {ContextLine.Escape(_session.Id)} is not {_sessionId}, the one the run client names");
+    }
+
+    /// <summary>
+    /// The run's api, opened fresh and seeded with the create's confirmed session's project (2026-12-20 review's
+    /// MAJOR): the follower, the stop and the final turn run on it, and its session-scoped calls are scoped from the
+    /// first one on.
+    /// </summary>
+    private Opencode2Api SeededApi()
+    {
+        Opencode2Api api = new(_server);
+        if (_session is { } session)
+        {
+            api.Seed(session.Id, session.ProjectId);
+        }
+
+        return api;
     }
 
     /// <summary>

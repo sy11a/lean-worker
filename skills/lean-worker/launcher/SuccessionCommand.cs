@@ -302,6 +302,8 @@ internal static class SuccessionCommand
 
         public async Task<SessionInfo?> GetSessionAsync(string id, CancellationToken cancellationToken) => await client.GetSessionAsync(id, cancellationToken).ConfigureAwait(false);
 
+        public void Seed(string id, string? project) => client.Seed(id, project);
+
         public async Task<IReadOnlyList<JsonObject>> MessagesAsync(string id, CancellationToken cancellationToken) => await client.MessagesAsync(id, cancellationToken).ConfigureAwait(false);
 
         public async Task<bool> IsActiveAsync(string id, CancellationToken cancellationToken) => await client.IsActiveAsync(id, cancellationToken).ConfigureAwait(false);

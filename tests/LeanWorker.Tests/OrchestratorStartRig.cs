@@ -86,11 +86,11 @@ internal sealed class OrchestratorStartRig : IDisposable
         };
     }
 
-    public static async Task<(int Code, string Stdout, string Stderr)> RunAsync(OrchestratorCommand.Host host)
+    public static async Task<(int Code, string Stdout, string Stderr)> RunAsync(OrchestratorCommand.Host host, params string[] args)
     {
         await using StringWriter output = new();
         await using StringWriter error = new();
-        int code = await OrchestratorCommand.RunAsync([], output, error, host);
+        int code = await OrchestratorCommand.RunAsync(args, output, error, host);
         Assert.DoesNotContain(PasswordText, output + "\n" + error, StringComparison.Ordinal);
         return (code, output.ToString(), error.ToString());
     }
@@ -103,6 +103,7 @@ internal sealed class OrchestratorStartRig : IDisposable
         string main = Directory.CreateDirectory(Path.Combine(_base, RepoName)).FullName;
         await GitAsync(main, "init", "-q", "-b", "main");
         await GitAsync(main, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base");
+        V2Fixture.StageProfiles(main);
         return main;
     }
 

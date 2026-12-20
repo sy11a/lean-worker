@@ -122,6 +122,9 @@ public sealed class OrchestratorCommandTests : IDisposable
         await GitAsync(main, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base");
         await GitAsync(main, "worktree", "add", "-q", "--detach", linked);
         _ = Directory.CreateDirectory(Path.Combine(main, "sub"));
+        // #490: each git root has a default opencode profile, so a start without --model resolves.
+        V2Fixture.StageProfiles(main);
+        V2Fixture.StageProfiles(linked);
         return (main, linked);
     }
 
@@ -177,7 +180,7 @@ public sealed class OrchestratorCommandTests : IDisposable
 
         Assert.True(code is 0, stderr);
         JsonObject body = CreateBody();
-        Assert.Equal(["id", "metadata", "location"], body.Select(kv => kv.Key), StringComparer.Ordinal);
+        Assert.Equal(["id", "metadata", "location", "model"], body.Select(kv => kv.Key), StringComparer.Ordinal);
         JsonObject meta = body["metadata"]!.AsObject();
         Assert.Equal(["track", "role", "run", "owner", "generation", "handoff"], meta.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Equal(RepoName, meta["track"]!.GetValue<string>());
@@ -192,9 +195,9 @@ public sealed class OrchestratorCommandTests : IDisposable
         Assert.Equal(root, body["location"]!["directory"]!.GetValue<string>());
         Assert.False(_server.Creates[0].DirectoryHeader);
         string atRoot = "GET " + PluginsAt(root);
-        // #228: the track listed again after the create and the check after it (the last request).
+        // #228: the track listed again after the create and the check after it; #490: then the model switch (last).
         const string list = "GET /api/session?parentID=null&archived=false&limit=50";
-        Assert.Equal(["GET /api/info", "GET /api/plugin", atRoot, list, "POST /api/session", "GET /api/session/" + id, atRoot, list],
+        Assert.Equal(["GET /api/info", "GET /api/plugin", atRoot, list, "POST /api/session", "GET /api/session/" + id, atRoot, list, "POST /api/session/" + id + "/model"],
             _server.Requests.Select(r => r.Method + " " + r.PathAndQuery), StringComparer.Ordinal);
         string[] lines = stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(2, lines.Length);

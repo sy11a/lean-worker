@@ -291,7 +291,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
             List<string> inboxes = [.. ranked.Where(s => !active.Contains(s.Id)).Select(s => s.Id).Take(limits.MaxProbes)];
             List<Func<Task>> reads = [async () => await PermissionsAsync(directory: null).ConfigureAwait(false)];
             reads.AddRange(locations.Select(dir => (Func<Task>)(async () => await PermissionsAsync(dir).ConfigureAwait(false))));
-            reads.AddRange(inboxes.Select(id => (Func<Task>)(async () => await InboxAsync(id).ConfigureAwait(false))));
+            reads.AddRange(inboxes.Select(id => (Func<Task>)(async () => { server.Seed(id, sessions.TryGetValue(id, out ServerSession? row) ? row.Project : null); await InboxAsync(id).ConfigureAwait(false); })));
 
             // P3-13: each live orchestrator's fill (at most MaxProbes; one past the bound has no fill, "-") and its
             // location's reload plugin check (at most MaxLocations directories; none without the v2 home), after the
@@ -466,6 +466,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
         /// </summary>
         private async Task FillAsync(ServerSession s)
         {
+            server.Seed(s.Id, s.Project);
             JsonNode? answer = await server.GetAsync(OrchestratorReads.MessagesPath(s.Id), "GET /api/session/<id>/message", token).ConfigureAwait(false);
             if (OrchestratorReads.NewestStep(answer) is not { } step)
             {
@@ -556,7 +557,7 @@ internal sealed class ServerSource(IStatusServer server, TimeProvider clock, Ser
 
             List<string> looked = [.. cuts.Take(limits.MaxProbes)];
             Dictionary<string, ServerSession> again = new(StringComparer.Ordinal);
-            await Task.WhenAll(Workers([.. looked.Select(id => (Func<Task>)(async () => await LookAgainAsync(id, again).ConfigureAwait(false)))])).ConfigureAwait(false);
+            await Task.WhenAll(Workers([.. looked.Select(id => (Func<Task>)(async () => { server.Seed(id, sessions.TryGetValue(id, out ServerSession? row) ? row.Project : null); await LookAgainAsync(id, again).ConfigureAwait(false); }))])).ConfigureAwait(false);
             HashSet<string> activeAgain = new(StringComparer.Ordinal);
             bool activeRead = false;
             try

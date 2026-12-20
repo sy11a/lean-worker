@@ -93,7 +93,7 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     /// The session an action acts on, as fixed at the choice: its id, how it is named, and the run id its
     /// <c>metadata.run</c> must hold (a run's row; null for a session's own row).
     /// </summary>
-    private sealed record Target(string Session, string Shown, string? Run);
+    private sealed record Target(string Session, string Shown, string? Run, string? Project);
 
     /// <summary>
     /// The key of the selected row (<see cref="StatusListing.RowKey"/>), kept across redraws; null: none yet.
@@ -309,11 +309,12 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
 
     /// <summary>
     /// Opens the prompt of an action on <paramref name="row"/>'s session, fixed now; a row without one, with an
-    /// archived one, or whose run's recorded session is another run's (m9) is refused.
+    /// archived one, or whose run's recorded session is another run's (m9) is refused. The row's project (its
+    /// answer's projectID) goes with the target: the action's fresh connection reads the re-check scoped with it.
     /// </summary>
     private void Choose(StatusRow row, Mode mode)
     {
-        (string? session, string? run, string? refused) = TargetOf(row);
+        (string? session, string? run, string? project, string? refused) = TargetOf(row);
         lock (_gate)
         {
             if (session is null)
@@ -322,36 +323,36 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
                 return;
             }
 
-            _target = new Target(session, UnifiedTable.Describe(row) + " session " + TerminalText.Clean(session, ServerSession.MaxId), run);
+            _target = new Target(session, UnifiedTable.Describe(row) + " session " + TerminalText.Clean(session, ServerSession.MaxId), run, project);
             _typed = string.Empty;
             _mode = mode;
         }
     }
 
     /// <summary>
-    /// The session an action on <paramref name="row"/> acts on, the run id its metadata must name (a run's row), or why
-    /// the row is refused.
+    /// The session an action on <paramref name="row"/> acts on, the run id its metadata must name (a run's row), and
+    /// the project its answer named (the re-check's header), or why the row is refused.
     /// </summary>
-    private static (string? Session, string? Run, string? Refused) TargetOf(StatusRow row)
+    private static (string? Session, string? Run, string? Project, string? Refused) TargetOf(StatusRow row)
     {
         if (row.Session is { } s)
         {
-            return s.Archived ? (null, null, "session " + TerminalText.Clean(s.Id, ServerSession.MaxId) + " is archived and is not acted on (K3)") : (s.Id, null, null);
+            return s.Archived ? (null, null, null, "session " + TerminalText.Clean(s.Id, ServerSession.MaxId) + " is archived and is not acted on (K3)") : (s.Id, null, s.Project, null);
         }
 
         if (row.Record is not null || row.Wake is not null || StatusMerge.SessionId(row) is not { } id)
         {
-            return (null, null, null);
+            return (null, null, null, null);
         }
 
         if (row.SessionMismatch)
         {
-            return (null, null, StatusMerge.MismatchNote + ": the session run " + TerminalText.Clean(row.RunId, 64) + " recorded belongs to another run; not acted on");
+            return (null, null, null, StatusMerge.MismatchNote + ": the session run " + TerminalText.Clean(row.RunId, 64) + " recorded belongs to another run; not acted on");
         }
 
         return row.JoinedSession is { Archived: true }
-            ? (null, null, "session " + TerminalText.Clean(id, ServerSession.MaxId) + " is archived and is not acted on (K3)")
-            : (id, row.RunId, null);
+            ? (null, null, null, "session " + TerminalText.Clean(id, ServerSession.MaxId) + " is archived and is not acted on (K3)")
+            : (id, row.RunId, row.JoinedSession?.Project, null);
     }
 
     private Outcome Type(ConsoleKeyInfo key)
@@ -560,11 +561,14 @@ internal sealed class WatchActions(Func<CancellationToken, Task<(IStatusServer? 
     }
 
     /// <summary>
-    /// <c>GET /api/session/&lt;id&gt;</c> right before the call (M2): why the target changed (gone, archived, another run's,
-    /// an answer that cannot be used), or null with the session as the server shows it when it still holds.
+    /// <c>GET /api/session/&lt;id&gt;</c> right before the call (M2), scoped by the target's project seeded first (its
+    /// row's answer named it, and the action's fresh connection learned nothing): why the target changed (gone,
+    /// archived, another run's, an answer that cannot be used), or null with the session as the server shows it when
+    /// it still holds.
     /// </summary>
     private static async Task<(string? Changed, ServerSession? Session)> RecheckAsync(IStatusServer server, Target target, CancellationToken token)
     {
+        server.Seed(target.Session, target.Project);
         JsonNode? answer = await server.GetAsync("/api/session/" + Uri.EscapeDataString(target.Session), "GET /api/session/<id>", token).ConfigureAwait(false);
         if (answer is null)
         {

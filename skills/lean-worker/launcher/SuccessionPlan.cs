@@ -102,6 +102,9 @@ internal static class SuccessionPlan
         {
             string run = candidate.Run ?? DerivedRun(candidate.Info.Id);
             string successorId = SessionMeta.SuccessorId(track, run, candidate.Generation + 1);
+            // The successor's project is the candidate's own (the spawn ran in its project) and an archived one is
+            // in no live list, so the read is seeded with the candidate's project before the get.
+            api.Seed(successorId, candidate.Info.ProjectId);
             if (await api.GetSessionAsync(successorId, cancellationToken).ConfigureAwait(false) is { } successor && !successor.Archived)
             {
                 return (Owner: candidate, Refusal: SuccessionDecision.Skip("(unreached: the owner resolved)"));
@@ -349,6 +352,9 @@ internal static class SuccessionPlan
         string run = owner.Run ?? DerivedRun(owner.Info.Id);
         string successorId = SessionMeta.SuccessorId(track, run, nextGeneration);
         SuccessionSpawn spawn = new(owner.Info.Id, successorId, MetaFor(owner, track, run, nextGeneration, handoff), owner.Info.Directory, handoff, SuccessorModel(messages, owner.Info), declaration.NextRound);
+        // The successor's project is the owner's own (the spawn ran in its project) and an archived one — the
+        // succession over — is in no live list, so the read is seeded with the owner's project before the get.
+        api.Seed(successorId, owner.Info.ProjectId);
         SessionInfo? successor = await api.GetSessionAsync(successorId, cancellationToken).ConfigureAwait(false);
         if (successor is null)
         {

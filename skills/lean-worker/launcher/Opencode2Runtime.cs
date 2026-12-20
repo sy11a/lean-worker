@@ -53,7 +53,9 @@ internal static class Opencode2Runtime
     /// The worker session of a v2 run (I4, L1): created with the launcher's id (<see cref="SessionMeta.SessionId()"/>)
     /// and metadata <c>{track: owner, role: worker, run, owner, generation, runDir}</c> in <paramref name="worktree"/>
     /// (<c>location.directory</c>; the run's worktree, or its workspace without one), then confirmed with a get. Returns
-    /// the session id. The generation is the run's (<paramref name="generation"/>: W4, a continuation's is the
+    /// the confirmed session — its <see cref="SessionInfo.ProjectId"/> seeds the run's fresh
+    /// <see cref="Opencode2Api"/> instances (the 2026-12-20 review's MAJOR; the create and the confirm live on the
+    /// instance built here, the follower, the stop and the final turn on their own). The generation is the run's (<paramref name="generation"/>: W4, a continuation's is the
     /// previous run's + 1; 1 otherwise). The create body holds the worker's
     /// agent, model and permission floor (<paramref name="worker"/>, plan A1/A8); then, once the
     /// session is confirmed, <paramref name="instructions"/> (the text the v1 path puts into its config's
@@ -66,9 +68,9 @@ internal static class Opencode2Runtime
     /// server. A session that is not this create's (<see cref="LaunchException.NotAskedFor"/>: the create answered
     /// another id, or an existing one answered unchanged) is not archived (it may be a live session).</para>
     /// </summary>
-    public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree,
-                                                              WorkerSessionBody? worker, string? instructions, int generation = ContinueFrom.FirstGeneration,
-                                                              CancellationToken cancellationToken = default)
+    public static async Task<SessionInfo> CreateConfirmedWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree,
+                                                                              WorkerSessionBody? worker, string? instructions, int generation = ContinueFrom.FirstGeneration,
+                                                                              CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(server);
         SessionMeta meta = WorkerMeta(ownerTrack, runDir, generation);
@@ -84,8 +86,17 @@ internal static class Opencode2Runtime
             await api.PutInstructionAsync(session.Id, InstructionKey, instructions, cancellationToken).ConfigureAwait(false);
         }
 
-        return session.Id;
+        return session;
     }
+
+    /// <summary>
+    /// <see cref="CreateConfirmedWorkerSessionAsync"/>'s session id — the id-only shape the callers before the
+    /// project scoping took (the 2026-12-20 review's MAJOR).
+    /// </summary>
+    public static async Task<string> CreateWorkerSessionAsync(V2Connection server, string ownerTrack, string runDir, string worktree,
+                                                               WorkerSessionBody? worker, string? instructions, int generation = ContinueFrom.FirstGeneration,
+                                                               CancellationToken cancellationToken = default) =>
+        (await CreateConfirmedWorkerSessionAsync(server, ownerTrack, runDir, worktree, worker, instructions, generation, cancellationToken).ConfigureAwait(false)).Id;
 
     /// <summary>
     /// The metadata of the worker session of the run in <paramref name="runDir"/> (of <paramref name="generation"/>,

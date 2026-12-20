@@ -52,6 +52,24 @@ internal static class V2Fixture
     }
 
     /// <summary>
+    /// The model of <see cref="StageProfiles"/>'s default profile, as <c>&lt;providerID&gt;/&lt;modelID&gt;</c>.
+    /// </summary>
+    public const string DefaultModel = "zai-coding-plan/glm-5.3-flash";
+
+    /// <summary>
+    /// #490: <c>&lt;root&gt;/.lean-worker/profiles.json</c> whose default profile is an opencode one on
+    /// <see cref="DefaultModel"/>, so an orchestrator start without <c>--model</c> resolves.
+    /// </summary>
+    public static void StageProfiles(string root) =>
+        WriteProfiles(root, "{\"defaultProfile\":\"oc\",\"profiles\":{\"oc\":{\"runtime\":\"opencode\",\"model\":\"" + DefaultModel + "\"}}}");
+
+    public static void WriteProfiles(string root, string json)
+    {
+        string folder = Directory.CreateDirectory(Path.Combine(root, ".lean-worker")).FullName;
+        File.WriteAllText(Path.Combine(folder, "profiles.json"), json);
+    }
+
+    /// <summary>
     /// P3-12: the v2 home <paramref name="home"/> with exactly the shipped plugin folders <paramref name="names"/>
     /// installed (any other plugin folder removed) and listed in its global config (<see cref="MinimalConfig"/>'s keys
     /// plus <c>plugins</c>); returns the accepted list whose 2.4.2 entry pins them with their real hashes.
