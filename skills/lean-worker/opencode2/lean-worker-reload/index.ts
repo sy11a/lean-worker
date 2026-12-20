@@ -66,7 +66,8 @@
 //    stays. A session reverted before its first finished step, or with only zero-token steps, stays step-read (n4).
 // 5. R2: at fill >= line the session is at its line for the rest of its life (one generation is one session; P3-13's
 //    succession or R4 ends it): one steer, once per session, naming metadata.handoff and asking for the handoff written
-//    there and the turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
+//    there, its first-level `Succession: continue — <one line>` / `Succession: none` declaration (R7 slice 5), and the
+//    turn ended. A session without a usable handoff (a non-empty absolute path with no `..` part and no
 //    control character, whose real path is not inside /proc, /sys, /dev, the v2 home, ~/.ssh, ~/.gnupg, ~/.aws,
 //    ~/.docker, ~/.kube, ~/.config/gh, ~/.config/opencode, ~/.local/share/opencode, ~/.nuget or
 //    ~/.local/state/lean-worker and is not ~/.netrc, ~/.git-credentials or the server's password file; `~` both the
@@ -1664,7 +1665,8 @@ const setup = async (ctx: any) => {
         + "Say in your reply that the session's metadata needs an absolute \"handoff\" path, then end your turn."
     }
     return `${PREFIX}${where} Write your handoff now to ${st.handoff} (the session's metadata "handoff"): the goal, what is done, `
-      + "what is in flight (runs, branches, files), the open decisions and the next step. Then end your turn. "
+      + "what is in flight (runs, branches, files), the open decisions and the next step, and as a first-level line whether mintable work remains: "
+      + "`Succession: continue — <one line: the next round>` or `Succession: none`. Then end your turn. "
       + `From now on every tool but reading and writing ${st.handoff} is refused.`
   }
 

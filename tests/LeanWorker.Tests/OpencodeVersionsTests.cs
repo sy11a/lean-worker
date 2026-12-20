@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using Xunit;
 
 namespace LeanWorker.Tests;
@@ -39,6 +40,43 @@ public sealed class OpencodeVersionsTests
         using StreamReader reader = new(stream);
 
         Assert.StartsWith("{\"schema\":1,\"accepted\":[{\"version\":\"2.4.2\"", reader.ReadToEnd().Trim(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The shipped pins file must equal the hashes of the plugin sources the launcher embeds: a text edit to a plugin
+    /// without recomputing its pin in opencode-versions.json fails here (V3). The expectation is computed from the
+    /// embedded files, the actual from the shipped JSON, so neither side is derived from the other.
+    /// </summary>
+    [Theory]
+    [UnsupportedOSPlatform("windows")]
+    [InlineData("lean-worker-guard")]
+    [InlineData("lean-worker-reload")]
+    public void The_shipped_pin_of_each_plugin_equals_the_hash_of_its_embedded_sources(string name)
+    {
+        OpencodeVersion entry = OpencodeVersions.Shipped().Entry("2.4.2")!;
+
+        Assert.True(entry.Plugins.TryGetValue(name, out string? pinned), name + " is pinned in the shipped list");
+        Assert.Equal(Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles(name)), pinned);
+    }
+
+    [Fact]
+    public void The_shipped_list_pins_exactly_the_two_shipped_plugins() =>
+        Assert.Equal(["lean-worker-guard", "lean-worker-reload"], OpencodeVersions.Shipped().Entry("2.4.2")!.Plugins.Keys.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+
+    /// <summary>
+    /// Slice 5 (R7): the reload plugin's text change bumped its version to 1.1.0 (the pin moved with it); the
+    /// embedded package.json and the steer text are the shipped ones.
+    /// </summary>
+    [Fact]
+    public void The_embedded_reload_plugin_is_version_1_1_0_and_its_steer_asks_the_succession_line()
+    {
+        IReadOnlyList<PluginFile> files = Opencode2Install.EmbeddedPluginFiles("lean-worker-reload");
+        string package = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "package.json").Content);
+        string index = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "index.ts").Content);
+
+        Assert.Contains("\"version\": \"1.1.0\"", package, StringComparison.Ordinal);
+        Assert.Contains("`Succession: continue — <one line: the next round>` or `Succession: none`", index, StringComparison.Ordinal);
+        Assert.Contains("as a first-level line whether mintable work remains", index, StringComparison.Ordinal);
     }
 
     [Fact]

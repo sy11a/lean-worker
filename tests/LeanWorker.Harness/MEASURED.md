@@ -857,6 +857,20 @@ file stay. `HX_P5_denied_call_hooks` and `HX_P5_tool_names` also call the tool, 
 of the project), so neither showed a real worktree kept. The guard runner's `#239` case checks the same refusal under
 every profile floor of its fixture (bash, bypass, search, noshell).
 
+## HX-S5-succession-declaration-steer (R7 slice 5, gate pending)
+
+Slice 5 of the R7 design (`docs/design/succession-on-exhaustion.md`): the reload plugin's line steer (R2, slice 5's
+one changed string, plugin version 1.1.0, pin updated in `opencode-versions.json`) asks the ending session, in the
+handoff file it writes, for the first-level `Succession: continue — <one line: the next round>` or `Succession: none`
+line (sessionctl WP-L4's shape). The gate is a **live probe the operator runs** — never against a live train:
+
+Run: a scratch v2 home (`opencode2 install`), a scratch repo and a scratch track, a low line through a scratch
+`context-line.json`, an orchestrator driven over the line, and R2's steer delivered at the line. Expected: the handoff
+the session writes carries the first-level `Succession:` line, and `opencode2 succeed --dry-run --track` reads it —
+`continue` (with the next round) spawns, `none` skips, a missing or malformed line with a fresh, write-evidenced
+handoff is `needs-attention` (Q3). Not yet run: the steer text ships with this slice; the probe records its
+observations here when the operator runs it.
+
 ## Measuring on a live machine
 
 A v1 opencode in use on the same machine checkpoints its database every few seconds, so the database's mtime moves

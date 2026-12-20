@@ -568,6 +568,7 @@ test("R1: the race: no step event delivered yet when the context hook runs, /mes
   await r.check()
   eq([r.state().fill, r.state().cause, r.steers.length], [0.41, "line", 1], "fill, cause and steers at the check")
   expect(r.steers[0].text.includes("Write your handoff now to " + HANDOFF), "steer " + r.steers[0].text)
+  expect(r.steers[0].text.includes("`Succession: continue — <one line: the next round>` or `Succession: none`"), "the steer does not ask the Succession: line: " + r.steers[0].text)
   await r.refused("shell", { command: "echo r1-after" }, "context line")
   await r.allowed("write", { filePath: HANDOFF, content: "x" })
   // The event arriving late changes nothing: one steer.
@@ -797,6 +798,7 @@ test("R2: at 41 % exactly one steer (delivery steer, id msg_lw + 24 hex, text na
   eq([s.sessionID, s.delivery], ["s1", "steer"], "session and delivery")
   expect(/^msg_lw[0-9a-f]{24}$/.test(s.id), "id " + s.id)
   expect(s.text.startsWith(PREFIX) && s.text.includes("Write your handoff now to " + HANDOFF) && s.text.includes("Then end your turn"), "text " + s.text)
+  expect(s.text.includes("Succession: continue") && s.text.includes("Succession: none") && s.text.indexOf("Succession:") < s.text.indexOf("Then end your turn"), "the Succession: ask is missing or after the end-turn ask: " + s.text)
   expect(/context is at 4[01]\.\d % of acme\/m's limit, at or above its line of (39\.9|40\.0) %/.test(s.text), "the text does not give fill, line and model: " + s.text)
   eq(r.state(), { fill: 0.41, line: 0.4, steered: true, blockedSince: 1000, cause: "line", reloadFailed: false, done: false }, "state")
   r.clock = 5000
