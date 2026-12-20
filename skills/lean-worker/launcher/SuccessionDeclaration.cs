@@ -46,6 +46,27 @@ internal sealed record SuccessionDeclaration(SuccessionDeclarationKind Kind, str
     }
 
     /// <summary>
+    /// The next-round line a <see cref="SuccessionDeclarationKind.Continue"/> value carries after its dash (the
+    /// steer's digest, WP-L4's shape), null when the value is a bare <c>continue</c> or the declaration is none.
+    /// Never the file's content beyond that one line.
+    /// </summary>
+    public string? NextRound
+    {
+        get
+        {
+            if (Kind is not SuccessionDeclarationKind.Continue || Value is null || Value.Length <= KeywordContinue.Length)
+            {
+                return null;
+            }
+
+            string rest = Value[KeywordContinue.Length..].Trim().TrimStart('—', '–', '-', ' ').Trim();
+            return rest.Length > 0 ? rest : null;
+        }
+    }
+
+    private const string KeywordContinue = "continue";
+
+    /// <summary>
     /// Whether the value declares a next round: <c>continue</c>, optionally followed by the dash and one line of next
     /// round the steer asks for (the em dash of the design's form, or its ASCII stand-ins).
     /// </summary>

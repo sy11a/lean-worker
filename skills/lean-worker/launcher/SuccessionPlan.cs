@@ -34,7 +34,7 @@ internal static class SuccessionPlan
 
         long now = clock.GetUtcNow().ToUnixTimeMilliseconds();
         List<SessionInfo> live = await ListAsync(api, archived: false, track, "the sessions not archived", cancellationToken).ConfigureAwait(false);
-        (TrackCandidate? owner, SuccessionDecision refusal) = OwnerOf(track, live);
+        (TrackCandidate? owner, SuccessionDecision refusal) = await OwnerOfAsync(api, track, live, cancellationToken).ConfigureAwait(false);
         if (owner is null)
         {
             return refusal;
@@ -72,7 +72,7 @@ internal static class SuccessionPlan
         }
 
         // 6. No successor yet, by the deterministic id; a live one answers "resume the ladder at its step".
-        (SuccessionSpawn spawn, SuccessionDecision? done) = await SuccessorAsync(api, owner, track, messages, handoff, cancellationToken).ConfigureAwait(false);
+        (SuccessionSpawn spawn, SuccessionDecision? done) = await SuccessorAsync(api, owner, track, messages, handoff, declaration, cancellationToken).ConfigureAwait(false);
         if (done is not null)
         {
             return done;
@@ -86,11 +86,36 @@ internal static class SuccessionPlan
     }
 
     /// <summary>
-    /// 1. The owner resolved (I7, K3): the highest-generation candidate the verb can act for; exactly one (two live
-    /// orchestrators refuse, R4's sweep note), a worker is never a candidate, a track with none is skipped. The
-    /// refusal is set whenever the owner is not.
+    /// 1. The owner resolved (I7, K3): the session the verb can act for; exactly one (two live orchestrators refuse,
+    /// R4's sweep note), a worker is never a candidate, a track with none is skipped. R7's signal 6 resolves before
+    /// the generation rule: a live session at a candidate's deterministic successor id means the succession it
+    /// started is mid-ladder, so that candidate — the chain head the successor names — stays the owner for the
+    /// resume decision (a 200 on the successor's id is "resume the ladder at its step", never a skip; the
+    /// highest-generation rule alone would pick the successor itself and read an empty session). A successor plus
+    /// the predecessor it names is therefore never "two live orchestrators". The refusal is set whenever the owner
+    /// is not.
     /// </summary>
-    private static (TrackCandidate? Owner, SuccessionDecision Refusal) OwnerOf(string track, List<SessionInfo> live)
+    private static async Task<(TrackCandidate? Owner, SuccessionDecision Refusal)> OwnerOfAsync(ISuccessionApi api, string track, List<SessionInfo> live, CancellationToken cancellationToken)
+    {
+        List<TrackCandidate> candidates = CandidatesOf(track, live);
+        foreach (TrackCandidate candidate in candidates.OrderBy(c => c.Generation))
+        {
+            string run = candidate.Run ?? DerivedRun(candidate.Info.Id);
+            string successorId = SessionMeta.SuccessorId(track, run, candidate.Generation + 1);
+            if (await api.GetSessionAsync(successorId, cancellationToken).ConfigureAwait(false) is { } successor && !successor.Archived)
+            {
+                return (Owner: candidate, Refusal: SuccessionDecision.Skip("(unreached: the owner resolved)"));
+            }
+        }
+
+        return OwnerOf(track, candidates);
+    }
+
+    /// <summary>
+    /// The sessions of <paramref name="track"/> the verb can act for: every live one that names the track and is
+    /// not a worker's (design §3.1).
+    /// </summary>
+    private static List<TrackCandidate> CandidatesOf(string track, List<SessionInfo> live)
     {
         List<TrackCandidate> candidates = [];
         foreach (SessionInfo session in live)
@@ -102,6 +127,17 @@ internal static class SuccessionPlan
             }
         }
 
+        return candidates;
+    }
+
+    /// <summary>
+    /// The owner among the candidates: the highest generation, exactly one of it (two live orchestrators refuse,
+    /// R4's sweep note), a track with none is skipped. Reached only when no candidate's deterministic successor is
+    /// live (the chain-head check of <see cref="OwnerOfAsync"/> found nothing). The refusal is set whenever the
+    /// owner is not.
+    /// </summary>
+    private static (TrackCandidate? Owner, SuccessionDecision Refusal) OwnerOf(string track, List<TrackCandidate> candidates)
+    {
         if (candidates.Count is 0)
         {
             return (Owner: null, SuccessionDecision.Skip("the track has no live session it can act for (none names the track, or only worker sessions do)"));
@@ -307,12 +343,12 @@ internal static class SuccessionPlan
     /// 6. No successor yet, by the deterministic id: a live successor resumes the ladder at its step (never a skip),
     /// an archived one is over (R4's sweep or the succession's own end), none means a fresh spawn's plan.
     /// </summary>
-    private static async Task<(SuccessionSpawn Spawn, SuccessionDecision? Done)> SuccessorAsync(ISuccessionApi api, TrackCandidate owner, string track, IReadOnlyList<JsonObject> messages, string handoff, CancellationToken cancellationToken)
+    private static async Task<(SuccessionSpawn Spawn, SuccessionDecision? Done)> SuccessorAsync(ISuccessionApi api, TrackCandidate owner, string track, IReadOnlyList<JsonObject> messages, string handoff, SuccessionDeclaration declaration, CancellationToken cancellationToken)
     {
         int nextGeneration = owner.Generation + 1;
         string run = owner.Run ?? DerivedRun(owner.Info.Id);
         string successorId = SessionMeta.SuccessorId(track, run, nextGeneration);
-        SuccessionSpawn spawn = new(owner.Info.Id, successorId, MetaFor(owner, track, run, nextGeneration, handoff), owner.Info.Directory, handoff, SuccessorModel(messages, owner.Info));
+        SuccessionSpawn spawn = new(owner.Info.Id, successorId, MetaFor(owner, track, run, nextGeneration, handoff), owner.Info.Directory, handoff, SuccessorModel(messages, owner.Info), declaration.NextRound);
         SessionInfo? successor = await api.GetSessionAsync(successorId, cancellationToken).ConfigureAwait(false);
         if (successor is null)
         {

@@ -2,12 +2,17 @@
 // succession trigger the tick calls. It re-evaluates the six-part signal under the track's succession lock
 // (<state>/tracks/<track@>.succession.lock, HeldFile's exclusive open — the dispatch lease's decision-lock pattern,
 // the same folder, the same mechanism; it serialises two ticks and two verbs, and it is not the dispatch lease: a
-// succession is not a launch and never takes or refuses on one). Slice 1 stops at the decision: --dry-run prints it
-// (plain, or --json for the tick's contract) and exits 0; without --dry-run a skip is the done state (exit 0,
-// nothing to act on), a spawn still refuses until the ladder ships (slice 3), a refusal exits 2. Exit codes:
-// 0 done or skipped, 2 refused (the decision's refuse — with --json too: the decision object still prints and the
-// exit still refuses, so the tick reads a refusal as a failure — a usage error, or a failure on the way in — the
-// ladder's nonzero "failed" arrives with slice 3). The reason names the rule, never a file's content.
+// succession is not a launch and never takes or refuses on one), and — without --dry-run, on a decision to spawn —
+// drives the spawn ladder (slice 3, SuccessionLadder): the agent staged into the successor's project scope, the
+// successor spawned by its deterministic id, the synthetic steer carrying the handoff pointer and the next round,
+// the successor's first step waited for (#301's rule, 10 minutes), and only then the predecessor archived (Q5:
+// archive only, an interrupt for a demonstrably running turn — the #300 path). Exit codes: 0 done or skipped (a
+// skip is the done state: nothing to act on, or the plugin path got there first), 2 refused or failed — the
+// decision's refuse, a usage error, or a failed ladder step, whose reason and notice the state row carries
+// (<state>/succession/<track@>.json) and whose exit is 2 with the reason (the tick's slice-4 contract reads both as
+// a failure and resumes the ladder on the next tick; the plugin does not retry, R4 as amended). --json prints the
+// decision object on stdout in every decided case and keeps the exit; the ladder's plain result line is suppressed
+// there, its failures still go to stderr. The reason names the rule, never a file's content.
 
 using System.Globalization;
 using System.Text.Json.Nodes;
@@ -49,6 +54,12 @@ internal static class SuccessionCommand
         /// <c>RealApi</c> — its line read, registry read and handoff read hit this machine.
         /// </summary>
         public ISuccessionApi? Read { get; init; }
+
+        /// <summary>
+        /// The ladder's waits (a rig passes shorter ones, never through the environment); null:
+        /// <see cref="SuccessionLadder.Timing.Default"/>.
+        /// </summary>
+        public SuccessionLadder.Timing? Timing { get; init; }
     }
 
     /// <summary>
@@ -65,11 +76,12 @@ internal static class SuccessionCommand
     }
 
     /// <summary>
-    /// Runs the verb (after <c>succeed</c>): 0 when the decision is a dry-run's print or a skip, 2 when it refuses —
-    /// the decision's refuse (with <c>--json</c> too: the object still prints), the server checks refuse, the lock
-    /// cannot be had, or (still, in slice 1) a spawn is asked for without --dry-run. The reason goes to
-    /// <paramref name="error"/> on a plain refusal; <c>--json</c> puts the decision object on
-    /// <paramref name="output"/> in every decided case.
+    /// Runs the verb (after <c>succeed</c>): 0 when the decision is a dry-run's print or a skip, or when the ladder
+    /// finished or skipped (the plugin path won); 2 when it refuses — the decision's refuse (with <c>--json</c> too:
+    /// the object still prints), the server checks refuse, the lock cannot be had, or a ladder step failed — the
+    /// reason on <paramref name="error"/>, the state row's notice and reason carrying it for the next tick. On a
+    /// plain refusal the reason goes to <paramref name="error"/>; <c>--json</c> puts the decision object on
+    /// <paramref name="output"/> in every decided case (the ladder's own lines are suppressed there).
     /// </summary>
     public static async Task<int> RunAsync(string[] args, TextWriter output, TextWriter error, Host? host = null)
     {
@@ -83,38 +95,7 @@ internal static class SuccessionCommand
             (V2Connection server, V2Home home) = await host.Connect(CancellationToken.None).ConfigureAwait(false);
             using Opencode2Api client = new(server);
             ISuccessionApi read = host.Read ?? new RealApi(client, host, home);
-            FileStream? held = null;
-            SuccessionDecision decision;
-            try
-            {
-                held = await TakeLockAsync(host.Env, track, host.Clock).ConfigureAwait(false);
-                decision = await SuccessionPlan.DecideAsync(read, track, SuccessionGuard.Default, host.Clock, CancellationToken.None).ConfigureAwait(false);
-            }
-            finally
-            {
-                if (held is not null)
-                {
-                    await held.DisposeAsync().ConfigureAwait(false);
-                }
-            }
-
-            if (decision.Kind is SuccessionKind.Refuse && !json)
-            {
-                await error.WriteLineAsync($"lean-worker opencode2 succeed: refused: {decision.Reason}").ConfigureAwait(false);
-                return 2;
-            }
-
-            await output.WriteLineAsync(json ? decision.ToJson(track, dryRun).ToJsonString() : Line(track, dryRun, decision)).ConfigureAwait(false);
-            if (decision.Kind is SuccessionKind.Refuse)
-            {
-                // --json: the object is printed, and the exit still refuses (the tick's slice-4 contract reads a
-                // refusal as a failure; the verb's header says a refusal exits 2).
-                return 2;
-            }
-
-            return decision.Kind is SuccessionKind.Spawn && !dryRun
-                ? await RefuseLadderAsync(error).ConfigureAwait(false)
-                : 0;
+            return await DecideAsync(track, dryRun, json, host, client, read, output, error).ConfigureAwait(false);
         }
         catch (LaunchRefusedException ex)
         {
@@ -134,7 +115,67 @@ internal static class SuccessionCommand
     }
 
     /// <summary>
-    /// The decision line a plain (non-json) run prints.
+    /// The decision under the track's succession lock, then the acting on it (a print, or the ladder): the lock is
+    /// released when both are done, and the kernel frees it when a holder dies, so a verb killed in the ladder
+    /// never holds a tick back.
+    /// </summary>
+    private static async Task<int> DecideAsync(string track, bool dryRun, bool json, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
+    {
+        FileStream? held = null;
+        try
+        {
+            held = await TakeLockAsync(host.Env, track, host.Clock).ConfigureAwait(false);
+            SuccessionDecision decision = await SuccessionPlan.DecideAsync(read, track, SuccessionGuard.Default, host.Clock, CancellationToken.None).ConfigureAwait(false);
+            return await ActAsync(decision, track, dryRun, json, host, client, read, output, error).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (held is not null)
+            {
+                await held.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The acting on the decision: a refusal's line (plain) and exit 2, the decision's print (--json: the tick's
+    /// object; plain: a dry-run's or a skip's line), and — a real spawn — the ladder, whose result line is the
+    /// run's own output and whose failed step exits 2 with its reason.
+    /// </summary>
+    private static async Task<int> ActAsync(SuccessionDecision decision, string track, bool dryRun, bool json, Host host, Opencode2Api client, ISuccessionApi read, TextWriter output, TextWriter error)
+    {
+        if (decision.Kind is SuccessionKind.Refuse && !json)
+        {
+            await error.WriteLineAsync($"lean-worker opencode2 succeed: refused: {decision.Reason}").ConfigureAwait(false);
+            return 2;
+        }
+
+        if (json || decision.Kind is not SuccessionKind.Spawn || dryRun)
+        {
+            await output.WriteLineAsync(json ? decision.ToJson(track, dryRun).ToJsonString() : Line(track, dryRun, decision)).ConfigureAwait(false);
+        }
+
+        if (decision.Kind is SuccessionKind.Refuse)
+        {
+            // --json: the object is printed, and the exit still refuses (the tick's slice-4 contract reads a
+            // refusal as a failure; the verb's header says a refusal exits 2).
+            return 2;
+        }
+
+        if (decision.Kind is not SuccessionKind.Spawn || dryRun)
+        {
+            return 0;
+        }
+
+        // The ladder (slice 3), still under the decision's lock: the steps re-derive everything from the server, so
+        // a verb killed between steps is the next tick's resume at its step.
+        return await SuccessionLadder.RunAsync(new SuccessionLadder.Run(client, read, decision.Spawn!, track, host.Env, host.Clock,
+            host.Timing ?? SuccessionLadder.Timing.Default, json ? TextWriter.Null : output, error), CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The decision line a plain (non-json) run prints: a dry-run's would-be ladder, a skip, or a refusal's reason.
+    /// A real (non-dry-run) spawn prints no decision line — the ladder's own result line is the run's one line.
     /// </summary>
     private static string Line(string track, bool dryRun, SuccessionDecision d)
     {
@@ -149,16 +190,6 @@ internal static class SuccessionCommand
             SuccessionKind.Skip => prefix + "skip: " + d.Reason,
             _ => prefix + "refused: " + d.Reason,
         };
-    }
-
-    /// <summary>
-    /// The refusal of slice 1's boundary: the decision to spawn is made, the ladder that would execute it ships with
-    /// slice 3. Exit 2 (a refused action), the decision itself already printed.
-    /// </summary>
-    private static async Task<int> RefuseLadderAsync(TextWriter error)
-    {
-        await error.WriteLineAsync("lean-worker opencode2 succeed: the spawn ladder ships with the next slice (spec R7 slice 3); --dry-run prints the decision").ConfigureAwait(false);
-        return 2;
     }
 
     /// <summary>

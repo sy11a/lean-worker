@@ -72,7 +72,20 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, CancellationToken cancellationToken)
     {
-        JsonNode? data = await PostSessionAsync(id, meta, directory, worker: null, cancellationToken).ConfigureAwait(false);
+        JsonNode? data = await PostSessionAsync(id, meta, directory, worker: null, agent: null, provider: null, model: null, cancellationToken).ConfigureAwait(false);
+        return SessionInfo.Read(data, CreateWhat);
+    }
+
+    /// <summary>
+    /// <see cref="CreateSessionAsync(string, SessionMeta, string, CancellationToken)"/> with the successor's
+    /// <c>agent</c> name and <c>model</c> reference — the create body the succession ladder sends (spec R7:
+    /// <c>{id, metadata, location, model, agent}</c>). The agent is the staged file-form agent's name
+    /// (<see cref="V2AgentFile.Name"/>), the model the body's <c>model</c> object <c>{id, providerID}</c> of
+    /// R3's rule (Q8); a null part sends no key (the server's default stands), as a worker body's null floor does.
+    /// </summary>
+    public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, string? agent, string? provider, string? model, CancellationToken cancellationToken)
+    {
+        JsonNode? data = await PostSessionAsync(id, meta, directory, worker: null, agent, provider, model, cancellationToken).ConfigureAwait(false);
         return SessionInfo.Read(data, CreateWhat);
     }
 
@@ -82,7 +95,7 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// </summary>
     public async Task<SessionInfo> CreateSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
     {
-        JsonNode? data = await PostSessionAsync(id, meta, directory, worker, cancellationToken).ConfigureAwait(false);
+        JsonNode? data = await PostSessionAsync(id, meta, directory, worker, agent: null, provider: null, model: null, cancellationToken).ConfigureAwait(false);
         return SessionInfo.Read(data, CreateWhat);
     }
 
@@ -91,11 +104,16 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
     /// <summary>
     /// The create call; returns the answer's data.
     /// </summary>
-    private async Task<JsonNode?> PostSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, CancellationToken cancellationToken)
+    private async Task<JsonNode?> PostSessionAsync(string id, SessionMeta meta, string directory, WorkerSessionBody? worker, string? agent, string? provider, string? model, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(id);
         ArgumentNullException.ThrowIfNull(meta);
         ArgumentNullException.ThrowIfNull(directory);
+        if (worker is not null && (agent is not null || model is not null))
+        {
+            throw new ArgumentException("a create body carries a worker's part or the succession's agent and model, never both", nameof(worker));
+        }
+
         JsonObject body = new()
         {
             ["id"] = id,
@@ -103,6 +121,16 @@ internal sealed class Opencode2Api : ISessionPages, ISessionApi, ISessionControl
             ["location"] = new JsonObject { ["directory"] = directory },
         };
         worker?.AddTo(body);
+        if (agent is not null)
+        {
+            body["agent"] = agent;
+        }
+
+        if (provider is { Length: > 0 } && model is { Length: > 0 })
+        {
+            body["model"] = new JsonObject { ["id"] = model, ["providerID"] = provider };
+        }
+
         JsonNode? answer = await SendAsync(HttpMethod.Post, "/api/session", body, CreateWhat, notFoundIsNull: false, cancellationToken).ConfigureAwait(false);
         return Data(answer, CreateWhat);
     }
