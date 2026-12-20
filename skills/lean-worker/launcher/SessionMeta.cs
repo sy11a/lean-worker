@@ -11,6 +11,7 @@
 // input and digits of K2's message id ("msg_lw" + the same digits). POST /api/session with an id that exists returns
 // that session unchanged, so a create is always confirmed against this metadata (Opencode2Api.ConfirmAsync).
 
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
@@ -106,12 +107,36 @@ internal sealed record SessionMeta(string Track, string Role, string Run, string
     /// </summary>
     public static string MessageId(string track, string run) => MessageIdPrefix + Hash(track, run);
 
+    /// <summary>
+    /// The id of a succession's successor session (I6's digits with the generation, spec R7): <see cref="SessionIdPrefix"/>
+    /// + 24 hex of SHA-256 of <c>&lt;track&gt;/&lt;run&gt;#&lt;generation&gt;</c> — the same in the reload plugin (R3) and
+    /// in the succeed verb, so the two race harmlessly on one id and the server answers an existing one unchanged.
+    /// </summary>
+    public static string SuccessorId(string track, string run, int generation) =>
+        SessionIdPrefix + Hash(track, run + "#" + generation.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>
+    /// The id of the succession's prompt to the successor (R7's ladder): <see cref="MessageIdPrefix"/> + 24 hex of
+    /// SHA-256 of the successor id NUL <c>succession</c> (the plugin's steer id inputs), so a double delivery is the
+    /// server's id dedupe no-op.
+    /// </summary>
+    public static string SuccessionSteerId(string successorId) => MessageIdPrefix + HashNull(successorId, "succession");
+
+    /// <summary>
+    /// The id of the line steer the reload plugin posts at the context line (R2): <see cref="MessageIdPrefix"/> + 24
+    /// hex of SHA-256 of the session id NUL <c>line</c>. A session whose messages list it was blocked at its line.
+    /// </summary>
+    public static string LineSteerId(string sessionId) => MessageIdPrefix + HashNull(sessionId, "line");
+
     private static string Hash(string track, string run)
     {
         ArgumentNullException.ThrowIfNull(track);
         ArgumentNullException.ThrowIfNull(run);
         return Convert.ToHexString(SHA256.HashData(Json.Utf8.GetBytes(track + "/" + run)))[..HashDigits].ToLowerInvariant();
     }
+
+    private static string HashNull(string a, string b) =>
+        Convert.ToHexString(SHA256.HashData(Json.Utf8.GetBytes(a + "\0" + b)))[..HashDigits].ToLowerInvariant();
 
     /// <summary>
     /// The metadata object as it is sent: the five keys, then the optional ones that are set.

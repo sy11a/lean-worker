@@ -258,23 +258,8 @@ internal sealed class OpencodeRuntime : IRuntime
             throw new LaunchException("the run has no workspace root, so the agent file cannot be staged in the project (the opencode 2 server reads file-form agents from <workspace>/.opencode/agent)");
         }
 
-        if (!Directory.Exists(root))
-        {
-            throw new LaunchException($"the workspace root {ContextLine.Escape(root)} does not exist, so the agent file cannot be staged in the project: the opencode 2 server reads file-form agents from <workspace>/.opencode/agent");
-        }
-
-        string path = Path.Combine(root, ".opencode", PluginPins.AgentFolder, V2AgentFile.Name + ".md");
-        // The one text of the agent file (the model line is charset-checked there; a refusal is a LaunchException).
-        string text = V2AgentFile.Text(s.Provider, s.Model);
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, text, Json.Utf8);
-        }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
-        {
-            throw new LaunchException($"the agent file {ContextLine.Escape(path)} could not be staged in the workspace root ({ex.GetType().Name}): the opencode 2 server reads file-form agents from <workspace>/.opencode/agent — make the root writable and retry");
-        }
+        // The shared seam (spec R7 slice 2): the same write the succeed verb stages into a successor's project scope.
+        _ = V2AgentFile.StageInWorkspace(root, s.Provider, s.Model);
 
         // Only a run the launcher itself drives against the v2 server (Options.Opencode2Server set) touches the live v2
         // home; any other Prepare (v1 runs, test rigs resolving the machine's runtime.json) stages nothing there.

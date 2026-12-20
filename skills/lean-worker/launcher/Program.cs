@@ -52,7 +52,7 @@ internal static class Program
                 // like run and wait, so a launch's option parser never sees the verb (a `--task <file>` launch
                 // does not pass this door and is not refused).
                 "backlog" when args is [_, var verb, .. var rest] => await Commands.SourceDoorAsync(verb, rest).ConfigureAwait(false),
-                "opencode2" => await Opencode2Command.RunAsync(args[1..], Console.Out, Console.Error).ConfigureAwait(false),
+                "opencode2" => await Commands.Opencode2Async(args[1..]).ConfigureAwait(false),
                 _ => await Launcher.RunAsync(Options.Parse(args)).ConfigureAwait(false),
             };
         }

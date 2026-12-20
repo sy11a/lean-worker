@@ -40,7 +40,7 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
         JsonObject? metadata = o.TryGetPropertyValue("metadata", out JsonNode? m) && m is not null
             ? m as JsonObject ?? throw Bad(what, $"session {ContextLine.Escape(id)} has metadata that is not an object")
             : null;
-        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id) };
+        return new SessionInfo(id, directory, archived, metadata) { Created = CreatedOf(time, what, id), Model = ModelRef(o["model"]) };
     }
 
     /// <summary>
@@ -60,6 +60,29 @@ internal sealed record SessionInfo(string Id, string Directory, bool Archived, J
     /// a track is older (#228). 0 for a session built in code rather than read.
     /// </summary>
     public double Created { get; init; }
+
+    /// <summary>
+    /// The session's model ("provider/model" of a model string, or of a ref {providerID, modelID|id}, as the answer
+    /// holds it), null when it names none: the successor's model falls back to it when the predecessor's newest
+    /// finished assistant message names none (R3's rule, Q8). Kept leniently — every other key of the answer is
+    /// ignored, and so is a model of no known shape.
+    /// </summary>
+    public string? Model { get; init; }
+
+    /// <summary>
+    /// "provider/model" of a model value: the text itself, or a ref {providerID, modelID|id} (or {provider: {id}, id})
+    /// as the create body and the message reads hold it; null when neither shape holds.
+    /// </summary>
+    internal static string? ModelRef(JsonNode? node)
+    {
+        return node switch
+        {
+            JsonValue v when v.TryGetValue(out string? s) && s.Length > 0 => s,
+            JsonObject o => (Str(o, "providerID") ?? (o["provider"] is JsonObject p ? Str(p, "id") : null)) is { Length: > 0 } provider
+                && (Str(o, "modelID") ?? Str(o, "id")) is { Length: > 0 } id ? provider + "/" + id : null,
+            _ => null,
+        };
+    }
 
     /// <summary>
     /// The metadata's <c>track</c> when it is a string (any session may hold any metadata; null otherwise).

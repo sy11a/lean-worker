@@ -62,4 +62,44 @@ internal static class V2AgentFile
 
         V2HomeFiles.WriteAtomic(path, Json.Utf8.GetBytes(Text(provider, model)), V2HomeFiles.Mode600);
     }
+
+    /// <summary>
+    /// Writes the agent file into <paramref name="root"/>'s project scope,
+    /// <c>&lt;root&gt;/.opencode/agent/lean-worker.md</c> — the write the opencode 2 server's per-project agent
+    /// registration reads (measured 2026-12-19: a run whose workspace root is a repository dies server-side with
+    /// <c>Agent not found: "lean-worker"</c> unless this file is there). The shared seam of a run's launch prep
+    /// (<see cref="OpencodeRuntime"/> stages it for the run's own workspace root) and the succeed verb (the
+    /// successor's project scope needs it, spec R7's ladder step 2). Fail loud: a root that is empty, missing, or
+    /// that cannot hold the file refuses with a <see cref="LaunchException"/> (exit 2) naming the path, a model
+    /// outside the line charset refuses before anything is created, and nothing is written in any refused case.
+    /// The file is left in place afterwards (an idempotent overwrite on the next stage). Returns the path written.
+    /// </summary>
+    public static string StageInWorkspace(string root, string? provider, string? model)
+    {
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            throw new LaunchException("the workspace root is empty, so the agent file cannot be staged in the project (the opencode 2 server reads file-form agents from <workspace>/.opencode/agent)");
+        }
+
+        if (!Directory.Exists(root))
+        {
+            throw new LaunchException($"the workspace root {ContextLine.Escape(root)} does not exist, so the agent file cannot be staged in the project: the opencode 2 server reads file-form agents from <workspace>/.opencode/agent");
+        }
+
+        string path = Path.Combine(root, ".opencode", PluginPins.AgentFolder, Name + ".md");
+        // The one text of the agent file (the model line is charset-checked here; a refusal is a LaunchException):
+        // computed before anything is created, so a refused model leaves the root untouched.
+        string text = Text(provider, model);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, text, Json.Utf8);
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
+        {
+            throw new LaunchException($"the agent file {ContextLine.Escape(path)} could not be staged in the workspace root ({ex.GetType().Name}): the opencode 2 server reads file-form agents from <workspace>/.opencode/agent — make the root writable and retry");
+        }
+
+        return path;
+    }
 }

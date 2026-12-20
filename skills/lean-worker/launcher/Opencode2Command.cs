@@ -1,11 +1,13 @@
 // `LeanWorker opencode2 install <version>`, `LeanWorker opencode2 unit [--output <file>]`, `LeanWorker opencode2
-// check` (spec 0.5, S1, V3) and `LeanWorker opencode2 orchestrator` (I2, I3): the operator's commands for the opencode 2
-// server. install fills the v2 home (Opencode2Install); unit prints or writes the systemd user unit (UnitText), and
-// with --sweep-timer prints the daily sweep's timer and service (SweepTimerText, T6); check
+// check` (spec 0.5, S1, V3), `LeanWorker opencode2 orchestrator` (I2, I3) and `LeanWorker opencode2 succeed --track
+// <t>` (spec R7): the operator's and the tick's commands for the opencode 2 server. install fills the v2 home
+// (Opencode2Install); unit prints or writes the systemd user unit (UnitText), and with --sweep-timer prints the
+// daily sweep's timer and service (SweepTimerText, T6); check
 // runs the home and V3 checks without a server (the unit's ExecStartPre), --sweep moving the known tool-scratch
 // entries out of the home first (SweepForHost, #479 follow-up); orchestrator creates an orchestrator's
-// session (OrchestratorCommand). None runs systemctl, starts the binary or prints the password. A refusal exits 2
-// with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
+// session (OrchestratorCommand); succeed re-evaluates the succession signal under the track's succession lock
+// (SuccessionCommand, slice 1: the decision and --dry-run). None runs systemctl, starts the binary or prints the
+// password. A refusal exits 2 with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
 
 using System.Globalization;
 
@@ -19,6 +21,7 @@ internal static class Opencode2Command
                LeanWorker opencode2 unit --sweep-timer
                LeanWorker opencode2 check --home <v2 home> [--sweep]
                LeanWorker opencode2 orchestrator [--track <repo>[/<name>]] [--handoff <path>]
+               LeanWorker opencode2 succeed --track <repo>[/<name>] [--dry-run] [--json]
 
           install <version>   installs an accepted opencode 2 version (opencode-versions.json, built into the launcher)
                               into the v2 home of runtime.json's opencode2 block: the package's integrity checked
@@ -44,6 +47,13 @@ internal static class Opencode2Command
                               else <git root>/.lean-worker/handoff.md) in the git root, and prints the session id and
                               the TUI command <v2 home>/bin/opencode --server <url> -s <id>; refused (exit 2) while
                               the track has a live orchestrator session; starts no binary itself
+          succeed --track <t> the external succession trigger (spec R7, design §3.4; the tick drives it): re-evaluates
+                              the six-part signal under the track's succession lock and decides spawn, skip or refuse.
+                              --dry-run stops at the decision and prints it; --json shapes it for the tick
+                              ({track, decision, reason, predecessor, successor, resume, needsAttention, dryRun});
+                              exit 0 done or skipped, 2 refused (a refusal exits 2 with --json too: the decision object
+                              still prints). Without --dry-run the spawn ladder ships with the next slice: a decision
+                              to spawn refuses (exit 2) until then
         """;
 
     /// <summary>
@@ -54,6 +64,8 @@ internal static class Opencode2Command
     /// and returns the checked version; <paramref name="sweep"/> is the <c>--sweep</c> leg (<see cref="SweepForHost"/>,
     /// run before the check)). <c>orchestrator</c> is <see cref="OrchestratorCommand.RunAsync"/> (its own exit
     /// codes: 0, 2, 8 or 9) with <paramref name="orchestrator"/> as its host (null: <see cref="OrchestratorCommand.ForHost"/>).
+    /// <c>succeed</c> is <see cref="SuccessionCommand.RunAsync"/> (exit 0 done or skipped, 2 refused) on this host —
+    /// it takes no seam here: a test gives its own host through <see cref="SuccessionCommand.RunAsync"/> directly.
     /// <c>unit --sweep-timer</c> prints the sweep's timer and service (<see cref="SweepTimerText.Build"/>) from
     /// <paramref name="sweepTimer"/> (null: <see cref="SweepTimerText.Inputs.ForHost"/>); it reads no runtime.json.
     /// </summary>
@@ -88,6 +100,8 @@ internal static class Opencode2Command
 
                 case "orchestrator":
                     return await OrchestratorCommand.RunAsync(args[1..], output, error, orchestrator).ConfigureAwait(false);
+                case "succeed":
+                    return await SuccessionCommand.RunAsync(args[1..], output, error).ConfigureAwait(false);
                 case "-h" or "--help" or "help":
                     {
                         await output.WriteLineAsync(Usage).ConfigureAwait(false);

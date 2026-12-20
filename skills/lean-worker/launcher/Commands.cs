@@ -215,6 +215,17 @@ internal static class Commands
         }
     }
 
+    /// <summary>
+    /// <c>opencode2 install|unit|check|orchestrator|succeed …</c>: the operator's and the tick's commands for the
+    /// opencode 2 server (Opencode2Command, whose refusals and exits are its own), dispatched here so Program's
+    /// verb switch stays lean. The result stream is flushed first, as every door here does.
+    /// </summary>
+    public static async Task<int> Opencode2Async(string[] args)
+    {
+        await Console.Out.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        return await Opencode2Command.RunAsync(args, Console.Out, Console.Error).ConfigureAwait(false);
+    }
+
     internal static List<StatsRow> StatsRows(IEnumerable<JsonObject> runs)
     {
         return [.. runs.GroupBy(r => (Json.Str(r, "profile") ?? "-", $"{Json.Str(r, "provider") ?? "anthropic"}/{Json.Str(r, "model")}"))
