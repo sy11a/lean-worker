@@ -136,6 +136,28 @@
         "Bash(git log:*)"
       ],
       "maxBudgetUsd": 1
+    },
+    "code-deepseek": {
+      "model": "deepseek/deepseek-chat",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash({build command}:*)",
+        "Bash({test command}:*)",
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(cat:*)",
+        "Bash(pwd)"
+      ],
+      "maxBudgetUsd": 3,
+      "role": "Production code only (DeepSeek subscription writer). Never touches tests; tests are written by a Claude-family worker."
     }
   }
 }
