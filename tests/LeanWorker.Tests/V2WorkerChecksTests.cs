@@ -161,14 +161,33 @@ public sealed class V2WorkerChecksTests : IDisposable
     }
 
     [Fact]
-    public void A_middle_folder_holding_one_is_refused_too()
+    public void A_gitdir_file_naming_no_repository_does_not_stop_the_climb()
     {
+        // #240: `gitdir: /x` names nothing holding HEAD+objects+refs (git rev-parse would say not a repository), so
+        // the climb continues and the plugin folder above the file is refused from below.
         string repo = _dirs.Create("lw-v2c-mid");
         File.WriteAllText(Path.Combine(repo, ".git"), "gitdir: /x\n");
         string deep = Directory.CreateDirectory(Path.Combine(repo, "a", "b")).FullName;
         MakePluginEntry(Path.Combine(repo, "a"), "plugin", "folder");
 
-        _ = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(deep));
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(deep));
+
+        Assert.Contains(Path.Combine(repo, "a", ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_gitdir_file_naming_a_real_git_dir_stops_the_climb()
+    {
+        // #240: a worktree's .git file naming a git dir that holds HEAD+objects+refs is a real git root: the plugin
+        // folder above it is not looked at.
+        string repo = _dirs.Create("lw-v2c-gitfile-repo");
+        RealGit(repo);
+        string above = _dirs.Create("lw-v2c-gitfile-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string wt = Directory.CreateDirectory(Path.Combine(above, "wt")).FullName;
+        File.WriteAllText(Path.Combine(wt, ".git"), "gitdir: " + Path.Combine(repo, ".git") + "\n");
+
+        V2WorkerChecks.RefuseProjectPlugins(wt);
     }
 
     [Fact]
@@ -184,15 +203,18 @@ public sealed class V2WorkerChecksTests : IDisposable
     }
 
     /// <summary>
-    /// A <c>.git</c> folder with an entry (git init's <c>HEAD</c>): a real git root for the climb.
+    /// A real git root for the climb (#240): a <c>.git</c> folder holding <c>HEAD</c>, <c>objects</c> and
+    /// <c>refs</c> — what git init leaves, the folder <c>git rev-parse --show-toplevel</c> answers for.
     /// </summary>
     private static void RealGit(string folder)
     {
         string dotGit = Directory.CreateDirectory(Path.Combine(folder, ".git")).FullName;
         File.WriteAllText(Path.Combine(dotGit, "HEAD"), "ref: refs/heads/main\n");
+        _ = Directory.CreateDirectory(Path.Combine(dotGit, "objects"));
+        _ = Directory.CreateDirectory(Path.Combine(dotGit, "refs"));
     }
 
-    // ---- P3-05 fix round 7: an empty or unreadable .git does not stop the climb ----
+    // ---- #240: only a real git root stops the climb; without one it climbs to the file system root ----
 
     [Theory]
     [InlineData("plugin")]
@@ -247,10 +269,30 @@ public sealed class V2WorkerChecksTests : IDisposable
     }
 
     [Fact]
-    public void Without_a_real_git_root_every_folder_up_to_the_outermost_empty_dot_git_is_checked()
+    public void A_non_empty_dot_git_without_head_does_not_stop_the_climb()
     {
-        // No real .git up to the file system root (the temp root holds none): the fallback covers up to the outermost
-        // skipped (empty) .git, here two folders above the directory, and not the folder above that.
+        // #240, the unit-side pin of HX_V3_project_climb's invalid-git layout (2.4.2 measured to load the probe above
+        // such a .git): entries but no HEAD is no repository; the climb continues to the plugin folder above.
+        string above = _dirs.Create("lw-v2c-invalid");
+        string top = Directory.CreateDirectory(Path.Combine(above, "top")).FullName;
+        string mid = Directory.CreateDirectory(Path.Combine(top, "a")).FullName;
+        string child = Directory.CreateDirectory(Path.Combine(mid, "b")).FullName;
+        string dotGit = Directory.CreateDirectory(Path.Combine(mid, ".git")).FullName;
+        File.WriteAllText(Path.Combine(dotGit, "config"), "[core]\n\trepositoryformatversion = 0\n");
+        File.WriteAllText(Path.Combine(dotGit, "description"), "not a repository: no HEAD\n");
+        MakePluginEntry(top, "plugin", "folder");
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(child));
+
+        Assert.Contains(Path.Combine(top, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Empty_dot_git_folders_do_not_stop_the_climb_it_reaches_a_plugin_above_them()
+    {
+        // #240: an empty .git (the sandbox mask's leftover shape) holds no HEAD, no objects, no refs; the climb
+        // continues past both, and with no real git root up to the file system root (the temp root holds none) it
+        // reaches the plugin folder above them (2.4.2 measured to load the probe there).
         string above = _dirs.Create("lw-v2c-fallback");
         string top = Directory.CreateDirectory(Path.Combine(above, "top")).FullName;
         _ = Directory.CreateDirectory(Path.Combine(top, ".git"));
@@ -259,22 +301,24 @@ public sealed class V2WorkerChecksTests : IDisposable
         string child = Directory.CreateDirectory(Path.Combine(mid, "child")).FullName;
         MakePluginEntry(above, "plugin", "folder");
 
-        V2WorkerChecks.RefuseProjectPlugins(child);
-
-        MakePluginEntry(top, "plugins", "folder");
         LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(child));
 
-        Assert.Contains(Path.Combine(top, ".opencode", "plugins") + " exists", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(Path.Combine(above, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void Without_a_git_root_only_the_directory_itself_is_looked_at()
+    public void Without_a_git_root_the_climb_reaches_a_plugin_folder_planted_above_the_directory()
     {
+        // #240, climb to the file system root when no real git root bounds it (measured: 2.4.2 loads
+        // ~/.opencode/plugin for a session deep under a non-git home, HX_V3_project_climb): the parent's plugin
+        // folder is refused from the child too, not only from the parent itself.
         string parent = _dirs.Create("lw-v2c-nogit");
         MakePluginEntry(parent, "plugin", "folder");
         string child = Directory.CreateDirectory(Path.Combine(parent, "child")).FullName;
 
-        V2WorkerChecks.RefuseProjectPlugins(child);
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(child));
+
+        Assert.Contains(Path.Combine(parent, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
         _ = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(parent));
     }
 

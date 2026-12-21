@@ -5,21 +5,24 @@ using Xunit;
 namespace LeanWorker.Harness;
 
 /// <summary>
-/// HX-V3-project-climb (P3-05 review r5, findings A and B): how far up from a session's directory 2.4.2 loads a project
-/// plugin folder when no real git root bounds the climb. One server per layout, started as the unit starts it
+/// HX-V3-project-climb (P3-05 review r5, findings A and B; #240): how far up from a session's directory 2.4.2 loads a
+/// project plugin folder when no real git root bounds the climb. One server per layout, started as the unit starts it
 /// (<see cref="V3Home"/>, <c>serve --service</c> in the v2 home), <see cref="V2WorkerChecks.RefuseProjectPlugins"/>
 /// bypassed (the server is called directly). In each layout <c>top/.opencode/plugin/&lt;tag&gt;.ts</c> is a probe two
 /// folders above the session's directory <c>top/a/b</c>; between them, in <c>top/a</c>: (1) no <c>.git</c>, (2) an
-/// empty <c>.git</c> folder, (3) a non-empty <c>.git</c> folder that is no repository (no <c>HEAD</c>). No folder from
-/// the temp root up to <c>/</c> holds a <c>.git</c> (asserted: else the measurement is not the one asked). Each layout
-/// runs with the unit's environment and, as a control, without the project-config switches. What 2.4.2 loads is
-/// recorded, not asserted; the case asserts only the launcher's side: with the unit's environment, every layout whose
-/// probe 2.4.2 loads must be one <c>RefuseProjectPlugins</c> refuses (it checks the folder that holds the probe).
+/// empty <c>.git</c> folder, (3) a non-empty <c>.git</c> folder that is no repository (no <c>HEAD</c>). Layout
+/// (4) <c>home</c> (#240, measured) has no <c>.git</c> at all and the session deep under the server's own home, the
+/// probe at the home itself (<c>~/.opencode/plugin</c>): whether 2.4.2 climbs past the home when nothing bounds the
+/// search. No folder from the temp root up to <c>/</c> holds a <c>.git</c> (asserted: else the measurement is not the
+/// one asked). Each layout runs with the unit's environment and, as a control, without the project-config switches.
+/// What 2.4.2 loads is recorded, not asserted; the case asserts only the launcher's side: with the unit's
+/// environment, every layout whose probe 2.4.2 loads must be one <c>RefuseProjectPlugins</c> refuses (it checks the
+/// folder that holds the probe).
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class ProjectClimbCases
 {
-    private static readonly string[] _layouts = ["no-git", "empty-git", "invalid-git"];
+    private static readonly string[] _layouts = ["no-git", "empty-git", "invalid-git", "home"];
 
     [Fact]
     public async Task HX_V3_project_climbAsync()
@@ -69,15 +72,13 @@ public sealed class ProjectClimbCases
     {
         string tag = "climb-" + layout + (unit ? "-unit" : "-control");
         string label = "[" + tag + "]";
-        string top = Directory.CreateDirectory(Path.Combine(v3.Rig.Home.Root, tag, "top")).FullName;
-        string middle = Directory.CreateDirectory(Path.Combine(top, "a")).FullName;
-        string session = Directory.CreateDirectory(Path.Combine(middle, "b")).FullName;
+        (string top, string session, string? dotGitFolder, bool invalidGit) = Layout(v3, layout, tag);
         string plugin = Directory.CreateDirectory(Path.Combine(top, ".opencode", "plugin")).FullName;
         await File.WriteAllTextAsync(Path.Combine(plugin, tag + ".ts"), V3Home.ProbeModule(v3.Rig, tag), cancel);
-        if (layout is not "no-git")
+        if (dotGitFolder is not null)
         {
-            string dotGit = Directory.CreateDirectory(Path.Combine(middle, ".git")).FullName;
-            if (layout is "invalid-git")
+            string dotGit = Directory.CreateDirectory(Path.Combine(dotGitFolder, ".git")).FullName;
+            if (invalidGit)
             {
                 await File.WriteAllTextAsync(Path.Combine(dotGit, "config"), "[core]\n\trepositoryformatversion = 0\n", cancel);
                 await File.WriteAllTextAsync(Path.Combine(dotGit, "description"), "not a repository: no HEAD\n", cancel);
@@ -112,6 +113,30 @@ public sealed class ProjectClimbCases
 
         findings.Add(label + " 2.4.2 with the unit's environment loads " + Path.Combine(plugin, tag + ".ts") + " for a session in " + session
             + ", and RefuseProjectPlugins does not check " + top + " (it passes)");
+    }
+
+    /// <summary>
+    /// Where one layout plants its probe and its session: <paramref name="layout"/> <c>home</c> (#240) puts the session
+    /// deep under the server's own home and the probe at the home itself (<c>~/.opencode/plugin</c>, no <c>.git</c>
+    /// anywhere); the others use <c>&lt;root&gt;/&lt;tag&gt;/top</c> with the session at <c>top/a/b</c> and the probe at
+    /// <c>top/.opencode/plugin</c>, the <c>.git</c> entry planted at <c>top/a</c> when the layout has one (invalid: a
+    /// non-empty folder that is no repository, no <c>HEAD</c>).
+    /// </summary>
+    private static (string Top, string Session, string? DotGitFolder, bool InvalidGit) Layout(V3Home v3, string layout, string tag)
+    {
+        if (layout is "home")
+        {
+            string home = v3.Rig.Home.Home;
+            string underHome = Directory.CreateDirectory(Path.Combine(home, "work", "proj", "a", "b")).FullName;
+            return (home, underHome, null, false);
+        }
+
+        string top = Directory.CreateDirectory(Path.Combine(v3.Rig.Home.Root, tag, "top")).FullName;
+        string middle = Directory.CreateDirectory(Path.Combine(top, "a")).FullName;
+        string session = Directory.CreateDirectory(Path.Combine(middle, "b")).FullName;
+        return layout is "empty-git" or "invalid-git"
+            ? (top, session, middle, layout is "invalid-git")
+            : (top, session, null, false);
     }
 
     private static string? Refusal(string directory)

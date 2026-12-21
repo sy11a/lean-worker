@@ -2190,9 +2190,13 @@ path rides):
   edit action, in `.git` or `.opencode`, and whenever the session's floor, evaluated again in the guard (`*` any
   text, `?` one character, last match wins), says deny. D16 (plan section 9): a v2 worker launch also refuses (exit
   2) when its working directory, the run's worktree, or a folder above either up to its git root holds
-  `.opencode/plugin` or `.opencode/plugins` (the climb stops at the first `.git` entry, except an empty or unlistable
-  `.git` folder, such as the sandbox mask's leftover mount point, which git skips too; with no other `.git` above,
-  every folder up to the outermost skipped one is checked), and when `GET /api/plugin` lists a local plugin outside the version's
+  `.opencode/plugin` or `.opencode/plugins` (the climb stops only at a real git root — a `.git` folder holding
+  `HEAD`, `objects` and `refs`, or a gitdir file naming a folder that holds them, the folder `git rev-parse
+  --show-toplevel` answers for (#240); any other `.git` entry — empty (the sandbox mask's leftover mount point),
+  non-empty but no repository (no `HEAD`), a gitdir file naming nothing, one that cannot be read — does not stop it:
+  2.4.2's own search skips such entries too and was measured (HX_V3_project_climb, #240) to climb past them and past
+  the session's home to the file system root (it loads `~/.opencode/plugin` for a session deep under a non-git home),
+  so with no real git root above every folder up to `/` is checked), and when `GET /api/plugin` lists a local plugin outside the version's
   pinned folders or a plugin of any source type but `builtin` and `local`; v1's floor denies edits of `.opencode`
   and every bash command naming `.opencode/plugin` (a list, not a boundary: v2's check after the run is; v2's floor
   keeps the same deny as its twin, #236, section 8a). Stated

@@ -59,42 +59,32 @@ internal static class V2WorkerChecks
     private static readonly TimeSpan _bwrapTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// D16 item 1: refuses when <paramref name="directory"/> or a folder above it, up to and including the first that
-    /// holds <c>.git</c> (its git root; without one, only <paramref name="directory"/>), holds
-    /// <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included). An empty <c>.git</c> folder (the
-    /// mount point the tool-shell sandbox's mask leaves behind, <see cref="FloorV2.IsEmptyFolder"/>) or one that cannot
-    /// be listed does not stop the climb: git, and so opencode's project root, skips a <c>.git</c> that is no repository
-    /// and climbs on, so stopping there would leave a parent's plugin folder unchecked (fail closed: more folders
-    /// checked). When no folder above holds a real <c>.git</c>, the check still covers every folder up to the outermost
-    /// skipped one (a tool that does take any <c>.git</c> entry as the root would stop there).
+    /// D16 item 1: refuses when <paramref name="directory"/> or a folder above it, up to and including the first real
+    /// git root, holds <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included). A real git
+    /// root (#240) is a <c>.git</c> folder holding <c>HEAD</c>, <c>objects</c> and <c>refs</c>, or a gitdir file
+    /// naming a folder that holds them — the folder <c>git rev-parse --show-toplevel</c> answers for. Any other
+    /// <c>.git</c> entry — an empty folder (the mount point the tool-shell sandbox's mask leaves behind,
+    /// <see cref="FloorV2.IsEmptyFolder"/>), a non-empty folder or a gitdir file that is no repository, one that
+    /// cannot be read — does not stop the climb: git, and so 2.4.2's project-plugin search (measured,
+    /// <c>HX_V3_project_climb</c>), skips a <c>.git</c> that is no repository and climbs on, measured on to the file
+    /// system root, the session's home included (2.4.2 loads <c>~/.opencode/plugin</c> for a session deep under a
+    /// non-git home), so when no folder above holds a real git root every folder up to <c>/</c> is checked (fail
+    /// closed: more folders checked).
     /// </summary>
     public static void RefuseProjectPlugins(string directory)
     {
         ArgumentNullException.ThrowIfNull(directory);
         string? current = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         List<string> folders = [];
-        int skipped = 0;
         while (current is not null)
         {
             folders.Add(current);
-            string dotGit = Path.Combine(current, ".git");
-            EntryType? type = PluginPins.Entry(dotGit)?.Type;
-            if (type is not null && (type is not EntryType.Directory || FloorV2.IsEmptyFolder(dotGit) is false))
+            if (IsGitRoot(current))
             {
                 break;
             }
 
-            if (type is not null)
-            {
-                skipped = folders.Count;
-            }
-
             current = Path.GetDirectoryName(current);
-        }
-
-        if (current is null)
-        {
-            folders = folders.GetRange(0, Math.Max(skipped, 1));
         }
 
         foreach (string folder in folders)
@@ -108,6 +98,73 @@ internal static class V2WorkerChecks
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="folder"/> is a real git root for the climb (<see cref="RefuseProjectPlugins"/>, #240):
+    /// its <c>.git</c> is a folder holding <c>HEAD</c>, <c>objects</c> and <c>refs</c>, or a gitdir file naming a
+    /// folder that holds them — the folder <c>git rev-parse --show-toplevel</c> answers for. Any other entry (a
+    /// symlink, another kind, one that cannot be read) is no root: the climb continues (fail closed).
+    /// </summary>
+    private static bool IsGitRoot(string folder)
+    {
+        string dotGit = Path.Combine(folder, ".git");
+        return EntryTypeOf(dotGit) switch
+        {
+            EntryType.Directory => HoldsRepository(dotGit),
+            EntryType.Regular => GitDirFileTarget(dotGit) is { } gitDir && HoldsRepository(gitDir),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// The kind of <paramref name="path"/> (lstat, no link followed), or null when it is missing or cannot be
+    /// examined (<see cref="PluginPins.Entry"/> wraps the read error): no root, the climb continues (fail closed).
+    /// </summary>
+    private static EntryType? EntryTypeOf(string path)
+    {
+        try
+        {
+            return PluginPins.Entry(path)?.Type;
+        }
+        catch (LaunchException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The folder the gitdir file <paramref name="dotGit"/> names (<c>gitdir: &lt;path&gt;</c>, resolved as
+    /// <see cref="FloorV2.LinkedGitDir"/> resolves it), or null when the file cannot be read or names no path: no
+    /// root, the climb continues.
+    /// </summary>
+    private static string? GitDirFileTarget(string dotGit)
+    {
+        string text;
+        try
+        {
+            text = File.ReadAllText(dotGit).Trim();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        return text.StartsWith("gitdir:", StringComparison.Ordinal)
+            ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(text["gitdir:".Length..].Trim(), Path.GetDirectoryName(dotGit)!))
+            : null;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="gitDir"/> holds a repository's marks (#240): <c>HEAD</c> a regular file,
+    /// <c>objects</c> and <c>refs</c> folders — the in-process shape of a folder <c>git rev-parse --show-toplevel</c>
+    /// answers for; an entry that cannot be examined is no mark (the climb continues).
+    /// </summary>
+    private static bool HoldsRepository(string gitDir)
+    {
+        return EntryTypeOf(Path.Combine(gitDir, "HEAD")) is EntryType.Regular
+            && EntryTypeOf(Path.Combine(gitDir, "objects")) is EntryType.Directory
+            && EntryTypeOf(Path.Combine(gitDir, "refs")) is EntryType.Directory;
     }
 
     /// <summary>
