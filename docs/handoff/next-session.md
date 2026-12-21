@@ -56,18 +56,22 @@
   evidence (#481 NU1301, #479 wrapUpAt, #469 host-dependent reds — all green in the current lanes),
   and #466 closed completed (the fix landed 6c9cc85). Final state: 35 open needs-decision, ALL
   classed (25 batch / 3 operator / 7 decision:do variants), 0 unclassed.
-- **MINTED ROUND: #240 (the oldest decision:do)** — RefuseProjectPlugins' climb is shorter than
-  2.4.2's project-plugin search; the writer brief is `.lean-worker/inbox/oc2-240-writer/task.md`, the
-  writer leg launched on `code-deepseek` (the rule's first use). Shape: the climb stops at a real git
-  root (`rev-parse --show-toplevel` or `.git` with HEAD+objects+refs) else to `/` — BUT the stop rule
-  is settled by MEASUREMENT first (does 2.4.2 load `~/.opencode/plugin` for a non-git home? the
-  harness case gains the layout), the refusal pins re-owned, the spec's V3 paragraph amended. Next:
-  the tests leg (Claude-family lane), review, acceptance, merge — the standing loop.
-- The queue after #240: the remaining decision:do set in age order (#337 the shell-timeout background
-  behavior, #374 the ContinueFrom printed lines, #392 the v1 first-launch tax, #437 the nightly
-  GateTrustLoop tamper row — each minted when the lane frees), then the batch packs by area when 5-8
-  share one; the operator-gated lanes unchanged (#491 slices + the deploy train with the
-  provider-block MUST, #492's timer/probe/push).
+- **LANDED ROUND: #240** (62b8e9b + the review follow-ups 36663de; the outcome comment
+  issuecomment-7926560843) — RefuseProjectPlugins' climb matches 2.4.2's project-plugin search: real
+  git roots only (HEAD shape + objects/refs, **commondir answers a linked worktree's gitdir**),
+  gitdir files parsed per git's read_gitfile (strict prefix, first line, one bounded read), else the
+  climb runs to `/`; the home-inclusion caution resolved by MEASUREMENT (2.4.2 loads
+  `~/.opencode/plugin` for a non-git-home session — the refusal matches the real search; review
+  ruling: correct-and-loud, no carve-out). V2WorkerChecksTests 72/72, the harness case green,
+  acceptance **10574/10576 + the 2 known #487, 0 skipped**. The writer leg was killed by a server
+  restart before its wrap-up — the deliverable was verified and carried by the orchestrator (its
+  out-of-scope profiles.json model edit REVERTED: deepseek-flash is not a real model).
+- **THE QUEUE (decision:do, age order)**: #337 (2.4.2's shell-call timeout moves it to a background
+  shell — a behavior port), #374 (ContinueFrom's printed lines), #392 (the v1 first-launch tax),
+  #437 (the nightly GateTrustLoop tamper row) — each minted when the lane frees; then the batch packs
+  by area when 5-8 share one. The operator-gated lanes unchanged (#491 slices + the deploy train with
+  the provider-block MUST, #492's timer/probe/push); the decisions pending: the #487 brief, the
+  DeepSeek key for the fleet runtime, ms-playwright/V3, item 6, Q9–Q11.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
