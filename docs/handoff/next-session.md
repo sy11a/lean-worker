@@ -1,6 +1,6 @@
 # Handoff — 2026-12-21 ~14:35 CET (#492 watchdog LANDED ce0829d; #491 remaining slices are operator-gated; THIS session carries a reloadFailed park)
 
-- HEAD 5ab9ad3 on local master, ahead of origin by 33 (unpushed). The tree is clean. This session
+- HEAD 6c9cc85 on local master, ahead of origin by 35 (unpushed). The tree is clean. This session
   landed: the #490 train (71de1fc, closed), #491 slice 0 (192e480), slice 1 (d2e68c2) + its live gate
   PASSED (3fcfb70), slice 6 (9294c5a, plugin obligations), **#488 closed at 49a8aa2**, **#487's
   TrackLease set 13 → 2 failures** (6c0613f; 11 were a TEST FIXTURE GAP), **#491 slice-1's two open
@@ -20,6 +20,23 @@
   (an alive holder with an unreadable run status.json → the built Judge refuses `in flight`, the test
   expects `unjudgeable` + `no readable status.json`; fail-closed either way) — needs-decision on
   #487 with the corrected found-list. #492's verdict: issuecomment-7912930620.
+- **#466 LANDED at 6c9cc85 (2026-12-21 evening)**: automations off in the shipped v2 posture — the
+  installer writes `"automations": false` (the off-keys block's fourth member), the V3 check refuses
+  the key absent or not-exactly-false (the absent-key home IS the defect), and the harness case
+  measures BOTH postures on the fetched 2.4.2: with the key the automation create answers 403
+  ForbiddenError "Automations are disabled…", without it the same create succeeds (the control,
+  deleted at once; the 403 pinned by status+_tag, not the human wording). 8 pinned rows re-owned, the
+  value theory 40 rows, no re-enable route in the pinned openapi. Writer→review loop, review
+  APPROVE-with-follow-ups (the three mechanical follow-ups applied: the airtight finally-retry, the
+  status+_tag pin, the stale V3PinsCases comment). Verdict: issuecomment-7919483627. Acceptance:
+  **10567/10569 + the 2 known #487, 0 skipped** (clean env, fresh build).
+- **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
+  `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
+  block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
+  the provider block → only then allow unit starts/runs. Until install lands the key, the new check
+  refuses STARTS, v2 RUNS, and STATUS reads (the check sits in `ExecStartPre=` and
+  `Restart=on-failure` re-runs it — a crashed server stays down; `ConnectAsync` and `status` check on
+  every call). Rides the same train as the plugin 1.2.1 deploy.
 - **THIS SESSION'S STATE**: the reload plugin parked this orchestrator session `reloadFailed`
   (successor-create failed at the context line; the park is by design — the plugin abandons and never
   succeeds this session; the operator drives it directly, which is what happened). The park stays in
@@ -44,14 +61,13 @@
   worker's mid-run `permission:`/`tools:` additions to the staged agent file); Q9–Q11 (the primary
   path's flag; the keep-handoff default; the revert-restart bound); the relay-gemini outage (2026-12-20
   17:32).
-- The lane per the operator's sequencing (2026-12-21): **#492 LANDED** — the remaining gates are the
-  operator's: (1) install + enable the timer (the header steps: cp to `~/.config/systemd/user/`,
-  `daemon-reload`, `enable --now oc2-steer-on-quiet.timer`); (2) the live fleet-server POST probe;
-  (3) push (master local-only). The server/plugin root-cause stays in #492 as follow-up. **#491's
-  remaining slices are next and are ALL operator-gated** (the plugin 1.2.1 deploy → the
-  `HX-R9-plugin-obligations` live gate → the tick integration in sessionctl → live enable; design
+- The lane per the operator's sequencing (2026-12-21): **#492 LANDED** (the timer enable, the live
+  probe, push remain the operator's) **and #466 LANDED** (the automations-off posture + the
+  DEPLOY-SEQUENCE MUST above). **The operator-gated deploy train now carries both**: the plugin 1.2.1
+  deploy + the config reseed (snapshot → install → re-add provider → starts) → the
+  `HX-R9-plugin-obligations` live gate → the tick integration in sessionctl → live enable (design
   §3.5 — never deploy unilaterally). Behind that: #487's 2 remainders (the judging-order decision —
-  one small round once ruled); then the standing backlog.
+  one small round once ruled); then the standing backlog (#462/#460, the epics).
 - Recipes: launch a worker from an opencode2-hosted session with the scrubbed env (`env
   HOME=/home/admin XDG_CONFIG_HOME=/home/admin/.config XDG_DATA_HOME=/home/admin/.local/share
   XDG_STATE_HOME=/home/admin/.local/state XDG_CACHE_HOME=/home/admin/.cache
