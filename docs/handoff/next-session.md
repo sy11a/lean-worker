@@ -29,7 +29,14 @@
   value theory 40 rows, no re-enable route in the pinned openapi. Writer→review loop, review
   APPROVE-with-follow-ups (the three mechanical follow-ups applied: the airtight finally-retry, the
   status+_tag pin, the stale V3PinsCases comment). Verdict: issuecomment-7919483627. Acceptance:
-  **10567/10569 + the 2 known #487, 0 skipped** (clean env, fresh build).
+  **10567/10569 + the 2 known #487, 0 skipped** (clean env, fresh build). #466's two endorsed
+  non-blocking doc gaps landed at 388d9bf (the usage text names all four off keys;
+  HarnessHome.WriteConfig loudly NOT a V3 shape). **#487 dropped 2 → 1** at 978734a (a THIRD fixture
+  artifact: the second direct-write helper WriteRawLease had the same missing-folder gap) — the one
+  genuine remainder now has its DECISION BRIEF on the issue (issuecomment-7921858137): the built
+  order (alive + unreadable status → in-flight refusal) is the more accurate judge; recommended: keep
+  it + enrich RefuseInFlight's message with the unreadable-status note, re-own the test — one small
+  round once ruled.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
