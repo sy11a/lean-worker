@@ -5636,7 +5636,7 @@ test("R9 revert: a steer IN FLIGHT during a revert does not re-mark the cleared 
   eq([r.steers.length, r.steers[1]?.id, r.state(id).steered], [2, saltedIdOf(id, "line", newRow), true], "the new life's steer is sent under the regenerated key")
 })
 
-test("R9 keys: the line steer is salted with the oldest row (the marker's salting rides the re-owned reloadFailed cases), the successor's prompt (a fresh successor's life) stays unsalted", async () => {
+test("R9 keys: the line steer is salted with the oldest row (the marker's own pin is k9b), the successor's prompt (a fresh successor's life) stays unsalted", async () => {
   const id = "k9a"
   const r = await atLine({ id })
   const row = firstRowOf(id)
@@ -5645,6 +5645,76 @@ test("R9 keys: the line steer is salted with the oldest row (the marker's saltin
   await fire(r, id)
   await r.drive(id)
   eq(promptsTo(r, successorIdOf("repo", id, 2)).map((s: any) => s.id), [idHash(successorIdOf("repo", id, 2), "succession")], "the prompt stays unsalted")
+})
+
+// The r2b follow-up's dedicated pin: the MARKER the plugin posts (not the re-owned one it matches) carries the
+// life's salted id — the no-handoff park of an unfired drive past the wait posts it.
+test("R9 keys: the reloadFailed marker is POSTED under the life's salted id (its own pin, not riding the re-owned cases)", async () => {
+  const id = "k9b"
+  const q = await atLine({ id, failureWaitMs: 1000 })
+  const row = firstRowOf(id)
+  q.clock = 1000 + 5000
+  await q.drive(id)
+  expect(q.steers.some((s: any) => s.sessionID === id && s.id === saltedIdOf(id, "reloadFailed", row)), "the marker under the salted id: " + q.steers.map((s: any) => s.id).join(" | "))
+  expect(saltedIdOf(id, "reloadFailed", row) !== idHash(id, "reloadFailed"), "the salted marker id differs from the unsalted one")
+})
+
+// The r2b follow-up's direct pins: clearLife clears the HELD failure and the shared marks — the fields read
+// directly, not only through their effects.
+test("R9 revert: clearLife clears a HELD failure directly (a step-read block whose cached step the empty read collapses; unblocked, no failure again)", async () => {
+  const id = "c9g"
+  const r = await make()
+  r.serveSessions()
+  r.deliver = true
+  r.orchestrator(id, { run: id })
+  // A listing with no finished step: no failure yet, but the life's anchor is on the user row.
+  r.msgs.set(id, [user("msg_u0")])
+  await r.check(id)
+  eq([r.state(id).cause, r.state(id).fill], [null, null], "no step, no failure; the anchor recorded")
+  // A step event the read does not hold: a HELD step-read failure (the cached step is the event's).
+  await r.event("msg_ghost", tok(82000), id)
+  await r.check(id)
+  eq(r.state(id).cause, "step-read", "the held failure")
+  // The revert on the CHECK read: the held failure goes with the life, the state unblocks.
+  r.msgs.set(id, [])
+  await r.check(id)
+  eq(collapsedLogged(r, id, "the history emptied"), 1, "the collapse's log")
+  eq([r.state(id).cause, r.state(id).fill, r.state(id).steered], [null, null, false], "the held failure cleared with the life")
+  await r.allowed("read", { filePath: join(fx.worktree, "a.cs") }, id)
+})
+
+test("R9 revert: clearLife clears the shared decided/successor marks directly (the decision only in the marks; the pending sweep and the park kept, no second cause)", async () => {
+  const id = "c9h"
+  const { r } = await decidedByA(id, true, false)
+  const marks = (globalThis as any)[SUCCESSIONS_KEY].get(id)
+  expect(marks.decided !== null && marks.triggerAt !== null && marks.successor !== null, "the decision and its clocks hold in the shared marks")
+  const before = posts(r).length
+  // The revert on the CHECK read (a sweeping drive would take the sweep path): the marks cleared to the field.
+  r.msgs.set(id, [])
+  await r.check(id)
+  eq(collapsedLogged(r, id, "the history emptied"), 1, "the collapse's log")
+  eq([marks.decided, marks.successor, marks.successorAt, marks.triggerAt, marks.firstStepSeen, marks.rereadFailedAt, marks.sweepSince, marks.sweepOpen], [null, null, null, null, false, null, null, null], "the shared marks cleared with the life")
+  eq([marks.sweep, r.state(id).reloadFailed, r.state(id).cause], [true, true, null], "the pending sweep and the park kept (a decided R4 outlives a revert)")
+  eq(posts(r).length, before, "no new succession spawned")
+})
+
+// The r2b follow-up's cross-validation (the hold vs LEAN_WORKER_RELOAD_WAIT_SECONDS): a CONFIGURED hold at or above
+// the wait is refused loudly at the setup, and overdue's successor-create decision then waits one tick cadence past
+// the hold — a drive that fails mid-window parks nothing (on the raw wait it parked mid-window). A wait above the
+// hold is left alone; an unconfigured hold changes nothing (the R4 stall pins stay the judge of that).
+test("R9 hold: a CONFIGURED hold at or above the wait is refused loudly and successor-create parks nothing mid-window; a wait above the hold is left alone", async () => {
+  const id = "h9c"
+  const r = await atLine({ id, holdMs: 60000, failureWaitMs: 1000 })
+  expect(logged(r, "is at or above R4's wait 1 seconds") === 1, "the cross-check's loud log: " + r.logs.join(" | "))
+  expect(logged(r, "its decision waits 90 seconds (the hold + one tick cadence)") === 1, "the raised patience: " + r.logs.join(" | "))
+  await fire(r, id)
+  await r.drive(id)
+  expect(heldLogged(r) > 0, "the spawn is held")
+  stall(r, id, successorIdOf("repo", id, 2), "its messages", true)
+  await stalledDrive(r, id, 6000)
+  eq([r.state(id).cause, r.state(id).reloadFailed, r.updates.length], ["line", false, 0], "no successor-create mid-window (5 s in: past the raw wait, inside the hold)")
+  const q = await atLine({ id: "h9c2", holdMs: 60000, failureWaitMs: 91000 })
+  expect(logged(q, "is at or above R4's wait") === 0, "no cross-check log above the hold: " + q.logs.join(" | "))
 })
 
 for (const [name, fn] of cases) {

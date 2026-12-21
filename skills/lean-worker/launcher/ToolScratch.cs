@@ -58,7 +58,10 @@ internal static class ToolScratch
     /// <summary>
     /// Refuses (<see cref="LaunchException"/>) a scratch root that is, or sits inside, the v2 home or one of the v1
     /// folders the home is guarded against: the home check would refuse the scratch the next start, and a v1 folder
-    /// is not the launcher's to fill.
+    /// is not the launcher's to fill. The under-test is <see cref="ResolvedPath.IsAtOrUnder"/> (one helper, both
+    /// sides real paths): the hand-rolled prefix compare it replaces diverged on the file system root — a guard of
+    /// <c>/</c> trimmed to a <c>//</c> prefix that no absolute path starts with, so a root <i>inside</i> such a
+    /// guard passed while a root <i>at</i> it refused.
     /// </summary>
     public static void RefuseInside(string root, V2Home home)
     {
@@ -67,7 +70,7 @@ internal static class ToolScratch
         foreach ((string folder, string what) in new[] { (home.Root, "the v2 home") }.Concat(home.GuardedV1Folders.Select(f => (f, "a v1 folder"))))
         {
             string other = ResolvedPath.Of(Path.GetFullPath(folder));
-            if (string.Equals(real, other, StringComparison.Ordinal) || real.StartsWith(Path.TrimEndingDirectorySeparator(other) + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            if (ResolvedPath.IsAtOrUnder(real, other))
             {
                 throw new LaunchException($"the tool-scratch root {ContextLine.Escape(root)} is inside {what} {ContextLine.Escape(folder)}; choose a root outside the v2 home and the v1 folders ({Variable})");
             }

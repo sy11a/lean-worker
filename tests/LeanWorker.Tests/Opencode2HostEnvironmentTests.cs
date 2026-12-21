@@ -211,6 +211,30 @@ public sealed class Opencode2HostEnvironmentTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(_rig.Home, "scratch")));
     }
 
+    [Theory]
+    [InlineData("swept")]
+    [InlineData("swept/.cache")]
+    public async Task Sweep_refuses_a_pre_planted_link_on_the_destination_path_and_moves_nothingAsync(string linkPath)
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        string goBuild = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "go-build")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(goBuild, "sentinel"), "x", TestContext.Current.CancellationToken);
+        string outside = Directory.CreateDirectory(Path.Combine(_rig.Base, "outside")).FullName;
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(scratch, linkPath))!);
+        _ = Directory.CreateSymbolicLink(Path.Combine(scratch, linkPath), outside);
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => Opencode2Command.SweepForHost(_rig.Home));
+
+        Assert.Contains("is not under the tool-scratch root " + scratch, ex.Message, StringComparison.Ordinal);
+        Assert.Contains("nothing is moved through a link", ex.Message, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(goBuild), "the entry stays in the home");
+        Assert.Equal("x", await File.ReadAllTextAsync(Path.Combine(goBuild, "sentinel"), TestContext.Current.CancellationToken));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(outside, "go-build", SearchOption.AllDirectories));
+    }
+
     [Fact]
     public async Task Sweep_on_the_host_refuses_a_home_that_is_not_runtime_jsonsAsync()
     {

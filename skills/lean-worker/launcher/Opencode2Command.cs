@@ -40,7 +40,9 @@ internal static class Opencode2Command
                               runtime.json's v2 home; exit 0 or 2. With --sweep the known tool-scratch entries
                               (.dotnet, .nuget at the root; go, goimports, go-build, uv, uv-cache, uv-rust under
                               .config and .cache; Microsoft, lean-worker under .cache) are moved (never deleted)
-                              into the tool-scratch root first (LEAN_WORKER_TOOL_SCRATCH, else the state directory),
+                              into the tool-scratch root first (the hand run reads LEAN_WORKER_TOOL_SCRATCH from
+                              its own environment: export it set to the unit's pinned root, else the sweep takes
+                              the state directory's tool-scratch),
                               then the check runs as without the flag.
           orchestrator        starts an orchestrator: after the checks of a v2 launch (exit 2, 8 or 9), creates its
                               session on the server (track: --track, else the repository's name; handoff: --handoff,
@@ -233,13 +235,18 @@ internal static class Opencode2Command
     /// home root's <see cref="PluginPins.DotnetScratch"/>, <c>.config/</c>'s <see cref="PluginPins.ToolScratchFolders"/>
     /// and <c>.cache/</c>'s <see cref="PluginPins.CacheToolScratch"/>. Each entry is moved
     /// (never deleted) only when it is a folder and the destination does not exist yet; anything else is left in
-    /// place for the check that follows to judge. The scratch root is created when missing.
+    /// place for the check that follows to judge. Before each move the destination is resolved
+    /// (<see cref="ResolvedPath.Of"/>, the <see cref="ToolScratch.RefuseInside"/> shape) and refused unless it still
+    /// lands under the resolved scratch root: a link pre-planted at <c>swept/</c> or <c>swept/&lt;origin&gt;/</c>
+    /// would otherwise carry the <see cref="Directory.Move"/> to its target outside the scratch root. The scratch
+    /// root is created when missing.
     /// </summary>
     public static string SweepForHost(string expectedHome)
     {
         V2Home home = HomeForHost(expectedHome);
         string root = ToolScratch.RootForHost();
         ToolScratch.RefuseInside(root, home);
+        string realRoot = ResolvedPath.Of(Path.GetFullPath(root));
         Directory.CreateDirectory(root);
         List<string> moved = [];
         List<string> kept = [];
@@ -275,6 +282,15 @@ internal static class Opencode2Command
                 else
                 {
                     string destination = Path.Combine(root, ToolScratch.SweptFolder, origin, name);
+                    // The per-destination RefuseInside shape (a link pre-planted at swept/ or swept/<origin>/ would
+                    // otherwise carry the move to its target outside the scratch root): resolved, the destination
+                    // must still be at or under the resolved root, else the sweep refuses (fail closed, nothing moved).
+                    string realDestination = ResolvedPath.Of(Path.GetFullPath(destination));
+                    if (!ResolvedPath.IsAtOrUnder(realDestination, realRoot))
+                    {
+                        throw new LaunchException($"the sweep destination {ContextLine.Escape(destination)} (real path {ContextLine.Escape(realDestination)}) is not under the tool-scratch root {ContextLine.Escape(root)} (real path {ContextLine.Escape(realRoot)}); remove the symlink there and run the sweep again (nothing is moved through a link)");
+                    }
+
                     _ = Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                     Directory.Move(path, destination);
                     moved.Add($"{origin}/{name}");

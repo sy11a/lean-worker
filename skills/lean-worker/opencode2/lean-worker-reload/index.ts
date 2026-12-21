@@ -109,7 +109,9 @@
 //    (MAX_HANDOFF_BYTES at most, a regular file). Until then the session stays blocked.
 // 8b. R9's arbitration (the plugin-obligations slice, #491): the spawn HOLDS for the config-bounded window after the
 //    handoff write and turn end (LEAN_WORKER_RELOAD_HOLD_SECONDS, 90 s = three of the tick's 30 s cadences by
-//    default; the invariant tick latency + ride-out < hold refuses a smaller window, holdOf) — a spawn gate that sets
+//    default; the invariant tick latency + ride-out < hold refuses a smaller window, holdOf; and a CONFIGURED hold
+//    at or above R4's wait is refused too — it would park successor-create mid-window, so the decision waits one
+//    tick cadence past the hold, loudly logged, 10.) — a spawn gate that sets
 //    no clock R7 reads — and while a staged boundary (the session row's `revert`) holds it; a held drive decides NO
 //    `no-handoff` park. EVERY drive and check read tests R9's revert detection first: the COLLAPSED-LISTING signal
 //    (the history emptied, or the oldest-row id changed, whatever its type, from the life the state was built for —
@@ -151,7 +153,10 @@
 //    session holds the successor's id that is not this one's successor), successor-first-step (no finished step
 //    within FAILURE_WAIT_MS of the successor's time.created, or a failed one). The wait is FAILURE_WAIT_MS, or
 //    LEAN_WORKER_RELOAD_WAIT_SECONDS of the server's environment (an integer 5..600; anything else is the default and
-//    a log line). A drive whose read fails (the predecessor, its messages, the successor or its messages) counts against
+//    a log line), and it must outlast a CONFIGURED hold (8b): with the hold at or above the wait, overdue's
+//    successor-create decision waits one tick cadence past the hold (loudly logged at the setup), else a drive
+//    failing mid-window parks successor-create before the spawn's window closes. A drive
+//    whose read fails (the predecessor, its messages, the successor or its messages) counts against
 //    the clock of where the succession stands: successor-first-step from the successor's time.created once it was
 //    confirmed, successor-create from the trigger once seen, no-handoff from the line steer before; past it that cause
 //    is decided as above, so a server that keeps failing a read never holds the session blocked for longer. The hooks'
@@ -165,8 +170,8 @@
 //    globalThis, shared by every instance and every reload in the server process (M1' a). A session at its line anew
 //    whose marks hold no successor, no decided cause and no sweep gets its clocks reset (#304). After the last failed create
 //    a successor read goes on with it (m4); a session read as a non-orchestrator loses its state and block (M4). On
-//    any (#290): first the reloadFailed marker, a synthetic steer with the fixed id steerId(predecessor,
-//    "reloadFailed") and a fixed text naming the cause (bounded; a failed post is logged and the session unblocked all
+//    any (#290): first the reloadFailed marker, a synthetic steer with the life's salted id (saltedSteerId with
+//    FAILED_KEY, 8b; the plain steerId(predecessor, "reloadFailed") before R9 (a)) and a fixed text naming the cause (bounded; a failed post is logged and the session unblocked all
 //    the same; #328 m1: while it is in flight a shared "posting" mark keeps every other caller in this process from
 //    adopting the decision first); then the predecessor is unblocked; then its metadata is re-read and written whole with reloadFailed
 //    {at (ISO time), cause} (ctx.session.update replaces the metadata, HX-M7-plugin-api; PATCH /api/session/<id>
@@ -196,7 +201,8 @@
 //    as its own write (retried by whichever instance drives while the metadata lacks reloadFailed), never a second
 //    cause. A failing write never holds the sweep back; a failing sweep never keeps an instance blocked.
 // 11. #279: while no successor exists, a drive whose read shows the turn ended (the newest message an `idle` one) and the
-//    line steer's id not listed posts the line steer again with the same id (to an idle session it starts one call),
+//    line steer's id not listed posts the line steer again with the same id (the life's salted line id, 8b; to an idle
+//    session it starts one call),
 //    at most once per REPOST_WAIT_MS per instance; listed means delivered, nothing to do.
 // 12. R5: session.hook("compaction") gets the compaction model request (sessionID, model, system, messages, options,
 //    agent, tools: HX-M7-plugin-api d). 2.4.2 ignores a `summary` set there: the summary model call still runs, and the
@@ -795,7 +801,10 @@ const waitText = (ms: number): string => ms % 60000 === 0 ? `${ms / 60000} minut
 // R9's arbitration hold from the server's environment (HOLD_VARIABLE): whole seconds within 1..HOLD_MAX_SECONDS;
 // unset is the default (HOLD_DEFAULT_MS, three of the tick's 30 s cadences). The invariant (see HOLD_FLOOR_MS):
 // tick latency + ride-out < hold — a window below the floor (60 s: one missed census pass + the verb's ride-out)
-// cannot cover the verb's triple and is REFUSED: the default is kept and the problem logged loudly.
+// cannot cover the verb's triple and is REFUSED: the default is kept and the problem logged loudly. A second
+// relation is cross-checked where both numbers are known (the setup): a CONFIGURED hold at or above R4's
+// succession wait (LEAN_WORKER_RELOAD_WAIT_SECONDS) would let a failed drive park successor-create mid-window;
+// there the decision waits one tick cadence past the hold, loudly (10.).
 const holdOf = (raw: string | undefined): { ms: number; problem: string | null } => {
   if (raw === undefined) return { ms: HOLD_DEFAULT_MS, problem: null }
   if (!/^[0-9]{1,6}$/.test(raw)) return { ms: HOLD_DEFAULT_MS, problem: `${HOLD_VARIABLE} ${JSON.stringify(clean(raw, 40))} is not a whole number of seconds` }
@@ -1369,11 +1378,22 @@ const setup = async (ctx: any) => {
   // R9's arbitration hold (the plugin-obligations slice): a test's seam, else the server's environment
   // (HOLD_VARIABLE); a value below the invariant's floor (tick latency + ride-out < hold) is refused by holdOf —
   // the default keeps the window and the problem is logged loudly.
+  const holdConfigured = seams.holdMs !== undefined || env[HOLD_VARIABLE] !== undefined
   const holdMs = seams.holdMs ?? ((): number => {
     const hold = holdOf(env[HOLD_VARIABLE])
     if (hold.problem !== null) log(`${hold.problem}; the arbitration hold is ${waitText(hold.ms)}`)
     return hold.ms
   })()
+  // The two config numbers cross-checked where both are known (the r2b follow-up): a CONFIGURED hold at or above
+  // R4's wait would let overdue's successor-create decision fire mid-window — that clock runs from the same trigger
+  // the hold runs from — so from then on the decision waits one tick cadence past the hold (see overdue's
+  // patience), loudly logged once here. The other clocks are not touched: no-handoff's runs from the crossing
+  // (before any trigger), so a hold cannot cover it. The 5..600 bound governs the operator's WAIT; repairing an
+  // incoherent pair overrides it only here. An UNCONFIGURED hold (the default) changes nothing: the wait alone
+  // governs, as it always has.
+  if (holdConfigured && holdMs >= failureWaitMs) {
+    log(`${HOLD_VARIABLE} ${waitText(holdMs)} is at or above R4's wait ${waitText(failureWaitMs)}: a failed drive would park successor-create mid-window; its decision waits ${waitText(holdMs + TICK_LATENCY_MS)} (the hold + one tick cadence)`)
+  }
   // The drive chains of every instance in this process (14.): session id -> the last drive's promise.
   const drives: Map<string, Promise<void>> = ((globalThis as any)[DRIVES] ??= new Map<string, Promise<void>>())
   // The succession marks of every instance in this process (M1'): predecessor session id -> its Marks.
@@ -2290,7 +2310,12 @@ const setup = async (ctx: any) => {
     if (st === undefined || st.done || !st.atLine || st.reloadFailed || st.failedWrite !== null || mk.firstStepSeen) return false
     const [cause, since]: [ReloadCause, number | null] = mk.successorAt !== null ? ["successor-first-step", mk.successorAt]
       : mk.triggerAt !== null ? ["successor-create", mk.triggerAt] : ["no-handoff", st.crossingCreated ?? st.steerCreated ?? st.lineSince]
-    if (since === null || now() - since < failureWaitMs) return false
+    // The cross-checked patience of successor-create (the r2b follow-up; the loud log at the setup): a CONFIGURED
+    // hold at or above R4's wait must not be raced by this decision — the clock runs from the same trigger the hold
+    // runs from — so the decision waits one tick cadence past the hold. No configured hold (the default), or any
+    // other cause: the wait alone, as it always has.
+    const patience = cause === "successor-create" && holdConfigured && holdMs >= failureWaitMs ? holdMs + TICK_LATENCY_MS : failureWaitMs
+    if (since === null || now() - since < patience) return false
     if (cause === "successor-first-step" && mk.successor !== null) {
       const nextId = mk.successor
       try {
@@ -2345,7 +2370,7 @@ const setup = async (ctx: any) => {
         return true
       }
     }
-    await fail(sessionID, st, cause, `the succession's step kept failing for ${waitText(failureWaitMs)} (${why})`)
+    await fail(sessionID, st, cause, `the succession's step kept failing for ${waitText(patience)} (${why})`)
     return true
   }
 

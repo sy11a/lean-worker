@@ -79,7 +79,7 @@ public sealed class OpencodeVersionsTests
         Assert.Equal(["index.ts", "package.json"], onDisk.Select(f => f.RelativePath).Order(StringComparer.Ordinal), StringComparer.Ordinal);
         Assert.Equal(pinned, Opencode2Rig.ExpectedHash(onDisk));
         Assert.Equal(pinned, Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles("lean-worker-reload")));
-        Assert.Contains("\"version\": \"1.2.0\"", System.Text.Encoding.UTF8.GetString(onDisk.Single(f => f.RelativePath is "package.json").Content), StringComparison.Ordinal);
+        Assert.Contains("\"version\": \"1.2.1\"", System.Text.Encoding.UTF8.GetString(onDisk.Single(f => f.RelativePath is "package.json").Content), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -88,17 +88,20 @@ public sealed class OpencodeVersionsTests
 
     /// <summary>
     /// Slice 6 (#491, R9's arbitration): the reload plugin's behavior change bumped its version 1.1.0 -> 1.2.0 (the pin
-    /// moved with it); the embedded package.json and the steer text (slice 5's) are the shipped ones.
+    /// moved with it); the r2b follow-ups bumped it again 1.2.0 -> 1.2.1 (the hold-vs-wait cross-validation and the
+    /// header docs pass, the pin recomputed in the same round); the embedded package.json and the steer text
+    /// (slice 5's) are the shipped ones.
     /// </summary>
     [Fact]
-    public void The_embedded_reload_plugin_is_version_1_2_0_and_its_steer_asks_the_succession_line()
+    public void The_embedded_reload_plugin_is_version_1_2_1_and_its_steer_asks_the_succession_line()
     {
         IReadOnlyList<PluginFile> files = Opencode2Install.EmbeddedPluginFiles("lean-worker-reload");
         string package = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "package.json").Content);
         string index = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "index.ts").Content);
 
-        Assert.Contains("\"version\": \"1.2.0\"", package, StringComparison.Ordinal);
+        Assert.Contains("\"version\": \"1.2.1\"", package, StringComparison.Ordinal);
         Assert.DoesNotContain("1.1.0", package, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.2.0", package, StringComparison.Ordinal);
         Assert.Contains("`Succession: continue — <one line: the next round>` or `Succession: none`", index, StringComparison.Ordinal);
         Assert.Contains("as a first-level line whether mintable work remains", index, StringComparison.Ordinal);
     }

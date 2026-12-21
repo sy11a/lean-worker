@@ -174,18 +174,41 @@ public sealed class OpencodeRuntimeAgentStageTests : IDisposable
     }
 
     [Fact]
-    public void A_workspace_root_that_cannot_hold_the_file_is_refused_naming_the_path()
+    public void A_regular_file_at_the_workspace_opencode_folder_is_refused_before_anything_is_created()
     {
         using FakeOnPath path = new("opencode");
-        // A regular file where the .opencode folder belongs: the folder cannot be made, whoever runs the test.
+        // A regular file where the .opencode folder belongs: refused by the staging pin's own check, not by the write.
         string blocker = Path.Combine(Workspace, ".opencode");
         File.WriteAllText(blocker, "not a folder");
 
         LaunchException ex = Assert.Throws<LaunchException>(() => new OpencodeRuntime().Prepare(Spec(RunDir(), home: null)));
 
-        Assert.Contains("could not be staged in the workspace root", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("is a regular file where the agent folder belongs", ex.Message, StringComparison.Ordinal);
         Assert.Contains(".opencode", ex.Message, StringComparison.Ordinal);
         Assert.Equal("not a folder", File.ReadAllText(blocker));
+    }
+
+    [Fact]
+    public void The_v2_options_set_the_stage_home_in_the_spec_and_any_other_run_carries_none()
+    {
+        RunSpec spec = Spec(RunDir(), home: null);
+        Assert.Null(spec.StageV2Home);
+        V2Home home = V2Home.Create(_rig.Home, _rig.V1Folders);
+        using FakeV2Server server = new();
+        Options v2 = new()
+        {
+            Opencode2Server = V2Connection.ForTest(new Uri(FakeV2Server.Url), "pw", "lean-worker-opencode2.service", "2.4.2", server),
+            Opencode2Home = home,
+        };
+
+        RunSpec staged = v2.WithAgentStage(spec);
+
+        Assert.Equal(home.Root, staged.StageV2Home!.Root);
+
+        // A run with no v2 server (v1, Claude, a test rig) is returned as it is: no stage home, the same spec.
+        Options plain = new();
+        Assert.Null(plain.WithAgentStage(spec).StageV2Home);
+        Assert.True(ReferenceEquals(spec, plain.WithAgentStage(spec)), "a non-v2 run's spec is returned as it is");
     }
 
     [Fact]

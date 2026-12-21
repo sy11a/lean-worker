@@ -8,9 +8,12 @@ namespace LeanWorker.Tests;
 /// <see cref="V2AgentFile.StageInWorkspace"/> writes <c>&lt;root&gt;/.opencode/agent/lean-worker.md</c> with the
 /// run's <c>provider/model</c> into a project scope — the write the opencode 2 server's per-project agent
 /// registration reads. Fail loud: a root that is missing or cannot hold the file is a refusal naming the path and
-/// nothing is created or written, and a model outside the line charset refuses before anything exists; the file
-/// outlives the stage and an existing one is overwritten with the next model. The launch-prep pins that go through
-/// <see cref="OpencodeRuntime"/>'s stage stay in <see cref="OpencodeRuntimeAgentStageTests"/>, unchanged.
+/// nothing is created or written, a model outside the line charset refuses before anything exists (a leading
+/// <c>@</c> and a trailing <c>:</c> with it: YAML cannot parse either), and nothing is written through a link —
+/// a symlink pre-planted at <c>.opencode/</c>, <c>.opencode/agent/</c> or the agent file itself refuses with its
+/// target untouched (the workspace is worker-writable and outlives the run); the write itself is atomic, mode 600.
+/// The file outlives the stage and an existing one is overwritten with the next model. The launch-prep pins that go
+/// through <see cref="OpencodeRuntime"/>'s stage stay in <see cref="OpencodeRuntimeAgentStageTests"/>, unchanged.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class V2AgentFileStageTests : IDisposable
@@ -122,18 +125,98 @@ public sealed class V2AgentFileStageTests : IDisposable
     }
 
     [Fact]
-    public void A_root_that_cannot_hold_the_file_is_refused_naming_the_path()
+    public void A_regular_file_at_the_opencode_folder_is_refused_before_anything_is_created()
     {
         string workspace = Workspace;
-        // A regular file where the .opencode folder belongs: the folder cannot be made, whoever runs the test.
+        // A regular file where the .opencode folder belongs: refused by the pin's own check, not by the write.
         string blocker = Path.Combine(workspace, ".opencode");
         File.WriteAllText(blocker, "not a folder");
 
         LaunchException ex = Assert.Throws<LaunchException>(() => V2AgentFile.StageInWorkspace(workspace, "anthropic", "claude-haiku-4-5"));
 
-        Assert.Contains("could not be staged in the workspace root", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("is a regular file where the agent folder belongs", ex.Message, StringComparison.Ordinal);
         Assert.Contains(".opencode", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("nothing is written through a link", ex.Message, StringComparison.Ordinal);
         Assert.Equal("not a folder", File.ReadAllText(blocker));
+    }
+
+    [Fact]
+    public void A_symlink_at_the_opencode_folder_is_refused_and_nothing_is_created_through_it()
+    {
+        string workspace = Workspace;
+        string outside = Directory.CreateTempSubdirectory("lw-stage-outside").FullName;
+        _cleanup.Add(outside);
+        _ = Directory.CreateSymbolicLink(Path.Combine(workspace, ".opencode"), outside);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2AgentFile.StageInWorkspace(workspace, "anthropic", "claude-haiku-4-5"));
+
+        Assert.Contains("is a symlink where the agent folder belongs", ex.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(outside, "agent")), "nothing is created through the link");
+    }
+
+    [Fact]
+    public void A_symlink_at_the_agent_folder_is_refused_and_its_target_stays_untouched()
+    {
+        string workspace = Workspace;
+        string outside = Directory.CreateTempSubdirectory("lw-stage-outside").FullName;
+        _cleanup.Add(outside);
+        _ = Directory.CreateDirectory(Path.Combine(workspace, ".opencode"));
+        _ = Directory.CreateSymbolicLink(Path.Combine(workspace, ".opencode", "agent"), outside);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2AgentFile.StageInWorkspace(workspace, "anthropic", "claude-haiku-4-5"));
+
+        Assert.Contains(Path.Combine(workspace, ".opencode", "agent") + " is a symlink where the agent folder belongs", ex.Message, StringComparison.Ordinal);
+        Assert.False(Path.Exists(Path.Combine(outside, "lean-worker.md")), "the link's target holds no agent file");
+    }
+
+    [Fact]
+    public void A_symlink_at_the_agent_file_itself_is_refused_and_its_target_stays_untouched()
+    {
+        string workspace = Workspace;
+        string outside = Directory.CreateTempSubdirectory("lw-stage-outside").FullName;
+        _cleanup.Add(outside);
+        string target = Path.Combine(outside, "victim.txt");
+        File.WriteAllText(target, "keep");
+        _ = Directory.CreateDirectory(Path.Combine(workspace, ".opencode", "agent"));
+        _ = File.CreateSymbolicLink(AgentFile, target);
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2AgentFile.StageInWorkspace(workspace, "anthropic", "claude-haiku-4-5"));
+
+        Assert.Contains("is a symlink, not a regular file", ex.Message, StringComparison.Ordinal);
+        Assert.Equal("keep", File.ReadAllText(target));
+        Assert.Equal(["lean-worker.md"], Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(AgentFile)!).Select(f => Path.GetFileName(f)).ToArray(), StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public void The_staged_file_is_owner_only_and_the_only_entry_of_its_folder()
+    {
+        _ = V2AgentFile.StageInWorkspace(Workspace, "anthropic", "claude-haiku-4-5");
+
+        Assert.Equal(V2HomeFiles.Mode600, File.GetUnixFileMode(AgentFile));
+        Assert.Equal(["lean-worker.md"], Directory.EnumerateFileSystemEntries(Path.GetDirectoryName(AgentFile)!).Select(f => Path.GetFileName(f)).ToArray(), StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("@anthropic", "claude-haiku-4-5")]
+    [InlineData("anthropic", "claude-haiku-4-5:")]
+    public void A_leading_at_or_a_trailing_colon_is_refused_and_writes_nothing(string provider, string model)
+    {
+        string workspace = Workspace;
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2AgentFile.StageInWorkspace(workspace, provider, model));
+
+        Assert.Contains("the agent file's model line cannot take", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("no leading @ or trailing :", ex.Message, StringComparison.Ordinal);
+        Assert.False(Path.Exists(AgentFile));
+        Assert.False(Path.Exists(Path.Combine(workspace, ".opencode")));
+    }
+
+    [Fact]
+    public void An_interior_colon_of_the_model_tag_still_takes_the_model_line()
+    {
+        string text = File.ReadAllText(V2AgentFile.StageInWorkspace(Workspace, "acme", "qwen:7b"));
+
+        Assert.Contains("\nmodel: acme/qwen:7b\n", text, StringComparison.Ordinal);
     }
 
     [Fact]
