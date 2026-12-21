@@ -19,8 +19,9 @@
 #       the orchestrator is legitimately waiting — NEVER interrupt under one):
 #         POST /api/session/<id>/interrupt (204), then the neutral steer
 #         POST /api/session/<id>/synthetic
-#           {id: "msg_oc2-unstick-<epoch>", text: "continue from disk state", delivery: "steer"}
-#         (200) — the id is retry-safe; both logged with timestamps to steer-on-quiet.log and
+#           {id: "msg_oc2-unstick-<digest of session + frozenSince>", text: "continue from disk state",
+#           delivery: "steer"} (200) — the id is retry-safe (a retried pair derives the SAME id, so the
+#         server's id dedupe holds); both logged with timestamps to steer-on-quiet.log and
 #         the session's frozen state reset. A failed POST keeps the state: the next run retries.
 #
 # Fail soft per session (one bad row skips that session, the run exits 0); a config error
@@ -40,11 +41,15 @@
 #   STEER_ON_QUIET_ORCHESTRATORS   the registry dir (default ~/.local/state/lean-worker/orchestrators)
 #   STEER_ON_QUIET_STATEFILE       the frozen-state map (default <state dir>/steer-on-quiet-state.json)
 #   STEER_ON_QUIET_LOG             the evidence log (default <state dir>/steer-on-quiet.log)
-#   STEER_ON_QUIET_MIN_STREAK      frozen checks needed to fire (default 2, the operator's rule)
+#   STEER_ON_QUIET_MIN_STREAK      frozen checks needed to fire (default 2, the operator's rule);
+#                                  values BELOW 2 weaken the operator's two-consecutive rule — test seam only
 #   STEER_ON_QUIET_LEG_PATTERN     the pgrep -f pattern of a live worker leg (default "LeanWorker --task")
 #   --dry-run                      log the actions, POST nothing
 set -eu
 shopt -s nullglob
+# The state map and the evidence log carry session ids (never secrets), but 0600/0700 is the
+# family's discipline for everything the watchdog writes (the review's hygiene follow-up).
+umask 077
 
 DRY_RUN=false
 case "${1:-}" in
@@ -89,7 +94,7 @@ HTTP_CODE=
 # server is loopback; an ambient proxy must never take these POSTs (the lw-successor rule).
 call_api() {
     local method=$1 path=$2 data=${3:-}
-    local args=(-s -o "$BODY" -w '%{http_code}' --noproxy '*' -H "@$HDRFILE" -X "$method")
+    local args=(-s -o "$BODY" -w '%{http_code}' --noproxy '*' --max-time 15 -H "@$HDRFILE" -X "$method")
     if [ -n "$data" ]; then
         args+=(-H 'Content-Type: application/json' --data-binary "@$data")
     elif [ "$method" = POST ]; then
@@ -184,7 +189,10 @@ for reg in "$ORCH_DIR"/*.json; do
     if [ "$STREAK" -lt "$MIN_STREAK" ] || $LEG_RUNNING; then
         continue
     fi
-    STEER_ID="msg_oc2-unstick-$(date +%s)"
+    # Retry-safe and collision-free: the SAME session frozen since the SAME moment derives the SAME
+    # id (a retried pair reuses it — the server's id dedupe then holds), and two sessions firing
+    # within one second derive different ids. Deterministic digits keep the msg_oc2-unstick-<n> shape.
+    STEER_ID="msg_oc2-unstick-$(printf '%s-%s' "$SID" "$FROZEN_SINCE" | cksum | cut -d' ' -f1)"
     if $DRY_RUN; then
         log "$SID output=$OUT streak=$STREAK dry-run: would POST /interrupt + steer $STEER_ID (frozen since $FROZEN_SINCE)"
         continue
