@@ -803,8 +803,65 @@ the namespace's pid 1 (`--as-pid-1`), and its epilogue kills every leftover befo
 - `echo $PPID`: `1`.
 - **A shell call with `timeout: 3000` is not cut on 2.4.2.** The call answers success with `metadata: {status:
   "running", shellID, pid}`: the command goes on as a background shell. `(sleep 4242 &); sleep 600` left nothing once
-  the run ended (45.5 s). So `HX_P5_die_with_parent_on_shell_timeout_kills_leftovers` measures the run's end, not the
-  `--die-with-parent` route its name gives. The abort route of a running call is still unmeasured.
+  the run ended (45.5 s). The case was renamed to say what it measures —
+  `HX_P5_run_end_cleans_timeout_background_shells` (it was
+  `HX_P5_die_with_parent_on_shell_timeout_kills_leftovers`, named for the `--die-with-parent` flag #343 had already
+  replaced by pid 1's `setpriv --pdeathsig KILL`): it pins the RUN'S END cleaning the timeout's background shells, not
+  a `--die-with-parent` route (which no longer exists). The interrupt route and the background-shell surface are
+  measured in `BackgroundShellCases` (HX-P5-background-shells below).
+
+## HX-P5-background-shells (#337)
+
+`BackgroundShellCases`, run on the #337 branch (2026-12-21, the three cases green through `tests/harness/run.sh`:
+the renamed run-end case + 2 new). The commands are scanner-safe (the guard's redirect scanner refuses `$((`
+arithmetic, so the liveness marker is a unique `sleep 607` watched in the host /proc through the harness's own
+process table, plus a `touch` canary after the sleep that would only appear if the command ran to its end). The
+sandbox's pid namespace hides its internal pids, so the metadata's `pid` never matches the sleeper — the registry's
+pid is the host pid of the whole sandbox invocation (the `env -i … bwrap … setpriv … lean-worker-shell` line).
+- **`HX_P5_interrupt_of_a_running_shell` (the interrupt route, HX-T3's `POST /api/session/<id>/interrupt` on a call
+  with `timeout: 60000` still running): the interrupt kills the call's shell.** The interrupt answers
+  `200 {"interrupted":true}`; the call's answer arrives as `session.tool.failed` of type `tool.execution` with
+  metadata `{shellID, interrupted: true, truncated: false, notice: "… Command interrupted by the user (shell ID:
+  …)"}` — the output so far (`lw-p5-bg-started`) is in the message, the full output saved under the v2 home's
+  `shell/` folder. The run client ends exit 1, the launcher's status `crashed`, with `session.tool.failed`,
+  `session.step.failed` and `session.execution.interrupted` (and `shell.created`, `session.tool.progress`,
+  `experimental.job.updated` while the call ran). The `sleep 607` is gone after the run (the sandbox's pid-1
+  epilogue), the canary never appeared. A prompt on the same session right after the interrupt is accepted
+  (`200`, stored `delivery: "steer"`) but starts no new turn within 20 s — a steer parked on an interrupted session
+  (the route's `resume=true` is the documented continuation).
+- **`HX_P5_background_shell_surface` (the `/api/shell` surface, from the pinned 2.4.2 openapi): a full, working
+  manage surface exists.** While the call still runs (BEFORE its timeout answer), `GET
+  /api/shell?location[directory]=<work>` already lists it: `{id (shellID), status: "running", command: <the whole
+  sandbox invocation, env -i … bwrap … setpriv … , flags included>, cwd, shell, file: <the output file under the v2
+  home>, pid: <the host pid of that invocation>, metadata: {sessionID, callID}, time.started}`. The server's default
+  location lists nothing (shells live on the session's work location). At `timeout` the call answers success with
+  the model-facing text "Command moved to the background (shell ID: …). PID: … . Output is streaming to: <v2 home
+  path>/shell/<hash>/<shellID>.out … Do not start another copy while it is running." and metadata
+  `{status: "running", shellID, pid}` — the model is TOLD the id, the host pid and the host output path. `GET
+  /api/shell/{id}` reads one (200, the same shape), `GET /api/shell/{id}/output` reads its output (200,
+  `{output, cursor, size, truncated}` — the first line of the command was there), `DELETE /api/shell/{id}` answers
+  204 AND KILLS THE SANDBOX (the host `sleep 607` pid gone within 3 s; the list drops the entry; a later
+  `GET /api/shell/{id}` 404s `ShellNotFoundError`). `POST /api/session/<id>/background` answers 204 (no-op on the
+  already-backgrounded session). `POST /api/session/<id>/shell {command}` (the session's own route) answers 204 and
+  starts a second execution on the session. After the run (exit 0, success) the list is empty.
+- **The model-facing surface** (the stub's agent body, the bash profile): `edit`, `opencode_worktree_remove`,
+  `read`, `shell(command, workdir, timeout, background)`, `write` — no separate background-shell tool; the shell
+  tool itself advertises a `background` argument (2.4.2), which the guard's m1 field check strips/refuses
+  (`HX_P5_tool_names` pins that refusal). So a background shell is reachable by the MODEL only through its own
+  `timeout` (or `background: true` where the guard is not loaded).
+
+Verdict (#337): **the assumption "one call = one process lifetime" is broken, but bounded.** A call that outlives
+its `timeout` backgrounds itself, keeps its sandbox running, and hands the model the shellID, the host pid and the
+host output path in its answer — a success-shaped answer for a command that is still running (a false green at the
+call level; the launcher's own stop still bounds it: the shells die with the run's end, measured at ~45 s, and the
+interrupt kills them too). The manage surface is real but HTTP-only (list/read/kill on `/api/shell`, gated by the
+server password; the session's `/background` and `/shell` routes alongside) — the model has no tool for it, and
+under the lean-worker guard its `background: true` argument is stripped, so the only model-facing trigger is the
+`timeout` value itself. Proposal for the operator (NOT implemented): a guard field check on `shell.timeout` — cap
+it (e.g. ≤ 30 000 ms) or refuse timeouts above the run's own stop budget — one line where m1 already whitelists the
+field; plus a SKILL.md line telling the worker what a `status: "running"` answer means (the command outlived its
+timeout and the run will reap it at the end). The evidence: the run-end case (45.5 s), the interrupt case (the
+sleeper gone after the run), the surface case (DELETE kills in ≤ 3 s).
 
 ## HX-239-worktree-remove (#239)
 

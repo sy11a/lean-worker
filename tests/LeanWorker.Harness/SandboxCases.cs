@@ -206,16 +206,18 @@ public sealed class SandboxCases : IAsyncDisposable
     }
 
     /// <summary>
-    /// #331 review minor 1, the timeout route (named for <c>--die-with-parent</c>, which #343 replaced by pid 1's
-    /// <c>setpriv --pdeathsig KILL</c>): the shell call is cut by its own <c>timeout</c> argument
-    /// (3000 ms; the unit per SKILL.md, unmeasured on 2.4.2) while the command still runs, so the epilogue never runs and
-    /// only the parent-death signal of the outer script (pid 1) can end the namespace once the server kills the outer
-    /// bwrap. A few seconds after the call ends: no <c>sleep 4242</c>, no <c>sleep 600</c> and no
-    /// <c>lean-worker-shell</c> process is left. The call must end well before the run's own 3-minute stop (which would be
-    /// the abort route instead); the event that ended it is noted.
+    /// #337 (renamed; it was <c>HX_P5_die_with_parent_on_shell_timeout_kills_leftovers</c>, named for the
+    /// <c>--die-with-parent</c> flag that #343 replaced by pid 1's <c>setpriv --pdeathsig KILL</c>): what the case
+    /// actually measures is the RUN'S END cleaning a call that its own <c>timeout</c> argument (3000 ms; the unit per
+    /// SKILL.md, unmeasured on 2.4.2) turned into a background shell. The call answers success with running metadata
+    /// while the command still runs, so the epilogue never runs, and only the parent-death signal of the outer script
+    /// (pid 1) can end the namespace once the server kills the outer bwrap when the run ends. A few seconds after the
+    /// call ends: no <c>sleep 4242</c>, no <c>sleep 600</c> and no <c>lean-worker-shell</c> process is left. The call
+    /// must end well before the run's own 3-minute stop (which would be the abort route instead); the event that ended
+    /// it is noted.
     /// </summary>
     [Fact]
-    public async Task HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync()
+    public async Task HX_P5_run_end_cleans_timeout_background_shellsAsync()
     {
         const string Command = "(sleep 4242 &); sleep 600";
         JsonObject call = GuardRun.Call("shell", new JsonObject { ["command"] = Command, ["timeout"] = 3000 });
@@ -228,7 +230,7 @@ public sealed class SandboxCases : IAsyncDisposable
         string? id = run.CallIds.Length is 1 ? run.CallIds[0] : null;
         JsonObject? success = id is null ? null : run.Data("session.tool.success").FirstOrDefault(d => HookLog.Text(d["id"]) == id);
         JsonObject? failure = id is null ? null : run.Failure(id);
-        GuardRun.Note(nameof(HX_P5_die_with_parent_on_shell_timeout_kills_leftoversAsync), "command: " + Command + " (timeout 3000)\nrun took: " + took
+        GuardRun.Note(nameof(HX_P5_run_end_cleans_timeout_background_shellsAsync), "command: " + Command + " (timeout 3000)\nrun took: " + took
             + "\nsuccess metadata: " + success?["metadata"]?.ToJsonString() + "\nfailure: " + failure?.ToJsonString() + "\n" + run.Describe());
         Assert.True(id is not null, "the shell call was not made; " + run.Describe());
         Assert.True(success is not null || failure is not null, "the shell call never ended; " + run.Describe());
