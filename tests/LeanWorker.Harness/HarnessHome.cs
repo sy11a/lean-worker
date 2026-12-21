@@ -219,7 +219,9 @@ internal sealed class HarnessHome : IDisposable
     }
 
     /// <summary>
-    /// Writes the v2 global config: updates off and the stub model as the only provider and the default model.
+    /// Writes a v2 global config for v1/stub measurement homes — NOT a V3-checked shape: only <c>update</c> is
+    /// written, none of the off keys (formatter/lsp/snapshots/automations, #466). A home that must PASS V3 is the
+    /// rig's <c>WriteV3Config</c> or a real <c>opencode2 install</c>, never this.
     /// </summary>
     public void WriteConfig(Uri stubBaseUrl) => WriteConfig("update", "disable", stubBaseUrl, permissionKey: null, permission: null);
 
