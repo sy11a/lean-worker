@@ -1,28 +1,25 @@
-# Handoff — 2026-12-21 ~11:30 CET (slice-1 follow-ups landed f10cae0; #492 watchdog is the active lane per operator; #491 remaining slices resume after it; THIS session carries a reloadFailed park)
+# Handoff — 2026-12-21 ~14:35 CET (#492 watchdog LANDED ce0829d; #491 remaining slices are operator-gated; THIS session carries a reloadFailed park)
 
-- HEAD f10cae0 on local master, ahead of origin by 20 (unpushed). The tree is clean. This session
+- HEAD 5ab9ad3 on local master, ahead of origin by 33 (unpushed). The tree is clean. This session
   landed: the #490 train (71de1fc, closed), #491 slice 0 (192e480), slice 1 (d2e68c2) + its live gate
-  PASSED (3fcfb70), slice 6 (9294c5a, plugin obligations), **#488 closed at 49a8aa2** (all seven r2b
-  follow-ups; the plugin 1.2.1 with the pin recomputed and re-verified after a post-repin drift),
-  **#487's TrackLease set: 13 → 2 failures** (6c0613f; 11 were a TEST FIXTURE GAP — the holder-lease
-  helper wrote into `<stateRoot>/tracks/` without the folder — and **#491 slice-1's two open review
-  follow-ups (f10cae0)**: the resume's boundary-target check (`ResumeListedAsync` → `ForeignBoundary`:
-  a staged boundary naming a different message than the row's target → exit 2, the row retired, the
-  boundary LEFT STANDING, never committed or cleared; the dry-run builder mirrors the message) and the
-  covered-world ladder cases' hardening (assert the cover read actually answered — no more vacuous
-  pass where fail-closed equals covered); pinned in `SuccessionRevertArmTests` 43/43. Both writer
-  rounds timed out at 60m — the work landed and was verified + committed by the orchestrator.
-  Acceptance: **10527/10529 + the 2 genuine #487 remainders, 0 skipped** (clean env, fresh build),
-  both one question: an alive holder whose run status.json is unreadable — the built Judge refuses
-  `in flight` (Alive from /proc alone), the test expects `unjudgeable` + `no readable status.json`;
-  fail-closed either way, the reason differs — needs-decision on #487 (the comment carries the
-  diagnosis; the issue's found-list is corrected: the NoVendorReference and the two
-  LauncherProgramProcess Status failures named on 2026-12-19 no longer reproduce).
-- **THE HARNESS LADDER'S 6 REDS — adjudicated NOT the follow-up delta** (the wrap-up round's
-  diagnosis, read-only): with the rig's `shells: 0` the handoff write IS the crossing message itself,
-  and `WroteHandoffAfter` scans strictly from `anchor + 1`, so the write-evidence check can never
-  pass (plus a liveness-timeout and a GC-synthesis-skip case). Pre-existing rig interaction, not a
-  regression — recorded here for the harness owners; the verb's three mechanisms verified airtight.
+  PASSED (3fcfb70), slice 6 (9294c5a, plugin obligations), **#488 closed at 49a8aa2**, **#487's
+  TrackLease set 13 → 2 failures** (6c0613f; 11 were a TEST FIXTURE GAP), **#491 slice-1's two open
+  review follow-ups (f10cae0** — the resume's boundary-target check: a staged boundary naming a
+  different message than the row's target → exit 2, the row retired, the boundary LEFT STANDING,
+  never committed or cleared; + the covered-world cases' hardening; pinned 43/43), and **#492's
+  steer-on-quiet watchdog (LANDED at ce0829d** — `ops/oc2-steer-on-quiet` + the oneshot/5-min user
+  units + 28 decision-table tests; the writer→tests→review loop all green: tests leg 20 adversarial
+  cases, every spec conjunct pinned; review APPROVE-with-follow-ups, all four mechanical follow-ups
+  applied: the MIN_STREAK header warning, curl `--max-time 15`, state+log 0600/0700, and the steer id
+  as a deterministic digest of sessionId + frozenSince — a retried pair derives the SAME id so the
+  server's id dedupe actually holds; the review's AGENTS.md finding landed separately at 5ab9ad3:
+  the test-sandbox TMPDIR recipe follows decision 0009 now, `/var/tmp/lw-syt` → `/tmp/opencode/lw-syt`).
+  Acceptance: **10555/10557 + the 2 known #487 remainders, 0 skipped** (clean env, fresh build; the
+  writer leg's in-sandbox 377 Worktree failures were the documented GIT_CONFIG leak signature, NOT
+  substrate drift — no new issue). The #487 diagnosis stands: the 2 are one judging-order question
+  (an alive holder with an unreadable run status.json → the built Judge refuses `in flight`, the test
+  expects `unjudgeable` + `no readable status.json`; fail-closed either way) — needs-decision on
+  #487 with the corrected found-list. #492's verdict: issuecomment-7912930620.
 - **THIS SESSION'S STATE**: the reload plugin parked this orchestrator session `reloadFailed`
   (successor-create failed at the context line; the park is by design — the plugin abandons and never
   succeeds this session; the operator drives it directly, which is what happened). The park stays in
@@ -47,17 +44,14 @@
   worker's mid-run `permission:`/`tools:` additions to the staged agent file); Q9–Q11 (the primary
   path's flag; the keep-handoff default; the revert-restart bound); the relay-gemini outage (2026-12-20
   17:32).
-- The lane per the operator's priority word (2026-12-21): **#492 (the steer-on-quiet watchdog, OPS
-  layer) is the ACTIVE lane** — a small script (`ops/oc2-steer-on-quiet`) + a systemd user
-  service/timer pair (~5 min) + the decision-table tests, through the standard writer→tests→review
-  loop; the writer brief is `.lean-worker/inbox/oc2-492-writer/task.md` (the trigger: registry
-  entries `source: oc2-orch` with a live pid, BUSY + unchanged cumulative output tokens across two
-  consecutive checks, NO `LeanWorker --task` process → POST /interrupt + the retry-safe neutral
-  steer `msg_oc2-unstick-<epoch>` "continue from disk state", logged; the server/plugin root-cause
-  stays in the issue as follow-up). The #491 remaining slices (deploy → `HX-R9-plugin-obligations`
-  live gate → tick integration → live enable) RESUME right after the fix lands — still
-  operator-gated for the deploy itself. Behind that: #487's 2 remainders (the judging-order decision
-  above — one small round once ruled); then the standing backlog.
+- The lane per the operator's sequencing (2026-12-21): **#492 LANDED** — the remaining gates are the
+  operator's: (1) install + enable the timer (the header steps: cp to `~/.config/systemd/user/`,
+  `daemon-reload`, `enable --now oc2-steer-on-quiet.timer`); (2) the live fleet-server POST probe;
+  (3) push (master local-only). The server/plugin root-cause stays in #492 as follow-up. **#491's
+  remaining slices are next and are ALL operator-gated** (the plugin 1.2.1 deploy → the
+  `HX-R9-plugin-obligations` live gate → the tick integration in sessionctl → live enable; design
+  §3.5 — never deploy unilaterally). Behind that: #487's 2 remainders (the judging-order decision —
+  one small round once ruled); then the standing backlog.
 - Recipes: launch a worker from an opencode2-hosted session with the scrubbed env (`env
   HOME=/home/admin XDG_CONFIG_HOME=/home/admin/.config XDG_DATA_HOME=/home/admin/.local/share
   XDG_STATE_HOME=/home/admin/.local/state XDG_CACHE_HOME=/home/admin/.cache
