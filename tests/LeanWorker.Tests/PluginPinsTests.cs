@@ -222,9 +222,9 @@ public sealed class PluginPinsTests : IDisposable
     // ---- the off keys (P3-05: M5, F2) ----
 
     [Fact]
-    public void The_off_keys_are_formatter_lsp_and_snapshots_and_each_is_an_allowed_key()
+    public void The_off_keys_are_formatter_lsp_snapshots_and_automations_and_each_is_an_allowed_key()
     {
-        Assert.Equal(["formatter", "lsp", "snapshots"], PluginPins.OffKeys, StringComparer.Ordinal);
+        Assert.Equal(["formatter", "lsp", "snapshots", "automations"], PluginPins.OffKeys, StringComparer.Ordinal);
         Assert.All(PluginPins.OffKeys, k => Assert.Contains(k, PluginPins.ConfigKeys, StringComparer.Ordinal));
     }
 
@@ -244,7 +244,7 @@ public sealed class PluginPinsTests : IDisposable
 
     /// <summary>
     /// V3 (M5, F2): each off key must be present and exactly <c>false</c>; absent (null here) or any other value
-    /// refuses, the other two being false.
+    /// refuses, the other three being false.
     /// </summary>
     [Theory]
     [MemberData(nameof(OffKeyValues))]
@@ -262,8 +262,8 @@ public sealed class PluginPinsTests : IDisposable
     }
 
     [Fact]
-    public async Task All_three_off_keys_false_in_any_order_passAsync() =>
-        Assert.Equal(_rig.Home, await PassesAfterAsync(() => WriteConfigAsIs("{\"snapshots\":false,\"update\":\"disable\",\"lsp\":false,\"formatter\":false}")));
+    public async Task All_four_off_keys_false_in_any_order_passAsync() =>
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => WriteConfigAsIs("{\"snapshots\":false,\"update\":\"disable\",\"lsp\":false,\"automations\":false,\"formatter\":false}")));
 
     /// <summary>
     /// P3-04 (V3): <c>provider</c> is allowed now, under <see cref="ProviderPins"/>' rules (ProviderPinsTests).

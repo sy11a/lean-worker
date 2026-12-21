@@ -358,7 +358,7 @@ internal sealed class Opencode2Install
     }
 
     /// <summary>
-    /// Writes the global config (<c>{"update": "disable", "formatter": false, "lsp": false, "snapshots": false, "plugins": [...]}</c>
+    /// Writes the global config (<c>{"update": "disable", "formatter": false, "lsp": false, "snapshots": false, "automations": false, "plugins": [...]}</c>
     /// with R5's <c>compaction.buffer</c>), <c>service.json</c>
     /// (<c>{port, password}</c>) and the password file, all mode 600; returns whether the password was kept.
     /// </summary>
@@ -375,6 +375,10 @@ internal sealed class Opencode2Install
             ["formatter"] = false,
             ["lsp"] = false,
             ["snapshots"] = false,
+            // #466: the fourth off key, in PluginPins.OffKeys' order. Without it 2.4.2 enables its automations
+            // (at/every/cron and MCP-event actions, shell among them, run by the server process on a timer, outside
+            // the run/wake/verdict machinery); an unguarded orchestrator session could create one.
+            ["automations"] = false,
             ["plugins"] = new JsonArray([.. pluginFolders.Select(p => (JsonNode?)JsonValue.Create(p))]),
             ["compaction"] = new JsonObject { ["buffer"] = buffer },
         };

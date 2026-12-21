@@ -66,7 +66,7 @@ public sealed class V3PinsCases
     private static void NpmEntryRefused(V3Home v3)
     {
         PluginPins.Check(v3.Home, v3.Entry);
-        // The installed config (update, the off keys formatter/lsp/snapshots = false) with only the plugin list swapped,
+        // The installed config (update, the off keys formatter/lsp/snapshots/automations = false) with only the plugin list swapped,
         // so the npm entry is the one thing the check can refuse.
         JsonObject npm = JsonNode.Parse(v3.InstalledConfig)!.AsObject();
         npm["plugins"] = new JsonArray("x@^1");

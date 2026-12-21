@@ -1,4 +1,5 @@
 using System.Runtime.Versioning;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace LeanWorker.Tests;
@@ -75,7 +76,7 @@ public sealed class Opencode2CheckTests : IDisposable
         [
             "npm plugin", "bunfig.toml", ".cache/bun", "leftover", "update enabled", "plugin changed", "no config", "link missing",
             "link elsewhere", "link relative", "link to a missing version", "link to a version not accepted", "lib package/bin a link",
-            "binary a link", "dot opencode", "node_modules above",
+            "binary a link", "dot opencode", "node_modules above", "automations on", "automations absent",
         ];
     }
 
@@ -116,11 +117,37 @@ public sealed class Opencode2CheckTests : IDisposable
             [".cache/bun"] = () => _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "bun")),
             ["leftover"] = () => _ = Directory.CreateDirectory(Path.Combine(_rig.Home, "lib", ".unpack-0123456789abcdef")),
             ["update enabled"] = () => File.WriteAllText(_rig.ConfigFile, "{\"update\":true}"),
+            // #466: the fourth off key. Both reach the automations refusal (update, the plugin list and the other off
+            // keys pass first) and exit 2 naming the key: a v2 home without the key runs automations default-on.
+            ["automations on"] = () => File.WriteAllText(_rig.ConfigFile, OffKeyConfig(value: true)),
+            ["automations absent"] = () => File.WriteAllText(_rig.ConfigFile, OffKeyConfig(value: null)),
             ["plugin changed"] = () => File.AppendAllText(Path.Combine(_rig.ProbeFolder, "index.js"), "\n"),
             ["no config"] = () => File.Delete(_rig.ConfigFile),
             ["dot opencode"] = () => _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".opencode", "plugin")),
             ["node_modules above"] = () => _ = Directory.CreateDirectory(Path.Combine(_rig.Base, "node_modules")),
         };
+    }
+
+    /// <summary>
+    /// The installed home's config with the other V3 keys as install writes them and <c>automations</c> as
+    /// <paramref name="value"/> (null: the key absent): everything before the automations check passes.
+    /// </summary>
+    private string OffKeyConfig(bool? value)
+    {
+        JsonObject config = new()
+        {
+            ["update"] = "disable",
+            ["formatter"] = false,
+            ["lsp"] = false,
+            ["snapshots"] = false,
+            ["plugins"] = new JsonArray([_rig.ProbeFolder]),
+        };
+        if (value is { } automations)
+        {
+            config["automations"] = automations;
+        }
+
+        return config.ToJsonString();
     }
 
     /// <summary>

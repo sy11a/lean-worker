@@ -188,7 +188,7 @@ internal static class PluginPins
     /// <summary>
     /// The only top-level keys <c>opencode.json</c> may hold (V3); any other key refuses, as several run programs or
     /// install unpinned packages (<c>provider.*.npm</c>, <c>mcp</c>, <c>experimental.hook</c>). <c>formatter</c>,
-    /// <c>lsp</c> and <c>snapshots</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
+    /// <c>lsp</c>, <c>snapshots</c> and <c>automations</c> must be present and exactly <c>false</c> (<see cref="OffKeys"/>).
     /// <c>opencode2 install</c> writes no other key. #239: a <c>policies</c> key refuses like any other — the
     /// deny-only form was accepted by the 2026-12-07 ruling as a configuration that keeps 2.4.2's worktree tools away
     /// without the guard, and that premise is measured false (vt2: 2.4.2 never evaluates a session ruleset's
@@ -196,7 +196,7 @@ internal static class PluginPins
     /// deny (FloorV2.AddFileDenies) refuses the removal route regardless of user config, so no configuration is needed
     /// and none is accepted for it (fail closed).
     /// </summary>
-    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "compaction"];
+    public static readonly string[] ConfigKeys = ["$schema", "update", "plugin", "plugins", "provider", "formatter", "lsp", "snapshots", "automations", "compaction"];
 
     /// <summary>
     /// R5 (P3-13): <c>compaction</c>, when present, is exactly <c>{"buffer": "&lt;N&gt;%"}</c> with N from 1 to 99 (the
@@ -241,9 +241,16 @@ internal static class PluginPins
     /// <c>add</c> over the worktree, which stages a nested <c>.git</c> the model planted as an embedded repository and
     /// then recurses into it (its <c>core.fsmonitor</c>, its hooks) as the server user. 2.4.2 names the snapshot switch
     /// <c>snapshots</c> (Config.InfoEncoded in the pinned openapi.json; 1.x's singular <c>snapshot</c> is not a key of
-    /// 2.4.2's config, so it would switch nothing off). Any other value, or the key absent, refuses.
+    /// 2.4.2's config, so it would switch nothing off). <c>automations</c> is the fourth (#466): with it unset (2.4.2's
+    /// default is on) the server's at/every/cron and MCP-event automations are creatable through
+    /// <c>POST /api/experimental/automation</c> — prompt, code and <c>shell</c> actions on a timer, executed by the
+    /// server process unsandboxed and outside the launcher's run, wake and verdict machinery — and a root orchestrator
+    /// session is deliberately unguarded (no parentID, role=orchestrator, #277), so the model could create a recurring
+    /// shell automation itself. 2.4.2's own openapi names the switch ("Set automations to false in the directory's
+    /// config to disable access"; the config schema holds <c>automations</c> as a boolean). Any other value, or the
+    /// key absent, refuses.
     /// </summary>
-    public static readonly string[] OffKeys = ["formatter", "lsp", "snapshots"];
+    public static readonly string[] OffKeys = ["formatter", "lsp", "snapshots", "automations"];
 
     /// <summary>
     /// The two plugin list keys of the global config (2.4.2 reads both).
@@ -305,8 +312,8 @@ internal static class PluginPins
     /// <see cref="ConfigFolderEntries"/> and the home only its allow-listed entries (<see cref="RefuseUnlistedEntries"/>);
     /// <c>opencode.json</c> present as a
     /// regular file and strict JSON (no duplicate key at any level, no comment, no trailing comma) with only the
-    /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>formatter</c>, <c>lsp</c> and
-    /// <c>snapshots</c> exactly <c>false</c>; <c>plugin</c> and
+    /// top-level <see cref="ConfigKeys"/>; <c>update</c> the string <c>"disable"</c>; <c>formatter</c>, <c>lsp</c>,
+    /// <c>snapshots</c> and <c>automations</c> exactly <c>false</c>; <c>plugin</c> and
     /// <c>plugins</c> each absent or an array of strings, every one exactly (no npm plugin, D16)
     /// <c>&lt;home&gt;/plugins/&lt;name&gt;</c> with no symlink on its path, holding a regular <c>package.json</c> whose
     /// <c>main</c> names a regular file inside the folder (no symlink on the way), and whose
@@ -339,7 +346,10 @@ internal static class PluginPins
         {
             if (doc[key] is not JsonValue off || off.GetValueKind() is not JsonValueKind.False)
             {
-                throw new LaunchException($"{file}: {key} must be exactly false (V3: otherwise the server runs its {key} programs on the files a worker wrote, outside the tool-shell sandbox{(key is "snapshots" ? ", and its snapshot git recurses into a nested .git the worker planted" : string.Empty)}), got {(doc.ContainsKey(key) ? ContextLine.Shown(doc[key]) : "nothing")}; run LeanWorker opencode2 install");
+                string why = key is "automations"
+                    ? "V3: otherwise the server runs its automations (at/every/cron and MCP-event actions, a shell command among them) on timers, outside the run, wake and verdict machinery, and an unguarded orchestrator session can create one (#466)"
+                    : "V3: otherwise the server runs its " + key + " programs on the files a worker wrote, outside the tool-shell sandbox" + (key is "snapshots" ? ", and its snapshot git recurses into a nested .git the worker planted" : string.Empty);
+                throw new LaunchException($"{file}: {key} must be exactly false ({why}), got {(doc.ContainsKey(key) ? ContextLine.Shown(doc[key]) : "nothing")}; run LeanWorker opencode2 install");
             }
         }
 

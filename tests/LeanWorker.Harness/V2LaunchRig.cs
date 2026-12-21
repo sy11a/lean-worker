@@ -313,7 +313,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
     /// (<c>PluginPins</c> + <c>ProviderPins</c>) and routes <see cref="Model"/> to the stub: the bundled
     /// <see cref="Provider"/> with <c>options.baseURL</c> = the stub's loopback URL, <c>options.apiKey</c> =
     /// <c>{env:ZAI_CODING_PLAN_API_KEY}</c> (set in the server's environment only, <see cref="StartOn"/>), and
-    /// <c>models.glm-5.3</c> with a <c>limit</c> (<see cref="StubWindow"/>); no <c>npm</c>. This is also the shape a real
+    /// <c>models.glm-5.3</c> with a <c>limit</c> (<see cref="StubWindow"/>); no <c>npm</c>. All four off keys
+    /// (<c>automations</c> included, #466) are exactly <c>false</c>. This is also the shape a real
     /// operator config must have under V3.
     /// The stub-provider route is unreachable under V3 (P3-04 round 4, measured): the harness's own <c>stub</c> provider
     /// block needs <c>npm</c> (without it 2.4.2 answers <c>provider.no-route: Unsupported package for stub/stub-model</c>),
@@ -330,6 +331,8 @@ internal sealed class V2LaunchRig : IAsyncDisposable
             ["formatter"] = false,
             ["lsp"] = false,
             ["snapshots"] = false,
+            // #466: the fourth off key, as opencode2 install writes it — without it 2.4.2 runs automations default-on.
+            ["automations"] = false,
             ["plugins"] = new JsonArray([.. _pins.Select(p => (JsonNode?)JsonValue.Create(V2GuardSetup.Folder(Home.Home, p.Name)))]),
             ["provider"] = new JsonObject
             {

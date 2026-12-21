@@ -80,11 +80,12 @@ public sealed class Opencode2InstallTests : IDisposable
 
         _ = await _rig.RunAsync();
 
-        // opencode.json: update disabled, formatter, lsp and snapshots exactly false (P3-05: M5, F2), the plugin folders
-        // listed, mode 600.
+        // opencode.json: update disabled, formatter, lsp, snapshots and automations exactly false (P3-05: M5, F2;
+        // automations the fourth off key, #466), the plugin folders listed, mode 600.
         JsonObject config = JsonNode.Parse(await File.ReadAllTextAsync(_rig.ConfigFile, TestContext.Current.CancellationToken))!.AsObject();
-        // P3-13 (R5): compaction.buffer last, from the host's context lines.
-        Assert.Equal(["update", "formatter", "lsp", "snapshots", "plugins", "compaction"], config.Select(kv => kv.Key), StringComparer.Ordinal);
+        // P3-13 (R5): compaction.buffer last, from the host's context lines. The off keys sit in PluginPins.OffKeys'
+        // order, the new one appended (#466), so the written shape reads: the switches, then the lists.
+        Assert.Equal(["update", "formatter", "lsp", "snapshots", "automations", "plugins", "compaction"], config.Select(kv => kv.Key), StringComparer.Ordinal);
         Assert.Matches("^\\{\"buffer\":\"[1-9][0-9]?%\"\\}$", config["compaction"]!.ToJsonString());
         Assert.Equal("disable", config["update"]!.GetValue<string>());
         Assert.All(PluginPins.OffKeys, k => Assert.Equal(System.Text.Json.JsonValueKind.False, config[k]!.GetValueKind()));

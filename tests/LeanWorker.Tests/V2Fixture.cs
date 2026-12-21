@@ -5,7 +5,7 @@ namespace LeanWorker.Tests;
 
 /// <summary>
 /// The shared seams every v2 test fixture needs since P3-05: the V3 off keys of a test <c>opencode.json</c>
-/// (<c>formatter</c>, <c>lsp</c> and <c>snapshots</c> exactly <c>false</c>, <see cref="PluginPins.OffKeys"/>), and for a
+/// (<c>formatter</c>, <c>lsp</c>, <c>snapshots</c> and <c>automations</c> exactly <c>false</c>, <see cref="PluginPins.OffKeys"/>), and for a
 /// v2 launch that must pass the launch checks: an accepted entry that pins <c>lean-worker-guard</c> with its real
 /// folder hash, the sandbox probe answering "runs", and a fake server listing the guard active
 /// (<see cref="FakeV2Server.PluginHome"/>; the create's <c>permissions</c> echoed on the confirm).
@@ -14,9 +14,9 @@ namespace LeanWorker.Tests;
 internal static class V2Fixture
 {
     /// <summary>
-    /// The off keys as JSON members, in <see cref="PluginPins.OffKeys"/>' order.
+    /// The off keys as JSON members, in <see cref="PluginPins.OffKeys"/>' order (#466 added <c>automations</c>).
     /// </summary>
-    public const string OffMembers = "\"formatter\":false,\"lsp\":false,\"snapshots\":false";
+    public const string OffMembers = "\"formatter\":false,\"lsp\":false,\"snapshots\":false,\"automations\":false";
 
     /// <summary>
     /// The smallest global config that passes V3: update disabled, the off keys, no plugin.

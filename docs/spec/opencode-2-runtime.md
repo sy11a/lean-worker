@@ -2609,7 +2609,9 @@ The server-side file tools are not in the sandbox: the floor (P1), the guard's r
 time lock (P2) hold them. **Formatters and LSP servers** that the server starts on files a worker wrote (outside the
 sandbox, as the server: a project's `node_modules/.bin/prettier`, its `tsserver.js`) are off: V3 requires
 `"formatter": false` and `"lsp": false`; the server's **snapshot git** is off as well (`"snapshots": false`, see Git
-above).
+above). The server's **automations** are off too (`"automations": false`, the fourth V3 off key, #466): without it
+the at/every/cron and MCP-event routes (a recurring `shell` action among them) run unsandboxed on a timer, outside
+the run, wake and verdict machinery.
 
 **Stated limits** of the sandbox: the network is not unshared (workers fetch packages), so abstract unix sockets and
 the server's loopback port stay reachable (the port asks for the password, which no tool shell can read); a unix
@@ -2765,8 +2767,9 @@ the password file read.
   as opencode would install it with `bun install` into a `node_modules` nothing hashes (and the plugin updater runs
   every 24 h). An object-form entry refuses. A plugin folder is self-contained: it imports nothing but its own files
    and `node:` modules, since a bare import would resolve outside the hashed folder. `opencode.json` holds only the
-   top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp`, `snapshots` and
-   `compaction` (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp` and `snapshots`; the operator may
+   top-level keys `$schema`, `update`, `plugin`, `plugins`, `provider`, `formatter`, `lsp`, `snapshots`,
+   `automations` and
+   `compaction` (`opencode2 install` writes `update`, `plugins`, `formatter`, `lsp`, `snapshots` and `automations`; the operator may
    add `provider`); any other key refuses, as
    several run programs or install unpinned packages (`mcp`, `experimental.hook`). **`policies` refuses like any
    other key** (#239, re-derived in vf5): the deny-only form was accepted by the 2026-12-07 ruling as a
@@ -2776,15 +2779,24 @@ the password file read.
    removal route regardless of user config, so no configuration is needed and none is accepted for it (fail
    closed). Likewise a `plugin`/`plugins` entry `-<id>` (a plugin removal by id, the loader's `HX-M7-plugin-load`
    form) refuses: the same measured premise stood behind its acceptance, and removing a plugin by id is a
-   configuration nothing needs — every entry must name a pinned, hashed folder. **`formatter`, `lsp` and
-  `snapshots` must each be present and exactly `false`** (any other value, an object included, or the key absent
+   configuration nothing needs — every entry must name a pinned, hashed folder. **`formatter`, `lsp`, `snapshots` and
+   `automations` must each be present and exactly `false`** (any other value, an object included, or the key absent
   refuses): with their defaults the server runs its built-in formatters and LSP servers on the files a worker wrote,
   outside the tool-shell sandbox, as the server (v1: an edit runs `bun x prettier` from the project's
   `node_modules/.bin`, the TypeScript LSP loads the project's `tsserver.js`), and its snapshot git runs `add` over the
   worktree, which turns a nested `.git` the worker planted into a gitlink and recurses into it (section 8a, Git).
   2.4.2's key is `snapshots` (1.x's `snapshot` is not a key of 2.4.2's config and would switch nothing off). The test
   run measures that editing a `.ts`, `.py`, `.go` and `.rs` file starts no process outside the sandbox, and
-  `HX-P3-snapshot-off` that no git runs in `location.directory` during a run.
+  `HX-P3-snapshot-off` that no git runs in `location.directory` during a run. **`automations` is the fourth off key**
+   (#466): with it unset 2.4.2 enables its automations — at/every/cron and MCP-event actions, prompt, code and `shell`
+   among them, creatable through `POST /api/experimental/automation` — which the server process executes on a timer,
+   unsandboxed and outside the run, wake and verdict machinery; a root orchestrator session is deliberately unguarded
+   (no parentID, role=orchestrator, #277), so the model could create a recurring shell automation itself. The refusal
+   names the key and the fix (`opencode2 install` rewrites the config): a v2 home without the key runs automations
+   default-on, and that home IS the defect — the check is the gate before every start. 2.4.2's own openapi names the
+   switch (the automation routes: "Set automations to false in the directory's config to disable access"; the config
+   schema holds `automations` as a boolean), and `HX-A-automations-off` measures both postures: with the key the same
+   create is refused (403 "Automations are disabled"), without it the automation creates (and is deleted).
   **`provider`** (P3-04; plan G1: provider blocks live in the v2 home's global config,
   since a v2 client's config content is ignored) is for providers bundled in the binary only, and is checked
   strictly; anything not allowed here refuses (exit 2) with its path:
@@ -2947,7 +2959,7 @@ until the pilot ends.
 | `context-line.json` | same directory | the operator (entries above 0.40), PRs of this repository for the defaults it ships | below |
 | `provider-origins.json` | next to the launcher (shipped defaults), the operator's in the same lean-worker config directory replacing a provider's list | PRs of this repository for the shipped defaults, the operator for proxies and regional hosts (V3, #231) | `{providers: {<provider id>: ["https://<origin>", ...]}}`, entries `https://` URLs without user info; loopback `http://` is allowed without an entry |
 | `opencode-versions.json` | `skills/lean-worker/launcher/`, embedded in the build | pull requests (V2) | below |
-| v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
+| v2 home | `~/.local/share/lean-worker/opencode2/` (`HOME` of the server and of every v2 client) | `LeanWorker opencode2 install <version>` | `.config/opencode/opencode.json` (0600, `{"update": "disable", "plugins": [...]}` with the off keys `formatter`, `lsp`, `snapshots` and `automations` (all exactly `false`; the fourth is #466: without it 2.4.2 runs its at/every/cron and MCP-event automations — shell actions included, on a timer, unsandboxed, outside the run machinery) as install writes it; a `provider` block only as the operator adds it, V3), `.config/opencode/service.json` (0600, `{port, password}`, read by `serve --service` only), `.gitconfig` (`[user] name`, `email` only), `.local/share/opencode/` (database), `.local/state/`, `.cache/`, `lib/<version>/`, `bin/opencode` (link), `plugins/<name>/`; no `server.password` inside the home |
 | password file | `runtime.json`'s `passwordFile`, default `<state>/opencode2/server.password` (outside the v2 home) | `LeanWorker opencode2 install <version>` (folder 0700 when new, file 0600) | the server's password, read by the launcher and every v2 client (S2); the launcher passes it to a v2 run's client as `OPENCODE_PASSWORD` only (operator decision #232, L1) |
 | run records | `<state>/runs/<track@>/<run>/` (v2 runs; `_` without a track; v1 and Claude runs: `<runs-root>/runs/<run>/` until phase 5) | the launcher; removed by `sweep-runs` | T6 |
 | run index | `<state>/runs/*.json` (pointer files, beside the track folders) | the launcher | `lean-worker.pointer/1`, T6 |
