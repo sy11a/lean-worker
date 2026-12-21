@@ -29,7 +29,8 @@ Never commit to `master` directly and never force-push it.
   the test sandbox, `dotnet tool run sy11a-test check --affected --base origin/master --tiers small,medium --no-build tests/LeanWorker.Tests/LeanWorker.Tests.csproj`,
   exit code in the report, run from a detached unit, not a session shell
 - `dotnet tool run sy11a-test check --affected --base origin/master tests/LeanWorker.Tests/LeanWorker.Tests.csproj`
-- both `sy11a-test` steps run with a TMPDIR on disk and outside the home: `/var/tmp/lw-syt` (`mkdir -p` it first).
+- both `sy11a-test` steps run with a TMPDIR on disk and outside the home: `/tmp/opencode/lw-syt` (`mkdir -p` it first; the
+  gate refuses `/var/tmp` since decision 0009, #1388/#1422).
   `/tmp` has a 6 GB quota that a run can fill (#208); a TMPDIR under the home puts a worker's writable tmp bind inside
   the real home, which the floor refuses (#383).
 - A change under `tests/LeanWorker.Harness/`, or one that ports an opencode 2 behaviour (spec H4): the harness, with
