@@ -640,6 +640,186 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
         Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
     }
 
+    // ---- the adversarial pack: env seams, leak safety, the shipped units
+
+    [Fact]
+    public async Task Dry_run_at_streak_three_still_posts_nothingAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        LauncherProcess.Result last = new(0, string.Empty, string.Empty);
+        for (int i = 0; i < 3; i++)
+        {
+            last = await RunAsync(env, "--dry-run");
+            Assert.Equal(0, last.ExitCode);
+        }
+
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        Assert.True(File.Exists(log), "no evidence log after three dry runs; third run's stderr: " + last.Stderr);
+        // Run one (streak 1) is no action and logs nothing; runs two and three rehearse the pair.
+        string[] lines = await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken);
+        Assert.Equal(2, lines.Length);
+        Assert.All(lines, line => Assert.Contains("dry-run: would POST /interrupt", line, StringComparison.Ordinal));
+        Assert.Contains("streak=3", lines[1], StringComparison.Ordinal);
+        // The rehearsal keeps counting and never resets: a real run after three dry runs fires at once.
+        Assert.Equal(3, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
+    }
+
+    /// <summary>
+    /// FLAGGED (see the report): the override <c>STEER_ON_QUIET_MIN_STREAK=1</c> is accepted and
+    /// fires on the FIRST frozen check — the two-consecutive rule (the operator's rule, the
+    /// default 2) weakens to one without an explicit note in the script's header. This test pins
+    /// the as-is behavior; if the floor moves to 2, this test moves with it.
+    /// </summary>
+    [Fact]
+    public async Task A_min_streak_of_one_fires_on_the_first_frozen_checkAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        env["STEER_ON_QUIET_MIN_STREAK"] = "1";
+        AnswerFrozen(42);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.Equal(0, result.ExitCode);
+        _ = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains("streak=1", Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
+    [Fact]
+    public async Task A_min_streak_of_three_needs_three_frozen_checksAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        env["STEER_ON_QUIET_MIN_STREAK"] = "3";
+        AnswerFrozen(42);
+
+        LauncherProcess.Result first = await RunAsync(env);
+        LauncherProcess.Result second = await RunAsync(env);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        Assert.False(File.Exists(log));
+        LauncherProcess.Result third = await RunAsync(env);
+        Assert.Equal(0, third.ExitCode);
+
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(0, second.ExitCode);
+        _ = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains("streak=3", Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("abc")]
+    [InlineData("-1")]
+    public async Task A_bad_min_streak_is_a_config_error_and_touches_nothingAsync(string value)
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        env["STEER_ON_QUIET_MIN_STREAK"] = value;
+        AnswerFrozen(42);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("STEER_ON_QUIET_MIN_STREAK", result.Stderr, StringComparison.Ordinal);
+        Assert.Contains("positive integer", result.Stderr, StringComparison.Ordinal);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        Assert.False(File.Exists(stateFile));
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task The_auth_header_matches_the_oc2_orch_wire_shape_and_leaks_nothingAsync()
+    {
+        // The family shape (oc2-orch's `curl -u "opencode:$PW"`): Basic with base64("opencode:" + pw).
+        string expected = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("opencode:" + Password));
+        (Dictionary<string, string> env, _, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        _ = await RunAsync(env);
+        _ = await RunAsync(env);
+
+        // One precomputed header for every call of the run (GET, interrupt, steer), byte-identical.
+        Assert.NotEmpty(_server.Calls);
+        Assert.All(_server.Calls, c => Assert.Equal(expected, c.Authorization));
+        string logText = await File.ReadAllTextAsync(log, TestContext.Current.CancellationToken);
+        Assert.DoesNotContain(Password, logText, StringComparison.Ordinal);
+        Assert.DoesNotContain("Authorization", logText, StringComparison.Ordinal);
+        Assert.DoesNotContain("Basic", logText, StringComparison.Ordinal);
+        Assert.DoesNotContain(expected, logText, StringComparison.Ordinal);
+        // The password never rides a URL path or a request body either.
+        Assert.All(_server.Calls, c =>
+        {
+            Assert.DoesNotContain(Password, c.Path, StringComparison.Ordinal);
+            Assert.DoesNotContain(Password, c.Body ?? string.Empty, StringComparison.Ordinal);
+        });
+    }
+
+    /// <summary>
+    /// An explicitly EMPTY override is the bash <c>:-</c> default semantics, not the validator's
+    /// business: it falls back to the operator's 2 (the safe direction) — pinned here so a change
+    /// to strict rejection is a conscious one.
+    /// </summary>
+    [Fact]
+    public async Task An_empty_min_streak_means_the_default_twoAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        env["STEER_ON_QUIET_MIN_STREAK"] = string.Empty;
+        AnswerFrozen(42);
+
+        LauncherProcess.Result first = await RunAsync(env);
+        LauncherProcess.Result second = await RunAsync(env);
+
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(0, second.ExitCode);
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal)));
+        Assert.Contains("streak=2", Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
+    [Fact]
+    public async Task A_busy_row_without_usable_tokens_fails_closedAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        _server.Answer = (method, path) => method is "GET" && path == "/api/session/" + Sid
+            ? (200, /*lang=json,strict*/ "{\"data\":{\"id\":\"" + Sid + "\",\"time\":{\"busy\":1700000000600},\"tokens\":{\"input\":10}}}")
+            : (404, "{}");
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        // A busy row whose tokens.output is missing or non-numeric is not a fire: the frozen
+        // tokens are the discriminator, fail closed, skip soft — before any state write.
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("without usable tokens.output", result.Stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.False(File.Exists(stateFile));
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task The_shipped_units_match_the_specAsync()
+    {
+        string service = await File.ReadAllTextAsync(Path.Combine(RepoRoot(), "ops", "oc2-steer-on-quiet.service"), TestContext.Current.CancellationToken);
+        string timer = await File.ReadAllTextAsync(Path.Combine(RepoRoot(), "ops", "oc2-steer-on-quiet.timer"), TestContext.Current.CancellationToken);
+
+        // The operator's ruling: every 5 minutes, no catch-up on wake, a oneshot that runs the
+        // checkout's script by the header's install path.
+        Assert.Contains("Type=oneshot", service, StringComparison.Ordinal);
+        Assert.Contains("ExecStart=%h/Repository_v2/lean-worker/ops/oc2-steer-on-quiet", service, StringComparison.Ordinal);
+        Assert.Contains("OnCalendar=*:0/5", timer, StringComparison.Ordinal);
+        Assert.Contains("Persistent=false", timer, StringComparison.Ordinal);
+        Assert.Contains("Unit=oc2-steer-on-quiet.service", timer, StringComparison.Ordinal);
+        // The %h path is the script the header's install steps point at (the checkout this repo is).
+        Assert.Equal(Path.Combine(RepoRoot(), "ops", "oc2-steer-on-quiet"), Path.GetFullPath(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) +
+            Path.DirectorySeparatorChar + "Repository_v2/lean-worker/ops/oc2-steer-on-quiet"));
+        Assert.True(File.Exists(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            "Repository_v2", "lean-worker", "ops", "oc2-steer-on-quiet")));
+        // No credential material anywhere in the shipped units.
+        Assert.DoesNotContain("password", service + timer, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Basic ", service + timer, StringComparison.Ordinal);
+    }
+
     // ---- the rig
 
     /// <summary>
@@ -774,7 +954,9 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
         return result;
     }
 
-    private static string ScriptPath()
+    private static string ScriptPath() => Path.Combine(RepoRoot(), "ops", "oc2-steer-on-quiet");
+
+    private static string RepoRoot()
     {
         DirectoryInfo? d = new(AppContext.BaseDirectory);
         while (d is not null && !File.Exists(Path.Combine(d.FullName, "ops", "oc2-steer-on-quiet")))
@@ -784,6 +966,6 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
 
         return d is null
             ? throw new InvalidOperationException("no repository root with ops/oc2-steer-on-quiet above " + AppContext.BaseDirectory)
-            : Path.Combine(d.FullName, "ops", "oc2-steer-on-quiet");
+            : d.FullName;
     }
 }
