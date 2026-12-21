@@ -43,6 +43,31 @@
   with a Claude-family worker (the tests leg keeps `code-glm`/Claude-family per its availability).
   The live runs-root `.lean-worker/profiles.json` already maps the profile, so the next writer leg
   can use it immediately; a DeepSeek-unavailable leg falls back to GLM without a re-launch decision.
+  `deepseek-reasoner` is the hard-legs variant (the codified global rule).
+  **2026-12-21 note: `code-deepseek` is mapped in the runs root but the FLEET RUNTIME HAS NO KEY FOR
+  PROVIDER deepseek** (the launch fails fast: "no available model in the chain: deepseek/deepseek-chat:
+  no key for provider deepseek") — the #240 writer leg fell back to `code-glm` per the rule's clause.
+  Adding the DeepSeek key to the opencode2 runtime auth is an operator step; until then every writer
+  delegation lands on GLM via the documented fallback.
+- **AUTOMATIC TRIAGE (2026-12-21 evening, the decision gate's sweep — every open needs-decision issue
+  classed, one comment each)**: 14 batch classes added (#489 #487 #484 #483 #482 #478 #477 #468 #467
+  #465 #460 #456 #450 #448, areas named in the comments), 3 operator-reserved (#486 the guard's trust
+  surface, #485 the operator's own rule, #480 a new gate rule), 3 drop-closed with non-reproduction
+  evidence (#481 NU1301, #479 wrapUpAt, #469 host-dependent reds — all green in the current lanes),
+  and #466 closed completed (the fix landed 6c9cc85). Final state: 35 open needs-decision, ALL
+  classed (25 batch / 3 operator / 7 decision:do variants), 0 unclassed.
+- **MINTED ROUND: #240 (the oldest decision:do)** — RefuseProjectPlugins' climb is shorter than
+  2.4.2's project-plugin search; the writer brief is `.lean-worker/inbox/oc2-240-writer/task.md`, the
+  writer leg launched on `code-deepseek` (the rule's first use). Shape: the climb stops at a real git
+  root (`rev-parse --show-toplevel` or `.git` with HEAD+objects+refs) else to `/` — BUT the stop rule
+  is settled by MEASUREMENT first (does 2.4.2 load `~/.opencode/plugin` for a non-git home? the
+  harness case gains the layout), the refusal pins re-owned, the spec's V3 paragraph amended. Next:
+  the tests leg (Claude-family lane), review, acceptance, merge — the standing loop.
+- The queue after #240: the remaining decision:do set in age order (#337 the shell-timeout background
+  behavior, #374 the ContinueFrom printed lines, #392 the v1 first-launch tax, #437 the nightly
+  GateTrustLoop tamper row — each minted when the lane frees), then the batch packs by area when 5-8
+  share one; the operator-gated lanes unchanged (#491 slices + the deploy train with the
+  provider-block MUST, #492's timer/probe/push).
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
