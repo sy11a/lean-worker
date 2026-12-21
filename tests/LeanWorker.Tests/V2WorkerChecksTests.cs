@@ -176,10 +176,11 @@ public sealed class V2WorkerChecksTests : IDisposable
     }
 
     [Fact]
-    public void A_gitdir_file_naming_a_real_git_dir_stops_the_climb()
+    public void A_gitdir_file_naming_a_full_repository_stops_the_climb()
     {
-        // #240: a worktree's .git file naming a git dir that holds HEAD+objects+refs is a real git root: the plugin
-        // folder above it is not looked at.
+        // #240: a .git FILE naming a folder that holds the full repository shape (HEAD+objects+refs) is a real git
+        // root: the plugin folder above it is not looked at. (The worktree shape — objects via commondir — has its
+        // own row below.)
         string repo = _dirs.Create("lw-v2c-gitfile-repo");
         RealGit(repo);
         string above = _dirs.Create("lw-v2c-gitfile-above");
@@ -188,6 +189,107 @@ public sealed class V2WorkerChecksTests : IDisposable
         File.WriteAllText(Path.Combine(wt, ".git"), "gitdir: " + Path.Combine(repo, ".git") + "\n");
 
         V2WorkerChecks.RefuseProjectPlugins(wt);
+    }
+
+    [Fact]
+    public void A_linked_worktrees_gitdir_stops_the_climb()
+    {
+        // #240's review: a real worktree's gitdir holds a ref HEAD and refs but its objects live in the common dir
+        // (the commondir file names it) — exactly the layout .git/worktrees/<name> has. It IS the root rev-parse
+        // answers for: the worktree root stops the climb, a plugin above it is not looked at.
+        string common = _dirs.Create("lw-v2c-wt-common");
+        RealGit(common);
+        string above = _dirs.Create("lw-v2c-wt-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string wtGit = Directory.CreateDirectory(Path.Combine(above, "wt", ".git")).FullName;
+        File.WriteAllText(Path.Combine(wtGit, "HEAD"), "ref: refs/heads/main\n");
+        _ = Directory.CreateDirectory(Path.Combine(wtGit, "refs", "heads"));
+        File.WriteAllText(Path.Combine(wtGit, "commondir"), Path.Combine(common, ".git") + "\n");
+
+        V2WorkerChecks.RefuseProjectPlugins(Path.Combine(above, "wt"));
+    }
+
+    [Fact]
+    public void An_empty_head_is_no_git_root()
+    {
+        // #240's review: git's validate_headref wants a ref or a hex sha — an empty HEAD file is no mark, same as
+        // for git: the climb continues past it and the plugin folder above is refused.
+        string above = _dirs.Create("lw-v2c-emptyhead-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string repo = Directory.CreateDirectory(Path.Combine(above, "repo")).FullName;
+        string dotGit = Directory.CreateDirectory(Path.Combine(repo, ".git")).FullName;
+        File.WriteAllText(Path.Combine(dotGit, "HEAD"), string.Empty);
+        _ = Directory.CreateDirectory(Path.Combine(dotGit, "objects"));
+        _ = Directory.CreateDirectory(Path.Combine(dotGit, "refs"));
+        string deep = Directory.CreateDirectory(Path.Combine(repo, "a")).FullName;
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(deep));
+
+        Assert.Contains(Path.Combine(above, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_relative_gitdir_target_stops_the_climb()
+    {
+        // #240's review: a gitdir file may name its target RELATIVELY (against the .git file's own folder) — git's
+        // read_gitfile rule; the resolution lands on the real repository and the climb stops there, so the plugin
+        // planted ABOVE is not looked at.
+        string above = _dirs.Create("lw-v2c-relgit-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string top = Directory.CreateDirectory(Path.Combine(above, "top")).FullName;
+        string real = Directory.CreateDirectory(Path.Combine(top, "realrepo")).FullName;
+        RealGit(real);
+        string repo = Directory.CreateDirectory(Path.Combine(top, "repo")).FullName;
+        File.WriteAllText(Path.Combine(repo, ".git"), "gitdir: ../realrepo/.git\n");
+
+        V2WorkerChecks.RefuseProjectPlugins(repo);
+    }
+
+    [Fact]
+    public void A_gitdir_file_naming_an_unreadable_folder_does_not_stop_the_climb()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "running as root: chmod 000 does not stop a privileged process from examining");
+        // #240's review: a gitdir file whose target cannot be examined is no root — the climb continues (fail
+        // closed) and the plugin folder above is refused.
+        string above = _dirs.Create("lw-v2c-lockedtarget-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string repo = Directory.CreateDirectory(Path.Combine(above, "repo")).FullName;
+        string realGit = Directory.CreateDirectory(Path.Combine(above, "realgit")).FullName;
+        File.WriteAllText(Path.Combine(realGit, "HEAD"), "ref: refs/heads/main\n");
+        _ = Directory.CreateDirectory(Path.Combine(realGit, "objects"));
+        _ = Directory.CreateDirectory(Path.Combine(realGit, "refs"));
+        string wt = Directory.CreateDirectory(Path.Combine(repo, "wt")).FullName;
+        File.WriteAllText(Path.Combine(wt, ".git"), "gitdir: " + realGit + "\n");
+        File.SetUnixFileMode(realGit, UnixFileMode.None);
+        try
+        {
+            LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(wt));
+
+            Assert.Contains(Path.Combine(above, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.SetUnixFileMode(realGit, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public void A_symlinked_git_does_not_stop_the_climb()
+    {
+        // #240's review: a .git SYMLINK is no root for the belt (lstat, no link followed) where git would follow
+        // it — the deliberate fail-closed asymmetry: more folders checked, never fewer, so the plugin folder above
+        // the symlink's folder is refused.
+        string above = _dirs.Create("lw-v2c-symlink-above");
+        MakePluginEntry(above, "plugin", "folder");
+        string repo = _dirs.Create("lw-v2c-symlink-repo");
+        RealGit(repo);
+        string holder = Directory.CreateDirectory(Path.Combine(above, "proj")).FullName;
+        _ = File.CreateSymbolicLink(Path.Combine(holder, ".git"), Path.Combine(repo, ".git"));
+        string deep = Directory.CreateDirectory(Path.Combine(holder, "a")).FullName;
+
+        LaunchException ex = Assert.Throws<LaunchException>(() => V2WorkerChecks.RefuseProjectPlugins(deep));
+
+        Assert.Contains(Path.Combine(above, ".opencode", "plugin") + " exists", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]

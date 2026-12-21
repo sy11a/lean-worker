@@ -60,9 +60,13 @@ internal static class V2WorkerChecks
 
     /// <summary>
     /// D16 item 1: refuses when <paramref name="directory"/> or a folder above it, up to and including the first real
-    /// git root, holds <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included). A real git
-    /// root (#240) is a <c>.git</c> folder holding <c>HEAD</c>, <c>objects</c> and <c>refs</c>, or a gitdir file
-    /// naming a folder that holds them — the folder <c>git rev-parse --show-toplevel</c> answers for. Any other
+    /// git root (a linked worktree's gitdir counts: its objects and refs are answered through its <c>commondir</c>),
+    /// holds <c>.opencode/plugin</c> or <c>.opencode/plugins</c> (any type, a link included). A real git
+    /// root (#240) is a <c>.git</c> folder holding a shaped <c>HEAD</c> (a ref or a hex sha — an empty HEAD is no
+    /// root, same as for git's validate_headref), <c>objects</c> and <c>refs</c> — answered through a
+    /// <c>commondir</c> file for a linked worktree's gitdir — or a gitdir file (strict <c>gitdir: </c> prefix, first
+    /// line, one bounded read) naming a folder that holds them — the folder <c>git rev-parse --show-toplevel</c>
+    /// answers for, worktrees included. Any other
     /// <c>.git</c> entry — an empty folder (the mount point the tool-shell sandbox's mask leaves behind,
     /// <see cref="FloorV2.IsEmptyFolder"/>), a non-empty folder or a gitdir file that is no repository, one that
     /// cannot be read — does not stop the climb: git, and so 2.4.2's project-plugin search (measured,
@@ -102,9 +106,10 @@ internal static class V2WorkerChecks
 
     /// <summary>
     /// Whether <paramref name="folder"/> is a real git root for the climb (<see cref="RefuseProjectPlugins"/>, #240):
-    /// its <c>.git</c> is a folder holding <c>HEAD</c>, <c>objects</c> and <c>refs</c>, or a gitdir file naming a
-    /// folder that holds them — the folder <c>git rev-parse --show-toplevel</c> answers for. Any other entry (a
-    /// symlink, another kind, one that cannot be read) is no root: the climb continues (fail closed).
+    /// its <c>.git</c> is a folder holding a shaped <c>HEAD</c>, <c>objects</c> and <c>refs</c> (the objects and refs
+    /// answered through a <c>commondir</c> file for a linked worktree's gitdir), or a gitdir file naming a folder
+    /// that holds them — the folder <c>git rev-parse --show-toplevel</c> answers for, worktrees included. Any other
+    /// entry (a symlink, another kind, one that cannot be read) is no root: the climb continues (fail closed).
     /// </summary>
     private static bool IsGitRoot(string folder)
     {
@@ -134,37 +139,94 @@ internal static class V2WorkerChecks
     }
 
     /// <summary>
-    /// The folder the gitdir file <paramref name="dotGit"/> names (<c>gitdir: &lt;path&gt;</c>, resolved as
-    /// <see cref="FloorV2.LinkedGitDir"/> resolves it), or null when the file cannot be read or names no path: no
-    /// root, the climb continues.
+    /// The folder the gitdir file <paramref name="dotGit"/> names — <c>gitdir: &lt;path&gt;</c> on the FIRST line,
+    /// git's own read_gitfile rule (the strict prefix, one bounded read: a planted multi-GB file is not read into
+    /// memory, #240's review) — resolved as <see cref="FloorV2.LinkedGitDir"/> resolves it, or null when the file
+    /// cannot be read or names no path: no root, the climb continues.
     /// </summary>
     private static string? GitDirFileTarget(string dotGit)
     {
-        string text;
+        string? first = FirstLine(dotGit);
+        return first?.StartsWith("gitdir: ", StringComparison.Ordinal) is true
+            ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(first["gitdir: ".Length..].Trim(), Path.GetDirectoryName(dotGit)!))
+            : null;
+    }
+
+    /// <summary>
+    /// The path the file's first line holds (a <c>commondir</c> file: the common dir of a linked worktree's gitdir,
+    /// git's own layout), or null when it cannot be read or is empty: no mark, the climb continues. One bounded read.
+    /// </summary>
+    private static string? CommonDirTarget(string common)
+    {
+        string? first = FirstLine(common);
+        if (string.IsNullOrEmpty(first))
+        {
+            return null;
+        }
+
+        return Path.TrimEndingDirectorySeparator(Path.GetFullPath(first.Trim(), Path.GetDirectoryName(common)!));
+    }
+
+    /// <summary>
+    /// The file's first line, one bounded read (4 KiB — everything git's own parsers need), or null when the file
+    /// cannot be read.
+    /// </summary>
+    private static string? FirstLine(string file)
+    {
         try
         {
-            text = File.ReadAllText(dotGit).Trim();
+            using StreamReader reader = new(file);
+            char[] buffer = new char[4096];
+            return new string(buffer, 0, reader.Read(buffer, 0, buffer.Length)).Split('\n')[0].TrimEnd('\r');
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
-
-        return text.StartsWith("gitdir:", StringComparison.Ordinal)
-            ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(text["gitdir:".Length..].Trim(), Path.GetDirectoryName(dotGit)!))
-            : null;
     }
 
     /// <summary>
-    /// Whether <paramref name="gitDir"/> holds a repository's marks (#240): <c>HEAD</c> a regular file,
-    /// <c>objects</c> and <c>refs</c> folders — the in-process shape of a folder <c>git rev-parse --show-toplevel</c>
-    /// answers for; an entry that cannot be examined is no mark (the climb continues).
+    /// Whether <paramref name="gitDir"/> holds a repository's marks (#240, its review): <c>HEAD</c> a regular file
+    /// whose first line is a ref or a hex sha (git's validate_headref shape — an empty HEAD is no mark, same as for
+    /// git), and <c>objects</c> + <c>refs</c> either in the folder itself or, when a <c>commondir</c> file names a
+    /// folder (a linked worktree's gitdir: HEAD and refs live there, objects in the common dir), in THAT folder —
+    /// the in-process shape of a folder <c>git rev-parse --show-toplevel</c> answers for; an entry that cannot be
+    /// examined is no mark (the climb continues).
     /// </summary>
     private static bool HoldsRepository(string gitDir)
     {
-        return EntryTypeOf(Path.Combine(gitDir, "HEAD")) is EntryType.Regular
-            && EntryTypeOf(Path.Combine(gitDir, "objects")) is EntryType.Directory
-            && EntryTypeOf(Path.Combine(gitDir, "refs")) is EntryType.Directory;
+        if (!HeadShape(Path.Combine(gitDir, "HEAD")))
+        {
+            return false;
+        }
+
+        if (EntryTypeOf(Path.Combine(gitDir, "objects")) is EntryType.Directory
+            && EntryTypeOf(Path.Combine(gitDir, "refs")) is EntryType.Directory)
+        {
+            return true;
+        }
+
+        // A linked worktree's gitdir holds HEAD and refs but its objects live in the common dir (the `commondir`
+        // file names it, git's own layout — .git/worktrees/<name>): the marks are answered there.
+        return EntryTypeOf(Path.Combine(gitDir, "commondir")) is EntryType.Regular
+            && CommonDirTarget(Path.Combine(gitDir, "commondir")) is { } common
+            && EntryTypeOf(Path.Combine(common, "objects")) is EntryType.Directory
+            && EntryTypeOf(Path.Combine(common, "refs")) is EntryType.Directory;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="head"/>'s first line is a ref (<c>ref: refs/…</c>) or a hex sha — git's
+    /// validate_headref shape; an unreadable or shapeless HEAD (empty, other text) is no mark.
+    /// </summary>
+    private static bool HeadShape(string head)
+    {
+        if (EntryTypeOf(head) is not EntryType.Regular || FirstLine(head) is not { } line)
+        {
+            return false;
+        }
+
+        return line.StartsWith("ref: ", StringComparison.Ordinal)
+            || (line.Length is 40 or 64 && line.All(c => char.IsAsciiHexDigit(c)));
     }
 
     /// <summary>
