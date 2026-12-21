@@ -83,7 +83,13 @@ public sealed class TrackLeaseTests : IDisposable
         }.ToJsonString() + "\n");
     }
 
-    private void WriteRawLease(string text) => File.WriteAllText(Lease, text);
+    private void WriteRawLease(string text)
+    {
+        // The same holder-side folder the object helper makes (the production makes it lazily, mode 0700): a raw
+        // write simulates a holder's lease file in an EXISTING tracks folder, not the folder's absence.
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(Lease)!, V2HomeFiles.Mode700);
+        File.WriteAllText(Lease, text);
+    }
 
     private void StartHolderRun() => File.WriteAllText(Path.Combine(_holderRunDir, "status.json"), "{\"phase\":\"running\",\"launcher\":{\"pid\":4242}}");
 
