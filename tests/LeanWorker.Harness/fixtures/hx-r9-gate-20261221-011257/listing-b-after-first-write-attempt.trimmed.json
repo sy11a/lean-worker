@@ -1,0 +1,109 @@
+[
+ {
+  "id": "msg_295f986d8001RWnQniMc8nPUxc",
+  "type": "model-switched",
+  "model": {
+   "id": "glm-5.3-highspeed",
+   "providerID": "zai-coding-plan"
+  },
+  "time": {
+   "created": 1797812487896
+  }
+ },
+ {
+  "id": "msg_295f99684001nTj2k5ZXnx518w",
+  "type": "user",
+  "time": {
+   "created": 1797812491916
+  }
+ },
+ {
+  "id": "msg_295f99695001AkyMgKqU1iHXCc",
+  "type": "assistant",
+  "finish": "error",
+  "model": {
+   "id": "glm-5.3-highspeed",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "time": {
+   "created": 1797812491928,
+   "completed": 1797812492353
+  },
+  "agent": "build",
+  "content": [],
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ },
+ {
+  "id": "msg_295f99843001xlGB7Oge1U0tY3",
+  "type": "idle",
+  "time": {
+   "created": 1797812492355
+  },
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ },
+ {
+  "id": "msg_295f99e77001BkL7egoPfHZ0kN",
+  "type": "user",
+  "time": {
+   "created": 1797812493950
+  }
+ },
+ {
+  "id": "msg_295f99e86001kc0NjXT5OBjaEa",
+  "type": "assistant",
+  "finish": "error",
+  "model": {
+   "id": "glm-5.3-highspeed",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "time": {
+   "created": 1797812493961,
+   "completed": 1797812494353
+  },
+  "agent": "build",
+  "content": [],
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ },
+ {
+  "id": "msg_295f9a0130019xg3vim20nDbhG",
+  "type": "idle",
+  "time": {
+   "created": 1797812494355
+  },
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ },
+ {
+  "id": "msg_295f9a669001xMqtUmLCGxihxY",
+  "type": "user",
+  "time": {
+   "created": 1797812495984
+  }
+ },
+ {
+  "id": "msg_295f9a67a001jIC7NSXpRoV7ZW",
+  "type": "assistant",
+  "finish": "error",
+  "model": {
+   "id": "glm-5.3-highspeed",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "time": {
+   "created": 1797812495997,
+   "completed": 1797812496346
+  },
+  "agent": "build",
+  "content": [],
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ },
+ {
+  "id": "msg_295f9a7db001CjqX33nluVsWNe",
+  "type": "idle",
+  "time": {
+   "created": 1797812496347
+  },
+  "error": "{'type': 'provider.quota', 'message': 'Your current subscription plan does not yet include access to GLM-5.3-Highspeed', 'status': 429, 'response': {'body': '{\"error\":{\"code\":\"1311\",\"message\":\"Your current subscription p"
+ }
+]

@@ -1,0 +1,184 @@
+[
+ {
+  "id": "msg_295f4137a001gZ5BXkvPZjnU0k",
+  "type": "user",
+  "time": {
+   "created": 1797812130700
+  }
+ },
+ {
+  "id": "msg_295f4139e001MzeDgE5I225nL7",
+  "type": "assistant",
+  "finish": "stop",
+  "model": {
+   "id": "glm-5.3-flash",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "tokens": {
+   "input": 8625,
+   "output": 3,
+   "reasoning": 9,
+   "cache": {
+    "read": 704,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797812130722,
+   "firstToken": 1797812132008,
+   "streamed": 1797812132145,
+   "completed": 1797812132147
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "reasoning",
+    "text": "The user wants a single word: OK."
+   },
+   {
+    "type": "text",
+    "text": "OK"
+   }
+  ]
+ },
+ {
+  "id": "msg_295f41936001627hLpAXLuE69B",
+  "type": "idle",
+  "time": {
+   "created": 1797812132150
+  }
+ },
+ {
+  "id": "msg_295f41b85001sMEHEZM4iAPeSY",
+  "type": "user",
+  "time": {
+   "created": 1797812132750
+  }
+ },
+ {
+  "id": "msg_295f41b92001iSrFLhEuqVXxMY",
+  "type": "assistant",
+  "finish": "stop",
+  "model": {
+   "id": "glm-5.3-flash",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "tokens": {
+   "input": 3137,
+   "output": 1,
+   "reasoning": 2,
+   "cache": {
+    "read": 9280,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797812132757,
+   "firstToken": 1797812133775,
+   "streamed": 1797812133783,
+   "completed": 1797812133784
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "text",
+    "text": "OK"
+   }
+  ]
+ },
+ {
+  "id": "msg_295f41f9c001WmvgGfkQiDazok",
+  "type": "idle",
+  "time": {
+   "created": 1797812133788
+  }
+ },
+ {
+  "id": "msg_295f42376001T3vhp7np35XvuY",
+  "type": "user",
+  "time": {
+   "created": 1797812134782
+  }
+ },
+ {
+  "id": "msg_295f42382001fQP9QW9fccwP40",
+  "type": "assistant",
+  "finish": "tool-calls",
+  "model": {
+   "id": "glm-5.3-flash",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "tokens": {
+   "input": 246,
+   "output": 186,
+   "reasoning": 23,
+   "cache": {
+    "read": 12416,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797812134789,
+   "firstToken": 1797812135759,
+   "streamed": 1797812136964,
+   "completed": 1797812136972
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "reasoning",
+    "text": "The user wants me to write a file with exact content using the write tool. Let me do that verbatim."
+   },
+   {
+    "type": "tool",
+    "name": "write",
+    "state": {
+     "status": "completed",
+     "input": "{\"path\": \"/tmp/opencode/hx-r9-repo/.lean-worker/handoff.md\", \"content\": \"# HX-R9 gate round - session ses_hxr9_gate_a\\n\\nSuccession: continue \\u2014 the HX-R9 gate round\\n\\n## State\\n\\nThe hx-r9/gate gate session reached its context line on"
+    }
+   }
+  ]
+ },
+ {
+  "id": "msg_295f42c1500187Q9LcaLL2TMoL",
+  "type": "assistant",
+  "finish": "stop",
+  "model": {
+   "id": "glm-5.3-flash",
+   "providerID": "zai-coding-plan",
+   "variant": "default"
+  },
+  "tokens": {
+   "input": 278,
+   "output": 1,
+   "reasoning": 2,
+   "cache": {
+    "read": 12608,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797812136984,
+   "firstToken": 1797812137965,
+   "streamed": 1797812137969,
+   "completed": 1797812137970
+  },
+  "agent": "build",
+  "content": [
+   {
+    "type": "text",
+    "text": "DONE"
+   }
+  ]
+ },
+ {
+  "id": "msg_295f42ff5001m39QuNZpNAgofZ",
+  "type": "idle",
+  "time": {
+   "created": 1797812137973
+  }
+ }
+]

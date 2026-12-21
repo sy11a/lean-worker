@@ -892,7 +892,7 @@ second stage plus `DELETE …/revert` (the clear), a stage 4 ms into an in-fligh
   `revert` cleared to null on the row (no separate
   clear after a success), and CHARLIE ran in-session right after — the "continue from the handoff" property at
   the API level. The staged boundary alone changed nothing (listing 6 → 6, only `time.updated` moved).
-- **Metadata survival: OPEN, not measured (the #491 review).** The probe's create body was `{id, location}` only,
+- **Metadata survival: OPEN, not measured (the #491 review). MEASURED 2026-12-21 by the gate run: SURVIVES — see `HX-R9-revert-restart` below.** The probe's create body was `{id, location}` only,
   so the session carried NO metadata to keep — the survival the snapshots show is the id and `time.created`
   (plus the trivial `location`), nothing more. That role, handoff and generation survive a commit intact is
   unmeasured, and it is
@@ -902,8 +902,11 @@ second stage plus `DELETE …/revert` (the clear), a stage 4 ms into an in-fligh
   (the first user message, then DELTA's in-flight window); that `revert/stage` accepts a SYNTHETIC message id —
   the rule's real target, since a second life's oldest row is the synthetic succession prompt (`type:
   "synthetic"`, this file's HX-K5 entry) — is unmeasured, and it is a gate item of `HX-R9-revert-restart`, which
-  stages a synthetic-targeted boundary (the real flow always produces one).
-- **Switch-row staging: OPEN, not measured (r4, the re-review 3's MAJOR).** The HX-M7-session-config (d) record
+  stages a synthetic-targeted boundary (the real flow always produces one). (The 2026-12-21 gate run exercised
+  the real flow's synthetic delivery and the id dedupe — see `HX-R9-revert-restart` below; a synthetic id as
+  the BOUNDARY itself is still reached only by a second-life gate run, whose oldest row IS the synthetic
+  continue prompt.)
+- **Switch-row staging: OPEN, not measured (r4, the re-review 3's MAJOR). MEASURED 2026-12-21 by the gate run: the stage and commit accept a `model-switched` oldest row, and the commit does NOT undo the model pin — see `HX-R9-revert-restart` below.** The HX-M7-session-config (d) record
   (earlier in this file) shows
   `agent-switched` and `model-switched` rows AHEAD of the first user message, and the #490 orchestrator start
   switches the model right after create — so a REAL first life's oldest row is often a switch row, not a user or
@@ -957,6 +960,137 @@ The assertions port into a harness case with the R9 implementation slice (its ga
 renamed from `HX-S1-revert-restart` by the #491 review amendment, rule-keyed per H5 — replays
 this probe against the real server on a METADATA-CARRYING scratch session: this probe's session carried none,
 so metadata survival is part of the gate).
+
+## HX-R9-revert-restart (the gate — RUN; #491 slice 1, the built verb, live on the scratch server)
+
+Run (2026-12-21 00:13–00:35 CET, the scratch world of the #491 gate: opencode 2.4.2 at
+`http://127.0.0.1:8879` — the pinned 2.4.2 home `/tmp/opencode/hx-r9-home`, server pid 1942563, Basic auth
+user `opencode`, the password never on a command line; scratch repo `/tmp/opencode/hx-r9-repo`, no
+`.lean-worker` needed — the line came from the scratch config). The BUILT verb ran only through the gate
+lock: `dotnet-lock.sh dotnet run --project skills/lean-worker/launcher -c Release -- opencode2 succeed
+--track <t> --json` with `LEAN_WORKER_CONFIG_DIR=/tmp/opencode/hx-r9-config`, `HOME=/home/admin`
+(`env -i`). All API driving through a C# probe (`dotnet run` under the same lock); every call logged in
+`calls.tsv` (369 CALL rows: `raw/` in the run tree, copied to
+`tests/LeanWorker.Harness/fixtures/hx-r9-gate-20261221-011257/` — `calls.tsv`, the verb's stdout/stderr/exit
+per pass, the key row bodies, trimmed listings (text truncated, structure kept), the handoff files, and both
+succession state rows as they stood after the verbs; the copies scanned for the server password and the
+provider key — neither is present, and the trim/redact pass ran over every file).
+
+**Pass A (plain first life, track `hx-r9/gate`).** `POST /api/session` with
+`{id: "ses_hxr9_gate_a", metadata: {track, role: orchestrator, run, owner: track, generation: 1, handoff},
+location, model: glm-5.3-flash@zai-coding-plan}`. Two 10 KB-padded prompt turns ("Reply with the single word
+OK. No tools.", padding only in the user text): the newest step's token sum read 9 341 then 12 420. The
+catalog's real limit (`GET /api/model` at the repo: `zai-coding-plan/glm-5.3-flash limit.context
+1000000`) puts the 5 % line at 50 000 tokens — two 10 KB turns are 1.2 % and DO NOT cross (the task's "one
+decent prompt crosses it" premise fails on a 1 M context; measured, not assumed). Extra padded turns (2 ×
+80 KB) raised the newest step to 64 241 (6.4 %) — over the line. The handoff write is IN-SESSION by
+necessity: the signal's write-evidence (`SuccessionPlan.WroteHandoffAfter`) reads the session's own
+completed `write`/`edit` tool part naming exactly the handoff path, so an out-of-band write gates nothing;
+a prompt turn produced exactly that (`tool: "write"`, `state.status: "completed"`, input path =
+`/tmp/opencode/hx-r9-repo/.lean-worker/handoff.md`, content declaring `Succession: continue — the HX-R9
+gate round`). Because the crossing anchor (the FIRST step at/above the line) was the newest padded step,
+that first write sat BEFORE the anchor and gated nothing either — R3's evidence needs the write AFTER the
+crossing step; one more in-session write turn after the padding landed the evidence in a message after it
+(the same write part shape; the file's content unchanged). THE VERB: exit 0, one stdout object
+`{"track":"hx-r9/gate","decision":"revert",…,"predecessor":"ses_hxr9_gate_a","successor":"ses_hxr9_gate_a",
+"resume":false,"needsAttention":false,"dryRun":false}` whose reason reads "all six hold (the newest finished
+step's fill 6% is at or above the line 5% (C1, as R2 computes it); the handoff … is fresh and declares
+Succession: continue — the HX-R9 gate round; no successor exists); the reload plugin does not cover the
+session, so the revert-restart runs (R9: stage the listing's oldest row, commit, and prompt the same session
+from the handoff)"; empty stderr.
+- **Metadata survival: MEASURED, SURVIVES (the gate's OPEN #1 → closed).** The row after the commit:
+  id `ses_hxr9_gate_a` (the SAME id), `time.created` 1797812130661 (the ORIGINAL value, unchanged), and the
+  metadata intact key for key — `{track: "hx-r9/gate", role: "orchestrator", run: "hx-r9-gate-a",
+  owner: "track", generation: 1, handoff: "/tmp/opencode/hx-r9-repo/.lean-worker/handoff.md"}`; the row's
+  `model` still the create pin `{glm-5.3-flash, zai-coding-plan}`. The listing went 11 → 0 at the commit
+  (the pre-verb listing held 10 message rows + the idle row; the post-commit listing was empty before the
+  continue arrived — the row objects, metadata included, are NOT part of the dropped history).
+- **The stage target:** the pre-verb listing's oldest row is a USER row (`msg_295f4137a001gZ5BXkvPZjnU0k`,
+  the first padded prompt). The verb names no target id in its `--json` object; the commit emptied the
+  listing entirely, which is the arm's "staged the oldest row, committed" behavior (the boundary drops from
+  the target inclusive — the slice-0 probe's semantics). Consistent, not id-verified: the verb echoes no
+  target to check the stage call against; a harness case can verify it off the session row's staged
+  `revert` object only DURING the arm (the verb is faster than an outside observer can catch the window).
+- **The in-session continue: MEASURED, WORKS.** The post-verb listing grows by the synthetic steer row
+  (`msg_lw4edd9f8a73f198a5a5802a08`, the launcher-salted id — `RevertPromptId(session, boundaryTarget)`)
+  plus its reply steps; the continue turn ran 17 finished steps (the model read the handoff and worked its
+  declared next round — it even wrote `.lean-worker/gate-report.md` in the scratch repo), ended idle, and
+  one MORE `POST /api/session/<id>/prompt` answered 200 and ran to its own idle row. The session lives on
+  under its own id with an empty-prefix history.
+- **The pending-prompt row on disk: MEASURED, RETIRED.** `/home/admin/.local/state/lean-worker/succession/
+  hx-r9@gate.json` after the verb: `{schema: "lean-worker.succession/1", track: "hx-r9/gate",
+  predecessor: "ses_hxr9_gate_a", successor: "ses_hxr9_gate_a", step: "pending-prompt", attempts: 0, at:
+  "2026-12-21T00:19:25Z"}` — the ROW object stays (the ladder's cache carrier) and carries NO `pendingPrompt`
+  object (the rung's retirement drops exactly that object; predecessor == successor names the in-place
+  revert). Catching the row DURING the arm was not attempted (the verb completes its whole triple in
+  ~seconds); the retirement + the delivered prompt decide the rung.
+- **The dedupe observation: MEASURED, THE SERVER DEDUPES BY ID.** On a throwaway session
+  (`ses_hxr9_gate_dedupe`, archived after): two `POST /api/session/<id>/synthetic` with the SAME body id
+  (`msg_hxr9_dedupe_probe`, `delivery: "steer"`) both answered 200 and the listing carries the id exactly
+  ONCE — the second delivery is a no-op, the property the ladder's steer rule and the revert prompt's
+  retry ride on.
+
+**Pass B (the switch-row first life, track `hx-r9/gate-b` — its OPEN #2 → closed).** The create matched
+pass A's shape (track `hx-r9/gate-b`, run `hx-r9-gate-b`, handoff `…/.lean-worker/handoff-b.md`, model
+glm-5.3-flash). `POST /api/session/<id>/model` to `zai-coding-plan/glm-5.3-highspeed` answered 204 and the
+listing's OLDEST row became a real switch row (`type: "model-switched"`,
+`msg_295f986d8001RWnQniMc8nPUxc`, model glm-5.3-highspeed) — ahead of the first user message, exactly the
+slice-0 probe's structural prediction. Every turn ON the switched model errored in-band: 429
+`provider.quota` "Your current subscription plan does not yet include access to GLM-5.3-Highspeed" (zai
+code 1311) — the switch ROW lands regardless of the model's usability, and the errored steps are finished
+steps with no tokens (the slice-0 note's `finish: "error"` shape, now observed with real usage missing). A
+second switch to `zai-coding-plan/glm-5.3` (204; listed with `limit.context 1000000`) gave the pass its
+working model; the listing then holds TWO switch rows and the oldest row is STILL the first
+`model-switched` row. Padded turns on glm-5.3 crossed the line (39 051 → 64 727, the anchor the second pad
+step), the in-session handoff write landed after it (`write`, completed, path `…/handoff-b.md`, declaring),
+newest step 65 181 (7 %). THE VERB: exit 0, `decision: "revert"`, predecessor == successor ==
+`ses_hxr9_gate_b`, reason "all six hold (… fill 7% … handoff … fresh and declares Succession: continue …;
+no successor exists); the reload plugin does not cover the session…"; empty stderr.
+- **The stage accepts the SWITCH row: MEASURED, YES.** The arm staged the listing's oldest row (the
+  `model-switched` row) and the commit held: the listing emptied (25 rows → 0 before the continue), no
+  fallback handover happened (one `revert` object on stdout, exit 0, no `decision: "spawn"`).
+- **The pin survives a commit on a switch row: MEASURED, YES (the OPEN question answered).** The row after
+  the commit reads `model: {glm-5.3, zai-coding-plan}` — the SWITCHED pin, NOT the create pin
+  (glm-5.3-flash). Committing on a switch-row-first life does NOT undo the model pin; the continue turn and
+  the extra prompt both ran ON glm-5.3 (their assistant rows carry `model.id: "glm-5.3"`). The succession
+  state row `hx-r9@gate-b.json` after the verb: same shape as pass A's — `step: "pending-prompt"`,
+  predecessor == successor == `ses_hxr9_gate_b`, NO `pendingPrompt` object (retired). Archived after every
+  observation (`PATCH {archived: true}` → 204; archival lives in `time.archived`, no boolean — the slice-0
+  note confirmed).
+
+**Verdicts.** Metadata survival: SURVIVES. Switch-row staging: ACCEPTED, and the pin SURVIVES the commit.
+Synthetic-target staging: the verb's REAL flow stages the first-life's oldest row and delivers the
+launcher-salted synthetic continue prompt (observed landed and deduped); staging a synthetic id as the
+BOUNDARY itself was exercised only as far as the real flow reaches (both first lives here began user- and
+switch- respectively) — the mechanism (the boundary drops from the target inclusive; the slice-0 probe
+staged user rows) is what the arm relies on, and the gate's stage-target id remains un-echoed by the
+`--json` object (the one residual blind spot, cosmetic: the commit's emptiness is the check).
+Dedupe: the server dedupes synthetic deliveries by id (200 + one row).
+
+**Deviations the gate showed (all recorded, none blocked the decision).** The scratch world needed three
+fixes to let the built verb reach its decision, each one field-level, none a rebuild: (1) the scratch
+`runtime.json`'s `unit` said `hx-r9-scratch.service` while the server actually runs in
+`lean-worker-opencode2.service` — the S6 check refuses a unit that is not loaded (fail-closed, correct);
+the unit field was corrected to the holding unit. (2) `/tmp/opencode/hx-r9-home/.cache/bun` (80 K of bun
+transpile cache, written because the scratch server was started by hand without the unit's
+`BUN_RUNTIME_TRANSPILER_CACHE_PATH=0`) trips V3's cache-home pin; the launcher's own `check --sweep` does
+not move it by design (bun is prevented, not swept), so the folder was moved out of the home into the run
+tree (nothing deleted). (3) the home config's `compaction.buffer` said "55%" (computed for the shipped
+0.40 line) while the scratch config's line 0.05 computes "90%" — #297's V3 check refuses the mismatch
+("raising or lowering a line needs a reinstall"), but a reinstall would have written BOTH embedded plugins
+(guard AND reload) into the home config and DESTROYED the world's load property (no reload plugin → the
+revert route); the buffer field was edited to "90%" by hand instead — the one value install would write,
+with the plugins array untouched. Further deviations: the highspeed model the task named is quota-dead on
+this plan (pass B ran its turns on glm-5.3 after the switch row landed — the switch-row mechanics are
+model-independent); the 1 M catalog context triples the padding the task's "8-10 KB" premise needs (measured
+numbers above); and the write-evidence anchor makes the handoff write an IN-SESSION, POST-crossing event
+(the task's step order "two padded turns → write the handoff" holds only once the crossing actually lands
+before the write — the rewrite turn is the pattern a real orchestrator's natural order already produces:
+work past the line, then write the handoff).
+
+The verb's one behavioral note against R9's text: none. The decision, the triple's order (the pending-prompt
+row persisted and read-back verified BEFORE the stage), the ride-out (no 409 was hit — both sessions were
+idle), the synthetic salt, the retirement, and the exit codes matched the built code's contract throughout.
 
 ## Measuring on a live machine
 
