@@ -29,6 +29,9 @@ namespace LeanWorker.Harness;
 /// their asserts in the COVERED world (the <see cref="StartAsync"/> flag pins an inert probe under the reload
 /// plugin's folder name, so <c>GET /api/plugin</c> lists the plugin active at the session's location: the plan's
 /// transition rule sends it to the fallback, the 3-minute grace stands, and the loop guard bounds the spawn). The
+/// cover read itself is asserted before every case runs (the vacuous-pass hardening, the slice-1 review's follow-up):
+/// the verb's fail-closed cover check would also read covered on a broken read, so <see cref="StartAsync"/> makes the
+/// same location-filtered read and fails the case unless it answers the verdict the world intends. The
 /// live metadata-carrying revert probe (<c>HX-R9-revert-restart</c>) stays the operator-side gate.
 /// </summary>
 [Collection(LauncherInProcessDefinition.Name)]
@@ -67,17 +70,39 @@ public sealed class SuccessionSlice3Cases : IAsyncDisposable
         public override DateTimeOffset GetUtcNow() => source.GetUtcNow() + shift;
     }
 
-    private static async Task<(int Exit, string Output, string Error, SuccessionDecision? Decision)> RunVerbAsync(OpencodeServer server, TimeProvider clock, string track, bool json)
+    /// <summary>
+    /// One verb run in this process on <paramref name="server"/> (the listener seam names its process), under the
+    /// rig's launch environment and with the RIG'S OWN accepted list: the verb resolves runtime.json and the state
+    /// root from this process's environment (<see cref="RuntimeConfig.FromEnvironment"/>, the state-root variable),
+    /// and an ambient one would point it at a foreign server — a worker session's <c>LEAN_WORKER_CONFIG_DIR</c>, or
+    /// <c>~/.config/lean-worker</c>, carries the operator's live runtime.json — instead of this case's rig config.
+    /// The launch environment gives the case's own config dir, state root and scrubbed home for the call, the same
+    /// shape <c>IdentityCases</c> wraps its orchestrator start in; and the accepted list must be the rig's
+    /// (<see cref="V2LaunchRig.Accepted"/>), for the covered rig pins the inert HookLog probe under the reload
+    /// plugin's NAME — a folder hash the shipped list does not pin, which the verb's V3 check would refuse.
+    /// </summary>
+    private async Task<(int Exit, string Output, string Error, SuccessionDecision? Decision)> RunVerbAsync(OpencodeServer server, TimeProvider clock, string track, bool json)
     {
+        OpencodeVersions accepted = _rig.Accepted;
         SuccessionCommand.Host host = new(
-            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), OpencodeVersions.Shipped(),
+            async token => await Opencode2Runtime.ConnectAsync(RuntimeConfig.FromEnvironment(), V2Home.ThisUsersV1Folders(), accepted,
                 handler: null, listener: ListenerIdentity.Process(server.ProcessId), token),
             name => Environment.GetEnvironmentVariable(name),
             clock);
         await using StringWriter output = new();
         await using StringWriter error = new();
         string[] args = json ? ["--track", track, "--json"] : ["--track", track];
-        int exit = await SuccessionCommand.RunAsync(args, output, error, host);
+        int exit;
+        IDisposable scope = _rig.LaunchEnvironment(Work);
+        try
+        {
+            exit = await SuccessionCommand.RunAsync(args, output, error, host);
+        }
+        finally
+        {
+            scope.Dispose();
+        }
+
         return (exit, output.ToString(), error.ToString(), DecisionOf(json, output.ToString()));
     }
 
@@ -291,7 +316,43 @@ public sealed class SuccessionSlice3Cases : IAsyncDisposable
             await ReloadPin.WaitActiveAsync(server);
         }
 
+        // The vacuous-pass hardening (the slice-1 review's follow-up): the verb's cover read is fail-closed — a read
+        // that cannot be finished also counts covered — so a covered case would pass even if the reload plugin never
+        // really listed at the session's location. Make the SAME location-filtered read the verb makes and assert the
+        // verdict each world intends: covered (the plugin listed active from its pinned folder) or not covered.
+        await AssertCoverAsync(server, covered);
         return server;
+    }
+
+    /// <summary>
+    /// The verb's cover read, made and judged here: the same <c>GET /api/plugin?location[directory]=&lt;work&gt;</c>
+    /// read the verb makes (the location every case's session carries), asserted to answer 200 for that location with
+    /// the reload plugin listed ACTIVE from its pinned folder (<c>&lt;v2 home&gt;/plugins/&lt;reload name&gt;</c>) when
+    /// the case's world is covered, and without it when the world is plugin-free. A read that cannot answer fails the
+    /// case: the verb's cover check is fail-closed — it also reads covered on a broken read — so the covered verdict
+    /// must never be taken on one (the vacuous-pass hardening, the slice-1 review's follow-up).
+    /// </summary>
+    private async Task AssertCoverAsync(OpencodeServer server, bool expectCovered)
+    {
+        (int status, string body) = await server.GetAsync("/api/plugin?" + Uri.EscapeDataString("location[directory]") + "=" + Uri.EscapeDataString(Work), Cancel);
+        Assert.True(status is 200, "the verb's cover read could not be read: GET /api/plugin?location[directory] answered " + status.ToString(CultureInfo.InvariantCulture) + ": " + body);
+        JsonObject answer = (JsonObject)(JsonNode.Parse(body) ?? throw new InvalidOperationException("the cover read answered nothing: " + body));
+        Assert.Equal(Path.GetFullPath(Work), answer["location"] is JsonObject l ? Json.Str(l, "directory") : null);
+        JsonArray list = answer["data"] as JsonArray ?? throw new InvalidOperationException("the cover read has no data array: " + body);
+        string pinned = Path.TrimEndingDirectorySeparator(Path.Combine(_rig.Home.Home, "plugins", V2WorkerChecks.ReloadName));
+        bool listed = list.OfType<JsonObject>().Any(p => p["source"] is JsonObject source
+            && Json.Str(source, "type") is "local"
+            && Json.Str(source, "path") is { } path
+            && (string.Equals(path, pinned, StringComparison.Ordinal) || path.StartsWith(pinned + "/", StringComparison.Ordinal))
+            && Json.Str(p["state"] as JsonObject, "status") is "active");
+        if (expectCovered)
+        {
+            Assert.True(listed, "the cover read did not list " + V2WorkerChecks.ReloadName + " active at " + Work + " from its pinned folder " + pinned + ": " + body);
+        }
+        else
+        {
+            Assert.False(listed, "the plugin-free world listed the reload plugin active at " + Work + ": " + body);
+        }
     }
 
     /// <summary>
@@ -391,7 +452,7 @@ public sealed class SuccessionSlice3Cases : IAsyncDisposable
     /// <summary>
     /// The ladder leg's aftermath on a session that no longer reads as exhausted: a second succeed is a skip.
     /// </summary>
-    private static async Task<(int Exit, string Output, string Error, SuccessionDecision? Decision)> SecondSucceedAsync(OpencodeServer server, string track, bool shifted)
+    private async Task<(int Exit, string Output, string Error, SuccessionDecision? Decision)> SecondSucceedAsync(OpencodeServer server, string track, bool shifted)
     {
         (int exit, string output, string error, SuccessionDecision? decision) =
             await RunVerbAsync(server, shifted ? new ShiftedClock(TimeProvider.System, _shift) : TimeProvider.System, track, json: true);

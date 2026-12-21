@@ -846,6 +846,8 @@ public sealed class SuccessionRevertArmTests : SuccessionLadderFixture
     [Fact]
     public async Task A_boundary_still_staged_on_the_listed_target_finishes_the_commit_and_prompts_in_the_same_tickAsync()
     {
+        // The MATCHING-boundary control for the foreign-boundary check (the slice-1 review's follow-up): the boundary
+        // IS this attempt's (its messageID is the row's target), so the commit proceeds as before.
         WritePendingRow();
         StageBoundaryOnTarget();
 
@@ -858,6 +860,84 @@ public sealed class SuccessionRevertArmTests : SuccessionLadderFixture
         Assert.Equal(1, PromptPosts);
         Assert.Null(ReadRow()!.PendingPrompt);
         Assert.Empty(_server.Creates);
+    }
+
+    [Fact]
+    public async Task A_resume_whose_staged_boundary_names_another_message_fails_leaves_it_standing_and_never_commits_or_clears_itAsync()
+    {
+        // The foreign-boundary branch of the boundary-target check (the slice-1 review's follow-up): a boundary
+        // standing on ANOTHER message than the row's target is an operator-staged one. The resume must never commit
+        // or clear it: the row retires, the verb fails (exit 2) naming both ids, and the boundary is left standing
+        // untouched for the operator.
+        WritePendingRow();
+        PredecessorSession["revert"] = new JsonObject { ["messageID"] = "msg_operator", ["files"] = new JsonArray() };
+
+        (int exit, string output, string error) = await RunArmAsync();
+
+        Assert.Equal(2, exit);
+        Assert.Equal(string.Empty, output);
+        Assert.Contains("msg_operator", error, StringComparison.Ordinal);
+        Assert.Contains(Target, error, StringComparison.Ordinal);
+        Assert.Contains("not the launcher's", error, StringComparison.Ordinal);
+        Assert.Contains("LEFT STANDING", error, StringComparison.Ordinal);
+
+        // No stage, no commit, no clear, no prompt, no fallback spawn — and the operator's boundary untouched on the
+        // fake (the commit's and the clear's own mutations would have nulled or emptied it).
+        Assert.Equal(0, StageCount);
+        Assert.Equal(0, CommitCount);
+        Assert.Equal(0, DeleteCount);
+        Assert.Equal(0, PromptPosts);
+        Assert.Empty(_server.Creates);
+        Assert.Equal("msg_operator", Json.Str((JsonObject)PredecessorSession["revert"]!, "messageID"));
+
+        // The row retired: a row whose target never leaves the listing would resume into this same refusal forever.
+        Assert.Null(ReadRow()!.PendingPrompt);
+    }
+
+    [Fact]
+    public async Task A_resume_whose_staged_boundary_names_no_readable_message_is_foreign_and_left_standing_tooAsync()
+    {
+        // The unreadable id is the same check's fail-closed side: a boundary whose messageID cannot be read is not
+        // PROVEN this attempt's, so it is not committed either — left standing, the row retired, the verb failed.
+        WritePendingRow();
+        PredecessorSession["revert"] = new JsonObject { ["files"] = new JsonArray() };
+
+        (int exit, _, string error) = await RunArmAsync();
+
+        Assert.Equal(2, exit);
+        Assert.Contains("no readable message id", error, StringComparison.Ordinal);
+        Assert.Contains(Target, error, StringComparison.Ordinal);
+        Assert.Equal(0, CommitCount);
+        Assert.Equal(0, DeleteCount);
+        Assert.Null(ReadRow()!.PendingPrompt);
+        Assert.NotNull(PredecessorSession["revert"]);
+    }
+
+    [Fact]
+    public async Task A_dry_run_resume_over_a_foreign_boundary_prints_the_left_standing_branch_and_mutates_nothingAsync()
+    {
+        // The dry-run mirrors the branch the real run would take: the operator's boundary named, no action on it.
+        WritePendingRow();
+        PredecessorSession["revert"] = new JsonObject { ["messageID"] = "msg_operator", ["files"] = new JsonArray() };
+
+        (int exit, string output, string error) = await RunArmAsync(extra: ["--dry-run", "--json"]);
+
+        Assert.Equal(0, exit);
+        Assert.Equal(string.Empty, error);
+        JsonObject json = Only(output);
+        AssertEightKeys(json);
+        Assert.True(json["resume"]!.GetValue<bool>());
+        Assert.True(json["dryRun"]!.GetValue<bool>());
+        string reason = json["reason"]!.GetValue<string>();
+        Assert.Contains("msg_operator", reason, StringComparison.Ordinal);
+        Assert.Contains(Target, reason, StringComparison.Ordinal);
+        Assert.Contains("not the launcher's", reason, StringComparison.Ordinal);
+        Assert.Contains("LEFT STANDING", reason, StringComparison.Ordinal);
+        Assert.Equal(0, CommitCount);
+        Assert.Equal(0, DeleteCount);
+        Assert.Equal(0, PromptPosts);
+        Assert.NotNull(ReadRow()!.PendingPrompt);
+        Assert.Equal("msg_operator", Json.Str((JsonObject)PredecessorSession["revert"]!, "messageID"));
     }
 
     [Fact]

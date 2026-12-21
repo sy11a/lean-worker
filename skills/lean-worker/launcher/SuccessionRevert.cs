@@ -245,10 +245,12 @@ internal static class SuccessionRevert
     /// <summary>
     /// The next tick's branch on the row AND the listing (R9 (d), amended r4): the prompt goes ONLY IF the boundary
     /// target is GONE from the listing; a boundary still staged on the listed target finishes the run (the commit
-    /// retried) or is cleared; with no boundary the row is dropped outright and the ordinary re-derived arms take
-    /// over. A revert-named park wins over the row (the narrowed precedence, follow-up 2) and drops it; a park of an
-    /// older cause does not. Returns null when the row was dropped and the ordinary plan decides; otherwise the
-    /// verb's exit, with the decision already printed (the object under --json, the line plain).
+    /// retried) or is cleared; a boundary staged on ANOTHER message than the row's target is not this attempt's — the
+    /// verb fails and it is LEFT STANDING (the boundary-target check, the slice-1 review's follow-up); with no
+    /// boundary the row is dropped outright and the ordinary re-derived arms take over. A revert-named park wins over
+    /// the row (the narrowed precedence, follow-up 2) and drops it; a park of an older cause does not. Returns null
+    /// when the row was dropped and the ordinary plan decides; otherwise the verb's exit, with the decision already
+    /// printed (the object under --json, the line plain).
     /// </summary>
     public static async Task<int?> ResumeAsync(Run run, PendingPrompt pending, CancellationToken cancellationToken)
     {
@@ -281,10 +283,22 @@ internal static class SuccessionRevert
         bool targetGone = IndexOfId(messages, pending.Target) < 0;
         if (run.DryRun)
         {
-            // A dry-run decides and prints, and mutates nothing: the branch the real run would take.
-            string would = targetGone
-                ? $"the boundary target {pending.Target} is gone from the listing, so the commit happened; a real run would send the pending prompt {pending.Attempt} and retire the row (R9 (d))"
-                : $"the boundary target {pending.Target} is still listed, so the commit never happened; a real run would finish the staged boundary (retry the commit) or clear it, then drop the row (R9 (d))";
+            // A dry-run decides and prints, and mutates nothing: the branch the real run would take — including the
+            // foreign-boundary one (the boundary-target check): the operator's boundary is named, never an action on it.
+            string would;
+            if (targetGone)
+            {
+                would = $"the boundary target {pending.Target} is gone from the listing, so the commit happened; a real run would send the pending prompt {pending.Attempt} and retire the row (R9 (d))";
+            }
+            else if (ForeignBoundary(read, pending.Target))
+            {
+                would = $"the boundary target {pending.Target} is still listed, but the boundary staged on {pending.Session} names {StagedBoundaryId(read.Revert) ?? "no readable message id"}, not the row's target: the boundary is not the launcher's and is LEFT STANDING for the operator; a real run would drop the row and fail (R9 (d))";
+            }
+            else
+            {
+                would = $"the boundary target {pending.Target} is still listed, so the commit never happened; a real run would finish the staged boundary (retry the commit) or clear it, then drop the row (R9 (d))";
+            }
+
             await PrintAsync(run, pending.Session, $"{would} (dry run)", needsAttention: false, resume: true).ConfigureAwait(false);
             return 0;
         }
@@ -389,11 +403,31 @@ internal static class SuccessionRevert
     }
 
     /// <summary>
+    /// The staged boundary's target message id, read LENIENTLY off the session row's <c>revert</c> (the shape the
+    /// #491 probe measured, <c>{messageID, files}</c>): the <c>messageID</c> string, null when the row names none
+    /// readable — read leniently like every key the launcher reads no stricter shape of, since a boundary whose id
+    /// cannot be read is not one the launcher can claim.
+    /// </summary>
+    private static string? StagedBoundaryId(JsonNode? revert) => revert is JsonObject row ? Json.Str(row, "messageID") : null;
+
+    /// <summary>
+    /// Whether the boundary standing on <paramref name="read"/> is NOT provably this attempt's: a boundary stands
+    /// (the row's <c>revert</c> is non-null) whose <c>messageID</c> is missing or names another message than
+    /// <paramref name="target"/> — an operator-staged boundary, which the launcher never commits or clears (the
+    /// boundary-target check, the slice-1 review's follow-up).
+    /// </summary>
+    private static bool ForeignBoundary(SessionInfo read, string target) =>
+        read.Revert is not null && !string.Equals(StagedBoundaryId(read.Revert), target, StringComparison.Ordinal);
+
+    /// <summary>
     /// The resume's branch when the boundary target is STILL LISTED (the commit never happened): a boundary still
     /// staged on the row (the verb died between the stage and the commit, or a clear failed last time) finishes the
     /// run — the commit retried, on success the prompt arm in the same tick; a refused one is cleared before the row
-    /// is dropped. With no boundary the row is dropped outright and the ordinary re-derived arms take over. The row
-    /// is never cleared while a boundary stands.
+    /// is dropped. A boundary standing on ANOTHER message than the row's target — or one whose message id cannot be
+    /// read — is not this attempt's (an operator-staged boundary): it is never committed or cleared; the row retires
+    /// (its arm could never act on it) and the verb fails with the boundary LEFT STANDING for the operator (the
+    /// boundary-target check, the slice-1 review's follow-up). With no boundary the row is dropped outright and the
+    /// ordinary re-derived arms take over. The row is never cleared while the launcher's own boundary stands.
     /// </summary>
     private static async Task<int?> ResumeListedAsync(Run run, SessionInfo read, PendingPrompt pending, CancellationToken cancellationToken)
     {
@@ -403,6 +437,19 @@ internal static class SuccessionRevert
             RetirePending(run);
             await run.Error.WriteLineAsync(NoteLine($"the pending-prompt row's target {pending.Target} is still listed with no boundary staged on {session}: the commit never happened; the row was dropped and the ordinary arms re-derive (R9 (d))")).ConfigureAwait(false);
             return null;
+        }
+
+        if (ForeignBoundary(read, pending.Target))
+        {
+            // The boundary-target check (the slice-1 review's follow-up): a boundary on ANOTHER message — or one whose
+            // message id is unreadable — is not proven this attempt's, and the only staged boundary the launcher may
+            // commit or clear is its own. Committing would tear the operator's staged state down; clearing it is not
+            // the launcher's call either. The row retires (a row whose target never leaves the listing would resume
+            // into this same refusal forever) and the verb fails; the boundary stands for the operator.
+            string staged = StagedBoundaryId(read.Revert) ?? "no readable message id";
+            RetirePending(run);
+            await run.Error.WriteLineAsync(FailLine($"the pending-prompt row's target {pending.Target} of {session} is still listed, but the boundary staged on it names {staged}, not the row's target: the boundary is not the launcher's and is LEFT STANDING for the operator — never committed, never cleared; the row was dropped (R9 (d))")).ConfigureAwait(false);
+            return 2;
         }
 
         long deadline = DeadlineOf(run.Clock, run.Timing.RideOut);
