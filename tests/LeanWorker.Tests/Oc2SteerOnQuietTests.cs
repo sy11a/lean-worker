@@ -223,6 +223,196 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
         Assert.False(File.Exists(log));
     }
 
+    // ---- the adversarial pack: registry hygiene
+
+    [Fact]
+    public async Task A_dead_pid_row_is_skipped_while_a_live_row_still_firesAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
+        // A pid that is gone for certain: a finished child. The script's liveness rule is `ps -p`
+        // (the oc2-orch rule) — a dead pid's row must never reach the fleet, its busy flag or
+        // stale timestamps notwithstanding.
+        using Process corpse = Process.Start(new ProcessStartInfo("/bin/sleep", "0.1") { UseShellExecute = false })!;
+        await corpse.WaitForExitAsync(TestContext.Current.CancellationToken)
+            .WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, TestContext.Current.CancellationToken);
+        int deadPid = corpse.Id;
+        const string deadSid = "ses_orch-20261221-020000-deadone";
+        WriteRegistryEntry(registry, "dead.json", deadSid, deadPid);
+
+        AnswerFrozen(42);
+        LauncherProcess.Result first = await RunAsync(env);
+        LauncherProcess.Result second = await RunAsync(env);
+
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(0, second.ExitCode);
+        Assert.All(_server.Calls, c => Assert.DoesNotContain(deadSid, c.Path, StringComparison.Ordinal));
+        StubFleet.Call interrupt = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains(Sid, interrupt.Path, StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(deadSid));
+        Assert.Contains(Sid, await File.ReadAllTextAsync(log, TestContext.Current.CancellationToken), StringComparison.Ordinal);
+        Assert.DoesNotContain(deadSid, await File.ReadAllTextAsync(log, TestContext.Current.CancellationToken), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_non_oc2_orch_source_row_is_skippedAsync()
+    {
+        (Dictionary<string, string> env, _, string log, string registry) = Rig();
+        // Isolate: only the non-oc2-orch rows stay in the registry (the rig's healthy row leaves).
+        File.Delete(Path.Combine(registry, "watched.json"));
+        // The track filter: LeanWorker's own bookkeeping rows and rows without a source stay out
+        // of this watchdog even with a live pid (this test process).
+        await File.WriteAllTextAsync(Path.Combine(registry, "lw-row.json"), new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = "lean-worker",
+            ["sessionId"] = "ses_lw-bookkeeping-0001",
+            ["pid"] = Environment.ProcessId,
+            ["source"] = "lean-worker",
+        }.ToJsonString(), TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(registry, "no-source.json"), new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = "manual",
+            ["sessionId"] = "ses_manual-0002",
+            ["pid"] = Environment.ProcessId,
+        }.ToJsonString(), TestContext.Current.CancellationToken);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Empty(_server.Calls);
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task A_row_without_session_id_or_pid_is_skipped_softAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
+        // Isolate: only the half-written rows stay in the registry (the rig's healthy row leaves).
+        File.Delete(Path.Combine(registry, "watched.json"));
+        await File.WriteAllTextAsync(Path.Combine(registry, "no-sid.json"), new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = "watched",
+            ["pid"] = Environment.ProcessId,
+            ["source"] = "oc2-orch",
+        }.ToJsonString(), TestContext.Current.CancellationToken);
+        await File.WriteAllTextAsync(Path.Combine(registry, "no-pid.json"), new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = "watched",
+            ["sessionId"] = "ses_orch-20261221-030000-nopid",
+            ["source"] = "oc2-orch",
+        }.ToJsonString(), TestContext.Current.CancellationToken);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        // Soft: the run exits 0 and touches nothing — a half-written registry row is not a config
+        // error, and a run that processed no session never writes the state file.
+        Assert.Equal(0, result.ExitCode);
+        Assert.Empty(_server.Calls);
+        Assert.False(File.Exists(stateFile));
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task A_non_json_registry_row_is_skipped_softAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
+        // Isolate: only the garbage row stays in the registry (the rig's healthy row leaves).
+        File.Delete(Path.Combine(registry, "watched.json"));
+        await File.WriteAllTextAsync(Path.Combine(registry, "garbage.json"), "not-json{{{", TestContext.Current.CancellationToken);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("unreadable registry entry", result.Stderr, StringComparison.Ordinal);
+        Assert.Empty(_server.Calls);
+        Assert.False(File.Exists(stateFile));
+        Assert.False(File.Exists(log));
+    }
+
+    // ---- the adversarial pack: streak dynamics
+
+    [Fact]
+    public async Task A_streak_built_under_a_live_leg_is_preserved_and_fires_when_the_leg_clearsAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        // Two frozen checks under a live leg: stand down, but KEEP counting (the state write
+        // happens before the leg gate — the leg may end between checks).
+        env["STEER_ON_QUIET_LEG_PATTERN"] = "dotnet"; // the test host itself is a live match
+        _ = await RunAsync(env);
+        _ = await RunAsync(env);
+        Assert.Equal(2, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+
+        // The leg clears: the preserved streak fires at once, without rebuilding from one.
+        env["STEER_ON_QUIET_LEG_PATTERN"] = "zzz-steer-tests-no-leg";
+        LauncherProcess.Result third = await RunAsync(env);
+        Assert.Equal(0, third.ExitCode);
+        StubFleet.Call interrupt = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains(Sid, interrupt.Path, StringComparison.Ordinal);
+        string line = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        Assert.Contains("streak=3", line, StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
+    [Fact]
+    public async Task Tokens_moving_at_the_threshold_reset_the_streak_and_rebuild_before_a_fireAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        long output = 42;
+        AnswerFrozen(() => output);
+
+        // The streak reaches the threshold under a live leg and is preserved.
+        env["STEER_ON_QUIET_LEG_PATTERN"] = "dotnet";
+        _ = await RunAsync(env);
+        _ = await RunAsync(env);
+        Assert.Equal(2, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
+
+        // Tokens move at the threshold: the memory resets to one — a preserved streak never
+        // carries over across moving tokens even with the leg now gone.
+        output = 99;
+        env["STEER_ON_QUIET_LEG_PATTERN"] = "zzz-steer-tests-no-leg";
+        LauncherProcess.Result third = await RunAsync(env);
+        Assert.Equal(0, third.ExitCode);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        JsonObject state = await ReadJsonAsync(stateFile);
+        Assert.Equal(99, (int)state[Sid]!["outputTokens"]!);
+        Assert.Equal(1, (int)state[Sid]!["streak"]!);
+        Assert.False(File.Exists(log));
+
+        // The rebuild: the second consecutive frozen 99 check is a legitimate fire.
+        LauncherProcess.Result fourth = await RunAsync(env);
+        Assert.Equal(0, fourth.ExitCode);
+        _ = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains("streak=2", Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_fired_pair_does_not_refire_while_the_row_stays_frozenAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        _ = await RunAsync(env); // the first frozen check: streak one, no fire
+        LauncherProcess.Result second = await RunAsync(env); // the second: fires, state reset
+
+        // The fired session's frozen state was reset: the next run starts from streak one and
+        // stands down — an unstick that did not clear the busy flag is never hammered.
+        Assert.Equal(0, second.ExitCode);
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal)));
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal)));
+        _ = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        LauncherProcess.Result third = await RunAsync(env); // the row is STILL busy + frozen 42
+        Assert.Equal(0, third.ExitCode);
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal)));
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal)));
+        Assert.Equal(1, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
+    }
+
     // ---- the rig
 
     /// <summary>
