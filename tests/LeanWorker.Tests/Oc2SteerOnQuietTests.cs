@@ -14,6 +14,7 @@ namespace LeanWorker.Tests;
 /// <c>LeanWorker --task</c> leg does nothing; <c>--dry-run</c> logs and posts nothing; a 404 row is
 /// skipped soft; the state file round-trips; a missing runtime is a non-zero config error.
 /// </summary>
+[Collection("launcher-process-state")]
 public sealed class Oc2SteerOnQuietTests : IDisposable
 {
     private static readonly TimeSpan _limit = TimeSpan.FromSeconds(60);
