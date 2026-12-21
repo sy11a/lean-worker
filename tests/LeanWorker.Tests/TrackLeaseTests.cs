@@ -67,6 +67,9 @@ public sealed class TrackLeaseTests : IDisposable
 
     private void WriteLeaseObject(int pid, long? ticks, string? boot, string runDir)
     {
+        // The holder's launcher makes the tracks folder (mode 0700) when it writes its lease (TrackLeases's folder
+        // step); the direct write below simulates that holder, so the folder is made the same way first.
+        _ = Directory.CreateDirectory(Path.GetDirectoryName(Lease)!, V2HomeFiles.Mode700);
         File.WriteAllText(Lease, new JsonObject
         {
             ["schema"] = TrackLeases.Schema,
