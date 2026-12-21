@@ -37,6 +37,12 @@
   order (alive + unreadable status → in-flight refusal) is the more accurate judge; recommended: keep
   it + enrich RefuseInFlight's message with the unreadable-status note, re-own the test — one small
   round once ruled.
+- **DELEGATION RULE (operator, 2026-12-21, in the template at 4798aac)**: the WRITER leg for
+  production code launches `--profile code-deepseek` (deepseek/deepseek-chat, $3 cap) FIRST — GLM
+  (`code-glm`) is the fallback. The profile's role: production code only, never tests — tests stay
+  with a Claude-family worker (the tests leg keeps `code-glm`/Claude-family per its availability).
+  The live runs-root `.lean-worker/profiles.json` already maps the profile, so the next writer leg
+  can use it immediately; a DeepSeek-unavailable leg falls back to GLM without a re-launch decision.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
