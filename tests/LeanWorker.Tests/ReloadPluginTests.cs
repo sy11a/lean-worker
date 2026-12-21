@@ -43,6 +43,7 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
         "#289:", "#290:", "#293:", "#294:", "#298:", "#299:",
         "#291:", "#292:", "#300:", "#301:", "#302:", "#303:", "#304:", "#305:",
         "#278:", "#280:", "#281:", "#284:", "#328:", "#329:", "#330:",
+        "R9 hold:", "R9 gate:", "R9 revert:", "R9 keys:",
     ];
 
     /// <summary>
@@ -241,6 +242,20 @@ public sealed class ReloadPluginTests(ReloadRun run) : IClassFixture<ReloadRun>
 
     [Fact]
     public void Issue_299_a_concurrent_metadata_change_during_the_reloadFailed_write_is_merged_and_written_again_3_writes_at_most() => AssertGroup("#299:", 1);
+
+    // ---- #491 slice 6: R9's arbitration (plugin 1.2.0) ----
+
+    [Fact]
+    public void R9_the_spawn_hold_runs_from_the_trigger_a_staged_boundary_holds_it_the_floor_refuses_below_60_s_and_a_held_fired_drive_parks_nothing() => AssertGroup("R9 hold:", 4);
+
+    [Fact]
+    public void R9_the_declaration_gate_spawns_only_on_a_first_level_Succession_continue_line_and_decides_no_park_otherwise() => AssertGroup("R9 gate:", 2);
+
+    [Fact]
+    public void R9_a_collapsed_listing_clears_the_life_exactly_a_late_steer_completion_marks_nothing_and_the_second_exhaustion_steers_under_the_regenerated_key() => AssertGroup("R9 revert:", 6);
+
+    [Fact]
+    public void R9_the_line_steer_id_is_salted_with_the_oldest_row_and_the_successors_prompt_stays_unsalted() => AssertGroup("R9 keys:", 1);
 
     // ---- reload pack R2 (#291, #292, #300, #301, #302, #303, #304, #305) ----
 

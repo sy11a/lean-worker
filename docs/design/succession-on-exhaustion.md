@@ -469,7 +469,10 @@ failures; 6bf9bee: 10382 passed — the commit messages' records) and the revert
    `HX-R7-tick`: with the flag on
    for the scratch track only, a session forced into `reloadFailed` (plugin path broken) is succeeded within two
    ticks; a `Succession: none` track is untouched; a wake to an exhausted track reaches the successor.
-6. **Plugin obligations (R9's arbitration) — NEW, NOT BUILT**; the old slice 5's shape (one plugin change + a
+6. **Plugin obligations (R9's arbitration) — LANDED (2026-12-21, #491 slice 6; the hold, the detection, the exact
+   clearing, the declaration gate, the salted keys, the no-hold park suppression are in the plugin
+   `lean-worker-reload` 1.2.0, pin `sha256-sKtHlUe0+l571OGUk8DhuTMInHmXwxJe6twxYdcvCuo=`; its tests are the tests
+   leg's)**; the old slice 5's shape (one plugin change + a
    version bump + pins, hashes updated as for the guard). The plugin: HOLDS its R3 spawn for the config-bounded
    window after the handoff write and turn end (default three tick cadences; a config number, not a spec
    constant), the hold a spawn gate that sets no clock R7 reads; re-checks by R9's revert detection — there is no
@@ -524,7 +527,9 @@ window exists only if a salted plugin build ships before the dual-shape verb is 
 forbids (a salted plugin without the dual-shape verb would deafen the verb to the
 line steer: the exhaustion rung and the handoff-anchor fallback die, silently — a false green, not an error).
 With the verb understanding BOTH shapes from slice 1 on, every mixed ordering of binary and plugin updates stays
-consistent. Slice 7 (live enable) needs 5 AND 6 AND
+consistent — and the ordering HOLDS as landed: slice 6's salted plugin build (2026-12-21) lands on the published
+dual-shape verb (d2e68c2, already in the published tree), so no salted plugin ever faces a single-shape verb. Slice 7
+(live enable) needs 5 AND 6 AND
 slice 1: the primary path must be live before the flag turns on, or enablement lights a fallback-only
 succession.
 

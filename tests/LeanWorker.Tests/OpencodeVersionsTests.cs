@@ -59,22 +59,46 @@ public sealed class OpencodeVersionsTests
         Assert.Equal(Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles(name)), pinned);
     }
 
+    /// <summary>
+    /// Slice 6: the shipped reload pin equals the folder hash recomputed over the plugin folder IN THE TREE
+    /// (<c>skills/lean-worker/opencode2/lean-worker-reload/</c>, read from disk, not from the embedded copy) — an
+    /// edit to the plugin without the recomputed pin fails here, and the embedded copy is the tree's.
+    /// </summary>
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void The_shipped_reload_pin_equals_the_hash_of_the_plugin_folder_in_the_tree()
+    {
+        string folder = Path.Combine(GuardRig.RepoRoot(), "skills", "lean-worker", "opencode2", "lean-worker-reload");
+        List<PluginFile> onDisk = [];
+        foreach (string path in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
+        {
+            onDisk.Add(new PluginFile(Path.GetRelativePath(folder, path).Replace('\\', '/'), File.ReadAllBytes(path)));
+        }
+        string pinned = OpencodeVersions.Shipped().Entry("2.4.2")!.Plugins["lean-worker-reload"];
+
+        Assert.Equal(["index.ts", "package.json"], onDisk.Select(f => f.RelativePath).Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        Assert.Equal(pinned, Opencode2Rig.ExpectedHash(onDisk));
+        Assert.Equal(pinned, Opencode2Rig.ExpectedHash(Opencode2Install.EmbeddedPluginFiles("lean-worker-reload")));
+        Assert.Contains("\"version\": \"1.2.0\"", System.Text.Encoding.UTF8.GetString(onDisk.Single(f => f.RelativePath is "package.json").Content), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void The_shipped_list_pins_exactly_the_two_shipped_plugins() =>
         Assert.Equal(["lean-worker-guard", "lean-worker-reload"], OpencodeVersions.Shipped().Entry("2.4.2")!.Plugins.Keys.Order(StringComparer.Ordinal), StringComparer.Ordinal);
 
     /// <summary>
-    /// Slice 5 (R7): the reload plugin's text change bumped its version to 1.1.0 (the pin moved with it); the
-    /// embedded package.json and the steer text are the shipped ones.
+    /// Slice 6 (#491, R9's arbitration): the reload plugin's behavior change bumped its version 1.1.0 -> 1.2.0 (the pin
+    /// moved with it); the embedded package.json and the steer text (slice 5's) are the shipped ones.
     /// </summary>
     [Fact]
-    public void The_embedded_reload_plugin_is_version_1_1_0_and_its_steer_asks_the_succession_line()
+    public void The_embedded_reload_plugin_is_version_1_2_0_and_its_steer_asks_the_succession_line()
     {
         IReadOnlyList<PluginFile> files = Opencode2Install.EmbeddedPluginFiles("lean-worker-reload");
         string package = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "package.json").Content);
         string index = System.Text.Encoding.UTF8.GetString(files.Single(f => f.RelativePath is "index.ts").Content);
 
-        Assert.Contains("\"version\": \"1.1.0\"", package, StringComparison.Ordinal);
+        Assert.Contains("\"version\": \"1.2.0\"", package, StringComparison.Ordinal);
+        Assert.DoesNotContain("1.1.0", package, StringComparison.Ordinal);
         Assert.Contains("`Succession: continue — <one line: the next round>` or `Succession: none`", index, StringComparison.Ordinal);
         Assert.Contains("as a first-level line whether mintable work remains", index, StringComparison.Ordinal);
     }

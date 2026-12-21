@@ -46,8 +46,23 @@ const BIN = "/opt/lw/LeanWorker"
 const CONFIG = "/opt/lw-config"
 const plugin: any = pluginModule.default
 // The steer id of `key` for the session (review M2): msg_lw + the first 24 hex of SHA-256(sessionID + "\0" + key).
-const steerIdOf = (sessionID: string, key: string): string =>
+// Slice 6 (R9 (a)): the plugin salts it with the life's oldest row id (`key + "\0" + oldestRowId`, SaltedLineSteerId's
+// shape); steerIdOf(sessionID, key) takes the salt from the session's first listed row in the newest runner that lists
+// it (the registry LISTS, reset per case), no listed row = the unsalted shape. The successor's prompt key
+// ("succession") is the fresh successor's own and stays unsalted.
+const LISTS: Array<Map<string, any[]>> = []
+const firstRowOf = (sessionID: string): string | null => {
+  for (let i = LISTS.length - 1; i >= 0; i--) {
+    const first = LISTS[i].get(sessionID)?.[0]
+    if (first !== undefined && typeof first?.id === "string" && first.id !== "") return first.id
+  }
+  return null
+}
+const idHash = (sessionID: string, key: string): string =>
   "msg_lw" + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
+const saltedIdOf = (sessionID: string, key: string, salt: string | null): string => idHash(sessionID, salt === null ? key : key + "\u0000" + salt)
+const steerIdOf = (sessionID: string, key: string): string =>
+  key === "succession" ? idHash(sessionID, key) : saltedIdOf(sessionID, key, firstRowOf(sessionID))
 
 mkdirSync(join(fx.worktree, ".lean-worker"), { recursive: true })
 writeFileSync(join(fx.worktree, "a.cs"), "class A {}\n")
@@ -132,6 +147,10 @@ type Opts = {
   // P3-13: R4's wait (default: the plugin's 10 min), the drive and scan timers (default off: a case drives by hand),
   // no ctx.session.update (the PATCH fallback), the real handoff read (default) or a replacement.
   failureWaitMs?: number
+  // R9's spawn hold (slice 6): the harness default is 0 (the pre-R9 behavior); a hold case sets it.
+  holdMs?: number
+  // No holdMs seam at all: the plugin resolves the hold from `env` (LEAN_WORKER_RELOAD_HOLD_SECONDS) itself.
+  realHold?: boolean
   driveIntervalMs?: number
   scanFirstMs?: number
   scanIntervalMs?: number
@@ -171,12 +190,14 @@ const make = async (o: Opts = {}) => {
     sends: [] as any[], onSend: null as ((method: string, path: string, body: any) => Promise<Response | undefined>) | null,
     updates: [] as any[], updateFail: null as string | null, updateNoop: false, deliver: false,
   }
+  LISTS.push(r.msgs)
   r.runAnswer = (_file: string, args: string[]) => lineAnswer(args[2], r.line)
   const seams: any = {
     env: o.env ?? { LEAN_WORKER_BIN: BIN, LEAN_WORKER_CONFIG_DIR: CONFIG, OPENCODE_PASSWORD: SECRET, OPENCODE_SERVER_PASSWORD: SECRET, PATH: "/usr/bin:/bin" },
     now: () => r.clock,
     log: (l: string) => { r.logs.push(l) },
     steerWaitMs: o.steerWaitMs ?? 5000,
+    ...(o.realHold ? {} : { holdMs: o.holdMs ?? 0 }),
     probeTimeoutMs: o.probeTimeoutMs ?? 2000,
     ready: (api: any) => { r.api = api },
     driveIntervalMs: o.driveIntervalMs ?? 0,
@@ -718,10 +739,15 @@ test("R1 step-read: at the line a later failed read changes nothing; the line st
   await r.check()
   r.readMessages = async () => { throw new Error("down") }
   await r.check()
-  r.readMessages = async () => []
+  r.readMessages = null
   await r.check()
   eq([r.state().cause, r.steers.length], ["line", 1], "cause and steers")
   await r.refused("shell", { command: "echo x" }, "context line")
+  // R9 (slice 6): an EMPTY listing that ANSWERS is the collapse signal (a revert's commit), not a failed read: the
+  // life is cleared and the session unblocked (the failed reads above decided nothing).
+  r.readMessages = async () => []
+  await r.check()
+  eq([r.state().cause, r.steers.length], [null, 1], "cause and steers after an empty answered listing")
 })
 
 // ---- the line: the launcher command ----
@@ -1233,6 +1259,8 @@ test("review M2: the steer id is msg_lw + 24 hex of SHA-256(sessionID \\0 key), 
 test("review M2: a steer whose id is already among the session's messages is not sent and counts as sent", async () => {
   const r = await make()
   r.orchestrator()
+  // R9 (a): the steer's id is salted with the life's oldest row, so the listing opens with another row (the user's).
+  r.message(user("msg_u_first"))
   r.message({ id: steerIdOf("s1", "line"), type: "user", text: PREFIX + "an earlier instance's steer" })
   await r.step(tok(82000))
   await r.check()
@@ -1244,6 +1272,7 @@ test("review M2: a steer whose id is already among the session's messages is not
   // A fail-closed cause's steer listed: not sent either; another cause's is.
   const q = await make()
   q.orchestrator()
+  q.message(user("msg_u_first"))
   q.message({ id: steerIdOf("s1", "unknown-limit"), type: "user", text: "x" })
   q.modelsFail = "down"
   await q.step(tok(10000))
@@ -1381,7 +1410,8 @@ test("review minor: m1: a read with no finished step after a step blocks (step-r
   r.orchestrator()
   await r.step(tok(10000))
   await r.check()
-  r.readMessages = async () => [user("msg_u1")]
+  // The oldest row stays (a changed one would be R9's collapse): the step's message listed unfinished, no finished one.
+  r.readMessages = async () => [{ id: firstRowOf("s1"), type: "assistant" }]
   await r.check()
   eq([r.state().cause, r.steers.length], ["step-read", 1], "cause and steers on a no-step read after a step")
   expect(r.steers[0].text.includes("its message read found no finished step, but this session had one (msg_step"), "steer " + r.steers[0].text)
@@ -1494,6 +1524,8 @@ test("review minor: m10: a handoff of 4097 characters is unusable; of 4096 it is
 // ---- P3-13: R3 (the trigger, the succession), R4, idempotence, resumption, #279, #282, #283, R5 ----
 // Every case uses its own session id and run: the drive chains live on globalThis, shared by every instance of the run.
 
+// R9's declaration gate (slice 6): a spawn needs a first-level `Succession: continue` line in the handoff.
+const CONTINUE_TEXT = "# handoff\nSuccession: continue\nnext: go on\n"
 type LineOpts = Opts & { id?: string; deliver?: boolean; handoff?: string | null; meta?: any; top?: any }
 
 // An orchestrator `id` (run `id` unless meta says otherwise) past its line (41 %) and blocked, the fake server serving
@@ -1506,7 +1538,7 @@ const atLine = async (o: LineOpts = {}): Promise<any> => {
   r.deliver = o.deliver ?? true
   r.orchestrator(id, { run: id, ...(o.meta ?? {}) }, o.top ?? {})
   rmSync(HANDOFF, { force: true, recursive: true })
-  if (o.handoff !== null) writeFileSync(HANDOFF, o.handoff ?? "# handoff\nnext: go on\n")
+  if (o.handoff !== null) writeFileSync(HANDOFF, o.handoff ?? CONTINUE_TEXT)
   await r.step(tok(82000), id)
   await r.check(id)
   expect(r.state(id)?.cause === "line", "not at its line: " + JSON.stringify(r.state(id)))
@@ -1556,7 +1588,7 @@ const posts = (...rs: any[]): any[] => rs.flatMap((x: any) => x.sent("POST", "/a
 
 test("R3 trigger: a completed write of exactly the handoff in execute.after, then the execution's end event, starts the succession; neither alone, nor the end before the write", async () => {
   const handoffReads: Array<[string, number]> = []
-  const r = await atLine({ id: "r3t1", readHandoff: (p: string, max: number) => { handoffReads.push([p, max]); return "text" } })
+  const r = await atLine({ id: "r3t1", readHandoff: (p: string, max: number) => { handoffReads.push([p, max]); return CONTINUE_TEXT } })
   await r.after("r3t1")
   await r.drive("r3t1")
   eq(posts(r).length, 0, "creates after the write alone")
@@ -1640,7 +1672,7 @@ test("R3 trigger: a missing, empty, white-space-only or non-file handoff does no
   await r.end("r3t4")
   await r.drive("r3t4")
   eq(posts(r).length, 0, "creates with an empty handoff")
-  expect(r.logs.some((l: string) => l.includes("its handoff " + HANDOFF + " was written but does not read back as a non-empty file")), "logs: " + r.logs.join(" | "))
+  expect(r.logs.some((l: string) => l.includes("the declaration gate stands the spawn down (the handoff reads back empty)")), "logs: " + r.logs.join(" | "))
   writeFileSync(HANDOFF, "  \n\t\n")
   await r.drive("r3t4")
   rmSync(HANDOFF, { force: true })
@@ -1652,7 +1684,7 @@ test("R3 trigger: a missing, empty, white-space-only or non-file handoff does no
   await r.drive("r3t4")
   rmSync(HANDOFF, { force: true })
   eq([posts(r).length, r.state("r3t4").cause], [0, "line"], "creates and cause with white space, no file, a folder, a link")
-  writeFileSync(HANDOFF, "# handoff\n")
+  writeFileSync(HANDOFF, CONTINUE_TEXT)
   await r.drive("r3t4")
   eq(posts(r).length, 1, "creates once the handoff holds text")
 })
@@ -3052,7 +3084,7 @@ test("#283: a ctx.session.get that never answers is cut after 5 s and the sessio
 
 // The text R5 adds: the handoff whole between its tags (a check of the handoff, not of the wording around it).
 const carried = (text: string): string => `<handoff path="${HANDOFF}">\n${text}\n</handoff>`
-const R5_TEXT = "# handoff\nnext: go on\n"
+const R5_TEXT = CONTINUE_TEXT
 const R5_MESSAGES = (): any[] => [{ role: "user", content: "earlier" }, { role: "assistant", content: "done" }, { role: "user", content: "Summarize the conversation." }]
 const added = (r: any, id: string, where: string): boolean => r.logs.some((l: string) => l.includes(`session ${id}: compaction: its handoff ${HANDOFF}`) && l.endsWith("is added to the request's " + where))
 
@@ -3374,8 +3406,9 @@ test("#289: an execute.after status other than \"completed\" (running, pending, 
 
 test("#290: the reloadFailed marker (steerId(session, reloadFailed), delivery steer, naming the cause) is posted and logged before the unblock; a failing post still unblocks, writes reloadFailed and is logged", async () => {
   const id = "f290p"
-  const marker = steerIdOf(id, "reloadFailed")
   const r = await atLine({ id, failureWaitMs: 1000 })
+  // R9 (a): the marker's id is salted with the life's oldest row, known once the listing has one.
+  const marker = steerIdOf(id, "reloadFailed")
   r.clock = 2000
   await r.drive(id)
   const m = r.steers.find((s: any) => s.id === marker)
@@ -3401,6 +3434,7 @@ test("#290: a fresh instance reading only the marker (metadata without reloadFai
   r.deliver = true
   r.orchestrator(id, { run: id })
   writeFileSync(HANDOFF, R5_TEXT)
+  r.message(user("msg_u_first"), id)
   r.message({ id: steerIdOf(id, "reloadFailed"), type: "user", text: "marker", time: { created: 900 } }, id)
   await r.step(tok(82000), id)
   await r.check(id)
@@ -3650,7 +3684,8 @@ test("#298: minor 4 and 5 at the read (the plugin's own reader): a hard link (li
   rmSync(base, { force: true, recursive: true })
   const home = join(base, "home")
   const SECRET_298 = "zz-secret-298d"
-  const put = (p: string, text = SECRET_298 + "\n"): string => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); return p }
+  // R9's declaration gate reads the handoff first: a declared `Succession: continue` line carries the secret text.
+  const put = (p: string, text = "Succession: continue\n" + SECRET_298 + "\n"): string => { mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); return p }
   const setup = async (id: string, path: string): Promise<any> => {
     const r = await make({ home })
     r.serveSessions()
@@ -3676,8 +3711,9 @@ test("#298: minor 4 and 5 at the read (the plugin's own reader): a hard link (li
   await r.end(h)
   await r.drive(h)
   eq(posts(r).length, 0, "a hard link: creates")
-  // R3's read (the drive keeps the path the check approved) is refused by the opened file's link count (fstat).
-  expect(logged(r, `session ${h}: its handoff ${hard} was written but is not read: the opened handoff file has 2 links, not 1`) >= 1, "a hard link: R3's log " + r.logs.join(" | "))
+  // The read of the drive (the declaration gate's, the first of R3's reads; the drive keeps the path the check approved)
+  // is refused by the opened file's link count (fstat): the gate stands the spawn down, naming the refusal.
+  expect(logged(r, `session ${h}: the declaration gate stands the spawn down (the handoff does not read back (the opened handoff file has 2 links, not 1 (a hard link is refused: #298)))`) >= 1, "a hard link: the gate's log " + r.logs.join(" | "))
   expect(!r.texts().includes(SECRET_298) && !JSON.stringify(r.sends).includes(SECRET_298), "a hard link: the content reached a log, steer or send")
   // The second name removed: the same file is read and the succession goes on.
   rmSync(join(base, "ok", "hard-2.md"))
@@ -3708,7 +3744,7 @@ test("#298: minor 4 and 5 at the read (the plugin's own reader): a hard link (li
   await q.drive(s)
   expect(swapped, "the successor was not looked up before the read: " + q.paths.join(" | "))
   eq(posts(q).length, 0, "a link turned into ~/.ssh: creates")
-  expect(q.logs.some((l: string) => l.includes(`session ${s}: its handoff ${path} was written but is not read: the opened handoff file's real path is refused: `) && l.includes("inside ~/.ssh")), "a link turned into ~/.ssh: R3's log " + q.logs.join(" | "))
+  expect(q.logs.some((l: string) => l.includes(`session ${s}: the declaration gate stands the spawn down (the handoff does not read back (the opened handoff file's real path is refused: `) && l.includes("inside ~/.ssh")), "a link turned into ~/.ssh: the gate's log " + q.logs.join(" | "))
   expect(!q.texts().includes(SECRET_298) && !JSON.stringify(q.sends).includes(SECRET_298), "a link turned into ~/.ssh: the content reached a log, steer or send")
 })
 
@@ -4375,7 +4411,7 @@ const atLineCrossing = async (id: string, created: number | null, o: LineOpts = 
   r.deliver = o.deliver ?? true
   r.orchestrator(id, { run: id })
   rmSync(HANDOFF, { force: true, recursive: true })
-  writeFileSync(HANDOFF, "# handoff\nnext: go on\n")
+  writeFileSync(HANDOFF, CONTINUE_TEXT)
   const mid = "msg_cr" + String(++messageNumber).padStart(6, "0")
   r.message(assistant(mid, tok(82000), { sessionID: id, ...(created === null ? {} : { time: { created } }) }), id)
   await r.event(mid, tok(82000), id)
@@ -4764,6 +4800,9 @@ test("#280: with no server limit the context-line window is the divisor; a serve
 // #281: a message with its time.created (the desc read's order check needs one).
 const at = (m: any, t: number): any => ({ ...m, time: { created: t } })
 const ASC_PATH = MESSAGE_PATH + "?order=asc&limit=200"
+// Slice 6 (R9 (a)): a PARTIAL newest-first check read takes ONE more bounded GET, the pinned one-row fetch of the
+// listing's oldest row (the life's anchor and the steer keys' salt); a complete read takes its first row free.
+const ONE_PATH = MESSAGE_PATH + "?order=asc&limit=1"
 
 test("#281: the check reads order=desc and stops at the page holding the newest finished step, past zero-token steps", async () => {
   const r = await readMake()
@@ -4772,7 +4811,7 @@ test("#281: the check reads order=desc and stops at the page holding the newest 
     : path.includes("cursor=n1") ? json(page([at(assistant("msg_a2", tok(10000)), 20), at(user("msg_u1"), 10)], "n2"))
       : json(page([at(user("msg_u3"), 50), at(assistant("msg_a3", ZERO), 40), at(user("msg_u2"), 30)], "n1"))
   await r.check()
-  eq(r.paths, [DESC_PATH, MESSAGE_PATH + "?cursor=n1&limit=200"], "paths")
+  eq(r.paths, [DESC_PATH, MESSAGE_PATH + "?cursor=n1&limit=200", ONE_PATH], "paths (the partial read's pinned one-row fetch last)")
   eq([r.state().fill, r.state().cause, r.steers.length], [0.05, null, 0], "fill, cause and steers from the second page")
   // At its line the marker decides, so the whole history is read too (asc).
   const q = await readMake()
@@ -4807,7 +4846,7 @@ test("#281: a history past the page cap whose newest page holds the finished ste
   // Every page has a next cursor (the whole history is longer than 100 pages).
   r.serve = async () => json(page([at(assistant("msg_a1", tok(10000)), 20), at(user("msg_u1"), 10)], "more"))
   await r.check()
-  eq([r.paths.length, r.state().fill, r.state().cause, r.steers.length], [1, 0.05, null, 0], "requests, fill, cause and steers")
+  eq([r.paths.length, r.state().fill, r.state().cause, r.steers.length], [1 + 1, 0.05, null, 0], "requests (the desc page, the one-row fetch), fill, cause and steers")
   await r.allowed("shell", { command: "echo x" })
   // Out of order: the asc fallback past 100 pages blocks; checks again do not unblock it.
   const q = await readMake()
@@ -4915,8 +4954,8 @@ test("#284: fix 1: a plain answer for a known orchestrator (by role, or only by 
 
 test("#328: m1: a tool call during a slow marker post waits for it, then reads the decision; a check of another instance during the post does not adopt", async () => {
   const id = "m328a"
-  const marker = steerIdOf(id, "reloadFailed")
   const r = await atLine({ id, failureWaitMs: 1000 })
+  const marker = steerIdOf(id, "reloadFailed")
   const gate = deferred<void>()
   r.synthetic = async (x: any) => { if (x.id === marker) await gate.promise; return { data: { id: x.id } } }
   r.clock = 2000
@@ -4948,8 +4987,8 @@ test("#328: m1: a tool call during a slow marker post waits for it, then reads t
 
 test("#328: m1: a tool call waits at most 5 s for a marker post that never ends", async () => {
   const id = "m328h"
-  const marker = steerIdOf(id, "reloadFailed")
   const r = await atLine({ id, failureWaitMs: 1000 })
+  const marker = steerIdOf(id, "reloadFailed")
   r.synthetic = async (x: any) => { if (x.id === marker) await new Promise(() => undefined); return { data: { id: x.id } } }
   r.clock = 2000
   void r.drive(id)
@@ -4973,6 +5012,7 @@ test("#328: m2: a marker with no metadata key and fresh marks gets reloadFailed 
     r.serveSessions()
     r.deliver = true
     r.orchestrator(id, { run: id })
+    r.message(user("msg_u_first"), id)
     r.message({ id: steerIdOf(id, "reloadFailed"), type: "user", text: markerText, time: { created: 1500 } }, id)
     await r.step(tok(10000), id)
     await r.check(id)
@@ -5158,9 +5198,10 @@ test("#329: fix 3: an earlier value whose cause this plugin does not write is ke
 test("#281: minor 3: a cached step of the read's message with tokens over the line triggers the whole-history read: the marker past the desc window is found", async () => {
   const r = await readMake()
   r.orchestrator()
-  const marker = { id: steerIdOf("s1", "reloadFailed"), type: "user", text: "marker", time: { created: 5 } }
+  // R9 (a): the marker's id is salted with the oldest row, which is therefore another row (msg_u0).
+  const marker = { id: saltedIdOf("s1", "reloadFailed", "msg_u0"), type: "user", text: "marker", time: { created: 5 } }
   const a1 = at(assistant("msg_a1", tok(10000)), 20)
-  r.serve = async (path: string) => path.includes("order=asc") ? json(page([marker, at(user("msg_u1"), 10), a1]))
+  r.serve = async (path: string) => path.includes("order=asc") ? json(page([at(user("msg_u0"), 1), marker, at(user("msg_u1"), 10), a1]))
     : json(page([a1, at(user("msg_u1"), 10)], "n1"))
   await r.event("msg_a1", tok(82000))
   await r.check()
@@ -5186,7 +5227,7 @@ test("#281: minor 6: desc pages windowed from the oldest messages: with a cached
   q.orchestrator()
   q.serve = serve
   await q.check()
-  eq(q.paths, [DESC_PATH], "the gap: paths")
+  eq(q.paths, [DESC_PATH, ONE_PATH], "the gap: paths (the desc page, the one-row fetch)")
   eq([q.state().fill, q.state().cause], [0.05, null], "the gap: today's fill from the oldest window (the newest step not seen)")
 })
 
@@ -5316,7 +5357,298 @@ test("succession review n1: the drive timer of an instance without a state drive
   eq([isArchived(q, next), logged(q, sweptLine(id, next)), q.state(id), isArchived(q, id)], [true, 1, null, false], "the timer's drive: archived, its log line, no state, the predecessor live")
 })
 
+// ---- #491 slice 6: R9's arbitration (the spawn hold, the declaration gate, the revert detection and its clearing) ----
+
+const holdEnv = (value: string | undefined): Record<string, string | undefined> => ({
+  LEAN_WORKER_BIN: BIN, LEAN_WORKER_CONFIG_DIR: CONFIG, OPENCODE_PASSWORD: SECRET, OPENCODE_SERVER_PASSWORD: SECRET, PATH: "/usr/bin:/bin",
+  ...(value === undefined ? {} : { LEAN_WORKER_RELOAD_HOLD_SECONDS: value }),
+})
+// The fired trigger of the session: the handoff's completed write (execute.after), then the execution's end.
+const fire = async (r: any, id: string): Promise<void> => { await r.after(id); await r.end(id) }
+const collapsedLogged = (r: any, id: string, why: string): number => logged(r, `session ${id}: its history collapsed (${why})`)
+const heldLogged = (r: any): number => logged(r, "the spawn is held")
+
+test("R9 hold: a fired trigger spawns nothing for the hold window after the handoff write and turn end (anchored on the trigger), then spawns once; the held drives log it", async () => {
+  const id = "h9a"
+  const r = await atLine({ id, holdMs: 60000 })
+  await fire(r, id)
+  await r.drive(id)
+  eq(posts(r).length, 0, "creates inside the window (the first fired drive)")
+  expect(heldLogged(r) > 0 && logged(r, "the arbitration hold runs 60 s more") > 0, "logs: " + r.logs.join(" | "))
+  r.clock += 59000
+  await r.drive(id)
+  eq(posts(r).length, 0, "creates 59 s in")
+  r.clock += 2000
+  await r.drive(id)
+  eq(posts(r).length, 1, "creates once the window is over")
+})
+
+test("R9 hold: the no-handoff park is not decided while a FIRED drive is held (the fired drive is its own handoff evidence), the control (an unfired drive past the wait) parks", async () => {
+  const id = "h9b"
+  const r = await atLine({ id, holdMs: 600000, failureWaitMs: 1000 })
+  await fire(r, id)
+  r.clock = 1000 + 5000
+  await r.drive(id)
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).cause, r.state(id).reloadFailed, r.updates.length, metaOf(r, id).reloadFailed], [0, "line", false, 0, undefined], "held: creates, cause, reloadFailed, writes, metadata")
+  const q = await atLine({ id: "h9bc", holdMs: 600000, failureWaitMs: 1000 })
+  q.clock = 1000 + 5000
+  await q.drive("h9bc")
+  eq([posts(q).length, metaOf(q, "h9bc").reloadFailed?.cause], [0, "no-handoff"], "control (no trigger): the park is decided")
+})
+
+test("R9 hold: a boundary staged on the session row (`revert`) holds the spawn whatever the window; cleared, the next drive spawns", async () => {
+  const id = "h9c"
+  const r = await atLine({ id, holdMs: 0 })
+  r.sessions.get(id).revert = { messageID: "msg_boundary" }
+  await fire(r, id)
+  await r.drive(id)
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).reloadFailed], [0, false], "creates and reloadFailed with a boundary staged")
+  expect(logged(r, "a boundary is staged on msg_boundary") > 0, "logs: " + r.logs.join(" | "))
+  r.clock += 700000
+  await r.drive(id)
+  eq([posts(r).length, r.state(id).reloadFailed, r.updates.length], [0, false, 0], "a staged boundary decides no no-handoff park, however late")
+  delete r.sessions.get(id).revert
+  await r.drive(id)
+  eq(posts(r).length, 1, "creates once the boundary is gone")
+})
+
+test("R9 hold: LEAN_WORKER_RELOAD_HOLD_SECONDS — unset is 90 s; below the 60 s floor is REFUSED (the default kept, logged loudly); 120 is taken; a non-number is refused", async () => {
+  const run = async (value: string | undefined, id: string): Promise<{ r: any; held: number }> => {
+    const r = await atLine({ id, realHold: true, env: holdEnv(value) })
+    await fire(r, id)
+    await r.drive(id)
+    eq(posts(r).length, 0, id + ": creates in the window")
+    r.clock += 89000
+    await r.drive(id)
+    const at89 = posts(r).length
+    r.clock += 40000
+    await r.drive(id)
+    return { r, held: at89 }
+  }
+  const unset = await run(undefined, "h9d0")
+  eq([unset.held, posts(unset.r).length, logged(unset.r, "LEAN_WORKER_RELOAD_HOLD_SECONDS")], [0, 1, 0], "unset: held at 89 s, spawned by 129 s, nothing logged")
+  for (const [value, id] of [["30", "h9d1"], ["59", "h9d2"], ["0", "h9d3"], ["ninety", "h9d4"]] as const) {
+    const x = await run(value, id)
+    eq([x.held, posts(x.r).length], [0, 1], `${value}: the default 90 s kept (held at 89 s, spawned by 129 s)`)
+    expect(x.r.logs.some((l: string) => l.includes("LEAN_WORKER_RELOAD_HOLD_SECONDS") && (value === "ninety" ? l.includes("is not a whole number") : l.includes("is refused: the invariant tick latency 30 s + ride-out 30 s < hold does not hold"))), `${value}: the loud log: ` + x.r.logs.join(" | "))
+  }
+  const id = "h9d5"
+  const long = await atLine({ id, realHold: true, env: holdEnv("120") })
+  await fire(long, id)
+  await long.drive(id)
+  long.clock += 100000
+  await long.drive(id)
+  eq(posts(long).length, 0, "120: still held at 100 s (the default would have spawned)")
+  long.clock += 21000
+  await long.drive(id)
+  eq([posts(long).length, logged(long, "LEAN_WORKER_RELOAD_HOLD_SECONDS")], [1, 0], "120: spawned past 120 s, nothing refused")
+})
+
+test("R9 gate: `Succession: none`, a missing or a malformed line (and an indented one) spawns NOTHING and parks NOTHING (a fired drive is its own handoff evidence); `Succession: continue` spawns", async () => {
+  const cases: Array<[string, string, boolean]> = [
+    ["none", "# handoff\nSuccession: none\n", false],
+    ["missing", "# handoff\nnext: go on\n", false],
+    ["malformed", "# handoff\nSuccession: maybe later\n", false],
+    ["indented", "# handoff\n  Succession: continue\n", false],
+    ["empty value", "# handoff\nSuccession:\n", false],
+    ["continue", "# handoff\nSuccession: continue — the next round\n", true],
+    ["continue bare", "Succession: continue\n", true],
+  ]
+  for (const [label, text, spawns] of cases) {
+    const id = "g9" + label.replace(/\W/g, "")
+    const r = await atLine({ id, handoff: text, failureWaitMs: 1000 })
+    await fire(r, id)
+    await r.drive(id)
+    r.clock = 1000 + 5000
+    await r.drive(id)
+    await r.drive(id)
+    eq(posts(r).length, spawns ? 1 : 0, label + ": creates")
+    if (!spawns) {
+      eq([r.state(id).cause, r.state(id).reloadFailed, r.updates.length, metaOf(r, id).reloadFailed], ["line", false, 0, undefined], label + ": no park (cause, reloadFailed, writes, metadata)")
+      eq(logged(r, `session ${id}: the declaration gate stands the spawn down`), 1, label + ": the gate's log, once")
+    }
+  }
+  // A handoff that does not read back stands down too (no spawn, no park).
+  const q = await atLine({ id: "g9unread", handoff: null, failureWaitMs: 1000 })
+  await fire(q, "g9unread")
+  q.clock = 1000 + 5000
+  await q.drive("g9unread")
+  eq([posts(q).length, q.updates.length], [0, 0], "an absent handoff: creates and writes")
+})
+
+test("R9 gate: a session whose gate stood down spawns once the handoff is rewritten with `Succession: continue`", async () => {
+  const id = "g9re"
+  const r = await atLine({ id, handoff: "# handoff\nSuccession: none\n" })
+  await fire(r, id)
+  await r.drive(id)
+  eq(posts(r).length, 0, "creates with none")
+  writeFileSync(HANDOFF, CONTINUE_TEXT)
+  await r.drive(id)
+  eq(posts(r).length, 1, "creates after the rewrite")
+})
+
+// Collapse: the listing the session had is gone (a revert committed on its oldest row).
+const armed = async (id: string, o: LineOpts = {}): Promise<any> => {
+  const r = await atLine({ id, holdMs: 60000, ...o })
+  await fire(r, id)
+  await r.drive(id)
+  eq([r.state(id).cause, r.state(id).steered, posts(r).length], ["line", true, 0], id + ": at its line, steered, held (setup)")
+  return r
+}
+
+test("R9 revert: an EMPTY listing on a drive clears the life exactly (atLine, step/fill, steer keys, hook marks, the #304 clocks), unblocks the session and rebuilds from the next read; the second exhaustion's steer goes under the regenerated key", async () => {
+  const id = "c9a"
+  const r = await armed(id)
+  const firstSteer = r.steers.map((s: any) => s.id)
+  const oldRow = firstRowOf(id)
+  eq(firstSteer, [saltedIdOf(id, "line", oldRow)], "the first life's steer id is salted with its oldest row")
+  r.msgs.set(id, [])
+  await r.drive(id)
+  eq(collapsedLogged(r, id, "the history emptied"), 1, "the collapse's log")
+  eq([r.state(id).cause, r.state(id).steered, r.state(id).fill, r.state(id).reloadFailed, posts(r).length, r.updates.length], [null, false, null, false, 0, 0], "cleared: cause, steered, fill, reloadFailed, creates, writes")
+  await r.allowed("read", { filePath: join(fx.worktree, "a.cs") }, id)
+  // The hold clock was cleared with the life: a long time later the NEW life's fired trigger is held afresh.
+  r.clock += 61000
+  await r.step(tok(82000), id)
+  await r.check(id)
+  const newRow = firstRowOf(id)
+  expect(newRow !== null && newRow !== oldRow, "the new life's oldest row differs: " + newRow)
+  eq([r.state(id).cause, r.steers.length, r.steers[1]?.id], ["line", 2, saltedIdOf(id, "line", newRow)], "rebuilt at its line; the second exhaustion's steer under the regenerated key")
+  expect(r.steers[1].id !== firstSteer[0], "the regenerated key is not the first life's id")
+  await fire(r, id)
+  await r.drive(id)
+  eq(posts(r).length, 0, "the new life's fired trigger is held afresh (a kept trigger clock would have spawned)")
+  r.clock += 61000
+  await r.drive(id)
+  eq(posts(r).length, 1, "and spawns after its own window")
+})
+
+test("R9 revert: a CHANGED oldest row (whatever its type) on a drive clears the life; the hook marks went with it (a write+end before the revert does not trigger the new life)", async () => {
+  const id = "c9b"
+  const r = await armed(id)
+  r.msgs.set(id, [user("msg_new_oldest")])
+  await r.drive(id)
+  eq(collapsedLogged(r, id, "its oldest row changed (" + firstRowOfOld(r, id) + " -> msg_new_oldest)"), 1, "the collapse's log")
+  eq([r.state(id).cause, r.state(id).steered], [null, false], "cleared")
+  await r.step(tok(82000), id)
+  await r.check(id)
+  eq([r.state(id).cause, r.steers.length, r.steers[1]?.id], ["line", 2, saltedIdOf(id, "line", "msg_new_oldest")], "rebuilt; the steer salted with the user row")
+  // No new write/end since the clear: the old marks are gone, so even a long wait spawns nothing.
+  r.clock += 700000
+  await r.drive(id)
+  eq(posts(r).length, 0, "creates without a trigger in the new life")
+})
+const firstRowOfOld = (r: any, id: string): string => (r.logs.find((l: string) => l.includes(`session ${id}: its history collapsed`)) ?? "").match(/\(its oldest row changed \(([^ ]+) ->/)?.[1] ?? "?"
+
+test("R9 revert: the CHECK read detects the collapse too (before any of its results land): cleared and rebuilt from the same read; unchanged oldest row is no collapse", async () => {
+  const id = "c9c"
+  const r = await atLine({ id })
+  const row = firstRowOf(id)
+  await r.check(id)
+  eq([r.state(id).cause, r.steers.length, logged(r, "its history collapsed")], ["line", 1, 0], "an unchanged oldest row: no collapse")
+  // Reverted onto a short life: a single small step, below the line.
+  r.msgs.set(id, [assistant("msg_after_revert", tok(1000), { sessionID: id })])
+  await r.check(id)
+  eq(collapsedLogged(r, id, `its oldest row changed (${row} -> msg_after_revert)`), 1, "the collapse's log")
+  eq([r.state(id).cause, r.state(id).steered, r.steers.length], [null, false, 1], "rebuilt below its line, unblocked, no new steer")
+  await r.allowed("read", { filePath: join(fx.worktree, "a.cs") }, id)
+  // An EMPTY read of the check: no step found, cleared.
+  const e = await atLine({ id: "c9c2" })
+  e.msgs.set("c9c2", [])
+  await e.check("c9c2")
+  eq([collapsedLogged(e, "c9c2", "the history emptied"), e.state("c9c2").cause], [1, null], "an empty listing on the check read clears and unblocks")
+})
+
+test("R9 revert: a FAILED read decides no collapse (the life's state stays)", async () => {
+  const id = "c9d"
+  const r = await atLine({ id })
+  r.readMessages = async () => { throw new Error("the server is gone") }
+  await r.check(id)
+  await r.drive(id).catch(() => undefined)
+  eq(logged(r, "its history collapsed"), 0, "no collapse logged on failed reads")
+})
+
+// The failed read of the PARTIAL check path: its pinned one-row fetch (oldestRowOf, ONE_PATH) fails while `atLine` is
+// set. A failed fetch answers `undefined` — distinct from an empty listing's `null` — so NOTHING is decided: no
+// collapse, no clear, the anchor stays; the next successful fetch decides against the kept anchor (the review's
+// finding 1: a failed GET used to answer `null` and clear the life on one transient failure).
+test("R9 revert: a FAILED one-row fetch decides no collapse (the state and the anchor stay)", async () => {
+  const id = "s1"
+  const r = await readMake({ noEvents: true })
+  r.orchestrator()
+  writeFileSync(HANDOFF, CONTINUE_TEXT)
+  const u1 = at(user("msg_u1"), 10)
+  const a1 = at(assistant("msg_a1", tok(82000)), 20)
+  // At its line the state is built off the whole read (the anchor, the whole listing's first row, comes free).
+  r.serve = async (path: string) => path.includes("order=desc")
+    ? json(page([a1, u1], "n1"))
+    : json(page([u1, a1]))
+  await r.check(id)
+  eq(r.paths, [DESC_PATH, ASC_PATH], "the first check reads the whole history")
+  eq([r.state(id).cause, r.state(id).fill, r.steers.length, r.steers[0]?.id],
+    ["line", 0.41, 1, saltedIdOf(id, "line", "msg_u1")], "at its line, the steer salted with the whole read's anchor")
+  // A reverted window whose newest finished step carries no valid tokens: the partial read is not upgraded to the
+  // whole read (a bad step does not decide the line), so the anchor's own GET runs — and fails.
+  const bad = at(assistant("msg_bad", undefined), 30)
+  let oneFails = true
+  r.serve = async (path: string) => path === ONE_PATH ? (oneFails ? fail("the anchor's one-row fetch is down") : json(page([at(user("msg_new"), 40)])))
+    : path.includes("order=asc") ? json(page([u1, a1]))
+      : json(page([bad, a1, u1], "n2"))
+  await r.check(id)
+  eq(r.paths.slice(-2), [DESC_PATH, ONE_PATH], "the partial read's pinned one-row fetch ran")
+  eq(logged(r, "its oldest row could not be read"), 1, "the failed fetch is logged")
+  eq([logged(r, "its history collapsed"), r.state(id).cause, r.state(id).fill, r.steers.length],
+    [0, "line", 0.41, 1], "no collapse: the life's state stays intact, no re-steer")
+  // The same partial read with the fetch ANSWERING the reverted history's oldest row: the kept anchor decides.
+  oneFails = false
+  await r.check(id)
+  eq(collapsedLogged(r, id, "its oldest row changed (msg_u1 -> msg_new)"), 1, "the kept anchor detects the changed oldest row")
+  eq([r.state(id).cause, r.steers[1]?.id], ["step-read", saltedIdOf(id, "step-read", "msg_new")],
+    "cleared and rebuilt under the new anchor's salt")
+})
+
+test("R9 revert: a steer IN FLIGHT during a revert does not re-mark the cleared state when it completes (the new life's steer of the same key is sent)", async () => {
+  const id = "c9e"
+  const r = await make()
+  r.serveSessions()
+  const gate = deferred<void>()
+  r.synthetic = async () => { await gate.promise; return { data: { id: "x" } } }
+  r.orchestrator(id, { run: id })
+  rmSync(HANDOFF, { force: true, recursive: true })
+  writeFileSync(HANDOFF, CONTINUE_TEXT)
+  await r.step(tok(82000), id)
+  await r.check(id)
+  const oldRow = firstRowOf(id)
+  eq([r.steers.length, r.steers[0].id, r.state(id).steered], [1, saltedIdOf(id, "line", oldRow), false], "the steer is in flight (not answered)")
+  r.msgs.set(id, [])
+  await r.drive(id)
+  eq(collapsedLogged(r, id, "the history emptied"), 1, "the collapse's log")
+  gate.resolve()
+  await settle()
+  eq(r.state(id).steered, false, "the late completion marked nothing")
+  expect(!r.logs.some((l: string) => l.includes(`steer ${saltedIdOf(id, "line", oldRow)} (line) sent`)), "the late completion logs no 'sent': " + r.logs.join(" | "))
+  r.synthetic = null
+  await r.step(tok(82000), id)
+  await r.check(id)
+  const newRow = firstRowOf(id)
+  eq([r.steers.length, r.steers[1]?.id, r.state(id).steered], [2, saltedIdOf(id, "line", newRow), true], "the new life's steer is sent under the regenerated key")
+})
+
+test("R9 keys: the line steer is salted with the oldest row (the marker's salting rides the re-owned reloadFailed cases), the successor's prompt (a fresh successor's life) stays unsalted", async () => {
+  const id = "k9a"
+  const r = await atLine({ id })
+  const row = firstRowOf(id)
+  eq(r.steers.map((s: any) => s.id), [saltedIdOf(id, "line", row)], "the line steer")
+  expect(saltedIdOf(id, "line", row) !== idHash(id, "line"), "the salted id differs from the unsalted one")
+  await fire(r, id)
+  await r.drive(id)
+  eq(promptsTo(r, successorIdOf("repo", id, 2)).map((s: any) => s.id), [idHash(successorIdOf("repo", id, 2), "succession")], "the prompt stays unsalted")
+})
+
 for (const [name, fn] of cases) {
+  LISTS.length = 0
   try { await fn(); emit(name, true) } catch (e) { emit(name, false, String((e as any)?.stack ?? e)) }
 }
 server.close()

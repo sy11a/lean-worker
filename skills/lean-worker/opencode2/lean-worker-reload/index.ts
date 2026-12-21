@@ -107,6 +107,20 @@
 //    be recomputed) with that name, state.status "completed" and the handoff path. Ended: a session.execution.* end
 //    event after the write, or an `idle` message after the write in the read. And the file reads back non-empty
 //    (MAX_HANDOFF_BYTES at most, a regular file). Until then the session stays blocked.
+// 8b. R9's arbitration (the plugin-obligations slice, #491): the spawn HOLDS for the config-bounded window after the
+//    handoff write and turn end (LEAN_WORKER_RELOAD_HOLD_SECONDS, 90 s = three of the tick's 30 s cadences by
+//    default; the invariant tick latency + ride-out < hold refuses a smaller window, holdOf) — a spawn gate that sets
+//    no clock R7 reads — and while a staged boundary (the session row's `revert`) holds it; a held drive decides NO
+//    `no-handoff` park. EVERY drive and check read tests R9's revert detection first: the COLLAPSED-LISTING signal
+//    (the history emptied, or the oldest-row id changed, whatever its type, from the life the state was built for —
+//    the anchor recorded at the state's build, the one-row fetch on a newest-first check read) while `atLine`/`step`
+//    was set. Detected, the life's state is cleared EXACTLY (clearLife: atLine+lineSince, step+fill, failure, the
+//    steer keys' steered/pending/inFlight, writeSeq/endSeq/written, crossingCreated/steerCreated, and the shared
+//    decided/successor marks with the #304 clocks) and rebuilt from the new read. At expiry, before spawning, the
+//    declaration gate reads the handoff's first-level `Succession:` line through the #298 safe-read: `continue`
+//    spawns; `none`, a missing or malformed line spawn nothing, the drive ends with no `no-handoff` park either
+//    (gateDown). The steer keys — line, fail causes and the reloadFailed marker — salt with the life's oldest row
+//    (saltedSteerId, R9 (a); the verb's dual-shape read matches both shapes), one steer per LIFE.
 // 9. R3, the succession (drive(), one step per call, every step decided from what the server holds): the successor's
 //    id is `ses_lw` + 24 hex of SHA-256(`<track>/<run>#<generation + 1>`) of the predecessor's metadata, so a reload,
 //    a second plugin instance or a retry finds the same session. A predecessor whose metadata has no track, owner, run
@@ -255,6 +269,23 @@ const FAILURE_WAIT_MS = 10 * 60 * 1000
 const WAIT_VARIABLE = "LEAN_WORKER_RELOAD_WAIT_SECONDS"
 const WAIT_MIN_SECONDS = 5
 const WAIT_MAX_SECONDS = 600
+// R9's arbitration hold (the plugin-obligations slice, design section 4 item 6): after the handoff write and turn end
+// the plugin holds its spawn for this window — three of the tick's 30 s cadences by default — then re-checks by the
+// revert detection before spawning. A config number of the server's environment, not a spec constant. The invariant
+// (duty 8 of the slice; the spec's arbitration block): tick latency + ride-out < hold — the pair under HOLD_FLOOR_MS
+// below — so a window configured below the floor cannot cover the verb's triple and is refused: the default is kept
+// and the problem logged loudly (see holdOf).
+const HOLD_DEFAULT_MS = 90 * 1000
+const HOLD_VARIABLE = "LEAN_WORKER_RELOAD_HOLD_SECONDS"
+const HOLD_MAX_SECONDS = 600
+// The invariant's two config numbers (the spec's arbitration block, finalized here by the plugin-obligations
+// slice): the tick's worst-case latency (one missed census pass — the turn ends just after one; the tick cadence,
+// 30 s) and the verb's busy-409 ride-out bound (the revert seam's slice set it: one tick cadence, 30 s).
+const TICK_LATENCY_MS = 30 * 1000
+const RIDE_OUT_MS = 30 * 1000
+// tick latency + ride-out < hold: 60 s stands under the default hold of 90 s; a window configured below the floor
+// cannot cover the verb's triple and is refused (holdOf keeps the default and logs the refusal loudly).
+const HOLD_FLOOR_MS = TICK_LATENCY_MS + RIDE_OUT_MS
 // How often a session at its line is driven, when the scan of root sessions first runs and then runs again, how long a
 // #279 re-post of the line steer waits before the next, how often a failed successor create is tried.
 const DRIVE_INTERVAL_MS = 15000
@@ -385,6 +416,10 @@ type Info = {
   ref: ModelRef | null; agent: string | null
   // #294: why the session's model or agent, named but not kept, was left out (logged when the successor takes them).
   refused: string[]
+  // R9's arbitration (the plugin-obligations slice): the boundary staged on the session row (the probe's `revert`
+  // {messageID, files}, null once the commit or the clear removed it) and its target, null when none. A staged
+  // boundary holds the plugin's spawn while the verb's triple is in flight.
+  revert: string | null
 }
 
 type SessionState = {
@@ -437,6 +472,15 @@ type SessionState = {
   // #292: the crossing message's time.created (the first finished step whose fill reached the line, as `triggered`
   // finds it) once a read listed it: no-handoff's clock before steerCreated and lineSince.
   crossingCreated: number | null
+  // R9's revert detection (the plugin-obligations slice): the id of the listing's OLDEST row, whatever its type,
+  // recorded when the state is built (the one-row fetch on a check's newest-first read, which can stop before the
+  // oldest row) and kept for the life it anchors: the detection compares every read's oldest row against it, and the
+  // salted steer keys hash with it (R9 (a)). Null before the first read of the life and while the listing is empty.
+  oldestRow: string | null
+  // R9's declaration gate (the plugin-obligations slice) decided no spawn for this life (`Succession: none`, a
+  // missing or malformed line, a handoff that does not read back): the plugin stands down, and NO no-handoff park is
+  // decided for the life (the fired drive is its own handoff evidence, r3). Cleared with the life.
+  gateDown: boolean
 }
 
 // M1': the succession marks of one predecessor, in a map under SUCCESSIONS that every instance of this plugin in the
@@ -518,6 +562,8 @@ type Seams = {
   scanFirstMs?: number
   scanIntervalMs?: number
   failureWaitMs?: number
+  // R9's arbitration hold (the plugin-obligations slice), in place of the environment variable.
+  holdMs?: number
   ready?: (api: { state: (sessionId: string) => ReloadState | null; drive: (sessionId: string) => Promise<void>; scan: () => Promise<void> }) => void
 }
 
@@ -590,6 +636,15 @@ const idsOf = (messages: unknown): Set<string> => {
 // id dedupe of `synthetic` delivers it once (HX-R2-steer-repeat).
 const steerId = (sessionID: string, key: string): string =>
   MESSAGE_PREFIX + createHash("sha256").update(sessionID + "\u0000" + key, "utf8").digest("hex").slice(0, 24)
+
+// R9 (a) r2/r3: the steer keys of a life whose listing's oldest row is `salt`, whatever its type — the salted shape
+// SessionMeta.SaltedLineSteerId computes to match (the verb reads both shapes, the dual-shape index of the revert
+// seam's slice; this build POSTS the salted ones). The same component salts the line steer, every fail-cause key and
+// the reloadFailed marker key, so one steer per LIFE holds (a life is the stretch between reverts, R2's amendment):
+// within a life the salt is fixed, across a revert it changes (a commit on the oldest row empties the listing). A
+// `null` salt — no anchor yet (an empty listing) — is the unsalted shape of the current plugin.
+const saltedSteerId = (sessionID: string, key: string, salt: string | null): string =>
+  salt === null ? steerId(sessionID, key) : steerId(sessionID, key + "\u0000" + salt)
 
 // R3: the successor's id, `ses_lw` + the first 24 hex of SHA-256(`<track>/<run>#<generation>`) (I4's digits, with the
 // generation), the same in every plugin instance and on every retry.
@@ -737,6 +792,21 @@ const waitOf = (raw: string | undefined): { ms: number; problem: string | null }
 // A wait as the log and R4's reason name it.
 const waitText = (ms: number): string => ms % 60000 === 0 ? `${ms / 60000} minutes` : `${Math.round(ms / 1000)} seconds`
 
+// R9's arbitration hold from the server's environment (HOLD_VARIABLE): whole seconds within 1..HOLD_MAX_SECONDS;
+// unset is the default (HOLD_DEFAULT_MS, three of the tick's 30 s cadences). The invariant (see HOLD_FLOOR_MS):
+// tick latency + ride-out < hold — a window below the floor (60 s: one missed census pass + the verb's ride-out)
+// cannot cover the verb's triple and is REFUSED: the default is kept and the problem logged loudly.
+const holdOf = (raw: string | undefined): { ms: number; problem: string | null } => {
+  if (raw === undefined) return { ms: HOLD_DEFAULT_MS, problem: null }
+  if (!/^[0-9]{1,6}$/.test(raw)) return { ms: HOLD_DEFAULT_MS, problem: `${HOLD_VARIABLE} ${JSON.stringify(clean(raw, 40))} is not a whole number of seconds` }
+  const seconds = Number(raw)
+  if (seconds * 1000 < HOLD_FLOOR_MS) {
+    return { ms: HOLD_DEFAULT_MS, problem: `${HOLD_VARIABLE} ${seconds} is refused: the invariant tick latency ${TICK_LATENCY_MS / 1000} s + ride-out ${RIDE_OUT_MS / 1000} s < hold does not hold` }
+  }
+  if (seconds > HOLD_MAX_SECONDS) return { ms: HOLD_DEFAULT_MS, problem: `${HOLD_VARIABLE} ${seconds} is not within 1..${HOLD_MAX_SECONDS} seconds` }
+  return { ms: seconds * 1000, problem: null }
+}
+
 // R5: the text the compaction request gets (the handoff whole, with what the summary must do with it). #289: added
 // only when this session evidently wrote it, so the text says just that.
 const carriedText = (path: string, text: string): string =>
@@ -745,7 +815,7 @@ const carriedText = (path: string, text: string): string =>
   + `<handoff path="${path}">\n${text}\n</handoff>`
 
 // #290: the text of the reloadFailed marker (posted with the fixed id steerId(session, "reloadFailed") before R4
-// unblocks the session): fixed per cause.
+// unblocks the session; the id salts with the life's oldest row since R9 (a), saltedSteerId): fixed per cause.
 const failedText = (cause: WrittenCause): string =>
   `${PREFIX}The reload of this orchestrator session failed (${cause}). It is no longer held at its context line and its `
   + `tools are unblocked; go on with the work in this session.`
@@ -1296,6 +1366,14 @@ const setup = async (ctx: any) => {
     if (wait.problem !== null) log(`${wait.problem}; R4's waits are ${waitText(wait.ms)}`)
     return wait.ms
   })()
+  // R9's arbitration hold (the plugin-obligations slice): a test's seam, else the server's environment
+  // (HOLD_VARIABLE); a value below the invariant's floor (tick latency + ride-out < hold) is refused by holdOf —
+  // the default keeps the window and the problem is logged loudly.
+  const holdMs = seams.holdMs ?? ((): number => {
+    const hold = holdOf(env[HOLD_VARIABLE])
+    if (hold.problem !== null) log(`${hold.problem}; the arbitration hold is ${waitText(hold.ms)}`)
+    return hold.ms
+  })()
   // The drive chains of every instance in this process (14.): session id -> the last drive's promise.
   const drives: Map<string, Promise<void>> = ((globalThis as any)[DRIVES] ??= new Map<string, Promise<void>>())
   // The succession marks of every instance in this process (M1'): predecessor session id -> its Marks.
@@ -1425,7 +1503,7 @@ const setup = async (ctx: any) => {
         atLine: false, failure: null, episode: 0, blockedSince: null, steered: new Set(), pending: new Map(),
         inFlight: new Map(), started: 0, applied: 0, divisor: null, reloadFailed: false, failedWrite: null, done: false,
         lineSince: null, writeSeq: 0, endSeq: 0, written: null, createFailures: 0, repostAt: null, promptAt: null,
-        steerCreated: null, crossingCreated: null,
+        steerCreated: null, crossingCreated: null, oldestRow: null, gateDown: false,
       }
     } else {
       states.delete(sessionID)
@@ -1459,7 +1537,7 @@ const setup = async (ctx: any) => {
     const parent = info.parentID
     const root = parent === undefined || parent === null || parent === ""
     const orchestrator = !plain && root && meta.role === ORCHESTRATOR
-    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null, refused: [] }
+    if (!orchestrator) return { orchestrator: false, directory: "", handoff: undefined, model: null, meta: null, archived, reloadFailed: false, created: null, ref: null, agent: null, refused: [], revert: null }
     const directory = info.location?.directory
     if (typeof directory !== "string" || !isAbsolute(directory)) throw new Error("the orchestrator session has no absolute location.directory")
     const refused: string[] = []
@@ -1468,6 +1546,9 @@ const setup = async (ctx: any) => {
       reloadFailed: meta.reloadFailed !== undefined && meta.reloadFailed !== null, created: timeOf(info.time?.created),
       ref: refOf(info.model, (why) => refused.push(`the session's model: ${why}`)),
       agent: agentOf(info.agent, (why) => refused.push(`the session's agent: ${why}`)), refused,
+      // R9's arbitration: the staged boundary on the session row (the probe's {messageID, files}, null after the
+      // commit or the clear), its target when staged.
+      revert: isObject(info.revert) && typeof (info.revert as any).messageID === "string" ? (info.revert as any).messageID : null,
     }
   }
 
@@ -1686,7 +1767,9 @@ const setup = async (ctx: any) => {
     if (st.steered.has(key) || st.inFlight.has(key)) return
     let kept = st.pending.get(key)
     if (kept === undefined) {
-      kept = { id: steerId(sessionID, key), text }
+      // R9 (a): the id salts with this life's oldest row (saltedSteerId); one steer per LIFE (a life is the stretch
+      // between reverts): within the life the salt is fixed, so the server's id dedupe still delivers it once.
+      kept = { id: saltedSteerId(sessionID, key, st.oldestRow), text }
       st.pending.set(key, kept)
     }
     const send = kept
@@ -1712,6 +1795,10 @@ const setup = async (ctx: any) => {
     void (async (): Promise<void> => {
       try {
         await synthetic.call(ctx.session, { sessionID, id: send.id, text: send.text, delivery: "steer" })
+        // R9: a life cleared while this steer was in flight (the revert detection, clearLife) emptied `pending`:
+        // the answer marks nothing (a kept `steered` would silence the new life's steer of the same key). The
+        // unanswered-then-late path (steerWaitMs passed, inFlight gone, pending kept) still marks steered.
+        if (st.pending.get(key) !== send) return
         st.steered.add(key)
         if (st.pending.get(key) === send) st.pending.delete(key)
         log(`session ${sessionID}: steer ${send.id} (${key}) sent`)
@@ -1773,7 +1860,7 @@ const setup = async (ctx: any) => {
     if (info.reloadFailed || st.failedWrite !== null || st.done || list === null) return false
     const mk = marksOf(sessionID)
     if (mk.decided !== null) return false
-    const id = steerId(sessionID, FAILED_KEY)
+    const id = saltedSteerId(sessionID, FAILED_KEY, st.oldestRow)
     const marker: any = list.find((m: any) => isObject(m) && m.id === id)
     if (marker === undefined) return false
     const texts = stringsOf(marker)
@@ -1841,7 +1928,7 @@ const setup = async (ctx: any) => {
     // the marker decides anything (the metadata without reloadFailed, the session at its line or this step at or over
     // it), the whole history is read (readMessages, its caps; past them the step-read block, fail closed).
     // Review minor 3: the trigger uses the tokens conclude's fill uses (the cached ones when they name the same message).
-    if (read.partial && !info.reloadFailed && read.ids !== null && !read.ids.has(steerId(sessionID, FAILED_KEY))
+    if (read.partial && !info.reloadFailed && read.ids !== null && !read.ids.has(saltedSteerId(sessionID, FAILED_KEY, (states.get(sessionID) ?? st).oldestRow))
       && read.step.kind === "step" && line.ok && limit.divisor !== null) {
       const held = states.get(sessionID) ?? st
       const tokens = held.step !== null && held.step.message === read.step.message ? held.step.tokens : read.step.tokens
@@ -1870,6 +1957,21 @@ const setup = async (ctx: any) => {
     }
     if (number < st.applied) return
     st.applied = number
+    // R9's revert detection on the check read (the plugin-obligations slice, every check read tests it): the
+    // collapsed listing clears the life before any of this check's results land on it — what follows then rebuilds
+    // the cleared state from this (post-revert) read. The anchor (the life's oldest row, the steer keys' salt) is
+    // recorded when the state is built: a complete read carries it in its first row, a partial newest-first read
+    // takes the pinned one-row fetch (oldestRowOf). A FAILED read (`read.list === null`, or a failed one-row fetch:
+    // `undefined`) decides nothing — no collapse, no clear, the anchor stays.
+    let firstRow: string | null | undefined
+    if (read.list !== null) firstRow = read.partial ? await oldestRowOf(sessionID) : oldestRowId(read.list)
+    if (firstRow !== undefined) {
+      if (lifeCollapsed(st, firstRow)) {
+        clearLife(sessionID, st, firstRow, firstRow === null ? "the history emptied" : `its oldest row changed (${clean(st.oldestRow as string, 60)} -> ${clean(firstRow, 60)})`)
+      } else if (st.oldestRow === null) {
+        st.oldestRow = firstRow
+      }
+    }
     const problem = problemOf(info.handoff)
     st.directory = info.directory
     st.handoff = problem === null ? info.handoff as string : null
@@ -1877,7 +1979,10 @@ const setup = async (ctx: any) => {
     st.model = model
     // R4 holds for the session's life: its metadata's reloadFailed (any instance's decision) never lets it be at its line.
     // #290: the reloadFailed marker in the message read counts exactly as the metadata's reloadFailed.
-    const marked = read.ids !== null && read.ids.has(steerId(sessionID, FAILED_KEY))
+    // #328 m2: a marker with no metadata key and no decided mark: its write taken over (a drive is kicked below).
+    // R9 (a): the marker key salts with this life's oldest row (the salted build posts and matches the salted one;
+    // the verb's dual-shape read matches either).
+    const marked = read.ids !== null && read.ids.has(saltedSteerId(sessionID, FAILED_KEY, st.oldestRow))
     // #328 m2: a marker with no metadata key and no decided mark: its write taken over (a drive is kicked below).
     const takenOver = marked && markerOnly(sessionID, st, read.list, info)
     if (info.reloadFailed || marked) {
@@ -2138,10 +2243,13 @@ const setup = async (ctx: any) => {
     // "reloadFailed could not be written" is all that remains; accepted, #290).
     // #328 m1: the posting mark, set in the same synchronous run as the decided mark and cleared in the finally, so
     // adopt in this process never unblocks before the marker is stored.
+    // R9 (a): the marker key salts with this life's oldest row (saltedSteerId) — a park's marker of one life never
+    // collides with another life's keys.
+    const failedId = saltedSteerId(sessionID, FAILED_KEY, st.oldestRow)
     const posting = (async (): Promise<void> => {
       try {
-        await postSteer(sessionID, steerId(sessionID, FAILED_KEY), failedText(f.cause))
-        log(`session ${sessionID}: the reloadFailed marker ${steerId(sessionID, FAILED_KEY)} (${f.cause}) is posted`)
+        await postSteer(sessionID, failedId, failedText(f.cause))
+        log(`session ${sessionID}: the reloadFailed marker ${failedId} (${f.cause}) is posted`)
       } catch (e) {
         log(`session ${sessionID}: the reloadFailed marker could not be posted (${clean(message(e))}); it is unblocked all the same, its metadata write follows`)
       }
@@ -2205,10 +2313,14 @@ const setup = async (ctx: any) => {
       }
     }
     if (cause === "no-handoff") {
+      // R9's fired-held-drive rule (r3): a life the declaration gate stood down (`Succession: none`/missing/malformed)
+      // decides no no-handoff park, and a boundary a revert triple staged holds the spawn (the verb is mid-triple).
+      if (st.gateDown) return false
       let found: { info: Info; nextId: string; expected: Record<string, unknown>; h: Inherited; succ: unknown } | null = null
       try {
         const info = await readInfo(sessionID)
         if (!info.orchestrator || info.meta === null || info.archived || info.reloadFailed) return false
+        if (info.revert !== null) return false
         const h = st.handoff === null ? null : inherited(info.meta, st.handoff)
         if (h !== null) {
           const nextId = successorId(h.track, h.run, h.generation + 1)
@@ -2347,6 +2459,98 @@ const setup = async (ctx: any) => {
     log(`session ${sessionID}: reloadFailed ${shown} is in its metadata`)
   }
 
+  // R9's revert detection (the plugin-obligations slice): the COLLAPSED-LISTING signal — the history emptied, or the
+  // oldest-row id changed (whatever its type) from the life the state was built for, while `atLine`/`step` was set.
+  // `first`: the read's oldest row id (null: none listed). The anchor is the state's `oldestRow` (null: not recorded
+  // yet — nothing to compare, the read itself records the life).
+  const lifeCollapsed = (st: SessionState, first: string | null): boolean => {
+    if (st.oldestRow === null) return false
+    if (!(st.atLine || st.step !== null)) return false
+    return first === null || first !== st.oldestRow
+  }
+
+  // The listing's oldest row id, whatever its type (null: none listed or none carries an id).
+  const oldestRowId = (list: unknown[]): string | null => {
+    const first: any = Array.isArray(list) && list.length > 0 ? list[0] : null
+    return isObject(first) && typeof first.id === "string" && first.id !== "" ? first.id : null
+  }
+
+  // The pinned one-row fetch (R9 (a)'s owning fetch): the anchor and the salt of a check whose newest-first read can
+  // stop before the oldest row. GET /api/session/<id>/message?order=asc&limit=1 — the route's order/limit parameters
+  // are measured in use (R2's reads); null when the listing is empty, undefined when the fetch fails (a timeout, a
+  // 5xx, an answer without a data list): a failed read decides nothing, the anchor stays as it is.
+  const oldestRowOf = async (sessionID: string): Promise<string | null | undefined> => {
+    try {
+      const { json } = await getJson(server, `/api/session/${encodeURIComponent(sessionID)}/message?order=asc&limit=1`,
+        "GET /api/session/<id>/message (oldest row)", AbortSignal.timeout(API_TIMEOUT_MS), MAX_SESSION_BYTES)
+      const items = isObject(json) ? (json as any).data : undefined
+      if (!Array.isArray(items)) return undefined
+      return oldestRowId(items)
+    } catch (e) {
+      log(`session ${sessionID}: its oldest row could not be read (${clean(message(e))}); the life's anchor and salt stay as they are`)
+      return undefined
+    }
+  }
+
+  // R9's clearing (the plugin-obligations slice, the re-review's BLOCKER — the built code kept it all): the reverted
+  // life's state cleared EXACTLY — `atLine`+`lineSince`; the cached `step` and the `fill` from it (a kept `step`
+  // fails every new check `step-read`); the held `failure`; the steer keys' `steered`/`pending` (and `inFlight`; a
+  // kept pair spawns or re-posts the steer after the revert); the hooks' `writeSeq`/`endSeq`/`written`; the crossing
+  // and line times `crossingCreated`/`steerCreated`; and the shared `decided`/`successor` marks with the #304 clocks
+  // (trigger, successor, reread, sweep; `firstStepSeen` with them: a kept one would silence the new life's R4) —
+  // then the next check or drive rebuilds from the new read. `first` is the collapsed read's oldest row: the new
+  // life's anchor (null while the listing is empty). NOT the duty's: a pending `sweep` of a fired spawn's real
+  // successor keeps sweeping, the marker post in flight (`posting`) is awaited elsewhere, the metadata's
+  // `reloadFailed` (a park outlives a revert — the plugin stands down, the tick runs the ladder) and the durable
+  // keys that re-adopt it. `gateDown` is the life's own, cleared with it.
+  const clearLife = (sessionID: string, st: SessionState, first: string | null, why: string): void => {
+    st.atLine = false
+    st.lineSince = null
+    st.step = null
+    st.fill = null
+    st.failure = null
+    st.steered.clear()
+    st.pending.clear()
+    st.inFlight.clear()
+    st.writeSeq = 0
+    st.endSeq = 0
+    st.written = null
+    st.crossingCreated = null
+    st.steerCreated = null
+    st.oldestRow = first
+    st.gateDown = false
+    const mk = marksOf(sessionID)
+    mk.decided = null
+    mk.successor = null
+    mk.firstStepSeen = false
+    mk.triggerAt = null
+    mk.successorAt = null
+    mk.rereadFailedAt = null
+    mk.sweepSince = null
+    mk.sweepOpen = null
+    log(`session ${sessionID}: its history collapsed (${why}); the reverted life's state is cleared (atLine, step+fill, failure, steer keys, write/end marks, crossing/line times, decided/successor and the #304 clocks) and rebuilds from the new read`)
+  }
+
+  // R9's declaration gate (the plugin-obligations slice; the R3 amendment): the first-level `Succession:` line of a
+  // handoff, read back through the same #298 safe-read the trigger's read-back makes. `Succession: continue …`
+  // spawns; `Succession: none` — and a missing or malformed line, Q3's default — spawns nothing (the verb's
+  // needs-attention notice stays the verb's side; the plugin just stands down).
+  const successionVerdict = (sessionID: string, st: SessionState): { up: boolean; why: string } => {
+    if (st.handoff === null) return { up: false, why: "no usable handoff path" }
+    const read = readHandoff(st.handoff)
+    if (!read.ok) return { up: false, why: read.refused !== null ? `the handoff does not read back (${read.refused})` : "the handoff reads back empty" }
+    for (const raw of read.text.split("\n")) {
+      if (/^[ \t]/.test(raw)) continue
+      const m = /^Succession:[ \t]*(.*)$/.exec(raw)
+      if (m === null) continue
+      const value = m[1].trim()
+      if (value === "none") return { up: false, why: "it declares Succession: none" }
+      if (/^continue(?:\s|$)/.test(value)) return { up: true, why: `it declares ${clean(value, 60)}` }
+      return { up: false, why: `its Succession: line is malformed (${clean(value, 60)})` }
+    }
+    return { up: false, why: "no Succession: line" }
+  }
+
   // The crossing step in a message read of the predecessor: the first finished step whose fill reached the line (-1:
   // none found, or the divisor or the line not known).
   const crossingOf = (st: SessionState, list: unknown[]): number => {
@@ -2475,13 +2679,22 @@ const setup = async (ctx: any) => {
     }
     const list = await messages(sessionID)
     if (!Array.isArray(list)) throw new Error("the predecessor's messages are not a list")
+    // R9's revert detection on the drive read (the plugin-obligations slice, every drive read tests it): the
+    // collapsed listing clears the life and the drive ends — the next check or drive rebuilds from the new read.
+    // The anchor is recorded at the state's build (the whole read's first row is the oldest one).
+    if (st.oldestRow === null) st.oldestRow = oldestRowId(list)
+    if (lifeCollapsed(st, oldestRowId(list))) {
+      clearLife(sessionID, st, oldestRowId(list), oldestRowId(list) === null ? "the history emptied" : `its oldest row changed (${clean(st.oldestRow as string, 60)} -> ${clean(oldestRowId(list) as string, 60)})`)
+      return
+    }
     // #290: the reloadFailed marker counts exactly as the metadata's reloadFailed (no new succession).
     // #328 m2: with no metadata key and no decided mark, its write is taken over (the next drive writes it).
-    if (idsOf(list).has(steerId(sessionID, FAILED_KEY))) {
+    // R9 (a): the marker key salts with this life's oldest row (the salted build posts and matches the salted one).
+    if (idsOf(list).has(saltedSteerId(sessionID, FAILED_KEY, st.oldestRow))) {
       markerOnly(sessionID, st, list, info)
       return await abandon(sessionID, st, info, "its reloadFailed marker is in its messages")
     }
-    const lineId = steerId(sessionID, "line")
+    const lineId = saltedSteerId(sessionID, "line", st.oldestRow)
     const steerAt = list.findIndex((m: any) => isObject(m) && m.id === lineId)
     if (steerAt >= 0) st.steerCreated ??= timeOf((list[steerAt] as any).time?.created)
     // #292: no-handoff's clock from the crossing message's time.created (the step `triggered` anchors on), so a reload
@@ -2492,6 +2705,15 @@ const setup = async (ctx: any) => {
     const since = st.crossingCreated ?? st.steerCreated ?? st.lineSince
     const fired = triggered(st, list, steerAt)
     if (fired) marks.triggerAt ??= now()
+    // R9's arbitration hold (the plugin-obligations slice, r2): the spawn waits for the config-bounded window after
+    // the handoff write and turn end (three of the tick's 30 s cadences by default), and a boundary a refused commit
+    // left staged holds it while the verb's triple is in flight — the detection above re-checked this drive's fresh
+    // read first, so a hold that reaches here found no collapse. A held drive decides NO spawn and NO no-handoff park
+    // (the fired-held-drive rule, r3): it returns here, before the spawn and the park's fall-through below.
+    if (info.revert !== null || (marks.triggerAt !== null && now() - marks.triggerAt < holdMs)) {
+      log(`session ${sessionID}: the spawn is held (${info.revert !== null ? `a boundary is staged on ${clean(info.revert, 60)}` : `the arbitration hold runs ${Math.max(0, Math.ceil((holdMs - (now() - (marks.triggerAt as number))) / 1000))} s more`}); no spawn, no no-handoff park`)
+      return
+    }
     if (st.handoff !== null) {
       const h = inherited(info.meta, st.handoff)
       // 9.: the metadata to inherit is checked at the trigger; before it the session stays blocked as at its line
@@ -2512,6 +2734,20 @@ const setup = async (ctx: any) => {
         }
         if (existing !== null) return await afterCreate(sessionID, st, info, nextId, expected, h, existing)
         if (fired) {
+          // R9's declaration gate (the plugin-obligations slice; the R3 amendment — the plugin today spawns on write
+          // plus turn end with no gate): the Succession: line of the handoff this drive would spawn from, read back
+          // through the same #298 safe-read the trigger's read-back makes. `none`, a missing or malformed line (and a
+          // handoff that does not read back) spawn nothing: the plugin stands down (the needs-attention notice stays
+          // the verb's side), the drive ends, and NO no-handoff park is decided — a drive ended at this gate is a
+          // FIRED drive, its own handoff evidence (r3; the mark `gateDown` holds the suppression for the life).
+          const verdict = successionVerdict(sessionID, st)
+          if (!verdict.up) {
+            if (!st.gateDown) {
+              st.gateDown = true
+              log(`session ${sessionID}: the declaration gate stands the spawn down (${verdict.why}); no succession is spawned and no no-handoff park is decided`)
+            }
+            return
+          }
           const back = readHandoff(h.handoff)
           if (back.ok) return await createSuccessor(sessionID, st, info, nextId, expected, h, list)
           log(back.refused !== null
@@ -2532,6 +2768,10 @@ const setup = async (ctx: any) => {
       }
     }
     if (since !== null && now() - since >= failureWaitMs) {
+      // R9's fired-held-drive rule (r3): a drive the hold or a boundary held returned above; a drive the declaration
+      // gate ended (`none`/missing/malformed) marked the life gateDown — neither decides the no-handoff park (the
+      // fired drive is its own handoff evidence).
+      if (st.gateDown) return
       return await fail(sessionID, st, "no-handoff", `no handoff written and turn ended within ${waitText(failureWaitMs)} of the line steer`)
     }
   }

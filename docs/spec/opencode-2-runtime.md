@@ -715,7 +715,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   window first, or the successor forks the track before any revert can run); after a revert-caused
   `reloadFailed` park the plugin never fires — it stands down and the tick runs the ladder (the arbitration,
   r2). Same detection signal, same handoff. The declaration gate: the PLUGIN has none today — it spawns on
-  write plus turn end — so the plugin-obligations slice ADDS it to the plugin's spawn: before the hold's spawn
+  write plus turn end — so the plugin-obligations slice ADDS it to the plugin's spawn (LANDED, 2026-12-21,
+  #491 slice 6, plugin `lean-worker-reload` 1.2.0; the hold, the revert detection, the exact clearing, the salted
+  keys and the fired-held-drive suppression landed with it): before the hold's spawn
   decision the plugin reads the `Succession:` line from the handoff file it just steered for (the same #298
   safe-read the trigger's read-back already makes, the plugin's own write evidence anchoring it), and
   `Succession: none` — and a missing or malformed line, Q3's default — spawns nothing (a `none` session stays
@@ -914,7 +916,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
       This also restarts a trigger clock another instance set in the same life before a reload (longer, not shorter).
       (#491: the same non-inheritance is R9's plugin-side obligation for a REVERTED session — after a revert commit
       the next check rebuilds from the empty read; the design's plugin-obligations slice lands it, with the
-      arbitration hold, the spawn re-check and the steer-key regeneration.)
+      arbitration hold, the spawn re-check and the steer-key regeneration — LANDED (2026-12-21, #491 slice 6:
+      `clearLife` clears decided/successor with the #304 clocks, `lifeCollapsed` detects, `saltedSteerId`
+      regenerates the keys).)
     - *#305 (R3):* before the straight-to-archive path (first step seen) archives the predecessor, one read of the
       successor (no message read): 404, archived, or not this predecessor's successor takes the confirmation's path
       (`successor-create`, the predecessor unblocked and kept live, the sweep as after any R4); a failed read archives
@@ -1007,7 +1011,8 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   taken when the revert triple fails or the states below leave the revert path unrunnable; Q5 as amended: the
   predecessor's end is the revert-restart itself when the triple succeeds, the archive otherwise). The plugin path
   (R1-R5) stays the fast path; the #491 arbitration adds ONE obligation to it — R3's spawn holds for the revert
-  window and re-checks before spawning (R9's rule; the design's plugin-obligations slice lands it) — and R7 closes
+  window and re-checks before spawning (R9's rule; LANDED by the plugin-obligations slice, 2026-12-21, plugin
+  1.2.0) — and R7 closes
   the states in which an exhausted owner with
   mintable work is parked or stuck anyway (R4's park, a plugin not active or reloaded, a session the plugin does not
   classify, a server restart before R3's drive) when the revert did not or could not run. sessionctl's tick (the
@@ -1168,7 +1173,7 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   revert triple fails past that rung: a stage or commit refused past the
   ride-out, or the session unreadable — same detection signal, same handoff; the declaration gate applies on both
   sides (the verb has it built, 5aa4491; the plugin's is added by the plugin-obligations slice — the R3
-  amendment), and after the park the TICK ALONE runs the ladder, the plugin standing down (the arbitration
+  amendment; added, 2026-12-21, plugin 1.2.0), and after the park the TICK ALONE runs the ladder, the plugin standing down (the arbitration
   below, r2) — the parked owner's next tick enters the ladder DIRECTLY: the verb does not re-attempt the revert
   once `reloadFailed` names a revert rung ((e), r3 — otherwise the next tick could re-attempt the revert
   indefinitely). The measured
@@ -1209,10 +1214,11 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
    it computes the same oldest-row salt and matches BOTH shapes (the unsalted `LineSteerId(sessionId)` of
    `SessionMeta.cs:129`, the current plugin's, and the salted one) from the revert seam's slice on — the plan's
    dual-shape index matches either listed steer, and the launcher GENERATES no salted key (it computes the salted
-   id only to match; the plugin-obligations slice's build posts the salted ones) — so a salted plugin build never
+   id only to match; the plugin-obligations slice's build posts the salted ones — it does, 2026-12-21, plugin 1.2.0) — so a salted plugin build never
    lands against a verb that cannot find the line steer (the owning
   oldest-first fetch that reads it is the plugin-obligations slice's pin (the route's `order`/`limit` parameters
-  are measured in use, R2's reads);
+  are measured in use, R2's reads) — landed as the pinned one-row fetch `GET /api/session/<id>/message?order=asc&limit=1`
+  (2026-12-21, plugin 1.2.0: the check's anchor and salt; a drive's whole read takes its first row);
   (b) R2's one-steer-per-life assumption breaks under R9 and is restated, not kept: a life is the stretch between
   reverts, not a session id (R2's amendment above);
   (c) the post-commit succession prompt's id derives from the session's OWN id — the session is its own
@@ -1318,7 +1324,10 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   successor spawned before the revert can run forks the track, under a boundary that also suppresses the
   children's replies. Amended by the re-review 4's follow-up 5 (the TRANSITION rule, built in the revert seam's
   slice): until the plugin-obligations slice deploys the hold and the revert detection, the verb's revert arm
-  REFUSES on a session the reload plugin COVERS — the plugin listed active at the session's location from its
+  REFUSES on a session the reload plugin COVERS (this TRANSITION rule is now SPENT: the slice-6 build landed
+  2026-12-21, plugin 1.2.0 — the hold and the detection are in the tree behind its pin; the refusal lifts when
+  the operator deploys that pin — the design's dependency line; the verb's refusal vocabulary names it) — the
+  plugin listed active at the session's location from its
   pinned folder (R1's own location check, `GET /api/plugin?location[directory]=<directory>` matched by the
   launcher's `OrchestratorReads.ReloadProblem` rule; the check FAILS CLOSED, a list that cannot be read counting
   covered). There the plugin's built drive runs with no hold and no revert detection: a spawn against a
@@ -1336,7 +1345,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   - *The plugin's half:* from the handoff write and turn end (R3's trigger) the plugin HOLDS its R3 spawn for a
     config-bounded window — default 90 s, three 30 s tick cadences (lw-runs-waits G1), sized to cover the tick's
     worst-case latency (one missed census pass — the turn ends just after one — plus the verb's bounded run,
-    ride-out included; the sizing is the plugin-obligations slice's number to finalize) — read from the
+    ride-out included; finalized (2026-12-21, plugin 1.2.0: `LEAN_WORKER_RELOAD_HOLD_SECONDS`, default 90 s,
+    `holdOf` refuses a window below the invariant's floor — the plugin's tick latency 30 s + its ride-out bound 30 s =
+    60 s — and keeps the default, logging the refusal)) — read from the
     environment the way `LEAN_WORKER_RELOAD_WAIT_SECONDS` is. Amended r4 (the re-review 3's minor) and CORRECTED
     by the re-review 4's follow-up 1: the sizing is a REQUIRED invariant, not a hope, and the invariant is
     **tick-latency + ride-out < hold** — each a config number, the relation config-checked where the slice
@@ -1385,7 +1396,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
     past it, and the built fall-through would park the session mid-flight of the primary path — contradicting
     the terminal states below, and a park the revert detection may never get to stand down. The same suppression
     covers the `Succession: none` arm (the R3 amendment's gate: its "no park" below needs it — a drive ended at
-    that gate is a fired drive too). The suppression is the plugin-obligations slice's code.
+    that gate is a fired drive too). The suppression is the plugin-obligations slice's code — landed (2026-12-21,
+    plugin 1.2.0: the held and gated drives return before the fall-through, and `gateDown`/the boundary hold
+    guard `overdue`'s no-handoff branch too).
   - *No cycle remains:* the verb never waits on the plugin (no grace, no drive wait on the revert arm), and the
     plugin's wait is bounded — the hold is a config number that expires on its own, and every expiry path lands
     in one of three terminal states: revert detected (stand down), park read (stand down, the tick takes over),
