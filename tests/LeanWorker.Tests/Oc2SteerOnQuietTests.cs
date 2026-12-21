@@ -1,0 +1,368 @@
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace LeanWorker.Tests;
+
+/// <summary>
+/// The decision table of <c>ops/oc2-steer-on-quiet</c> (issue #492, the steer-on-quiet watchdog for
+/// oc2-orch orchestrators), driven as a real bash process against a loopback stub of the fleet
+/// server with fixture registry, state and log dirs — the script's <c>STEER_ON_QUIET_*</c> env
+/// seams are the contract under test: a frozen streak of two with no worker leg fires the
+/// interrupt + steer pair and logs it; a streak of one, changed tokens or a live
+/// <c>LeanWorker --task</c> leg does nothing; <c>--dry-run</c> logs and posts nothing; a 404 row is
+/// skipped soft; the state file round-trips; a missing runtime is a non-zero config error.
+/// </summary>
+public sealed class Oc2SteerOnQuietTests : IDisposable
+{
+    private static readonly TimeSpan _limit = TimeSpan.FromSeconds(60);
+
+    private const string Password = "pw-steer-tests-never-on-a-command-line";
+    private const string Sid = "ses_orch-20261221-010000-watchme";
+
+    private readonly TempDirs _dirs = new();
+    private readonly StubFleet _server = new();
+
+    public void Dispose()
+    {
+        _server.Dispose();
+        _dirs.Dispose();
+    }
+
+    // ---- the decision table
+
+    [Fact]
+    public async Task A_frozen_streak_of_two_with_no_worker_leg_fires_the_pair_and_logs_itAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        LauncherProcess.Result first = await RunAsync(env);
+        Assert.Equal(0, first.ExitCode);
+        JsonObject stateOne = await ReadJsonAsync(stateFile);
+        Assert.Equal(1, (int)stateOne[Sid]!["streak"]!);
+        Assert.Equal(42, (int)stateOne[Sid]!["outputTokens"]!);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        Assert.False(File.Exists(log));
+
+        LauncherProcess.Result second = await RunAsync(env);
+        Assert.Equal(0, second.ExitCode);
+        StubFleet.Call interrupt = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        StubFleet.Call steer = Assert.Single(_server.Calls, c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal));
+        Assert.Equal("POST", interrupt.Method);
+        Assert.Equal("POST", steer.Method);
+        JsonObject body = JsonNode.Parse(steer.Body!)!.AsObject();
+        Assert.Matches("^msg_oc2-unstick-\\d+$", (string)body["id"]!);
+        Assert.Equal("continue from disk state", (string)body["text"]!);
+        Assert.Equal("steer", (string)body["delivery"]!);
+
+        // The evidence log: one timestamped line with the fired pair, and no secret anywhere.
+        string line = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        Assert.Matches(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ", line);
+        Assert.Contains(Sid, line, StringComparison.Ordinal);
+        Assert.Contains("interrupt=204", line, StringComparison.Ordinal);
+        Assert.Contains("steer=200", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(Password, await File.ReadAllTextAsync(log, TestContext.Current.CancellationToken), StringComparison.Ordinal);
+        Assert.DoesNotContain(Password, second.Stdout + second.Stderr, StringComparison.Ordinal);
+
+        // The auth rode as a Basic header (the oc2-continue shape), carrying the password file's
+        // value — never the raw password on a command line.
+        Assert.All(_server.Calls, c => Assert.Equal("opencode:" + Password, BasicToken(c.Authorization)));
+
+        // The fired session's frozen state is reset.
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
+    [Fact]
+    public async Task A_frozen_streak_of_one_takes_no_actionAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        JsonObject state = await ReadJsonAsync(stateFile);
+        Assert.Equal(1, (int)state[Sid]!["streak"]!);
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task Changed_tokens_reset_the_streakAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        long output = 42;
+        AnswerFrozen(() => output);
+
+        _ = await RunAsync(env);
+        output = 99;
+        LauncherProcess.Result second = await RunAsync(env);
+
+        Assert.Equal(0, second.ExitCode);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        JsonObject state = await ReadJsonAsync(stateFile);
+        Assert.Equal(99, (int)state[Sid]!["outputTokens"]!);
+        Assert.Equal(1, (int)state[Sid]!["streak"]!);
+        Assert.False(File.Exists(log));
+    }
+
+    [Fact]
+    public async Task A_live_worker_leg_blocks_the_unstickAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig(legPattern: null);
+        AnswerFrozen(42);
+        string leg = Path.Combine(_dirs.Create("leg"), "LeanWorker");
+        await File.WriteAllTextAsync(leg, "#!/bin/sh\nsleep 30\n", TestContext.Current.CancellationToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(leg, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        using Process worker = Process.Start(new ProcessStartInfo(leg, "--task") { UseShellExecute = false })!;
+        try
+        {
+            _ = await RunAsync(env);
+            LauncherProcess.Result second = await RunAsync(env);
+
+            Assert.Equal(0, second.ExitCode);
+            // The real default pattern (`LeanWorker --task`) matched the leg: both runs stood down.
+            Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+            JsonObject state = await ReadJsonAsync(stateFile);
+            Assert.Equal(2, (int)state[Sid]!["streak"]!);
+            Assert.False(File.Exists(log));
+        }
+        finally
+        {
+            worker.Kill(entireProcessTree: true);
+        }
+    }
+
+    [Fact]
+    public async Task Dry_run_logs_the_actions_and_posts_nothingAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+
+        _ = await RunAsync(env, "--dry-run");
+        LauncherProcess.Result second = await RunAsync(env, "--dry-run");
+
+        Assert.Equal(0, second.ExitCode);
+        Assert.All(_server.Calls, c => Assert.Equal("GET", c.Method));
+        string line = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        Assert.Contains("dry-run", line, StringComparison.Ordinal);
+        Assert.Contains(Sid, line, StringComparison.Ordinal);
+        Assert.Matches("msg_oc2-unstick-\\d+", line);
+        // A rehearsal still builds the frozen-state memory and does not reset it.
+        Assert.Equal(2, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
+    }
+
+    [Fact]
+    public async Task A_404_row_is_skipped_soft_while_a_healthy_session_still_firesAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
+        const string gone = "ses_gone-20261221-000000";
+        WriteRegistryEntry(registry, "vanished.json", gone, Environment.ProcessId);
+        AnswerFrozen(42);
+
+        LauncherProcess.Result first = await RunAsync(env);
+        LauncherProcess.Result second = await RunAsync(env);
+
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(0, second.ExitCode);
+        Assert.Contains(gone, first.Stderr, StringComparison.Ordinal);
+        Assert.All(_server.Calls, c => Assert.DoesNotContain(gone + "/interrupt", c.Path, StringComparison.Ordinal));
+        StubFleet.Call interrupt = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains(Sid, interrupt.Path, StringComparison.Ordinal);
+        Assert.Contains(Sid, Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+        JsonObject state = await ReadJsonAsync(stateFile);
+        Assert.False(state.ContainsKey(Sid));
+        Assert.False(state.ContainsKey(gone));
+    }
+
+    [Fact]
+    public async Task The_state_file_round_tripsAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(7);
+        await File.WriteAllTextAsync(stateFile,
+            new JsonObject { [Sid] = new JsonObject { ["outputTokens"] = 7, ["frozenSince"] = "2026-12-20T23:00:00Z", ["streak"] = 1 } }.ToJsonString(),
+            TestContext.Current.CancellationToken);
+
+        // The seeded previous check plus this run's equal tokens = two consecutive checks: fire.
+        LauncherProcess.Result seeded = await RunAsync(env);
+        Assert.Equal(0, seeded.ExitCode);
+        _ = Assert.Single(_server.Calls, c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal));
+        Assert.Contains("interrupt=204", Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken)), StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+
+        // The reset half: a seeded entry whose row stopped busy is dropped.
+        _server.Answer = (method, path) => method is "GET" && path == "/api/session/" + Sid
+            ? (200, Row(Sid, 7, busy: false))
+            : (404, "{}");
+        await File.WriteAllTextAsync(stateFile,
+            new JsonObject { [Sid] = new JsonObject { ["outputTokens"] = 9, ["frozenSince"] = "2026-12-20T23:00:00Z", ["streak"] = 1 } }.ToJsonString(),
+            TestContext.Current.CancellationToken);
+        LauncherProcess.Result idle = await RunAsync(env);
+        Assert.Equal(0, idle.ExitCode);
+        Assert.Equal("{}", (await File.ReadAllTextAsync(stateFile, TestContext.Current.CancellationToken)).Trim());
+    }
+
+    [Fact]
+    public async Task A_missing_runtime_is_a_config_error_and_touches_nothingAsync()
+    {
+        (Dictionary<string, string> env, _, string log, _) = Rig();
+        env["STEER_ON_QUIET_RUNTIME"] = Path.Combine(_dirs.Create("nowhere"), "runtime.json");
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("runtime.json not found", result.Stderr, StringComparison.Ordinal);
+        Assert.Empty(_server.Calls);
+        Assert.False(File.Exists(log));
+    }
+
+    // ---- the rig
+
+    /// <summary>
+    /// Writes the runtime.json (pointing at the stub with a fixture password file) and one
+    /// oc2-orch registry entry whose pid is this live test process; returns the env map and the
+    /// state/log/registry paths. <paramref name="legPattern"/> null leaves the script's real
+    /// default pattern in place; a value pins the leg check away from the machine's own state.
+    /// </summary>
+    private (Dictionary<string, string> Env, string StateFile, string Log, string RegistryDir) Rig(string? legPattern = "zzz-steer-tests-no-leg")
+    {
+        string pwFile = Path.Combine(_dirs.Create("steer-pw"), "password");
+        File.WriteAllText(pwFile, Password);
+        string runtimeDir = _dirs.Create("steer-rt");
+        string runtime = Path.Combine(runtimeDir, "runtime.json");
+        File.WriteAllText(runtime, new JsonObject
+        {
+            ["opencode2"] = new JsonObject { ["url"] = _server.Url, ["passwordFile"] = pwFile },
+        }.ToJsonString());
+        string registry = _dirs.Create("steer-registry");
+        WriteRegistryEntry(registry, "watched.json", Sid, Environment.ProcessId);
+        string stateFile = Path.Combine(_dirs.Create("steer-state"), "state.json");
+        string log = Path.Combine(_dirs.Create("steer-log"), "steer-on-quiet.log");
+        Dictionary<string, string> env = new(StringComparer.Ordinal)
+        {
+            ["STEER_ON_QUIET_RUNTIME"] = runtime,
+            ["STEER_ON_QUIET_ORCHESTRATORS"] = registry,
+            ["STEER_ON_QUIET_STATEFILE"] = stateFile,
+            ["STEER_ON_QUIET_LOG"] = log,
+        };
+        if (legPattern is not null)
+        {
+            env["STEER_ON_QUIET_LEG_PATTERN"] = legPattern;
+        }
+
+        return (env, stateFile, log, registry);
+    }
+
+    /// <summary>
+    /// The fleet answers: the busy row with the frozen output, the interrupt 204, the steer 200.
+    /// </summary>
+    private void AnswerFrozen(long output) => AnswerFrozen(() => output);
+
+    private void AnswerFrozen(Func<long> output)
+    {
+        _server.Answer = (method, path) => method switch
+        {
+            "GET" when path == "/api/session/" + Sid => (200, Row(Sid, output(), busy: true)),
+            "POST" when path == "/api/session/" + Sid + "/interrupt" => (204, string.Empty),
+            "POST" when path == "/api/session/" + Sid + "/synthetic" => (200, /*lang=json,strict*/ "{\"data\":{\"id\":\"msg_x\"}}"),
+            _ => (404, "{}"),
+        };
+    }
+
+    private static string Row(string id, long output, bool busy)
+    {
+        JsonObject time = new() { ["created"] = 1_700_000_000_000, ["updated"] = 1_700_000_000_500 };
+        if (busy)
+        {
+            time["busy"] = 1_700_000_000_600;
+        }
+
+        return new JsonObject
+        {
+            ["data"] = new JsonObject
+            {
+                ["id"] = id,
+                ["outcome"] = "running",
+                ["cost"] = 0,
+                ["time"] = time,
+                ["tokens"] = new JsonObject
+                {
+                    ["input"] = 10,
+                    ["output"] = output,
+                    ["reasoning"] = 0,
+                    ["cache"] = new JsonObject { ["read"] = 0, ["write"] = 0 },
+                },
+            },
+        }.ToJsonString();
+    }
+
+    private static void WriteRegistryEntry(string dir, string name, string sessionId, int pid)
+    {
+        File.WriteAllText(Path.Combine(dir, name), new JsonObject
+        {
+            ["schema"] = 1,
+            ["track"] = "watched",
+            ["sessionId"] = sessionId,
+            ["pid"] = pid,
+            ["transcriptPath"] = null,
+            ["startedAt"] = "2026-12-21T00:00:00Z",
+            ["startTicks"] = null,
+            ["bootId"] = null,
+            ["handoff"] = null,
+            ["source"] = "oc2-orch",
+        }.ToJsonString());
+    }
+
+    private static string BasicToken(string? authorization)
+    {
+        Assert.NotNull(authorization);
+        Assert.StartsWith("Basic ", authorization, StringComparison.Ordinal);
+        return Encoding.UTF8.GetString(Convert.FromBase64String(authorization["Basic ".Length..]));
+    }
+
+    private static async Task<JsonObject> ReadJsonAsync(string path) =>
+        JsonNode.Parse(await File.ReadAllTextAsync(path, TestContext.Current.CancellationToken))!.AsObject();
+
+    private async Task<LauncherProcess.Result> RunAsync(Dictionary<string, string> env, params string[] args)
+    {
+        ProcessStartInfo psi = new("/bin/bash")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = _dirs.Create("steer-cwd"),
+        };
+        psi.ArgumentList.Add(ScriptPath());
+        foreach (string arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        foreach ((string name, string value) in env)
+        {
+            psi.Environment[name] = value;
+        }
+
+        LauncherProcess.Result result = await LauncherProcess.RunAsync(psi, _limit);
+        return result;
+    }
+
+    private static string ScriptPath()
+    {
+        DirectoryInfo? d = new(AppContext.BaseDirectory);
+        while (d is not null && !File.Exists(Path.Combine(d.FullName, "ops", "oc2-steer-on-quiet")))
+        {
+            d = d.Parent;
+        }
+
+        return d is null
+            ? throw new InvalidOperationException("no repository root with ops/oc2-steer-on-quiet above " + AppContext.BaseDirectory)
+            : Path.Combine(d.FullName, "ops", "oc2-steer-on-quiet");
+    }
+}

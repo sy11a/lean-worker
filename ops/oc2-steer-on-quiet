@@ -1,0 +1,221 @@
+#!/bin/bash
+# oc2-steer-on-quiet — the steer-on-quiet watchdog for oc2-orch orchestrators (lean-worker #492).
+#
+# The window orchestrators (created by the oc2-orch wrapper) hang BUSY with frozen output tokens
+# indefinitely after a worker leg completes — 8+ occurrences overnight 2026-12-20, zero
+# self-recoveries, each fixed by hand with a POST /interrupt + a neutral steer. This script
+# automates that manual unstick; the timer (ops/oc2-steer-on-quiet.timer) fires it every 5
+# minutes. One run:
+#
+#   for each registry entry
+#   ($HOME/.local/state/lean-worker/orchestrators/*.json) with source == "oc2-orch" and a LIVE
+#   pid (ps -p — the oc2-orch liveness rule; the session row alone is not trustworthy: old
+#   sessions keep busy flags and broken timestamps):
+#     - GET /api/session/<id>: NOT busy → reset that session's frozen state, next;
+#     - busy AND cumulative tokens.output UNCHANGED across TWO CONSECUTIVE checks (the state
+#       file carries the previous check as sessionId → {outputTokens, frozenSince, streak};
+#       any token change resets the streak; the frozen tokens are the discriminator — the busy
+#       flag only qualifies) AND no `LeanWorker --task` worker leg is running (a live leg means
+#       the orchestrator is legitimately waiting — NEVER interrupt under one):
+#         POST /api/session/<id>/interrupt (204), then the neutral steer
+#         POST /api/session/<id>/synthetic
+#           {id: "msg_oc2-unstick-<epoch>", text: "continue from disk state", delivery: "steer"}
+#         (200) — the id is retry-safe; both logged with timestamps to steer-on-quiet.log and
+#         the session's frozen state reset. A failed POST keeps the state: the next run retries.
+#
+# Fail soft per session (one bad row skips that session, the run exits 0); a config error
+# (runtime.json missing, no url/passwordFile, missing or empty password file, a bad argument,
+# a bad MIN_STREAK) exits non-zero. The password is read from the runtime's passwordFile and
+# NEVER lands on a command line or in a log: the Basic header is precomputed once (the
+# oc2-continue shape) and handed to curl through a 0600 file (-H @file), never -u, never argv.
+#
+# Install (user units; the files ship in this repo's ops/ and the script runs from the checkout):
+#   cp ~/Repository_v2/lean-worker/ops/oc2-steer-on-quiet.service \
+#      ~/Repository_v2/lean-worker/ops/oc2-steer-on-quiet.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now oc2-steer-on-quiet.timer
+#
+# Env seams (the tests drive the decision table through them):
+#   STEER_ON_QUIET_RUNTIME         the runtime.json (default ~/.config/lean-worker/runtime.json)
+#   STEER_ON_QUIET_ORCHESTRATORS   the registry dir (default ~/.local/state/lean-worker/orchestrators)
+#   STEER_ON_QUIET_STATEFILE       the frozen-state map (default <state dir>/steer-on-quiet-state.json)
+#   STEER_ON_QUIET_LOG             the evidence log (default <state dir>/steer-on-quiet.log)
+#   STEER_ON_QUIET_MIN_STREAK      frozen checks needed to fire (default 2, the operator's rule)
+#   STEER_ON_QUIET_LEG_PATTERN     the pgrep -f pattern of a live worker leg (default "LeanWorker --task")
+#   --dry-run                      log the actions, POST nothing
+set -eu
+shopt -s nullglob
+
+DRY_RUN=false
+case "${1:-}" in
+    "") ;;
+    --dry-run) DRY_RUN=true ;;
+    *) echo "oc2-steer-on-quiet: unknown argument '$1' (usage: oc2-steer-on-quiet [--dry-run])" >&2; exit 2 ;;
+esac
+
+RUNTIME=${STEER_ON_QUIET_RUNTIME:-$HOME/.config/lean-worker/runtime.json}
+ORCH_DIR=${STEER_ON_QUIET_ORCHESTRATORS:-$HOME/.local/state/lean-worker/orchestrators}
+STATE_DIR=$HOME/.local/state/lean-worker
+STATEFILE=${STEER_ON_QUIET_STATEFILE:-$STATE_DIR/steer-on-quiet-state.json}
+LOG=${STEER_ON_QUIET_LOG:-$STATE_DIR/steer-on-quiet.log}
+MIN_STREAK=${STEER_ON_QUIET_MIN_STREAK:-2}
+LEG_PATTERN=${STEER_ON_QUIET_LEG_PATTERN:-LeanWorker --task}
+
+# ---- config: errors here are fatal (journalctl --user -u oc2-steer-on-quiet shows them) ----
+[ -f "$RUNTIME" ] || { echo "oc2-steer-on-quiet: runtime.json not found: $RUNTIME" >&2; exit 1; }
+URL=$(jq -er '.opencode2.url // empty' "$RUNTIME") \
+    || { echo "oc2-steer-on-quiet: no .opencode2.url in $RUNTIME" >&2; exit 1; }
+PWFILE=$(jq -er '.opencode2.passwordFile // empty' "$RUNTIME") \
+    || { echo "oc2-steer-on-quiet: no .opencode2.passwordFile in $RUNTIME" >&2; exit 1; }
+[ -f "$PWFILE" ] || { echo "oc2-steer-on-quiet: password file not found: $PWFILE" >&2; exit 1; }
+PW=$(cat "$PWFILE")
+[ -n "$PW" ] || { echo "oc2-steer-on-quiet: empty password file: $PWFILE" >&2; exit 1; }
+case "$MIN_STREAK" in
+    ''|*[!0-9]*|0)
+        echo "oc2-steer-on-quiet: STEER_ON_QUIET_MIN_STREAK needs a positive integer, got '$MIN_STREAK'" >&2
+        exit 1 ;;
+esac
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/oc2-steer.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+HDRFILE=$TMP/auth-header
+printf 'Authorization: Basic %s\n' "$(printf 'opencode:%s' "$PW" | base64 -w0)" > "$HDRFILE"
+chmod 600 "$HDRFILE"
+BODY=$TMP/body.json
+
+HTTP_CODE=
+# call_api METHOD PATH [REQUEST-JSON-FILE] — the answer body lands in BODY, the status in
+# HTTP_CODE; returns curl's exit status (a transport failure is non-zero). --noproxy: the fleet
+# server is loopback; an ambient proxy must never take these POSTs (the lw-successor rule).
+call_api() {
+    local method=$1 path=$2 data=${3:-}
+    local args=(-s -o "$BODY" -w '%{http_code}' --noproxy '*' -H "@$HDRFILE" -X "$method")
+    if [ -n "$data" ]; then
+        args+=(-H 'Content-Type: application/json' --data-binary "@$data")
+    elif [ "$method" = POST ]; then
+        # A bodyless POST carries an explicit empty length: strict servers (and .NET's
+        # HttpListener) answer 411 Length Required without one.
+        args+=(-H 'Content-Length: 0')
+    fi
+    HTTP_CODE=
+    HTTP_CODE=$(curl "${args[@]}" "$URL$path")
+}
+
+# The evidence log (issue #492's pattern): one line per fired pair, timestamps, no secrets.
+log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG"; }
+
+# A live `LeanWorker --task` worker leg protects every orchestrator: the orchestrator is
+# legitimately waiting for it — never interrupt under one.
+LEG_RUNNING=false
+if pgrep -f "$LEG_PATTERN" >/dev/null 2>&1; then
+    LEG_RUNNING=true
+fi
+
+# ---- the frozen-state map: sessionId → {outputTokens, frozenSince, streak} ----
+mkdir -p "$(dirname "$STATEFILE")" "$(dirname "$LOG")"
+STATE='{}'
+if [ -f "$STATEFILE" ]; then
+    if STATE=$(cat "$STATEFILE") && jq -e . >/dev/null 2>&1 <<<"$STATE"; then
+        :
+    else
+        echo "oc2-steer-on-quiet: state file is not valid json, starting fresh: $STATEFILE" >&2
+        STATE='{}'
+    fi
+fi
+
+write_state() {
+    printf '%s\n' "$STATE" > "$STATEFILE.tmp.$$"
+    mv "$STATEFILE.tmp.$$" "$STATEFILE"
+}
+
+for reg in "$ORCH_DIR"/*.json; do
+    if ! REG=$(cat "$reg" 2>/dev/null) || ! jq -e . >/dev/null 2>&1 <<<"$REG"; then
+        echo "oc2-steer-on-quiet: unreadable registry entry, skipping: $reg" >&2
+        continue
+    fi
+    # The track filter: only oc2-orch's own entries (LeanWorker's bookkeeping rows, manual
+    # entries without a source, and .lock files stay out of this watchdog).
+    [ "$(jq -r '.source // empty' <<<"$REG")" = "oc2-orch" ] || continue
+    SID=$(jq -r '.sessionId // empty' <<<"$REG")
+    RPID=$(jq -r '.pid // empty' <<<"$REG")
+    [ -n "$SID" ] && [ -n "$RPID" ] && ps -p "$RPID" >/dev/null 2>&1 || continue
+
+    # The session row: busy? and the cumulative tokens.output.
+    if ! call_api GET "/api/session/$SID" || [ "$HTTP_CODE" != 200 ]; then
+        echo "oc2-steer-on-quiet: session row unreadable (HTTP ${HTTP_CODE:-error}), skipping: $SID" >&2
+        continue
+    fi
+    ROW=$(cat "$BODY")
+    if ! jq -e . >/dev/null 2>&1 <<<"$ROW"; then
+        echo "oc2-steer-on-quiet: session row is not valid json, skipping: $SID" >&2
+        continue
+    fi
+    ENTRY=$(jq -r --arg s "$SID" '.[$s] // empty' <<<"$STATE")
+
+    if [ -z "$(jq -r '.data.time.busy // empty' <<<"$ROW")" ]; then
+        # Not busy → not frozen-quiet: drop the memory and move on.
+        if [ -n "$ENTRY" ]; then
+            STATE=$(jq -S --arg s "$SID" 'del(.[$s])' <<<"$STATE")
+            write_state
+        fi
+        continue
+    fi
+    OUT=$(jq -r '.data.tokens.output // empty' <<<"$ROW")
+    case "$OUT" in
+        ''|*[!0-9]*)
+            echo "oc2-steer-on-quiet: busy row without usable tokens.output (fail closed), skipping: $SID" >&2
+            continue ;;
+    esac
+
+    # The two-consecutive rule: unchanged tokens across this and the previous check.
+    if [ -n "$ENTRY" ] && [ "$(jq -r '.outputTokens // empty' <<<"$ENTRY")" = "$OUT" ]; then
+        STREAK=$(( $(jq -r '.streak // 0' <<<"$ENTRY") + 1 ))
+        FROZEN_SINCE=$(jq -r '.frozenSince // empty' <<<"$ENTRY")
+        [ -n "$FROZEN_SINCE" ] || FROZEN_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    else
+        STREAK=1
+        FROZEN_SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
+    STATE=$(jq -S --arg s "$SID" --argjson t "$OUT" --argjson k "$STREAK" --arg f "$FROZEN_SINCE" \
+        '.[$s] = {outputTokens: $t, frozenSince: $f, streak: $k}' <<<"$STATE")
+    write_state
+
+    # The trigger: streak >= MIN_STREAK AND no live worker leg.
+    if [ "$STREAK" -lt "$MIN_STREAK" ] || $LEG_RUNNING; then
+        continue
+    fi
+    STEER_ID="msg_oc2-unstick-$(date +%s)"
+    if $DRY_RUN; then
+        log "$SID output=$OUT streak=$STREAK dry-run: would POST /interrupt + steer $STEER_ID (frozen since $FROZEN_SINCE)"
+        continue
+    fi
+
+    if ! call_api POST "/api/session/$SID/interrupt"; then
+        log "$SID output=$OUT streak=$STREAK interrupt=transport-error steer=- (retry next run)"
+        continue
+    fi
+    IV=$HTTP_CODE
+    case "$IV" in
+        2??) ;;
+        *) log "$SID output=$OUT streak=$STREAK interrupt=$IV steer=- (retry next run)"; continue ;;
+    esac
+    jq -n --arg id "$STEER_ID" '{id: $id, text: "continue from disk state", delivery: "steer"}' \
+        > "$TMP/steer.json"
+    if ! call_api POST "/api/session/$SID/synthetic" "$TMP/steer.json"; then
+        log "$SID output=$OUT streak=$STREAK interrupt=$IV steer=transport-error id=$STEER_ID (retry next run)"
+        continue
+    fi
+    ST=$HTTP_CODE
+    case "$ST" in
+        2??)
+            log "$SID output=$OUT streak=$STREAK leg=none interrupt=$IV steer=$ST id=$STEER_ID"
+            STATE=$(jq -S --arg s "$SID" 'del(.[$s])' <<<"$STATE")
+            write_state
+            ;;
+        *)
+            log "$SID output=$OUT streak=$STREAK leg=none interrupt=$IV steer=$ST id=$STEER_ID (steer failed, retry next run)"
+            ;;
+    esac
+done
+
+exit 0

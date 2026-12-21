@@ -1,0 +1,10 @@
+[Unit]
+Description=run the steer-on-quiet watchdog every 5 minutes (lean-worker #492)
+
+[Timer]
+OnCalendar=*:0/5
+Persistent=false
+Unit=oc2-steer-on-quiet.service
+
+[Install]
+WantedBy=timers.target

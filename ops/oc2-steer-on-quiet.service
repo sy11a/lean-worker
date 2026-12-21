@@ -1,0 +1,6 @@
+[Unit]
+Description=lean-worker steer-on-quiet watchdog: interrupt + neutral-steer oc2-orch orchestrators frozen BUSY with unchanged output tokens (issue #492)
+
+[Service]
+Type=oneshot
+ExecStart=%h/Repository_v2/lean-worker/ops/oc2-steer-on-quiet
