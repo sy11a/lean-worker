@@ -1,4 +1,7 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
@@ -163,7 +166,7 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
     {
         (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
         const string gone = "ses_gone-20261221-000000";
-        WriteRegistryEntry(registry, "vanished.json", gone, Environment.ProcessId);
+        await File.WriteAllTextAsync(Path.Combine(registry, "vanished.json"), RegistryEntryJson(gone, Environment.ProcessId), TestContext.Current.CancellationToken);
         AnswerFrozen(42);
 
         LauncherProcess.Result first = await RunAsync(env);
@@ -237,7 +240,7 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
             .WaitAsync(TimeSpan.FromSeconds(10), TimeProvider.System, TestContext.Current.CancellationToken);
         int deadPid = corpse.Id;
         const string deadSid = "ses_orch-20261221-020000-deadone";
-        WriteRegistryEntry(registry, "dead.json", deadSid, deadPid);
+        await File.WriteAllTextAsync(Path.Combine(registry, "dead.json"), RegistryEntryJson(deadSid, deadPid), TestContext.Current.CancellationToken);
 
         AnswerFrozen(42);
         LauncherProcess.Result first = await RunAsync(env);
@@ -413,6 +416,230 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
         Assert.Equal(1, (int)(await ReadJsonAsync(stateFile))[Sid]!["streak"]!);
     }
 
+    // ---- the adversarial pack: failed pairs keep the state and retry
+
+    /// <summary>
+    /// A raw-TCP fleet for the transport-failure case only: HttpListener cannot produce a curl
+    /// transport error (an aborted response completes with a status, a mid-close stop either
+    /// corrupts the body or races the backlog and hangs the script's timeout-less curl). In
+    /// broken mode the interrupt answer promises <c>Content-Length: 999</c> and delivers three
+    /// bytes, then closes: curl exits 18 (partial transfer) with no usable status — the script's
+    /// <c>if ! call_api</c> branch. <see cref="NormalMode"/> answers everything normally.
+    /// </summary>
+    private sealed class RawTcpFleet : IDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _accepts;
+
+        public RawTcpFleet(string sessionId, long output)
+        {
+            string row = Row(sessionId, output, busy: true);
+            _listener.Start();
+            _ = _stop.Token.Register(() => _listener.Stop());
+            _accepts = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!_stop.IsCancellationRequested)
+                    {
+                        TcpClient client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                        _ = ServeAsync(client, sessionId, row, this);
+                    }
+                }
+                catch (Exception ex) when (ex is ObjectDisposedException or SocketException or OperationCanceledException)
+                {
+                    // The stop: the accept loop ends, it never runs the accept again.
+                }
+            }, CancellationToken.None);
+            Url = "http://127.0.0.1:" + ((IPEndPoint)_listener.LocalEndpoint).Port.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public string Url { get; }
+
+        /// <summary>
+        /// False: the interrupt is a short transfer (curl exit 18). True: all normal.
+        /// </summary>
+        public bool NormalMode { get; set; }
+
+        private static async Task ServeAsync(TcpClient client, string sessionId, string row, RawTcpFleet fleet)
+        {
+            using TcpClient c = client;
+            NetworkStream stream = c.GetStream();
+            string head = await ReadHeadAsync(stream);
+            string method = head.Split(' ')[0];
+            string path = head.Split(' ')[1];
+            if (!fleet.NormalMode && method is "POST" && path.EndsWith("/interrupt", StringComparison.Ordinal))
+            {
+                // The promised 999 with three bytes delivered and a close: curl exit 18.
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999\r\nConnection: close\r\n\r\n{\"s"), CancellationToken.None);
+                return;
+            }
+
+            (int status, string payload) = (method, path) switch
+            {
+                ("GET", var p) when p == "/api/session/" + sessionId => (200, row),
+                ("POST", var p) when p.EndsWith("/interrupt", StringComparison.Ordinal) => (204, string.Empty),
+                ("POST", var p) when p.EndsWith("/synthetic", StringComparison.Ordinal) => (200, /*lang=json,strict*/ "{\"data\":{\"id\":\"msg_x\"}}"),
+                _ => (404, "{}"),
+            };
+            string answer = "HTTP/1.1 " + status.ToString(CultureInfo.InvariantCulture) + " " + (status is 204 ? "No Content" : "OK")
+                + "\r\nContent-Type: application/json\r\nContent-Length: " + Encoding.UTF8.GetByteCount(payload).ToString(CultureInfo.InvariantCulture)
+                + "\r\nConnection: close\r\n\r\n" + payload;
+            await stream.WriteAsync(Encoding.UTF8.GetBytes(answer), CancellationToken.None);
+        }
+
+        private static async Task<string> ReadHeadAsync(NetworkStream stream)
+        {
+            byte[] buffer = new byte[8_192];
+            int read = 0;
+            while (read < buffer.Length)
+            {
+                int n = await stream.ReadAsync(buffer.AsMemory(read), CancellationToken.None);
+                if (n is 0)
+                {
+                    break;
+                }
+
+                read += n;
+                if (Encoding.UTF8.GetString(buffer, 0, read).Contains("\r\n\r\n", StringComparison.Ordinal))
+                {
+                    break;
+                }
+            }
+
+            return Encoding.UTF8.GetString(buffer, 0, read);
+        }
+
+        public void Dispose()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            _listener.Dispose();
+            _stop.Dispose();
+            _ = _accepts;
+        }
+    }
+
+    [Fact]
+    public async Task An_interrupt_transport_error_posts_no_steer_and_the_next_run_retriesAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, string registry) = Rig();
+        // Only the raw-fleet row stays in the registry: this test talks to its own server.
+        File.Delete(Path.Combine(registry, "watched.json"));
+        const string sid = Sid + "-raw";
+        string pwFile = Path.Combine(_dirs.Create("steer-pw-raw"), "password");
+        await File.WriteAllTextAsync(pwFile, Password, TestContext.Current.CancellationToken);
+        RawTcpFleet raw = new(sid, 42);
+        try
+        {
+            // The runtime points at the raw fleet for this test alone (the stub stays idle).
+            env["STEER_ON_QUIET_RUNTIME"] = Path.Combine(_dirs.Create("steer-rt-raw"), "runtime.json");
+            await File.WriteAllTextAsync(env["STEER_ON_QUIET_RUNTIME"], new JsonObject
+            {
+                ["opencode2"] = new JsonObject { ["url"] = raw.Url, ["passwordFile"] = pwFile },
+            }.ToJsonString(), TestContext.Current.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(registry, "watched-raw.json"), RegistryEntryJson(sid, Environment.ProcessId), TestContext.Current.CancellationToken);
+            // Seed the previous frozen check: this run is the second consecutive one, so the pair fires.
+            await File.WriteAllTextAsync(stateFile,
+                new JsonObject { [sid] = new JsonObject { ["outputTokens"] = 42, ["frozenSince"] = "2026-12-21T04:00:00Z", ["streak"] = 1 } }.ToJsonString(),
+                TestContext.Current.CancellationToken);
+
+            LauncherProcess.Result first = await RunAsync(env);
+            Assert.Equal(0, first.ExitCode);
+            string line = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+            Assert.Contains("interrupt=transport-error", line, StringComparison.Ordinal);
+            Assert.Contains("steer=-", line, StringComparison.Ordinal);
+            // The state was kept: the entry (written before the attempt) survives for the retry.
+            Assert.True((await ReadJsonAsync(stateFile)).ContainsKey(sid));
+
+            // The next run fires the whole pair — the preserved streak needs no rebuild.
+            raw.NormalMode = true;
+            LauncherProcess.Result second = await RunAsync(env);
+            Assert.Equal(0, second.ExitCode);
+            string[] lines = await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken);
+            Assert.Equal(2, lines.Length);
+            Assert.Contains("interrupt=204", lines[1], StringComparison.Ordinal);
+            Assert.Contains("steer=200", lines[1], StringComparison.Ordinal);
+            Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(sid));
+        }
+        finally
+        {
+            raw.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task An_interrupt_http_error_posts_no_steer_and_keeps_the_stateAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+        // Seed the previous frozen check: this run is the second consecutive one, so the pair fires.
+        await File.WriteAllTextAsync(stateFile,
+            new JsonObject { [Sid] = new JsonObject { ["outputTokens"] = 42, ["frozenSince"] = "2026-12-21T04:00:00Z", ["streak"] = 1 } }.ToJsonString(),
+            TestContext.Current.CancellationToken);
+        _server.Answer = (method, path) => method switch
+        {
+            "GET" when path == "/api/session/" + Sid => (200, Row(Sid, 42, busy: true)),
+            "POST" when path == "/api/session/" + Sid + "/interrupt" => (500, /*lang=json,strict*/ "{\"error\":\"boom\"}"),
+            _ => (404, "{}"),
+        };
+
+        LauncherProcess.Result result = await RunAsync(env);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.DoesNotContain(_server.Calls, c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal));
+        string line = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        Assert.Contains("interrupt=500", line, StringComparison.Ordinal);
+        Assert.Contains("steer=-", line, StringComparison.Ordinal);
+        Assert.True((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
+    [Fact]
+    public async Task A_failed_steer_is_retried_on_the_next_run_with_one_post_per_fireAsync()
+    {
+        (Dictionary<string, string> env, string stateFile, string log, _) = Rig();
+        AnswerFrozen(42);
+        int steers = 0;
+        // Seed the previous frozen check: the first run is already the second consecutive one.
+        await File.WriteAllTextAsync(stateFile,
+            new JsonObject { [Sid] = new JsonObject { ["outputTokens"] = 42, ["frozenSince"] = "2026-12-21T04:00:00Z", ["streak"] = 1 } }.ToJsonString(),
+            TestContext.Current.CancellationToken);
+        _server.Answer = (method, path) => method switch
+        {
+            "GET" when path == "/api/session/" + Sid => (200, Row(Sid, 42, busy: true)),
+            "POST" when path == "/api/session/" + Sid + "/interrupt" => (204, string.Empty),
+            "POST" when path.EndsWith("/synthetic", StringComparison.Ordinal) && ++steers is 1
+                => (500, /*lang=json,strict*/ "{\"error\":\"boom\"}"),
+            "POST" when path.EndsWith("/synthetic", StringComparison.Ordinal)
+                => (200, /*lang=json,strict*/ "{\"data\":{\"id\":\"msg_x\"}}"),
+            _ => (404, "{}"),
+        };
+
+        // Fire one: the interrupt lands, the steer fails. The state must survive (the del is a
+        // success-only step) and the log names the failed steer with its id.
+        LauncherProcess.Result first = await RunAsync(env);
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(1, _server.Calls.Count(c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal)));
+        string failed = Assert.Single(await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken));
+        Assert.Contains("steer=500", failed, StringComparison.Ordinal);
+        Assert.Matches("id=msg_oc2-unstick-\\d+", failed);
+        Assert.True((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+
+        // The retry: exactly one more steer (one post per fire, no internal duplication), the
+        // ids retry-safe-shaped, the state cleared only by the success.
+        LauncherProcess.Result second = await RunAsync(env);
+        Assert.Equal(0, second.ExitCode);
+        Assert.Equal(2, steers);
+        Assert.Equal(2, _server.Calls.Count(c => c.Path.EndsWith("/interrupt", StringComparison.Ordinal)));
+        Assert.Equal(2, _server.Calls.Count(c => c.Path.EndsWith("/synthetic", StringComparison.Ordinal)));
+        string[] lines = await File.ReadAllLinesAsync(log, TestContext.Current.CancellationToken);
+        Assert.Equal(2, lines.Length);
+        Assert.Contains("steer=200", lines[1], StringComparison.Ordinal);
+        Assert.False((await ReadJsonAsync(stateFile)).ContainsKey(Sid));
+    }
+
     // ---- the rig
 
     /// <summary>
@@ -493,9 +720,12 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
         }.ToJsonString();
     }
 
-    private static void WriteRegistryEntry(string dir, string name, string sessionId, int pid)
+    private static void WriteRegistryEntry(string dir, string name, string sessionId, int pid) =>
+        File.WriteAllText(Path.Combine(dir, name), RegistryEntryJson(sessionId, pid));
+
+    private static string RegistryEntryJson(string sessionId, int pid)
     {
-        File.WriteAllText(Path.Combine(dir, name), new JsonObject
+        return new JsonObject
         {
             ["schema"] = 1,
             ["track"] = "watched",
@@ -507,7 +737,7 @@ public sealed class Oc2SteerOnQuietTests : IDisposable
             ["bootId"] = null,
             ["handoff"] = null,
             ["source"] = "oc2-orch",
-        }.ToJsonString());
+        }.ToJsonString();
     }
 
     private static string BasicToken(string? authorization)
