@@ -1,22 +1,20 @@
-# Verification note — 2026-12-22 (credential-DB feature COMMITTED at 479319a, continuation #2)
+# Verification note — 2026-12-22 (credential-DB feature COMMITTED + review CLOSED, r2 APPROVE)
 
-- The opencode2 credential-DB key source is COMMITTED at 479319a (Runtimes.cs, Opencode2Config.cs,
-  RuntimeConfig.cs, LeanWorker.csproj, Directory.Packages.props, architecture.yaml, docs, and new
-  tests/LeanWorker.Tests/CredentialDbKeyTests.cs). Nothing was left uncommitted by that leg.
-- Pin `P2_a_missing_db_file_is_absent` — `Runtimes.DbPathOverride` at a NON-EXISTENT path (never
-  created) -> the DB source is ABSENT. Class was 14 tests at 479319a; targeted run 14/14 green.
-- Battery at 479319a (polluted worker env, full run to completion): total 10614, succeeded 10236,
-  failed 378, skipped 0, 14m00s, exit 2. The 378 are env contamination, NOT substrate, and add up
-  exactly as 372 local `git clone` fixtures on `fatal: transport 'file' not allowed` (inherited
-  `GIT_CONFIG_COUNT`/`GIT_CONFIG_*` pins) + 3 RoleRowsZ52 rows reading the inherited
-  `LEAN_WORKER_CONFIG_DIR` + 1 signal + 2 pre-existing (`TrackLeaseTests` #487 remainder and
-  `FillLaunchTests.Every_model_..._has_a_shipped_window` for `deepseek/deepseek-chat`; the latter is
-  FIXED in 479319a by the shipped context-line window). The brief's 376+1+2 counts the signal red
-  twice.
-- Clean reruns were recorded for exactly three classes: `WorktreeTrainSweepTests` 18/18,
-  `RoleRowsZ52Tests` 8/8, `LauncherSignalProcessTests` 2/2. A full clean-env battery was NOT re-run
-  to the end at 479319a: it needs ~14 min and the foreground cap was 10 min; those three per-class
-  clean runs were the only clean reruns recorded.
+- The opencode2 credential-DB key source is COMMITTED: `479319a` (feature) + `6c271c1` (r1
+  review fixes: csproj CPM regression + new LauncherProjectCpmTests, malformed-auth fall-through,
+  envelope type==api, catch list +TypeInit/DllNotFound, DbConnectionString read-only seam,
+  CredentialDbKeyTests 14->19) — **r2 APPROVE** (`lw-credential-db-review-r2`, run 151923).
+- Battery at `6c271c1` (full run to completion): total 10621, succeeded 10245, failed 376,
+  skipped 0, 21m00s, exit 2. The 376 = 372 local `git clone` fixtures (inherited `GIT_CONFIG_*`
+  pins) + 3 RoleRowsZ52 (`LEAN_WORKER_CONFIG_DIR`) + 1 pre-existing `TrackLeaseTests` #487
+  remainder; zero failures in CredentialDbKeyTests / LauncherProjectCpmTests / FillLaunchTests /
+  Quota*. Clean targeted run: 49/49 (19+2+28). The `FillLaunchTests` deepseek window red is GREEN
+  (shipped context-line window for `deepseek/deepseek-chat`). CPM fixture install verified by
+  transcript (restore OK, no NU1010). 6/6 mutation discrimination.
+- Reviewer's non-blocking nits (r2, open for a future touch): (1) `LauncherProjectCpmTests` checks
+  the evaluated `ManagePackageVersionsCentrally` property only — add a restore assertion that the
+  explicit 8.0.11 reference is selected (the NU1010 proof is the manual transcript); (2) the
+  missing-native-library pin greps the source text for exception names (no behaviour exercise).
 - Gates at 479319a: `sy11a-lint check --full` exit 1 — its only finding is the gitignored scratch
   `.lean-worker/inbox/accounting-r2-fix/nuget.config` (globalPackagesFolder), not our files.
   `sy11a-arch check --affected` exit 1 — 7 findings, one rule (SYA1201 clones) in pre-existing
