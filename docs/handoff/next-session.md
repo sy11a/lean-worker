@@ -76,14 +76,22 @@
   the touched classes 150/150, acceptance **10579/10581 + the 2 known #487, 0 skipped**. One honest
   gap recorded: the CheckPinned no-btime branch unpinned (needs an FS that hides btime; its
   FolderId.Of backstop is pinned).
-- **THE QUEUE (decision:do, age order)**: next mintable **#392** (the v1 first-launch tax — does a
-  real first launch in a fresh home pay ~100 s), then #437 (the nightly GateTrustLoop tamper row);
-  then the batch packs by area when 5-8 share one. The operator-gated lanes unchanged (#491 slices +
-  the deploy train with the provider-block MUST, #492's timer/probe/push); the decisions pending: the
-  #487 brief, the **DeepSeek key for the fleet runtime** (the writer-fallback chain ran again on
-  #374; the killed #240 leg's live-profile rewrite to a hallucinated `deepseek/deepseek-flash` was
-  restored to the rule's `deepseek/deepseek-chat`), the #337 shell-timeout-cap rule (triage:operator,
-  the evidence in MEASURED.md HX-P5-background-shells), ms-playwright/V3, item 6, Q9–Q11.
+- **THE QUEUE — the age-order decision:do set is FULLY WORKED**: #240 ✓ (62b8e9b + 36663de), #337 ✓
+  (e6bdcc9, the rule → triage:operator), #374 ✓ (5b99a43), #392 ✓ (b2851bf, CLOSED — the tax is
+  once-per-home, ~nil amortized, the waiter named: a ~75 s statm self-poll inside the 1.19.6 binary),
+  #437 ✓ (4a706f2, CLOSED — the tamper row's wait deterministic, the argv assertion intent-fixed, the
+  recurrence table green 2 nights running; verdict issuecomment-7934852598). **What remains needs NO
+  in-repo mint**: the open needs-decision set is all sub-5 batches (the V3-checks trio #484/#482/#468
+  is the closest pack at 3) or operator-reserved (#485/#486/#480). The operator-gated lanes: #491
+  slices + the deploy train with the provider-block MUST, #492's timer/probe/push. The decisions
+  pending: the #487 brief, the **DeepSeek key for the fleet runtime** (writer delegations land on the
+  GLM fallback until it exists), the #337 shell-timeout-cap rule, ms-playwright/V3, item 6, Q9–Q11.
+- **MACHINE LESSON (2026-12-22 ~04:00)**: the night's freezes + a dotnet-lock giveup (2400 s) were
+  the nightly battery's memory crunch (zram 97–100%, 6–7 GB swap) — confirmatory re-runs of slow test
+  classes should wait out the nightly window instead of queuing on the lock; the writer legs' own
+  gate evidence (198/198 + load loops + the affected gate) is the primary verdict, the nightly TRX
+  the independent one. Tonight's nightly is the first post-#437-hardening datapoint — its TRX is
+  worth a morning glance.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
