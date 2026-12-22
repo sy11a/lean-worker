@@ -76,6 +76,15 @@
   the touched classes 150/150, acceptance **10579/10581 + the 2 known #487, 0 skipped**. One honest
   gap recorded: the CheckPinned no-btime branch unpinned (needs an FS that hides btime; its
   FolderId.Of backstop is pinned).
+- **LANDED ROUND: #493** (16c93c6, 2026-12-22; CLOSED, outcome issuecomment-7938343568) — the V3
+  sweep list caught up with the tool families (the overnight fleet-server outage's cause): gh+incus
+  family-level in the shared XDG list, a new root-level enumeration for .aspnet/.claude/.claude.json,
+  sweep semantics untouched, the policy line in spec+usage (a redirected-HOME tool family lands as a
+  list edit, never an outage); review APPROVE-with-follow-ups, all applied (the occupied-destination
+  row, the .config/gh sweep row, the .randomjunk file-form row, the doc clause, the README one-liner);
+  touched classes 372/372, acceptance **10598/10600 + the 2 known #487, 0 skipped**. **DEPLOY NOTE:
+  until the new launcher deploys, returning debris still refuses the server — the deploy train
+  (plugin 1.2.1 + the config reseed with the provider-block MUST) carries this fix.**
 - **THE QUEUE — the age-order decision:do set is FULLY WORKED**: #240 ✓ (62b8e9b + 36663de), #337 ✓
   (e6bdcc9, the rule → triage:operator), #374 ✓ (5b99a43), #392 ✓ (b2851bf, CLOSED — the tax is
   once-per-home, ~nil amortized, the waiter named: a ~75 s statm self-poll inside the 1.19.6 binary),
