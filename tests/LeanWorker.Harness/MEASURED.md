@@ -252,6 +252,58 @@ or the advisories change.
 modules), so it loads without the package (HX-C6-no-usage-launch asserts that its tool hook wrote `hook.log`). No case
 takes the install path: its time is npm's and the registry's, and it needs the network.
 
+## HX-392-v1-first-launch (#392, the launch tax as built — the rig's offline trick lifted)
+
+Run (`FirstLaunchCases.cs`, 2026-12-22, through `tests/harness/run.sh`, two green runs): the rig as built, with the
+`offline=true` line of `~/.npmrc` deleted (launches A, A') or replaced by `loglevel=verbose` (launch C, C') — a fresh
+home, the real registry, the launcher's per-run config folder made new for every launch. Behaviour-only asserts (the
+runs end ok, the stub is called); every number below is recorded, none asserted. Launch B is the SECOND launch in the
+SAME home (new config folder, `~/.npm` warm) — the once-per-home question. A separate launcher-driven probe (scratch
+home, `strace -f` on the pinned binary, a local stub model; `/tmp/opencode/hx-392/`) named the waiter.
+
+| Launch | Whole run | First model call (stub arrival) | First step_start |
+|---|---|---|---|
+| A, fresh home, no `.npmrc` (run 1) | 72.0 s | 71.4 s | 71.7 s |
+| A', the same posture (run 2, stability) | ~72 s | 71.8 s | 72.1 s |
+| C, fresh home, `loglevel=verbose` (run 1) | 77.3 s | 76.7 s | 76.9 s |
+| C', the same posture (run 2) | 75.4 s | 74.8 s | — |
+| B, second launch in the SAME home | 5.0 s | 4.5 s | 4.7 s |
+| the rig as built (`offline=true`), for scale | 9.1–9.3 s | — | — |
+| #347's as-built launches, 2026-12-08 | 97.4–122.5 s | — | — |
+
+So the tax today is ~67–72 s on top of a ~5 s launch, all of it BEFORE the first model call (the stub arrival is
+0.3–0.6 s ahead of the first step, and both sit at the end of the run). Smaller than #347's 107–110 s, same shape;
+the registry's payload and the machine's network state move the number (the `~/.npm` cache filled to 121 MB in the
+probe, ~22 MB of packuments in #347's).
+
+**The named waiter.** In the probe the worker's own log (`$XDG_DATA_HOME/opencode/log/opencode.log`) is silent from
+the last `loading path=` (01:06:16.518Z) to `all LSPs are disabled` (01:07:38.879Z) — the 82.4 s install phase, no
+line in between. strace names what filled it: registry DNS + 15 connects to registry.npmjs.org:443 (Cloudflare) all
+in the first ~5 s, `node_modules` (63 MB), `package.json` and **`package-lock.json`** written by second ~7
+(`package-lock.json` and the npm-format `~/.npm/_cacache` say an npm-compatible installer; NO npm/node child is ever
+exec'd — the install runs inside the 1.19.6 binary), `~/.npm/_cacache` filled to 121 MB, network then CLOSED — and
+for the next ~75 s the process does nothing but spin on `/proc/self/statm` at ~500–1200 reads/second (open+read+
+fstat+close, ~97k `futex` in the window, ZERO `recvfrom`/`sendto`/`connect` and ZERO non-statm `openat` between
+02:06:23 and 02:07:35), until real file I/O resumes at ~02:07:36 and the phase ends at :38.8. So the waiter is NOT
+the download and NOT an audit HTTP wait: the network part is over in the first seconds, and the ~75 s is a local,
+in-process post-install spin whose only visible activity is memory self-polling — #347's "npm's audit computing on
+the CPU" refined: the CPU burn is real, it is a statm-polling loop, and the audit's registry request is long done.
+Which internal routine spins (and whether a registry answer could end it sooner) is not visible from syscalls; the
+binary's own log does not say.
+
+**Once-per-home: YES.** The second launch in the same home, with a brand-new per-run config folder, is 5.0 s (first
+model call 4.5 s) — as fast as `offline=true`. The warm `~/.npm` makes the fresh install instant; the tax is paid
+once per HOME, not per run. A production home is long-lived (the config folder is per-run, the HOME is not), so the
+production cost is the first launch of a fresh home only — ~nil amortized.
+
+**Verdict: accept-and-document (the once-per-home branch).** No pre-seed option is proposed: the launcher already
+pays the tax once per home and a seed would add surface for a one-time ~70 s saving. The rig keeps its
+`offline=true` (#347's reason stands: no case takes the install path). Residual: the v1 launch of a CI-style fresh
+home pays ~70 s each — if that ever matters, the lever is the HOME's `~/.npm`, not the launcher. Evidence: the
+measure files (`HX_392_first_launch_fresh_homeAsync.txt`, `HX_392_first_launch_verbose_npmAsync.txt`), the probe
+tree `/tmp/opencode/hx-392/` (`evidence/opencode-log-probe.txt`, `evidence/probe-sample.log`, `probe.sh`), run
+logs `/tmp/opencode/hx-392/run1.log`, `run2.log` (2/2 green each).
+
 The five HX-M7 cases (phase 3, P3-00) are in `SessionConfigCases.cs` and `PluginLoadCases.cs`, with helpers in
 `M7Probe.cs` and probe plugins in `fixtures/2.4.2/plugins/`. Unlike the sections above, they do **not** assert their
 findings. They assert only that the server started and the calls answered, so a later version that behaves
