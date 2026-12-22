@@ -369,8 +369,9 @@ A model is `provider/model`, e.g. `zai-coding-plan/glm-5.3` or `deepseek/deepsee
 non-Anthropic model runs through the provider's Anthropic-compatible endpoint (`anthropicBaseUrl` in the
 price book) with the key from the provider's `keyEnv` variable, else from opencode's legacy stored login
 (`opencode auth login`, `~/.local/share/opencode/auth.json`), else from opencode2's credential database
-(`<opencode2.home>/.local/share/opencode/opencode.db`, where `opencode2 auth login` stores it). Keys go to the
-worker through its environment and are never written to disk.
+(`<opencode2.home>/.local/share/opencode/opencode.db`, where `opencode2 auth login` stores it). Only a
+`{"type":"api","key":"..."}` envelope is accepted; any other type or a malformed row is treated as absent
+(fail-closed, never echoed). Keys go to the worker through its environment and are never written to disk.
 The shipped endpoint verified end to end is z.ai's (`zai-coding-plan`); the others are from the providers'
 documentation.
 

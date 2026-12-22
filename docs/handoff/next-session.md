@@ -1,26 +1,28 @@
-# Verification note — 2026-12-22 (uncommitted credential-DB feature, continuation #2)
+# Verification note — 2026-12-22 (credential-DB feature COMMITTED at 479319a, continuation #2)
 
-- The opencode2 credential-DB key source is still UNCOMMITTED in the tree (Runtimes.cs, Opencode2Config.cs,
-  RuntimeConfig.cs, LeanWorker.csproj, Directory.Packages.props, architecture.yaml, docs; new
-  tests/LeanWorker.Tests/CredentialDbKeyTests.cs). Nothing was committed by this leg.
-- Pin added: `P2_a_missing_db_file_is_absent` — `Runtimes.DbPathOverride` at a NON-EXISTENT path (never
-  created) → the DB source is ABSENT. Class now 14 tests; targeted run 14/14 green.
-- Battery (polluted worker env, full run to completion): total 10614, succeeded 10236, failed 378,
-  skipped 0, 14m00s, exit 2. The 378 are env contamination, NOT substrate: 372 local `git clone`
-  fixtures died on `fatal: transport 'file' not allowed` (inherited `GIT_CONFIG_COUNT`/`GIT_CONFIG_*`
-  pins), and 3 RoleRowsZ52 rows read the inherited `LEAN_WORKER_CONFIG_DIR`. Confirmed clean-env:
-  `WorktreeTrainSweepTests` 18/18, `RoleRowsZ52Tests` 8/8, `LauncherSignalProcessTests` 2/2.
-- Two env-independent reds remain, both pre-existing: `TrackLeaseTests` #487 remainder (1 of 22) and
-  `FillLaunchTests.Every_model_…_has_a_shipped_window` (1 of 28 — `code-deepseek` →
-  `deepseek/deepseek-chat` landed at 4798aac with no window in prices.json/context-line.json).
-  A full clean-env battery was NOT re-run to the end: it needs ~14 min and the foreground cap is 10 min;
-  the per-class clean runs above cover every failure class.
-- Gates: `sy11a-lint check --full` exit 1 — its only finding is the gitignored scratch
+- The opencode2 credential-DB key source is COMMITTED at 479319a (Runtimes.cs, Opencode2Config.cs,
+  RuntimeConfig.cs, LeanWorker.csproj, Directory.Packages.props, architecture.yaml, docs, and new
+  tests/LeanWorker.Tests/CredentialDbKeyTests.cs). Nothing was left uncommitted by that leg.
+- Pin `P2_a_missing_db_file_is_absent` — `Runtimes.DbPathOverride` at a NON-EXISTENT path (never
+  created) -> the DB source is ABSENT. Class was 14 tests at 479319a; targeted run 14/14 green.
+- Battery at 479319a (polluted worker env, full run to completion): total 10614, succeeded 10236,
+  failed 378, skipped 0, 14m00s, exit 2. The 378 are env contamination, NOT substrate, and add up
+  exactly as 372 local `git clone` fixtures on `fatal: transport 'file' not allowed` (inherited
+  `GIT_CONFIG_COUNT`/`GIT_CONFIG_*` pins) + 3 RoleRowsZ52 rows reading the inherited
+  `LEAN_WORKER_CONFIG_DIR` + 1 signal + 2 pre-existing (`TrackLeaseTests` #487 remainder and
+  `FillLaunchTests.Every_model_..._has_a_shipped_window` for `deepseek/deepseek-chat`; the latter is
+  FIXED in 479319a by the shipped context-line window). The brief's 376+1+2 counts the signal red
+  twice.
+- Clean reruns were recorded for exactly three classes: `WorktreeTrainSweepTests` 18/18,
+  `RoleRowsZ52Tests` 8/8, `LauncherSignalProcessTests` 2/2. A full clean-env battery was NOT re-run
+  to the end at 479319a: it needs ~14 min and the foreground cap was 10 min; those three per-class
+  clean runs were the only clean reruns recorded.
+- Gates at 479319a: `sy11a-lint check --full` exit 1 — its only finding is the gitignored scratch
   `.lean-worker/inbox/accounting-r2-fix/nuget.config` (globalPackagesFolder), not our files.
   `sy11a-arch check --affected` exit 1 — 7 findings, one rule (SYA1201 clones) in pre-existing
   Opencode2Api.cs / OrchestratorCommand.cs / SuccessionCommand.cs / SuccessionLadder.cs; NOTHING in our
-  files. `dotnet build skills/lean-worker/launcher -c Release` succeeded directly (0 warnings, 0 errors)
-  after the shared heavy-memory slot stalled the queued attempt; the deployed symlink is served.
+  files. `dotnet build skills/lean-worker/launcher -c Release` succeeded (0 warnings, 0 errors); the
+  deployed symlink is served.
 - The `.git/config` warning is fixture output from the launcher git-metadata tamper tests
   (GitMetadataHardeningTests), not a leak: real `.git/config` sha256 stays
   96b2afdfc0ead73bdae8be54148341bbcc5835a4ad9095bb0f5a053c82b7efaf after the full battery.

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -144,6 +145,17 @@ public sealed class CredentialDbKeyTests : IDisposable
         _ = AssertRefusedGeneric(p);
     }
 
+    private static string RepoRoot()
+    {
+        DirectoryInfo? d = new(AppContext.BaseDirectory);
+        while (d is not null && !File.Exists(Path.Combine(d.FullName, "skills", "lean-worker", "launcher", "prices.json")))
+        {
+            d = d.Parent;
+        }
+
+        return d?.FullName ?? throw new InvalidOperationException("no repository root above " + AppContext.BaseDirectory);
+    }
+
     // ---- P4: resolution order ----
 
     [Fact]
@@ -169,6 +181,49 @@ public sealed class CredentialDbKeyTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable(KeyEnv, value: null);
+        }
+    }
+
+    [Fact]
+    public void P4_a_malformed_auth_json_is_absent_and_resolution_falls_through_to_the_db()
+    {
+        string dbKey = SyntheticKey();
+        string authDir = Path.Combine(_home.Home, ".local", "share", "opencode");
+        Directory.CreateDirectory(authDir);
+        File.WriteAllText(Path.Combine(authDir, "auth.json"), "{not json");
+        CreateDb(_dbPath, ("deepseek", Envelope(dbKey), 1, 10));
+        Runtimes.DbPathOverride = _dbPath;
+        Provider p = Provider("deepseek", KeyEnv);
+
+        Assert.False(Runtimes.HasStoredKey(p));
+        Assert.True(Runtimes.HasKey(p));
+        Assert.Equal(dbKey, Runtimes.ProviderKey(p));
+    }
+
+    [Fact]
+    [UnsupportedOSPlatform("windows")]
+    public void P4_an_unreadable_auth_json_is_absent_and_resolution_falls_through_to_the_db()
+    {
+        Assert.SkipWhen(Environment.IsPrivilegedProcess, "running as root: chmod 000 does not stop a privileged process from reading");
+        string dbKey = SyntheticKey();
+        string authDir = Path.Combine(_home.Home, ".local", "share", "opencode");
+        Directory.CreateDirectory(authDir);
+        string auth = Path.Combine(authDir, "auth.json");
+        File.WriteAllText(auth, new JsonObject { ["deepseek"] = new JsonObject { ["type"] = "api", ["key"] = SyntheticKey() } }.ToJsonString());
+        File.SetUnixFileMode(auth, UnixFileMode.None);
+        try
+        {
+            CreateDb(_dbPath, ("deepseek", Envelope(dbKey), 1, 10));
+            Runtimes.DbPathOverride = _dbPath;
+            Provider p = Provider("deepseek", KeyEnv);
+
+            Assert.False(Runtimes.HasStoredKey(p));
+            Assert.True(Runtimes.HasKey(p));
+            Assert.Equal(dbKey, Runtimes.ProviderKey(p));
+        }
+        finally
+        {
+            File.SetUnixFileMode(auth, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
     }
 
@@ -344,6 +399,73 @@ public sealed class CredentialDbKeyTests : IDisposable
         // Malformed runtime.json: absent, never a crash.
         File.WriteAllText(runtimeFile, "{not json");
         AssertDbSourceAbsent(p);
+    }
+
+    // ---- P6: read-only connection and the envelope type law ----
+
+    [Fact]
+    public void P6_the_db_connection_is_read_only_and_the_fixture_file_is_not_modified()
+    {
+        string sentinel = SyntheticKey();
+        CreateDb(_dbPath, ("deepseek", Envelope(sentinel), 1, 10));
+        Runtimes.DbPathOverride = _dbPath;
+        Provider p = Provider("deepseek", KeyEnv);
+
+        SqliteConnectionStringBuilder parsed = new(Runtimes.DbConnectionString(_dbPath));
+        Assert.Equal(SqliteOpenMode.ReadOnly, parsed.Mode);
+        Assert.Equal(_dbPath, parsed.DataSource);
+        Assert.Equal(3, parsed.DefaultTimeout);
+
+        byte[] before = SHA256.HashData(File.ReadAllBytes(_dbPath));
+        DateTime beforeWrite = File.GetLastWriteTimeUtc(_dbPath);
+        Assert.Equal(sentinel, Runtimes.ProviderKey(p));
+        Assert.Equal(before, SHA256.HashData(File.ReadAllBytes(_dbPath)));
+        Assert.Equal(beforeWrite, File.GetLastWriteTimeUtc(_dbPath));
+        string[] files = [.. Directory.GetFiles(Path.GetDirectoryName(_dbPath)!).Select(f => Path.GetFileName(f)!)];
+        Assert.Equal(["opencode.db"], files);
+    }
+
+    [Fact]
+    public void P6_only_the_api_envelope_type_yields_a_key()
+    {
+        string apiKey = SyntheticKey();
+        string oauthKey = SyntheticKey();
+        string untypedKey = SyntheticKey();
+        string upperKey = SyntheticKey();
+        CreateDb(
+            _dbPath,
+            ("api-provider", Envelope(apiKey), 1, 10),
+            ("oauth-provider", "{\"type\":\"oauth\",\"key\":\"" + oauthKey + "\"}", 1, 10),
+            ("untyped-provider", "{\"key\":\"" + untypedKey + "\"}", 1, 10),
+            ("upper-provider", "{\"type\":\"API\",\"key\":\"" + upperKey + "\"}", 1, 10));
+        Runtimes.DbPathOverride = _dbPath;
+
+        Provider api = Provider("api-provider", KeyEnv);
+        Assert.True(Runtimes.HasKey(api));
+        Assert.Equal(apiKey, Runtimes.ProviderKey(api));
+
+        foreach (string name in (string[])["oauth-provider", "untyped-provider", "upper-provider"])
+        {
+            Provider p = Provider(name, KeyEnv);
+            Assert.Null(Runtimes.StoredDbKey(p));
+            Assert.False(Runtimes.HasKey(p));
+            LaunchException ex = AssertRefusedGeneric(p);
+            Assert.DoesNotContain(oauthKey, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(untypedKey, ex.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(upperKey, ex.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void P2_a_missing_native_sqlite_library_is_absent_in_the_catch()
+    {
+        string runtimes = File.ReadAllText(Path.Combine(RepoRoot(), "skills", "lean-worker", "launcher", "Runtimes.cs"));
+        int start = runtimes.IndexOf("public static string? StoredDbKey(Provider p)", StringComparison.Ordinal);
+        int end = runtimes.IndexOf("internal static string DbConnectionString", start, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "StoredDbKey not found in Runtimes.cs");
+        string body = runtimes[start..end];
+        Assert.Contains("TypeInitializationException", body, StringComparison.Ordinal);
+        Assert.Contains("DllNotFoundException", body, StringComparison.Ordinal);
     }
 
     // ---- P1: disclosure ----

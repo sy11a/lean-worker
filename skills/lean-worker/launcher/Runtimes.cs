@@ -65,9 +65,7 @@ internal static class Runtimes
             return fromEnv;
         }
 
-        string auth = Path.Combine(DataHome(), "opencode", "auth.json");
-        if (File.Exists(auth) && Json.ParseLenient(File.ReadAllText(auth))[p.Name] is JsonObject entry
-            && Json.Str(entry, "key") is { Length: > 0 } key)
+        if (StoredKey(p) is { } key)
         {
             return key;
         }
@@ -95,21 +93,29 @@ internal static class Runtimes
     }
 
     /// <summary>
-    /// The key <see cref="ProviderKey"/> finds in opencode's stored logins (auth.json), without throwing.
+    /// The key <see cref="ProviderKey"/> finds in opencode's stored logins (auth.json); a missing, malformed or
+    /// unreadable auth.json is absent (null), never an exception, so resolution falls through to the next source.
     /// </summary>
-    public static bool HasStoredKey(Provider p)
+    private static string? StoredKey(Provider p)
     {
         try
         {
             string auth = Path.Combine(DataHome(), "opencode", "auth.json");
             return File.Exists(auth) && Json.ParseLenient(File.ReadAllText(auth))[p.Name] is JsonObject entry
-                && Json.Str(entry, "key") is { Length: > 0 };
+                && Json.Str(entry, "key") is { Length: > 0 } key
+                ? key
+                : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or NotSupportedException)
         {
-            return false;
+            return null;
         }
     }
+
+    /// <summary>
+    /// Whether <see cref="ProviderKey"/> finds a key in opencode's stored logins (auth.json), without exposing it.
+    /// </summary>
+    public static bool HasStoredKey(Provider p) => StoredKey(p) is not null;
 
     /// <summary>
     /// The third source's probe: whether opencode2's credential database holds a usable key for <paramref name="p"/>,
@@ -121,7 +127,8 @@ internal static class Runtimes
     /// The key opencode2's credential database holds for <paramref name="p"/>: the row in the <c>credential</c>
     /// table for the provider (latest active one) carries a JSON envelope <c>{"type":"api","key":"..."}</c>; the
     /// inner key is returned. Every absence or failure (no config home, missing file, missing table, drifted schema,
-    /// lock timeout, malformed envelope, empty key) is null — fail-closed, never echoing the value or raw SQL.
+    /// lock timeout, malformed envelope, a type other than <c>api</c>, empty key) is null — fail-closed, and
+    /// a missing native SQLite library is absent too, never echoing the value or raw SQL.
     /// </summary>
     public static string? StoredDbKey(Provider p)
     {
@@ -133,13 +140,7 @@ internal static class Runtimes
 
         try
         {
-            SqliteConnectionStringBuilder connection = new()
-            {
-                DataSource = db,
-                Mode = SqliteOpenMode.ReadOnly,
-                DefaultTimeout = DbTimeoutSeconds,
-            };
-            using SqliteConnection sqlite = new(connection.ToString());
+            using SqliteConnection sqlite = new(DbConnectionString(db));
             sqlite.Open();
             using SqliteCommand command = sqlite.CreateCommand();
             command.CommandText = CredentialQuery;
@@ -148,10 +149,25 @@ internal static class Runtimes
             object? scalar = command.ExecuteScalar();
             return scalar is string value ? EnvelopeKey(value) : null;
         }
-        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or FormatException)
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or FormatException or TypeInitializationException or DllNotFoundException)
         {
             return null;
         }
+    }
+
+    /// <summary>
+    /// The opencode2 credential DB connection string: read-only, short timeout. The read-only mode is part of the
+    /// key source's contract (the launcher never writes the credential store).
+    /// </summary>
+    internal static string DbConnectionString(string db)
+    {
+        SqliteConnectionStringBuilder connection = new()
+        {
+            DataSource = db,
+            Mode = SqliteOpenMode.ReadOnly,
+            DefaultTimeout = DbTimeoutSeconds,
+        };
+        return connection.ToString();
     }
 
     private static string? EnvelopeKey(string value)
@@ -164,6 +180,7 @@ internal static class Runtimes
         try
         {
             return JsonNode.Parse(value) is JsonObject entry
+                && Json.Str(entry, "type") is "api"
                 && Json.Str(entry, "key") is { Length: > 0 } key
                 && !string.IsNullOrWhiteSpace(key)
                 ? key

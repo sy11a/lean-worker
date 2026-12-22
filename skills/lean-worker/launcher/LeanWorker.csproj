@@ -20,14 +20,22 @@
     <InternalsVisibleTo Include="LeanWorker.Harness" />
   </ItemGroup>
 
+  <!-- Only a checkout of this repository has the launcher's Directory.Packages.props at ../../../ (skills/lean-worker/
+       launcher -> repo root). An installed copy (install.sh project scope: <project>/.claude/skills/lean-worker/
+       launcher) may live inside a consumer repo that uses central package management; MSBuild imports the
+       consumer's Directory.Packages.props and sets ManagePackageVersionsCentrally=true, so turn it off for this
+       project when our own props file is absent. The explicit version below is then used. -->
+  <PropertyGroup Condition="!Exists('$(MSBuildThisFileDirectory)../../../Directory.Packages.props')">
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
   <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' == 'true'">
-    <!-- Third key source: opencode2's credential database (read-only). -->
+    <!-- Third key source: opencode2's credential database (read-only); a checkout pins its version centrally. -->
     <PackageReference Include="Microsoft.Data.Sqlite" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' != 'true'">
-    <!-- An installed copy (install.sh copies skills/lean-worker alone) has no Directory.Packages.props, so name the
-         version here; a checkout pins it in Directory.Packages.props. -->
+    <!-- An installed copy (or a consumer repo with its own Directory.Packages.props), so name the version here. -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
   </ItemGroup>
 
