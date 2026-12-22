@@ -90,8 +90,14 @@
   the nightly battery's memory crunch (zram 97–100%, 6–7 GB swap) — confirmatory re-runs of slow test
   classes should wait out the nightly window instead of queuing on the lock; the writer legs' own
   gate evidence (198/198 + load loops + the affected gate) is the primary verdict, the nightly TRX
-  the independent one. Tonight's nightly is the first post-#437-hardening datapoint — its TRX is
-  worth a morning glance.
+  the independent one.
+- **THE FIRST POST-#437 NIGHTLY (2026-12-22T0248Z)**: both hardened rows **green** (the tamper rows
+  Passed, the RepoToken launch row Passed) — the hardening holds. But the nightly's red is a
+  ROTATING CAST of other timing rows (StepTokens, RunEnd, GithubForge, PrepareScratch,
+  StatusIndexTaken, V2FinalTurn; retry: LauncherProgramProcess ×2, Opencode2HostEnvironment) —
+  #437's class on a larger population, filed as **#494** (triage:batch, the audit = the durable
+  deliverable; an idle-night red on one row reclasses that row to now). The morning glance is done;
+  the lane is parked on operator gates and decisions.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
