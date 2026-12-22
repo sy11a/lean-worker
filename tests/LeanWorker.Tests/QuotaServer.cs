@@ -14,6 +14,7 @@ internal sealed class QuotaServer : IAsyncDisposable
     private readonly HttpListener _listener = new();
     private readonly Task _loop;
     private readonly object _serving = new();
+    private readonly List<string?> _authorizations = [];
     private bool _closed;
     private int _requests;
 
@@ -36,6 +37,11 @@ internal sealed class QuotaServer : IAsyncDisposable
                 {
                     HttpListenerContext ctx = await _listener.GetContextAsync();
                     int n = Interlocked.Increment(ref _requests);
+                    lock (_authorizations)
+                    {
+                        _authorizations.Add(ctx.Request.Headers["Authorization"]);
+                    }
+
                     Answer(ctx, answers[Math.Min(n, answers.Length) - 1]);
                 }
                 catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException or InvalidOperationException)
@@ -52,6 +58,20 @@ internal sealed class QuotaServer : IAsyncDisposable
     /// The number of requests received so far (incremented before the answer is written).
     /// </summary>
     public int Requests => Volatile.Read(ref _requests);
+
+    /// <summary>
+    /// The Authorization header of each request received so far, in arrival order (one entry per request).
+    /// </summary>
+    public IReadOnlyList<string?> Authorizations
+    {
+        get
+        {
+            lock (_authorizations)
+            {
+                return [.. _authorizations];
+            }
+        }
+    }
 
     /// <summary>
     /// A MiniMax quota body whose "general" model has <paramref name="remainingPercent"/> left in both windows.

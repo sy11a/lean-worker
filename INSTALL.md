@@ -173,4 +173,4 @@ Before running it, create `.lean-worker/inbox/smoke-test/task.md` containing:
 | `WARNING: n permission denial(s)` in a result | The worker needed a command not pre-approved | Add that command prefix to the profile's `allowedTools` |
 | Build error on the first run | SDK older than 8, or a corrupted copy | Check `dotnet --list-sdks`, then re-run the installer |
 | `note: no price for <model>; priced as dearest` | The model is not in the price book | Add it to `.lean-worker/prices.json` (see the README) |
-| `no API key for provider '<name>'` | A non-Anthropic model with no key | Set the provider's `keyEnv` variable, or log in with `opencode auth login` |
+| `no API key for provider '<name>'` | A non-Anthropic model with no key | Set the provider's `keyEnv` variable, log in with `opencode auth login` (legacy `auth.json`), or register the provider with opencode2 (`opencode2 auth login`, its credential DB) |

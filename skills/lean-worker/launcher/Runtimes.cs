@@ -1,7 +1,9 @@
 // Runtimes: how a worker is started and how its output stream is read. Claude Code (`claude -p`) and
 // opencode (`opencode run`) are supported; both stream JSON lines the launcher meters live.
 
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Data.Sqlite;
 
 namespace LeanWorker;
 
@@ -41,7 +43,20 @@ internal static class Runtimes
     private static string Q(string s) => "\"" + s.Replace("\"", "\\\"", StringComparison.Ordinal) + "\"";
 
     /// <summary>
-    /// The API key for a non-Anthropic provider: its keyEnv variable, else opencode's stored login.
+    /// Test seam (the injectable-path precedent): a fixture credential DB path overriding the one derived from
+    /// runtime.json. Null derives the path from <c>opencode2.home</c>; the tests live in the serialized
+    /// launcher-process-state collection and restore it.
+    /// </summary>
+    internal static string? DbPathOverride { get; set; }
+
+    private const int DbTimeoutSeconds = 3;
+
+    private const string CredentialQuery =
+        "SELECT value FROM credential WHERE integration_id = @p AND active = 1 ORDER BY time_updated DESC LIMIT 1";
+
+    /// <summary>
+    /// The API key for a non-Anthropic provider, from the three sources in order: its keyEnv variable, then
+    /// opencode's legacy stored logins (auth.json), then opencode2's credential database.
     /// </summary>
     public static string ProviderKey(Provider p)
     {
@@ -57,20 +72,26 @@ internal static class Runtimes
             return key;
         }
 
-        throw new LaunchException($"no API key for provider '{p.Name}': set {p.KeyEnv ?? "its keyEnv variable"} or log in with `opencode auth login`");
+        if (StoredDbKey(p) is { } fromDb)
+        {
+            return fromDb;
+        }
+
+        throw new LaunchException($"no API key for provider '{p.Name}': set {p.KeyEnv ?? "its keyEnv variable"}, log in with `opencode auth login` (auth.json), or register it with opencode2 so its credential DB holds it");
     }
 
     /// <summary>
     /// Z52: whether the machine holds a key the entry's runtime would use, probed without reading it
-    /// (<see cref="ProviderKey"/>'s sources): the provider's keyEnv variable, else opencode's stored login. A
-    /// provider that names no keyEnv (anthropic) rides the launch's own key check or the operator's login — a
-    /// login cannot be probed, so such an entry is never called unavailable for its key.
+    /// (<see cref="ProviderKey"/>'s sources): the provider's keyEnv variable, else opencode's stored login, else
+    /// opencode2's credential database. A provider that names no keyEnv (anthropic) rides the launch's own key check
+    /// or the operator's login — a login cannot be probed, so such an entry is never called unavailable for its key.
     /// </summary>
     public static bool HasKey(Provider p)
     {
         return p.KeyEnv is null
             || Environment.GetEnvironmentVariable(p.KeyEnv) is { Length: > 0 }
-            || HasStoredKey(p);
+            || HasStoredKey(p)
+            || HasStoredDbKey(p);
     }
 
     /// <summary>
@@ -88,6 +109,97 @@ internal static class Runtimes
         {
             return false;
         }
+    }
+
+    /// <summary>
+    /// The third source's probe: whether opencode2's credential database holds a usable key for <paramref name="p"/>,
+    /// through the same read and envelope parse as <see cref="StoredDbKey"/>, so a key is never observable here.
+    /// </summary>
+    public static bool HasStoredDbKey(Provider p) => StoredDbKey(p) is not null;
+
+    /// <summary>
+    /// The key opencode2's credential database holds for <paramref name="p"/>: the row in the <c>credential</c>
+    /// table for the provider (latest active one) carries a JSON envelope <c>{"type":"api","key":"..."}</c>; the
+    /// inner key is returned. Every absence or failure (no config home, missing file, missing table, drifted schema,
+    /// lock timeout, malformed envelope, empty key) is null — fail-closed, never echoing the value or raw SQL.
+    /// </summary>
+    public static string? StoredDbKey(Provider p)
+    {
+        string? db = DbPathOverride ?? ConfigDbPath();
+        if (db is null || !File.Exists(db))
+        {
+            return null;
+        }
+
+        try
+        {
+            SqliteConnectionStringBuilder connection = new()
+            {
+                DataSource = db,
+                Mode = SqliteOpenMode.ReadOnly,
+                DefaultTimeout = DbTimeoutSeconds,
+            };
+            using SqliteConnection sqlite = new(connection.ToString());
+            sqlite.Open();
+            using SqliteCommand command = sqlite.CreateCommand();
+            command.CommandText = CredentialQuery;
+            command.CommandTimeout = DbTimeoutSeconds;
+            _ = command.Parameters.AddWithValue("@p", p.Name);
+            object? scalar = command.ExecuteScalar();
+            return scalar is string value ? EnvelopeKey(value) : null;
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static string? EnvelopeKey(string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonNode.Parse(value) is JsonObject entry
+                && Json.Str(entry, "key") is { Length: > 0 } key
+                && !string.IsNullOrWhiteSpace(key)
+                ? key
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The opencode2 credential DB path from the machine's runtime.json; null when there is no readable config or
+    /// no explicit <c>opencode2.home</c> (the source is then absent — no error, no message).
+    /// </summary>
+    private static string? ConfigDbPath()
+    {
+        try
+        {
+            return DbPathFor(RuntimeConfig.FromEnvironment());
+        }
+        catch (Exception ex) when (ex is LaunchException or IOException or UnauthorizedAccessException or JsonException or ArgumentException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The credential DB path for <paramref name="config"/>: <c>&lt;opencode2.home&gt;/.local/share/opencode/opencode.db</c>
+    /// when runtime.json names <c>opencode2.home</c>, else null.
+    /// </summary>
+    internal static string? DbPathFor(RuntimeConfig? config)
+    {
+        return config?.Opencode2 is { HomeConfigured: true, Home: var home }
+            ? Path.Combine(home, ".local", "share", "opencode", "opencode.db")
+            : null;
     }
 
     public static string DataHome()

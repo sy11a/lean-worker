@@ -20,6 +20,17 @@
     <InternalsVisibleTo Include="LeanWorker.Harness" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' == 'true'">
+    <!-- Third key source: opencode2's credential database (read-only). -->
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(ManagePackageVersionsCentrally)' != 'true'">
+    <!-- An installed copy (install.sh copies skills/lean-worker alone) has no Directory.Packages.props, so name the
+         version here; a checkout pins it in Directory.Packages.props. -->
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.11" />
+  </ItemGroup>
+
   <ItemGroup>
     <!-- Next to the executable, where the launcher finds them through AppContext.BaseDirectory. -->
     <None Include="prices.json" CopyToOutputDirectory="PreserveNewest" />

@@ -28,10 +28,12 @@ worker.
   The launcher picks the mode itself: **lean** (the minimal profile built from flags: no CLAUDE.md,
   AGENTS.md, rules, user settings, hooks, plugins, skills or MCP) on a subscription login or a key;
   **bare** (`claude --bare`, an API key only, no wrap-up) only with `--mode bare`. Do not ask the user for an API key
-  when they are on a subscription. Another provider's key is in its `keyEnv` variable (see `prices.json`)
-  or in opencode's login.
+  when they are on a subscription. Another provider's key is in its `keyEnv` variable (see `prices.json`),
+  in opencode's legacy login store (`auth.json`), or in opencode2's credential DB (where `opencode2 auth login`
+  stores it; the launcher reads the three sources in that order).
 - **Workers in the opencode runtime** (a provider without an Anthropic-compatible endpoint, or a profile
-  with `"runtime": "opencode"`): `opencode` is on PATH and logged in to the provider.
+  with `"runtime": "opencode"`): `opencode` is on PATH and logged in to the provider (opencode2's login lands
+  in its credential DB, not the legacy `auth.json`; the launcher reads it there).
 - The orchestrator does not have to match the worker: a Claude Code session can run opencode workers and
   the other way round.
 - **Claude Code orchestrator hook (optional):** `install.sh` prints a `SessionStart` hook entry

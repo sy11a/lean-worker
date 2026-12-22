@@ -171,7 +171,7 @@ internal sealed class RuntimeConfig
             }
         }
 
-        return new Opencode2Config(v2Home, url, passwordFile, unit);
+        return new Opencode2Config(v2Home, url, passwordFile, unit) { HomeConfigured = block.ContainsKey("home") };
     }
 
     /// <summary>

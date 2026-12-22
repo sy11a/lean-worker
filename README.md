@@ -49,7 +49,8 @@ This is real output from a test run with `--no-bare`. A `--bare` run starts smal
     **lean** mode. `--bare` cannot use a subscription login, so the launcher builds the same
     minimal profile from flags instead. See [Authentication and modes](#authentication-and-modes).
 - .NET SDK 8 or newer. The launcher targets `net8.0` with `RollForward=LatestMajor`, so it
-  also runs on newer runtimes. It has no NuGet dependencies.
+  also runs on newer runtimes. Its one NuGet dependency is `Microsoft.Data.Sqlite` (the opencode2
+  credential DB key source), restored on the first build.
 - Linux or macOS. The installer is `install.sh` (bash; `jq` for the permission step).
 - Optional: [opencode](https://opencode.ai), for workers with `"runtime": "opencode"`.
 
@@ -366,8 +367,10 @@ The template `templates/profiles.json` has a disabled example (`_gate` in the `c
 A model is `provider/model`, e.g. `zai-coding-plan/glm-5.3` or `deepseek/deepseek-v4-flash`; a bare id
 (`claude-sonnet-5-5`) is an Anthropic model. Provider ids follow opencode's. In the claude runtime a
 non-Anthropic model runs through the provider's Anthropic-compatible endpoint (`anthropicBaseUrl` in the
-price book) with the key from the provider's `keyEnv` variable, or from opencode's stored login
-(`opencode auth login`). Keys go to the worker through its environment and are never written to disk.
+price book) with the key from the provider's `keyEnv` variable, else from opencode's legacy stored login
+(`opencode auth login`, `~/.local/share/opencode/auth.json`), else from opencode2's credential database
+(`<opencode2.home>/.local/share/opencode/opencode.db`, where `opencode2 auth login` stores it). Keys go to the
+worker through its environment and are never written to disk.
 The shipped endpoint verified end to end is z.ai's (`zai-coding-plan`); the others are from the providers'
 documentation.
 
