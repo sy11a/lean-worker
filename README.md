@@ -601,9 +601,11 @@ included) and the ledger are excepted from the watch. Ignored files (the build o
 are discarded with the worktree; the reason says how many there were — so the worktrees a run leaves
 behind are the ones a human still has to look at, and `sweep-worktrees` has nothing of the run's own
 to sweep. With the worktree, `.worktrees/<repository>` and then `.worktrees` go too while they are
-empty; a symlink at either of them refuses the launch before anything is created. A gate chain an
-earlier launcher started with its worktree at the old place (`<repository>-<name>` next to the
-repository) continues there, in place, with a note naming it. `sweep-worktrees` protects the pinned
+empty; a symlink at either of them refuses the launch before anything is created. A gate round whose
+chain an earlier launcher started with its worktree at the old place (`<repository>-<name>` next to the
+repository) continues it there, in place — never moved — when nothing is at the new place yet and the
+old folder is a worktree of this repository with the round's branch checked out; the note names the old
+path and says a new run puts its worktree at the new place. `sweep-worktrees` protects the pinned
 launcher in both layouts (`*-pinned` and `pinned`).
 
 Exit codes:

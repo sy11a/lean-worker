@@ -953,11 +953,31 @@ internal sealed class LaunchRun
     /// #359: summary.json and task.md are read once each, as report.md is (<see cref="Options.PreviousSummaryText"/>:
     /// through the run dir pinned at the validation, #245); a read the rules refuse is exit 2 before the verdict, and
     /// task.md's text is kept for <see cref="PrepareTaskAsync"/> (<see cref="_prevTask"/>), never read again by path.
+    /// #374 n4: a task.md read they refuse still exits 2, but the #114 verdict is taken first — when the summary records
+    /// git tamper, the refusal names it (the tamper hint is never lost to the task's own refusal).
     /// </summary>
     private JsonObject LoadPrevious(string previous)
     {
         string? summaryText = _o.PreviousSummaryText();
-        string? taskText = _o.PreviousTaskText();
+        string? taskText;
+        try
+        {
+            taskText = _o.PreviousTaskText();
+        }
+        catch (LaunchException refused)
+        {
+            // #374 n4: the task.md read refused (a link, a FIFO, over the cap): the launch still exits 2 with this
+            // refusal, but the #114 verdict on the summary (already read) runs first — a tampered run's refusal names
+            // the tamper too, so the operator sees it though the task never got read. A summary that does not parse
+            // carries no verdict; the plain refusal stands.
+            if (summaryText is not null && TamperProbe(summaryText) is { } probe && SummaryHasGitTamper(probe))
+            {
+                throw new LaunchException($"{refused.Message}; the run's summary also records git tamper: {TamperRefusal()}");
+            }
+
+            throw;
+        }
+
         if (summaryText is null || taskText is null)
         {
             throw new LaunchException($"--continue-from needs a finished run dir (summary.json + task.md): {previous}");
@@ -1062,6 +1082,22 @@ internal sealed class LaunchRun
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// #374 n4: the summary text of the continued run as an object, for the tamper verdict the task.md-refusal wrap
+    /// takes; null when it does not parse as one (no verdict there — the plain refusal stands, as before this probe).
+    /// </summary>
+    private static JsonObject? TamperProbe(string summaryText)
+    {
+        try
+        {
+            return Json.ParseLenient(summaryText).AsObject();
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     /// <summary>

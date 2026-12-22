@@ -1580,7 +1580,9 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
   - *#359, as built (`ContinueFrom.RunFileText`, `LaunchRun.LoadPrevious`):* `summary.json` (the #114 verdict: git
     tamper, `git_metadata_verified: false`) and `task.md` (handed on to the new worker) of the previous run are read
     as its `report.md` is, each once: for a run id the index resolved (Linux), through the run dir opened again
-    (`O_DIRECTORY|O_NOFOLLOW`) and refused unless it is the folder that was validated (device and inode), the path
+    (`O_DIRECTORY|O_NOFOLLOW`) and refused unless it is the folder that was validated (device, inode and birth time,
+    #374 n2 — a folder deleted and created again can come back with the same inode number but not with the creation's
+    new birth time, and a filesystem that reports no birth time refuses, fail closed), the path
     still names it, the kernel's path of the open folder is the checked path and its `status.json` names the run;
     the file is then read relative to that descriptor (`O_NOFOLLOW`, a regular file, at most 1 MiB). A run dir given
     as a path is read without following a link on the file's last part (Linux); off Linux both are read by path
@@ -1621,7 +1623,7 @@ As built (status pack, #264 #265 #266 #267 #269 #275 #296; these replace the rul
 
     A marker found refuses the launch (exit 2, naming it). Then, for a run dir the index resolved, the run dir still
     resolves to the real path it was placed at, the root (when it holds the run dir) still holds it, resolved again,
-    and on Linux the run dir opened again is still the folder that was validated (device and inode, the path naming
+    and on Linux the run dir opened again is still the folder that was validated (device, inode and birth time, the path naming
     it, the kernel's path the checked one, its `status.json` naming the run); else exit 2. The root and marker rules
     need no pin and run off Linux too; only the pin check is Linux's. A run dir given as a path gets the same rules
     for its location (a path into a known runs root or the state directory is placed as above, its markers refused),

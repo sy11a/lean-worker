@@ -6,7 +6,8 @@ namespace LeanWorker.Tests;
 
 /// <summary>
 /// #245 (Linux): a run dir accepted from the run index is pinned (<see cref="ContinueFrom.ValidatedRun"/>: its real path
-/// and the device and inode of the folder whose status.json named the run). Every later read of its report
+/// and the device, inode and birth time of the folder whose status.json named the run, #374 n2). Every later read of its
+/// report
 /// (<see cref="ContinueFrom.MissingReport(string, ContinueFrom.ValidatedRun?)"/>, <c>ReportText</c>, <c>CopyReport</c>)
 /// opens the run dir again and refuses it, naming the path, unless it is that folder, at the path that was checked, its
 /// status.json still names the run and report.md is a regular file directly in it. The refusals close what they open.
@@ -74,10 +75,15 @@ public sealed class ContinueFromPinnedTests : IDisposable
     {
         SkipUnlessLinux();
         (_, ContinueFrom.ValidatedRun run) = ValidatedRun();
-        NativeMethods.FileIdentity there = NativeMethods.IdentityOf(run.Path)!.Value;
+        NativeMethods.FileIdentity there = NativeMethods.IdentityOf(run.Path, birth: true)!.Value;
         string inbox = Path.Combine(_dirs.Create("lw-cfp-inbox"), "inbox", "job");
 
         Assert.Equal(ContinueFrom.FolderId.Of(there), run.Folder);
+        // #374 n2: the pin carries a birth time, and the folder's own is fresh (this test made the folder).
+        _ = Assert.NotNull(run.Folder);
+        Assert.Equal(there.Birth!.Value, run.Folder!.Value.Birth);
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Assert.InRange(run.Folder.Value.Birth.Sec, now - 300, now + 300);
         Assert.Null(ContinueFrom.MissingReport(run.Path, run));
         Assert.Equal(Validated, ContinueFrom.ReportText(run.Path, run));
         Assert.Equal(Validated, File.ReadAllText(ContinueFrom.CopyReport(run.Path, inbox, run)));
@@ -117,6 +123,44 @@ public sealed class ContinueFromPinnedTests : IDisposable
         LaunchException copy = Assert.Throws<LaunchException>(() => ContinueFrom.CopyReport(run.Path, inbox, run));
         Assert.Equal(problem, copy.Message);
         Assert.False(File.Exists(Path.Combine(inbox, ContinueFrom.PreviousReportFile)), "the swapped-in report was copied");
+    }
+
+    /// <summary>
+    /// #374 n2: the folder at the validated path with the same device and inode but a different birth time — exactly
+    /// what a folder deleted and created again in its place carries (the inode number reclaimed, the creation's new
+    /// birth time) — is refused as not the validated folder, the reason naming the birth time. Nothing on disk changes:
+    /// the refusal comes from the pin alone.
+    /// </summary>
+    [Fact]
+    public void A_folder_recreated_with_the_same_inode_and_a_new_birth_time_is_refused()
+    {
+        SkipUnlessLinux();
+        (_, ContinueFrom.ValidatedRun run) = ValidatedRun();
+        (long sec, uint nsec) = run.Folder!.Value.Birth;
+        ContinueFrom.ValidatedRun recreated = run with
+        {
+            Folder = run.Folder.Value with { Birth = (sec + 1, nsec + 1) },
+        };
+        // Sanity: the folder on disk is untouched, and its identity equals the ORIGINAL pin (only the recorded birth
+        // differs from the recreated one).
+        Assert.Equal(run.Folder.Value, ContinueFrom.FolderId.Of(NativeMethods.IdentityOf(run.Path, birth: true)!.Value));
+
+        string problem = Problem(recreated);
+        Assert.Contains("its run dir " + run.Path + " is not the folder that was validated", problem, StringComparison.Ordinal);
+        Assert.Contains("birth time", problem, StringComparison.Ordinal);
+        Assert.DoesNotContain("changed while it was opened", problem, StringComparison.Ordinal);
+        _ = Assert.Throws<LaunchException>(() => ContinueFrom.ReportText(run.Path, recreated));
+    }
+
+    /// <summary>
+    /// #374 n2, fail closed: an identity without a birth time (a filesystem that does not report one) has no FolderId —
+    /// the pin is never taken from device and inode alone.
+    /// </summary>
+    [Fact]
+    public void FolderId_of_an_identity_without_a_birth_time_is_refused()
+    {
+        NativeMethods.FileIdentity withoutBirth = new(8, 12, 4213, EntryType.Directory, 1, Birth: null);
+        _ = Assert.Throws<IOException>(() => ContinueFrom.FolderId.Of(withoutBirth));
     }
 
     [Fact]
@@ -168,7 +212,7 @@ public sealed class ContinueFromPinnedTests : IDisposable
         string runs = Path.Combine(root, "runs");
         Directory.Move(runs, runs + "-moved");
         _ = Directory.CreateSymbolicLink(runs, runs + "-moved");
-        Assert.Equal(ContinueFrom.FolderId.Of(NativeMethods.IdentityOf(run.Path)!.Value), run.Folder);
+        Assert.Equal(ContinueFrom.FolderId.Of(NativeMethods.IdentityOf(run.Path, birth: true)!.Value), run.Folder);
 
         string problem = Problem(run);
 
@@ -208,7 +252,7 @@ public sealed class ContinueFromPinnedTests : IDisposable
         (_, ContinueFrom.ValidatedRun run) = ValidatedRun();
         Directory.Move(run.Path, run.Path + "-real");
         _ = Directory.CreateSymbolicLink(run.Path, run.Path + "-real");
-        Assert.Equal(ContinueFrom.FolderId.Of(NativeMethods.IdentityOf(run.Path + "-real")!.Value), run.Folder);
+        Assert.Equal(ContinueFrom.FolderId.Of(NativeMethods.IdentityOf(run.Path + "-real", birth: true)!.Value), run.Folder);
 
         string problem = Problem(run);
 

@@ -3,7 +3,8 @@
 // an open-or-create that never follows a final link (the state directory's held files), a folder opened once without
 // following a final link and a file opened relative to it (openat, #245: a continued run's run dir),
 // statx on an open descriptor (owner and type on the handle), statx on a path without following a symlink (type and
-// link count) and following one (the type of what a link leads to, #376), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
+// link count) and following one (the type of what a link leads to, #376), the birth time of either on request (#374
+// n2: the run dir pin), read, close and rename (the install's swaps), and sysconf(_SC_CLK_TCK) (the units of /proc's start times). statx is used instead of fstat because
 // its buffer layout is the same on every Linux architecture. A descriptor is a plain int: the caller closes it.
 
 using System.Globalization;
@@ -41,12 +42,16 @@ internal static partial class NativeMethods
     private const uint StatxNlink = 0x4;
     private const uint StatxUid = 0x8;
     private const uint StatxIno = 0x100;
+    private const uint StatxBtime = 0x800;
     private const int StatxBufferSize = 256;
     private const int StatxMaskOffset = 0;
     private const int StatxNlinkOffset = 16;
     private const int StatxUidOffset = 20;
     private const int StatxModeOffset = 28;
     private const int StatxInoOffset = 32;
+    // struct statx_timestamp { __s64 tv_sec; __u32 tv_nsec; __s32 __reserved; }: stx_btime sits at 0x50.
+    private const int StatxBtimeSecOffset = 80;
+    private const int StatxBtimeNsecOffset = 88;
     private const int StatxDevMajorOffset = 136;
     private const int StatxDevMinorOffset = 140;
     private const int FileTypeMask = 0xF000;
@@ -259,16 +264,25 @@ internal static partial class NativeMethods
     }
 
     /// <summary>
-    /// What tells one file from another: its device (major, minor), inode, type and link count.
+    /// What tells one file from another: its device (major, minor), inode, type and link count, and — when the caller
+    /// asked for it (<see cref="IdentityOf(int, bool)"/>, <see cref="IdentityOf(string, bool)"/>) — the birth time the
+    /// filesystem reported, else null (#374 n2: a run dir pin needs it, a filesystem that does not report one cannot
+    /// be pinned and is refused by the caller).
     /// </summary>
-    internal readonly record struct FileIdentity(uint DevMajor, uint DevMinor, ulong Inode, EntryType Type, uint Links);
+    internal readonly record struct FileIdentity(uint DevMajor, uint DevMinor, ulong Inode, EntryType Type, uint Links, (long Sec, uint Nsec)? Birth);
 
     /// <summary>
     /// The identity of the file open on <paramref name="fd"/> (statx with <c>AT_EMPTY_PATH</c>). Throws
     /// <see cref="IOException"/> when statx fails or does not return the type, inode and link count.
     /// </summary>
-    public static FileIdentity IdentityOf(int fd) =>
-        IdentityAt(fd, string.Empty, AtEmptyPath) ?? throw new IOException("statx found no file on the descriptor");
+    public static FileIdentity IdentityOf(int fd) => IdentityOf(fd, birth: false);
+
+    /// <summary>
+    /// <see cref="IdentityOf(int)"/> with the file's birth time when the filesystem reports one (<c>STATX_BTIME</c>;
+    /// null in <see cref="FileIdentity.Birth"/> when it does not — the caller refuses, never guesses).
+    /// </summary>
+    public static FileIdentity IdentityOf(int fd, bool birth) =>
+        IdentityAt(fd, string.Empty, AtEmptyPath, birth) ?? throw new IOException("statx found no file on the descriptor");
 
     /// <summary>
     /// The identity of <paramref name="path"/> itself (statx with <c>AT_SYMLINK_NOFOLLOW</c>: a symlink is reported as
@@ -277,14 +291,36 @@ internal static partial class NativeMethods
     public static FileIdentity? IdentityOf(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
-        return IdentityAt(AtFdCwd, path, AtSymlinkNoFollow);
+        return IdentityAt(AtFdCwd, path, AtSymlinkNoFollow, birth: false);
     }
 
-    private static FileIdentity? IdentityAt(int dirfd, string path, int flags)
+    /// <summary>
+    /// <see cref="IdentityOf(string)"/> with the entry's birth time when the filesystem reports one
+    /// (<see cref="FileIdentity.Birth"/> null when it does not).
+    /// </summary>
+    public static FileIdentity? IdentityOf(string path, bool birth)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return IdentityAt(AtFdCwd, path, AtSymlinkNoFollow, birth);
+    }
+
+    private static FileIdentity? IdentityAt(int dirfd, string path, int flags, bool birth)
     {
         return Statx(dirfd, path, flags, StatxType | StatxNlink | StatxIno, "the entry's type, inode and link count") is { } buffer
             ? new FileIdentity(BitConverter.ToUInt32(buffer, StatxDevMajorOffset), BitConverter.ToUInt32(buffer, StatxDevMinorOffset),
-                BitConverter.ToUInt64(buffer, StatxInoOffset), KindOf(buffer), BitConverter.ToUInt32(buffer, StatxNlinkOffset))
+                BitConverter.ToUInt64(buffer, StatxInoOffset), KindOf(buffer), BitConverter.ToUInt32(buffer, StatxNlinkOffset),
+                Birth: birth ? BirthOf(buffer) : null)
+            : null;
+    }
+
+    /// <summary>
+    /// The birth time one statx buffer carries, when the filesystem reported it (the <c>STATX_BTIME</c> mask bit); null
+    /// when it did not — never a guess (#374 n2: the pin compares it, so an absent one must refuse, not pass).
+    /// </summary>
+    private static (long Sec, uint Nsec)? BirthOf(byte[] buffer)
+    {
+        return (BitConverter.ToUInt32(buffer, StatxMaskOffset) & StatxBtime) == StatxBtime
+            ? (BitConverter.ToInt64(buffer, StatxBtimeSecOffset), BitConverter.ToUInt32(buffer, StatxBtimeNsecOffset))
             : null;
     }
 

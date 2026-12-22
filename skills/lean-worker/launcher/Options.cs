@@ -297,7 +297,8 @@ internal sealed class Options
 
     /// <summary>
     /// #245: the run dir <see cref="ResolveContinueFromRunAsync"/> accepted from the run index, pinned to the folder that
-    /// was validated (Linux; off Linux its <c>Folder</c> is null and the reads go by its validated real path); null for a
+    /// was validated (its device, inode and birth time, #374 n2; Linux; off Linux its <c>Folder</c> is null and the reads
+    /// go by its validated real path); null for a
     /// run dir given as a path. Every read of the continued run's report checks it
     /// (<see cref="Continuation.MissingReport(string, Continuation.ValidatedRun?)"/>). Kept for every gate round of the
     /// chain (#373 fix round 1): resolved once, in round 1.

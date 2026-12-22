@@ -12,7 +12,9 @@
 // following a link on its last part, checked on that descriptor and read from it (the cap on the bytes read).
 // #245 (Linux): a run dir accepted from a pointer is pinned. The validation opens it once (O_DIRECTORY|O_NOFOLLOW),
 // checks that the descriptor is the folder at the validated path, reads status.json relative to it (openat, O_NOFOLLOW)
-// and records its device and inode; every later read of the report opens the run dir again the same way, refuses it
+// and records its device, inode and birth time (#374 n2: a folder deleted and created again can come back with the same
+// inode number but not with the creation's new birth time, and a filesystem that reports no birth time refuses — fail
+// closed); every later read of the report opens the run dir again the same way, refuses it
 // unless it is that same folder, re-reads status.json relative to it and reads report.md relative to it. A parent
 // folder or the run dir renamed after the check (a real folder moved into its place) cannot redirect a read: it is
 // refused, naming the path. The location check (the real path under a runs root) runs before the validating open; a
@@ -82,8 +84,8 @@ internal static class ContinueFrom
 
     /// <summary>
     /// <see cref="Resolve(string, Func{string, string?}, IReadOnlyCollection{string})"/> with what was validated: a run
-    /// dir accepted from a pointer carries, on Linux, the device and inode of the folder whose status.json named the run
-    /// (<see cref="ValidatedRun.Folder"/>, #245), which every later read of its report checks
+    /// dir accepted from a pointer carries, on Linux, the device, inode and birth time of the folder whose status.json
+    /// named the run (<see cref="ValidatedRun.Folder"/>, #245, #374 n2), which every later read of its report checks
     /// (<see cref="MissingReport(string, ValidatedRun?)"/>); <paramref name="value"/> returned unchanged carries none.
     /// </summary>
     internal static ValidatedRun ResolveRun(string value, Func<string, string?> env, IReadOnlyCollection<string> runsRoots)
@@ -200,8 +202,8 @@ internal static class ContinueFrom
     /// the run dir; else null) is not the workspace root of the run dir <paramref name="pinned"/> validated, or null when
     /// it is: the validated real path must still lie at or under the real path of <paramref name="root"/>, resolved again
     /// after the marker check (a folder of the root's path swapped meanwhile), and, on Linux, the run dir opened again
-    /// after the root was found must still be the folder that was validated (device and inode, the path naming it, the
-    /// kernel's path the checked one, its status.json naming the run; <see cref="ReadPinned"/>). Off Linux nothing is
+    /// after the root was found must still be the folder that was validated (device, inode and birth time, the path
+    /// naming it, the kernel's path the checked one, its status.json naming the run; <see cref="ReadPinned"/>). Off Linux nothing is
     /// pinned (<see cref="ValidatedRun.Folder"/> null): only the first check runs here, while the root rule and the marker
     /// rule (<see cref="ContinueRoot"/>), which need no pin, run on every platform.
     /// </summary>
@@ -280,16 +282,23 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// The device and inode of a folder (#245): what tells the validated run dir from a folder moved into its place.
+    /// What tells the validated run dir from a folder moved into its place (#245): its device (major, minor), inode
+    /// and birth time (#374 n2 — a folder deleted and created again can come back with the same inode number, but the
+    /// creation gives it a new birth time).
     /// </summary>
-    internal readonly record struct FolderId(uint DevMajor, uint DevMinor, ulong Inode)
+    internal readonly record struct FolderId(uint DevMajor, uint DevMinor, ulong Inode, (long Sec, uint Nsec) Birth)
     {
-        public static FolderId Of(NativeMethods.FileIdentity identity) => new(identity.DevMajor, identity.DevMinor, identity.Inode);
+        public static FolderId Of(NativeMethods.FileIdentity identity)
+        {
+            return identity.Birth is { } birth
+                ? new FolderId(identity.DevMajor, identity.DevMinor, identity.Inode, birth)
+                : throw new IOException("statx did not report the folder's birth time, so the folder cannot be pinned");
+        }
     }
 
     /// <summary>
     /// A run dir as <see cref="AcceptedRunDir"/> validated it: its real <c>Path</c> and, on Linux, the <c>Folder</c>
-    /// (device and inode) whose status.json named the run; null off Linux (nothing pinned,
+    /// (device, inode and birth time, #245 and #374 n2) whose status.json named the run; null off Linux (nothing pinned,
     /// the fallback reads by path) and for a run dir that was given, not looked up.
     /// </summary>
     internal sealed record ValidatedRun(string Path, FolderId? Folder);
@@ -429,7 +438,7 @@ internal static class ContinueFrom
     /// #359: the text (UTF-8, a leading byte order mark dropped) of <paramref name="file"/> (<see cref="SummaryFile"/>,
     /// <see cref="TaskFile"/>) of the previous run in <paramref name="runDir"/>, read as its report.md is read
     /// (<see cref="MissingReport(string, ValidatedRun?)"/>'s rules): through the run dir opened once and checked to be the
-    /// folder <paramref name="pinned"/> validated (device and inode, the path still naming it, the kernel's path,
+    /// folder <paramref name="pinned"/> validated (device, inode and birth time, the path still naming it, the kernel's path,
     /// status.json naming the run) when it was pinned (Linux, a run id resolved from the index); else, as the report,
     /// without following a link on its last part (Linux) or by path (<see cref="ReadByPath"/>, elsewhere). Null when the
     /// file is not there (the caller keeps its own meaning of a missing file); a read the rules refuse (the run dir not
@@ -542,11 +551,13 @@ internal static class ContinueFrom
     private sealed record PinnedRead(FolderId? Folder, byte[]? Bytes, string? Reason);
 
     /// <summary>
-    /// Linux (#245): the run dir <paramref name="dir"/> opened once (<c>O_DIRECTORY|O_NOFOLLOW</c>); refused unless that
-    /// descriptor is the folder <paramref name="expected"/> names (device and inode; any folder when null) and the folder
-    /// at <paramref name="dir"/> after the open, and unless its status.json, read relative to the descriptor
-    /// (<see cref="ReadAt"/>), names <paramref name="run"/>; then <paramref name="file"/> (when given) is read relative
-    /// to the same descriptor. Every refusal names the path.
+    /// Linux (#245, #374 n2): the run dir <paramref name="dir"/> opened once (<c>O_DIRECTORY|O_NOFOLLOW</c>); refused
+    /// unless that descriptor is the folder <paramref name="expected"/> names (device, inode and birth time; any folder
+    /// when null) and the folder at <paramref name="dir"/> after the open, and unless its status.json, read relative to
+    /// the descriptor (<see cref="ReadAt"/>), names <paramref name="run"/>; then <paramref name="file"/> (when given) is
+    /// read relative to the same descriptor. A filesystem that reports no birth time refuses too (fail closed: without
+    /// one, a folder deleted and created again with the same inode number cannot be told from the validated one). Every
+    /// refusal names the path.
     /// </summary>
     private static PinnedRead ReadPinned(string dir, string run, FolderId? expected, string? file)
     {
@@ -635,27 +646,36 @@ internal static class ContinueFrom
     }
 
     /// <summary>
-    /// Linux (#245): the folder open on <paramref name="dirFd"/>, checked: a folder, the one <paramref name="expected"/>
-    /// names (device and inode; any when null), the folder at <paramref name="dir"/> after the open (an lstat), and its
-    /// status.json, read relative to the descriptor (<see cref="ReadAt"/>), names <paramref name="run"/>. (folder, null)
-    /// when it passes; (null, why) naming the path otherwise. Throws <see cref="IOException"/> when statx fails.
+    /// Linux (#245, #374 n2): the folder open on <paramref name="dirFd"/>, checked: a folder, the one
+    /// <paramref name="expected"/> names (device, inode and birth time; any when null), the folder at
+    /// <paramref name="dir"/> after the open (an lstat), and its status.json, read relative to the descriptor
+    /// (<see cref="ReadAt"/>), names <paramref name="run"/>. (folder, null) when it passes; (null, why) naming the path
+    /// otherwise. A filesystem that reports no birth time refuses (see <see cref="ReadPinned"/>). Throws
+    /// <see cref="IOException"/> when statx fails.
     /// </summary>
     private static (FolderId? Folder, string? Why) CheckPinned(int dirFd, string dir, string run, FolderId? expected)
     {
         string shown = ContextLine.Escape(dir);
-        NativeMethods.FileIdentity opened = NativeMethods.IdentityOf(dirFd);
-        FolderId folder = FolderId.Of(opened);
+        NativeMethods.FileIdentity opened = NativeMethods.IdentityOf(dirFd, birth: true);
         if (opened.Type is not EntryType.Directory)
         {
             return (null, $"its run dir {shown} is not a folder");
         }
 
-        if (expected is { } validated && folder != validated)
+        if (opened.Birth is not { } birth)
         {
-            return (null, $"its run dir {shown} is not the folder that was validated (another device or inode: renamed since the check)");
+            return (null, $"its run dir {shown} does not report its birth time, so it cannot be pinned " +
+                          "(a folder deleted and created again can come back with the same inode); " +
+                          "pass the run directory as a path instead, or move the state dir to a filesystem that reports birth time");
         }
 
-        if (NativeMethods.IdentityOf(dir) is not { Type: EntryType.Directory } there || FolderId.Of(there) != folder)
+        FolderId folder = new(opened.DevMajor, opened.DevMinor, opened.Inode, birth);
+        if (expected is { } validated && folder != validated)
+        {
+            return (null, $"its run dir {shown} is not the folder that was validated (another device, inode or birth time: renamed or recreated since the check)");
+        }
+
+        if (NativeMethods.IdentityOf(dir, birth: true) is not { Type: EntryType.Directory, Birth: not null } there || FolderId.Of(there) != folder)
         {
             return (null, $"its run dir {shown} changed while it was opened");
         }
@@ -833,8 +853,8 @@ internal static class ContinueFrom
     /// <summary>
     /// <see cref="AcceptedRun"/> with what was validated (#245). On Linux the run dir's status.json is read through the
     /// run dir opened once (<see cref="ReadPinned"/>: <c>O_DIRECTORY|O_NOFOLLOW</c>, the descriptor the folder at the
-    /// real path after the open, status.json read relative to it), and the result carries that folder's device and
-    /// inode; off Linux status.json is read by path and nothing is pinned.
+    /// real path after the open, status.json read relative to it), and the result carries that folder's device, inode
+    /// and birth time (#374 n2); off Linux status.json is read by path and nothing is pinned.
     /// </summary>
     internal static ValidatedRun? AcceptedRunDir(string runDir, string run, string indexFolder, IReadOnlyCollection<string> runsRoots)
     {

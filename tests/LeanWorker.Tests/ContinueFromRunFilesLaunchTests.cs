@@ -14,7 +14,8 @@ namespace LeanWorker.Tests;
 /// summary.json and task.md were read, before the new run's task.md is written) another; then it runs the real git.
 /// A folder swapped at that git call is refused, exit 2, by the #373 pin check after it ("not the folder that was
 /// validated"), whichever of the two summaries would allow; a link, a FIFO (bounded wait) or a file over 1 MiB at summary.json or task.md is exit 2 with
-/// the reason; a missing one keeps its message; a tampered summary read through the pin still refuses (exit 1); the new
+/// the reason; a missing one keeps its message; a tampered summary read through the pin still refuses (exit 1), and a tampered run whose task.md the rule
+/// refuses exits 2 with the refusal naming the tamper (#374 n4); the new
 /// task carries the bytes of task.md as it was read, not a later rewrite.
 /// </summary>
 [Collection("launcher-process-state")]
@@ -253,6 +254,7 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
                 .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken));
 
         Assert.StartsWith("--continue-from: the previous run's " + Path.Combine(firstDir, file) + " " + reason + " (#359: ", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("git tamper", ex.Message, StringComparison.Ordinal);
         AssertNothingOfTheNewRun(root, marker);
     }
 
@@ -274,6 +276,58 @@ public sealed class ContinueFromRunFilesLaunchTests : IDisposable
                 .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken));
 
         Assert.Equal("--continue-from needs a finished run dir (summary.json + task.md): " + firstDir, ex.Message);
+        AssertNothingOfTheNewRun(root, marker);
+    }
+
+    /// <summary>
+    /// #374 n4: a run whose summary records git tamper and whose task.md the rule refuses (a FIFO, a link) still exits 2
+    /// with the task.md refusal — but the refusal names the tamper too (#114: the hint is never lost to the task's own
+    /// refusal). Nothing of a new run exists.
+    /// </summary>
+    [Theory]
+    [InlineData("fifo", "is not a regular file")]
+    [InlineData("link", "is a symbolic link")]
+    public async Task A_tampered_run_whose_task_md_the_rule_refuses_names_the_tamper_in_the_exit_2_refusalAsync(string kind, string reason)
+    {
+        SkipUnlessLinux();
+        string root = _dirs.NewRoot();
+        string state = _dirs.Create("lw-cfrl-state");
+        string firstDir = await FirstRunAsync(root, state);
+        string summaryPath = Path.Combine(firstDir, ContinueFrom.SummaryFile);
+        await File.WriteAllTextAsync(summaryPath, Tampered(await File.ReadAllTextAsync(summaryPath, TestContext.Current.CancellationToken)), TestContext.Current.CancellationToken);
+        string taskReason = await SpoilAsync(firstDir, ContinueFrom.TaskFile, kind, _dirs.Create("lw-cfrl-scratch"));
+        Assert.Equal(reason, taskReason);
+        string marker = Path.Combine(_dirs.Create("lw-cfrl-mark"), "worker-ran");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), Continuing(Path.GetFileName(firstDir)), stateDir: state)
+                .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken));
+
+        Assert.StartsWith("--continue-from: the previous run's " + Path.Combine(firstDir, ContinueFrom.TaskFile) + " " + reason + " (#359: ", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("the run's summary also records git tamper", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("changed the repository's own git metadata (git tamper)", ex.Message, StringComparison.Ordinal);
+        AssertNothingOfTheNewRun(root, marker);
+    }
+
+    [Fact]
+    public async Task An_unparseable_summary_with_a_refused_task_md_plain_refuses_without_a_tamper_claimAsync()
+    {
+        // #374's review: the TamperProbe-null path end to end — a summary that does not parse records nothing, so
+        // the refused task.md's own refusal stands alone and NO tamper claim is invented.
+        SkipUnlessLinux();
+        string root = _dirs.NewRoot();
+        string state = _dirs.Create("lw-cfrl-state");
+        string firstDir = await FirstRunAsync(root, state);
+        await File.WriteAllTextAsync(Path.Combine(firstDir, ContinueFrom.SummaryFile), "{not json", TestContext.Current.CancellationToken);
+        string taskReason = await SpoilAsync(firstDir, ContinueFrom.TaskFile, "fifo", _dirs.Create("lw-cfrl-scratch"));
+        string marker = Path.Combine(_dirs.Create("lw-cfrl-mark"), "worker-ran");
+
+        LaunchException ex = await Assert.ThrowsAsync<LaunchException>(async () =>
+            await RunAsyncGolden.RunAsync(root, RunAsyncGolden.Worker("touch '" + marker + "'"), Continuing(Path.GetFileName(firstDir)), stateDir: state)
+                .WaitAsync(_noHang, TimeProvider.System, TestContext.Current.CancellationToken));
+
+        Assert.Contains(taskReason + " (#359: ", ex.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("git tamper", ex.Message, StringComparison.Ordinal);
         AssertNothingOfTheNewRun(root, marker);
     }
 
