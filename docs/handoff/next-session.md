@@ -66,18 +66,24 @@
   acceptance **10574/10576 + the 2 known #487, 0 skipped**. The writer leg was killed by a server
   restart before its wrap-up — the deliverable was verified and carried by the orchestrator (its
   out-of-scope profiles.json model edit REVERTED: deepseek-flash is not a real model).
-- **THE QUEUE (decision:do, age order)**: ~~#337~~ **LANDED** (e6bdcc9, the background-shell
-  measurement round: the misnamed case renamed, the interrupt route + the /api/shell surface pinned,
-  the verdict "broken but bounded" in MEASURED.md HX-P5-background-shells, the operator proposal — a
-  shell.timeout guard cap + a SKILL.md line — relayed; verdict issuecomment-7929155780; now
-  triage:operator for the rule). Next mintable: **#374** (ContinueFrom's printed lines), #392 (the v1
-  first-launch tax), #437 (the nightly GateTrustLoop tamper row); then the batch packs by area when
-  5-8 share one. The operator-gated lanes unchanged (#491 slices + the deploy train with the
-  provider-block MUST, #492's timer/probe/push); the decisions pending: the #487 brief, the
-  **DeepSeek key for the fleet runtime** (the writer-fallback chain now ran twice: the rule's
-  first-choice fails instantly on the missing key; the KILLED #240 leg had also rewritten the LIVE
-  runs-root profile to a hallucinated `deepseek/deepseek-flash` — restored to the rule's
-  `deepseek/deepseek-chat`), ms-playwright/V3, item 6, Q9–Q11.
+- **LANDED ROUND: #374** (5b99a43, 2026-12-22; the outcome comment issuecomment-7931361114) — the
+  four-item pack: n1 verified already-landed (d8e118a; the issue's refs stale), **n2 the #245 pin
+  hardened with statx birth time** (FolderId carries Birth; a null-birth identity refuses; the
+  no-btime FS refusal teaches the remedy; measured: tmpfs + btrfs report btime; the review's rulings:
+  fail-closed right, the blast radius narrower than feared — path-form runs bypass the pin path — and
+  no legitimate flow can rewrite btime), **n4 the tamper hint survives a refused task.md** (the
+  TamperProbe-null path pinned end to end), n3 the README reconciled. V2WorkerChecks-area untouched;
+  the touched classes 150/150, acceptance **10579/10581 + the 2 known #487, 0 skipped**. One honest
+  gap recorded: the CheckPinned no-btime branch unpinned (needs an FS that hides btime; its
+  FolderId.Of backstop is pinned).
+- **THE QUEUE (decision:do, age order)**: next mintable **#392** (the v1 first-launch tax — does a
+  real first launch in a fresh home pay ~100 s), then #437 (the nightly GateTrustLoop tamper row);
+  then the batch packs by area when 5-8 share one. The operator-gated lanes unchanged (#491 slices +
+  the deploy train with the provider-block MUST, #492's timer/probe/push); the decisions pending: the
+  #487 brief, the **DeepSeek key for the fleet runtime** (the writer-fallback chain ran again on
+  #374; the killed #240 leg's live-profile rewrite to a hallucinated `deepseek/deepseek-flash` was
+  restored to the rule's `deepseek/deepseek-chat`), the #337 shell-timeout-cap rule (triage:operator,
+  the evidence in MEASURED.md HX-P5-background-shells), ms-playwright/V3, item 6, Q9–Q11.
 - **DEPLOY-SEQUENCE MUST (the review's finding — applies to ANY deploy of this launcher)**:
   `WriteSettings` rebuilds `opencode.json` from scratch and does NOT preserve a hand-added `provider`
   block. The sequence: snapshot the live config → `LeanWorker opencode2 install <version>` → re-add
