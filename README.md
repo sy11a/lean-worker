@@ -650,9 +650,11 @@ Two things a dotnet run does used to block every opencode v2 launch after it:
   shell; a launch whose own environment sits in the home) writes `.dotnet` (the CLI's sentinels),
   `.nuget` (NuGet's user config and default package folder) and `.cache/Microsoft` — none of them in
   the V3 allow-list, so the next launch refused and an operator had to clean up by hand (five times
-  in the 2026-12-17/18 train). The V3 check now tolerates exactly these dotnet-generated paths:
-  `.dotnet` and `.nuget` at the home root and `Microsoft` under `.cache`, each only as a folder;
-  everything else of the home's allow-list refuses as before. The alternative — redirecting
+  in the 2026-12-17/18 train). The V3 check now tolerates dotnet's generated paths — `.dotnet` and
+  `.nuget` at the home root and `Microsoft` under `.cache`, each only as a folder — **and the
+  sanctioned tool-scratch families** (the spec's V3 tolerance list is authoritative: the go/uv-era
+  tooling plus `gh`, `incus`, `.claude`, `.aspnet` and `.claude.json`, #493); everything else of the
+  home's allow-list refuses as before. The alternative — redirecting
   `DOTNET_CLI_HOME`/`NUGET_PACKAGES` in the tool shells' environment — is deliberately **not**
   implemented: the sandbox head's environment section is pinned token-by-token by the guard plugin,
   and a widened one is refused, so it would take a pinned-plugin release to ship, while processes the

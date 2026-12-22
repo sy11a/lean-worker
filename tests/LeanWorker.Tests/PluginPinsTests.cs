@@ -774,7 +774,6 @@ public sealed class PluginPinsTests : IDisposable
     [InlineData(".env.local", false)]
     [InlineData("AGENTS.md", false)]
     [InlineData("CLAUDE.md", false)]
-    [InlineData(".claude", true)]
     [InlineData(".agents", true)]
     [InlineData("opencode.json", false)]
     [InlineData("opencode.jsonc", false)]
@@ -782,6 +781,8 @@ public sealed class PluginPinsTests : IDisposable
     [InlineData("node_modules", true)]
     [InlineData(".npmrc", false)]
     [InlineData(".git", true)]
+    [InlineData(".randomjunk", true)]
+    [InlineData(".randomjunk", false)]
     public async Task An_unlisted_home_entry_is_refusedAsync(string name, bool folder)
     {
         string path = Path.Combine(_rig.Home, name);
@@ -846,7 +847,56 @@ public sealed class PluginPinsTests : IDisposable
 
         LaunchException ex = await RefusedAfterAsync(() => Touch(path));
 
-        Assert.Contains("and dotnet's scratch folders .dotnet, .nuget", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("dotnet's scratch folders .dotnet, .nuget, the tool-scratch folders .aspnet, .claude and the tool-scratch file .claude.json", ex.Message, StringComparison.Ordinal);
+    }
+
+    // ---- the tool scratch the home root tolerates (#493) ----
+
+    [Theory]
+    [InlineData(".aspnet")]
+    [InlineData(".claude")]
+    public async Task The_root_tool_scratch_folders_are_tolerated_at_the_home_rootAsync(string name)
+    {
+        string path = Path.Combine(_rig.Home, name);
+
+        string home = await PassesAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Equal(home, await PassesAfterAsync(() => Touch(Path.Combine(path, "sentinel"))));
+    }
+
+    [Fact]
+    public async Task The_root_tool_scratch_file_is_tolerated_at_the_home_rootAsync()
+    {
+        string path = Path.Combine(_rig.Home, PluginPins.RootToolScratchFile);
+
+        Assert.Equal(_rig.Home, await PassesAfterAsync(() => Touch(path)));
+    }
+
+    [Theory]
+    [InlineData(".aspnet", "file")]
+    [InlineData(".aspnet", "link")]
+    [InlineData(".claude", "file")]
+    [InlineData(".claude", "link")]
+    [InlineData(".claude.json", "folder")]
+    [InlineData(".claude.json", "link")]
+    public async Task The_root_tool_scratch_of_the_wrong_type_is_refusedAsync(string name, string kind)
+    {
+        string path = Path.Combine(_rig.Home, name);
+
+        LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, _rig.Base));
+
+        Assert.Contains(path + " is a symlink or not a " + (name is PluginPins.RootToolScratchFile ? "regular file" : "folder"), ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_unknown_foreign_root_entry_is_still_refusedAsync()
+    {
+        string path = Path.Combine(_rig.Home, ".randomjunk");
+
+        LaunchException ex = await RefusedAfterAsync(() => _ = Directory.CreateDirectory(path));
+
+        Assert.Contains(path + " exists: the v2 home may hold only", ex.Message, StringComparison.Ordinal);
+        Assert.EndsWith("; remove it", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -894,15 +944,17 @@ public sealed class PluginPinsTests : IDisposable
         LaunchException ex = await RefusedAfterAsync(() => Touch(path));
 
         Assert.Contains(path + " exists: " + _rig.Home + "/.config (the server's XDG_CONFIG_HOME) may hold only opencode", ex.Message, StringComparison.Ordinal);
-        Assert.Contains("and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust (each only as a folder;", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust, gh, incus (each only as a folder;", ex.Message, StringComparison.Ordinal);
         Assert.Contains("--sweep to move the tool scratch out", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public void The_tool_scratch_lists_are_the_reviewed_ones()
     {
-        Assert.Equal(["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust"], PluginPins.ToolScratchFolders, StringComparer.Ordinal);
+        Assert.Equal(["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust", "gh", "incus"], PluginPins.ToolScratchFolders, StringComparer.Ordinal);
         Assert.Equal([.. PluginPins.ToolScratchFolders, PluginPins.CacheDotnetScratch, "lean-worker"], PluginPins.CacheToolScratch, StringComparer.Ordinal);
+        Assert.Equal([".aspnet", ".claude"], PluginPins.RootToolScratchFolders, StringComparer.Ordinal);
+        Assert.Equal(".claude.json", PluginPins.RootToolScratchFile);
     }
 
     [Theory]
@@ -912,6 +964,8 @@ public sealed class PluginPinsTests : IDisposable
     [InlineData("uv")]
     [InlineData("uv-cache")]
     [InlineData("uv-rust")]
+    [InlineData("gh")]
+    [InlineData("incus")]
     public async Task A_tool_scratch_folder_in_dot_config_passesAsync(string name)
     {
         string path = Path.Combine(_rig.Home, ".config", name);
@@ -1080,6 +1134,8 @@ public sealed class PluginPinsTests : IDisposable
     [InlineData("uv")]
     [InlineData("uv-cache")]
     [InlineData("uv-rust")]
+    [InlineData("gh")]
+    [InlineData("incus")]
     [InlineData("lean-worker")]
     public async Task A_tool_scratch_folder_in_dot_cache_passesAsync(string name)
     {
@@ -1102,7 +1158,7 @@ public sealed class PluginPinsTests : IDisposable
 
         LaunchException ex = await RefusedAfterAsync(() => Make(path, kind, target));
 
-        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust, Microsoft, lean-worker (each only as a folder;", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(path + " exists: " + _rig.Home + "/.cache (the server's XDG_CACHE_HOME) may hold only the folder opencode and the folder Microsoft and the tool-scratch folders go, goimports, go-build, uv, uv-cache, uv-rust, gh, incus, Microsoft, lean-worker (each only as a folder;", ex.Message, StringComparison.Ordinal);
         Assert.Contains("--sweep to move the tool scratch out", ex.Message, StringComparison.Ordinal);
     }
 

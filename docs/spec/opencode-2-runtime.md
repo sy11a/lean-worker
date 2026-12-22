@@ -2859,15 +2859,30 @@ the password file read.
   allow-lists too, each entry of any type, a symlink included, and anything else refuses with its name:
   `<v2 home>/` may hold only `bin`, `lib`, `plugins`, `.config`, `.local`, `.cache` (folders), `.opencode` (absent or
   an empty folder) and `.gitconfig` (a regular file whose text is exactly the `[user]` name and email install writes),
-  so `bunfig.toml`, `.env`, `AGENTS.md`, `CLAUDE.md`, `.agents`, `.claude`, `opencode.json`, `package.json`,
-  `node_modules` and the like refuse; `<v2 home>/.config/` may hold only `opencode` (so `.bunfig.toml` there refuses);
+  so `bunfig.toml`, `.env`, `AGENTS.md`, `CLAUDE.md`, `.agents`, `opencode.json`, `package.json`,
+  `node_modules` and the like refuse; `<v2 home>/.config/` may hold only `opencode` and the tool-scratch folders
+  tolerated below (so `.bunfig.toml` there refuses);
   `<v2 home>/plugins/` only folders with a valid plugin name that the version's entry pins (`node_modules`,
   `package.json` or an unlisted folder refuses); `<v2 home>/lib/` only version folders (a valid version name, accepted
-  or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link; `<v2 home>/.cache/` only the folder `opencode` (bun's install
+  or not, a folder, no link); `<v2 home>/bin/` only the `opencode` link; `<v2 home>/.cache/` only the folder `opencode`
+  and the scratch folders tolerated below (bun's install
   and transpiler caches would hand the server unhashed code), and `<v2 home>/.cache/opencode/` none of `node_modules`,
   `package.json`, `bun.lock`, `bun`, `bunfig.toml`, `.bunfig.toml` and `.npmrc`, of any type (opencode installs its
   default npm plugins and provider SDKs there with bun, which reads its install config there, and imports them at
-  every start). **Stated limit:** `OPENCODE_DISABLE_DEFAULT_PLUGINS` does not stop provider SDK installs, so a
+  every start). Next to those allow-lists the check tolerates the scratch a redirected HOME collects, each name
+  only in its tolerated type and everything else about it refusing as before: the dotnet scratch (`.dotnet` and
+  `.nuget` at the home root, `Microsoft` under `.cache`, each a folder only — defect 1); the tool-scratch folders
+  `go`, `goimports`, `go-build`, `uv`, `uv-cache`, `uv-rust` and, #493, `gh` and `incus` under `.config/` and
+  `.cache/` (one shared list, both roots take it, each a folder only); and at the home root, #493, `.aspnet`
+  (ASP.NET DataProtection keys) and `.claude` (the claude CLI's folder) as folders and `.claude.json` (the claude
+  CLI's state file) as a regular file. The policy (#493): a tool family that writes XDG entries (or root-level
+  state) under a redirected HOME gets its names on the launcher's scratch lists — incus, gh, claude and aspnet
+  DataProtection are the current members beside the language tooling (#479) and dotnet (defect 1); a new family
+  lands as a list edit, never as an outage (the overnight #493 refusals fail-closed every launch and the server
+  with it). `opencode2 check --home <v2 home> --sweep` (run by hand; the unit's ExecStartPre sweeps nothing) moves
+  the swept names — never deletes — into the tool-scratch root's `swept/<home|.config|.cache>/<name>`; a listed
+  name that is not a folder (`.claude.json` among them) is left in place for the check to judge, and an entry NOT
+  on the lists still refuses, fail closed. **Stated limit:** `OPENCODE_DISABLE_DEFAULT_PLUGINS` does not stop provider SDK installs, so a
   provider whose SDK opencode installs at run time writes `.cache/opencode/node_modules`, which the next `opencode2
   check` refuses (fails closed: the server stops restarting); only providers bundled in the binary are supported
   until a later slice pins SDKs, and `HX-V3-pins` records which providers 2.4.2 bundles if it can; `<v2 home>/.local/share/opencode/bin` (tools opencode downloads and the server

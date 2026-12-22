@@ -5,10 +5,12 @@
 // top-level keys, its folder holds only opencode.json and service.json, <home>/.opencode is absent or empty, and the
 // home root
 // holds only the allow-listed entries (HomeEntries, ConfigHomeEntries, BinEntries, CacheHomeEntries, version folders under
-// lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin) plus the dotnet
-// scratch defect 1 tolerates (DotnetScratch at the root, CacheDotnetScratch under .cache, each a folder only), the
-// tool-scratch folders the server's language tooling writes (ToolScratchFolders under .config and .cache, the #479
-// follow-up, each a folder only; CacheToolScratch adds Microsoft and lean-worker under .cache), no ancestor
+// lib, the pinned plugin folders; no CacheRefusedNames in .cache/opencode, no .local/share/opencode/bin) plus the scratch
+// a redirected HOME collects: the dotnet scratch defect 1 tolerates (DotnetScratch at the root, CacheDotnetScratch under
+// .cache, each a folder only), the tool-scratch folders the tooling with its HOME in the home writes (ToolScratchFolders
+// under .config and .cache, the #479 follow-up, each a folder only; CacheToolScratch adds Microsoft and lean-worker under
+// .cache) and the #493 root families (RootToolScratchFolders, RootToolScratchFile — the policy: a tool family that writes
+// under a redirected HOME gets its names on these lists, a list edit, never an outage), no ancestor
 // of the home holds a node_modules, and a plugin folder is self-contained. The folder hash is one
 // definition shared by `opencode2 install` and the launch check:
 //   walk the folder without following a link; any entry that is not a regular file or a folder (a symlink included)
@@ -65,7 +67,7 @@ internal static class PluginPins
 
     /// <summary>
     /// The only entries the v2 home root may hold (V3); any other one, of any type (<c>bunfig.toml</c>, <c>.env</c>,
-    /// <c>AGENTS.md</c>, <c>CLAUDE.md</c>, <c>.agents</c>, <c>.claude</c>, <c>opencode.json</c>, <c>package.json</c>,
+    /// <c>AGENTS.md</c>, <c>CLAUDE.md</c>, <c>.agents</c>, <c>opencode.json</c>, <c>package.json</c>,
     /// <c>node_modules</c>, ...), refuses an install and a launch. The server's working directory is the home, so
     /// opencode reads it as a project and the binary's runtime may read its own files there (<c>bunfig.toml</c> can
     /// preload code, <c>.env</c> can set variables the unit clears); a list of known dangers cannot be complete:
@@ -82,8 +84,10 @@ internal static class PluginPins
     /// <item><c>.gitconfig</c>: a regular file holding exactly the <c>[user]</c> name and email install writes
     /// (<see cref="GitIdentity.IsWrittenText"/>).</item>
     /// </list>
-    /// Next to them the home root tolerates <see cref="DotnetScratch"/>, the folders a dotnet run with its HOME in
-    /// the home writes (defect 1, #19-class), each as a folder only.
+    /// Next to them the home root tolerates the scratch a redirected HOME collects: <see cref="DotnetScratch"/>, the
+    /// folders a dotnet run with its HOME in the home writes (defect 1, #19-class), and the #493 root tool scratch
+    /// (<see cref="RootToolScratchFolders"/> as folders, <see cref="RootToolScratchFile"/> as a regular file), each
+    /// only in its tolerated type.
     /// </summary>
     public static readonly string[] HomeEntries = ["bin", "lib", "plugins", ".config", ".local", ".cache", ".opencode", GitConfigName];
 
@@ -113,18 +117,23 @@ internal static class PluginPins
     public const string GitConfigName = ".gitconfig";
 
     /// <summary>
-    /// The tool-scratch folders tolerated in <c>&lt;home&gt;/.config/</c> and <c>&lt;home&gt;/.cache/</c> (#479
+    /// The tool-scratch entries tolerated in <c>&lt;home&gt;/.config/</c> and <c>&lt;home&gt;/.cache/</c> (#479
     /// follow-up), each only as a folder (a file or a link of one of the names refuses like any other entry):
-    /// what the server's language tooling (go, gopls, uv) writes when it initializes on a client contact —
-    /// <c>go</c> (go's app-specific config under XDG_CONFIG_HOME), <c>goimports</c>, <c>go-build</c> (the build
-    /// cache), <c>uv</c>, <c>uv-cache</c>, <c>uv-rust</c>. The unit's environment (GOCACHE, GOMODCACHE, GOPATH,
-    /// GOENV, UV_CACHE_DIR, DOTNET_CLI_HOME under <see cref="ToolScratch.Variable"/>) now points the tooling
-    /// outside the home; these names tolerate what a server started from an older unit has already written, and
+    /// what tooling with its HOME in the v2 home writes under the XDG roots when it initializes — the server's
+    /// language tooling (<c>go</c> (go's app-specific config under XDG_CONFIG_HOME), <c>goimports</c>, <c>go-build</c>
+    /// (the build cache), <c>uv</c>, <c>uv-cache</c>, <c>uv-rust</c>) and, #493, the CLI families <c>gh</c> (its
+    /// <c>.cache/gh</c> cache; the list is one, so its <c>.config/gh</c> config folder is tolerated too) and
+    /// <c>incus</c> (<c>.config/incus</c> client config, <c>.cache/incus</c>). The policy (#493): a tool family that
+    /// writes XDG entries under a redirected HOME gets its names on this list — a new family lands as a list edit,
+    /// never as an outage (the overnight #493 refusals fail-closed every launch and the server with it). The unit's
+    /// environment (GOCACHE, GOMODCACHE, GOPATH, GOENV, UV_CACHE_DIR, DOTNET_CLI_HOME under
+    /// <see cref="ToolScratch.Variable"/>) now points the language tooling outside the home; these names tolerate
+    /// what a server started from an older unit has already written, and
     /// <c>opencode2 check --home &lt;home&gt; --sweep</c> moves them out. They hold no opencode config (nothing
     /// the server reads as a project), are not walked for links, and the tool shells cannot write them (the
     /// sandbox hides the home).
     /// </summary>
-    public static readonly string[] ToolScratchFolders = ["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust"];
+    public static readonly string[] ToolScratchFolders = ["go", "goimports", "go-build", "uv", "uv-cache", "uv-rust", "gh", "incus"];
 
     /// <summary>
     /// The tool-scratch folders tolerated under <c>&lt;home&gt;/.cache/</c> in addition to
@@ -133,6 +142,28 @@ internal static class PluginPins
     /// keeps under the cache home).
     /// </summary>
     public static readonly string[] CacheToolScratch = [.. ToolScratchFolders, CacheDotnetScratch, "lean-worker"];
+
+    /// <summary>
+    /// The tool-scratch folders tolerated at the v2 home root in addition to <see cref="DotnetScratch"/> (#493),
+    /// each only as a folder (a file or a link of one of the names refuses like any other entry): what a tool with
+    /// its HOME in the home writes there — <c>.aspnet</c> (ASP.NET DataProtection keys) and <c>.claude</c> (the
+    /// claude CLI's folder). The policy is <see cref="ToolScratchFolders"/>'s (#493): a tool family that writes
+    /// under a redirected HOME gets its names on the launcher's lists — a new family lands as a list edit, never
+    /// as an outage. They hold no opencode config (nothing the server reads as a project), are not walked for
+    /// links, and the tool shells cannot write them (the sandbox hides the home);
+    /// <c>opencode2 check --home &lt;home&gt; --sweep</c> moves them out with the dotnet scratch.
+    /// </summary>
+    public static readonly string[] RootToolScratchFolders = [".aspnet", ".claude"];
+
+    /// <summary>
+    /// The one tool-scratch FILE tolerated at the v2 home root (#493): <c>.claude.json</c>, the state file the
+    /// claude CLI writes next to its folder (<see cref="RootToolScratchFolders"/>) — only as a regular file (a
+    /// folder or a link of that name refuses, like any other entry). The sweep moves folders only, so a sweep
+    /// names this one kept in place and the check tolerates it where it lies; its FOLDER form is the opposite
+    /// pair — the check refuses it and a sweep moves it to the scratch (a listed root FILE name's folder form is
+    /// swept, not kept).
+    /// </summary>
+    public const string RootToolScratchFile = ".claude.json";
 
     /// <summary>
     /// The only entry <c>&lt;home&gt;/.config/</c> (the server's <c>XDG_CONFIG_HOME</c>) must hold (V3): the global config
@@ -414,8 +445,9 @@ internal static class PluginPins
     /// any type, a symlink included, counts, and a missing folder passes. <paramref name="consequence"/> says what is
     /// refused. In order: no ancestor of the home (its path as written and its real path, up to <c>/</c>) holds a
     /// <see cref="AncestorRefusedName"/>; the home root holds only <see cref="HomeEntries"/> (and the dotnet scratch
-    /// <see cref="DotnetScratch"/>, defect 1, folder only), each a folder but for
-    /// <c>.gitconfig</c>, a regular file whose text is exactly what install writes; <c>.config/</c> holds only
+    /// <see cref="DotnetScratch"/>, defect 1, and the #493 root tool scratch <see cref="RootToolScratchFolders"/> plus
+    /// <see cref="RootToolScratchFile"/>), each a folder but for <c>.gitconfig</c> and <see cref="RootToolScratchFile"/>,
+    /// regular files whose forms are pinned; <c>.config/</c> holds only
     /// <see cref="ConfigHomeEntries"/> and <c>.config/opencode/</c> only <see cref="ConfigFolderEntries"/>;
     /// <c>.opencode</c> is absent or empty; <c>plugins/</c> holds only folders named in
     /// <paramref name="entry"/>'s <c>plugins</c> map; <c>lib/</c> only folders with a valid version name;
@@ -444,7 +476,7 @@ internal static class PluginPins
     {
         if (FirstUnlisted(home.CacheHome, [.. CacheHomeEntries, .. CacheToolScratch], EntryType.Directory, consequence) is { } unlisted)
         {
-            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(" and the folder ", CacheHomeEntries)} and the tool-scratch folders {string.Join(", ", CacheToolScratch)} (each only as a folder; V3: bun keeps its install and transpiler caches there, code the server would load unhashed; {CacheDotnetScratch} is the dotnet scratch defect 1 tolerates and the tool scratch is what the server's language tooling writes, the #479 follow-up tolerates), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
+            throw new LaunchException($"{ContextLine.Escape(unlisted)} exists: {ContextLine.Escape(home.CacheHome)} (the server's XDG_CACHE_HOME) may hold only the folder {string.Join(" and the folder ", CacheHomeEntries)} and the tool-scratch folders {string.Join(", ", CacheToolScratch)} (each only as a folder; V3: bun keeps its install and transpiler caches there, code the server would load unhashed; {CacheDotnetScratch} is the dotnet scratch defect 1 tolerates and the tool scratch is what tooling with its HOME in the home writes under the XDG roots, the #479 follow-up and the #493 CLI families), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
         }
 
         string cache = Path.Combine(home.CacheHome, "opencode");
@@ -481,20 +513,25 @@ internal static class PluginPins
     }
 
     /// <summary>
-    /// The home root holds only <see cref="HomeEntries"/> (each of its type) and the folders of
-    /// <see cref="DotnetScratch"/> (defect 1, #19-class, folder only), and <c>.gitconfig</c> is what install writes.
+    /// The home root holds only <see cref="HomeEntries"/> (each of its type), the folders of
+    /// <see cref="DotnetScratch"/> (defect 1, #19-class, folder only), the #493 root tool scratch
+    /// (<see cref="RootToolScratchFolders"/>, folders, and <see cref="RootToolScratchFile"/>, a regular file),
+    /// and <c>.gitconfig</c> is what install writes.
     /// </summary>
     private static void RefuseHomeRoot(V2Home home, string consequence)
     {
         foreach (string path in Listing(home.Root, consequence))
         {
             string name = Path.GetFileName(path);
-            if (!HomeEntries.Contains(name, StringComparer.Ordinal) && !DotnetScratch.Contains(name, StringComparer.Ordinal))
+            if (!HomeEntries.Contains(name, StringComparer.Ordinal)
+                && !DotnetScratch.Contains(name, StringComparer.Ordinal)
+                && !RootToolScratchFolders.Contains(name, StringComparer.Ordinal)
+                && name is not RootToolScratchFile)
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)} and dotnet's scratch folders {string.Join(", ", DotnetScratch)} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env; the scratch is what a dotnet run with HOME in the home writes, defect 1), so {consequence}; {LeftoverNote(name)}");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: the v2 home may hold only {string.Join(", ", HomeEntries)}, dotnet's scratch folders {string.Join(", ", DotnetScratch)}, the tool-scratch folders {string.Join(", ", RootToolScratchFolders)} and the tool-scratch file {RootToolScratchFile} (V3: the server runs in the home, so opencode reads it as a project and its runtime may read files there, such as bunfig.toml or .env; the scratch is what a dotnet run with HOME in the home writes, defect 1, and what other tooling with its HOME in the home writes, #493 — a tool family that writes under a redirected HOME gets its names on the lists, a new family lands as a list edit, never as an outage), so {consequence}; {LeftoverNote(name)}");
             }
 
-            EntryType expected = name is GitConfigName ? EntryType.Regular : EntryType.Directory;
+            EntryType expected = name is GitConfigName or RootToolScratchFile ? EntryType.Regular : EntryType.Directory;
             if (Entry(path)?.Type != expected)
             {
                 throw new LaunchException($"{ContextLine.Escape(path)} is a symlink or not a {(expected is EntryType.Directory ? "folder" : "regular file")} (V3), so {consequence}; remove it");
@@ -516,7 +553,7 @@ internal static class PluginPins
             if (!ConfigHomeEntries.Contains(name, StringComparer.Ordinal)
                 && !(ToolScratchFolders.Contains(name, StringComparer.Ordinal) && Entry(path)?.Type is EntryType.Directory))
             {
-                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.ConfigHome)} (the server's XDG_CONFIG_HOME) may hold only {string.Join(", ", ConfigHomeEntries)} and the tool-scratch folders {string.Join(", ", ToolScratchFolders)} (each only as a folder; V3: the tool scratch is what the server's language tooling writes, the #479 follow-up tolerates), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
+                throw new LaunchException($"{ContextLine.Escape(path)} exists: {ContextLine.Escape(home.ConfigHome)} (the server's XDG_CONFIG_HOME) may hold only {string.Join(", ", ConfigHomeEntries)} and the tool-scratch folders {string.Join(", ", ToolScratchFolders)} (each only as a folder; V3: the tool scratch is what tooling with its HOME in the home writes under the XDG roots, the #479 follow-up and the #493 CLI families), so {consequence}; remove it, or run LeanWorker opencode2 check --home {ContextLine.Escape(home.Root)} --sweep to move the tool scratch out");
             }
         }
 

@@ -137,6 +137,127 @@ public sealed class Opencode2HostEnvironmentTests : IDisposable
     }
 
     [Fact]
+    public async Task Sweep_moves_the_493_families_to_the_same_destinations_and_keeps_the_claude_state_fileAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".aspnet"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".claude"));
+        await File.WriteAllTextAsync(Path.Combine(_rig.Home, ".claude.json"), "{}", TestContext.Current.CancellationToken);
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".config", "incus"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "gh"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "incus"));
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        // The same destinations and preservation as the older families: moved (never deleted) into
+        // swept/<home|.config|.cache>/<name> under the scratch root.
+        int from = line.IndexOf("moved ", StringComparison.Ordinal) + "moved ".Length;
+        int to = line.IndexOf(" into ", StringComparison.Ordinal);
+        string[] moved = line[from..to].Split(", ", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal([".cache/gh", ".cache/incus", ".config/incus", "home/.aspnet", "home/.claude"], moved.Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        foreach ((string origin, string name) in new[] { ("home", ".aspnet"), ("home", ".claude"), (".config", "incus"), (".cache", "gh"), (".cache", "incus") })
+        {
+            Assert.True(Directory.Exists(Path.Combine(scratch, "swept", origin, name)), origin + "/" + name + " is preserved under the scratch root");
+            string inHome = origin is "home" ? Path.Combine(_rig.Home, name) : Path.Combine(_rig.Home, origin, name);
+            Assert.False(Directory.Exists(inHome), origin + "/" + name + " is out of the home");
+        }
+
+        // The root tool-scratch FILE is not a folder: named and left in place (the check tolerates it there).
+        Assert.Contains("home/.claude.json (not a folder, left in place)", line, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(_rig.Home, ".claude.json")));
+        Assert.Contains("kept in the home: home/.claude.json (not a folder, left in place)", line, StringComparison.Ordinal);
+        Assert.Contains("(nothing deleted; the check follows)", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task The_sweep_keeps_a_new_family_when_its_destination_is_occupied_and_the_check_still_passesAsync()
+    {
+        // #493's review: the "already swept, left in place" branch had no test hit — pre-create the destination,
+        // run the sweep, and the check still passes on the kept folder (the check-after-sweep invariant for the
+        // occupied case).
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".claude"));
+        _ = Directory.CreateDirectory(Path.Combine(scratch, "swept", "home", ".claude"));
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        Assert.Contains("home/.claude (already swept, left in place)", line, StringComparison.Ordinal);
+        Assert.True(Directory.Exists(Path.Combine(_rig.Home, ".claude")), "the kept folder stays in the home");
+
+        // The check (no sweep) tolerates the family folder at the root — the invariant holds in the occupied
+        // state too.
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+        int code = await Opencode2Command.RunAsync(["check", "--home", _rig.Home], output, error);
+
+        Assert.Equal(0, code);
+        Assert.Contains("the v2 home and its global config pass for version 2.4.2 (V3)", output.ToString(), StringComparison.Ordinal);
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
+    public async Task The_sweep_moves_a_config_gh_family_folder_tooAsync()
+    {
+        // #493's review: the family-level tolerance means .config/gh is tolerated and swept like .cache/gh —
+        // pin the .config root's move for a NEW family (the writer's row pinned .config/incus).
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        string scratch = Path.Combine(_rig.Base, "swept-scratch");
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".config", "gh"));
+        await File.WriteAllTextAsync(Path.Combine(_rig.Home, ".config", "gh", "hosts"), "[hosts]", TestContext.Current.CancellationToken);
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, scratch));
+
+        string line = Opencode2Command.SweepForHost(_rig.Home);
+
+        Assert.Contains(".config/gh", line, StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(scratch, "swept", ".config", "gh", "hosts")), ".config/gh is preserved with its content under the scratch root");
+        Assert.False(Directory.Exists(Path.Combine(_rig.Home, ".config", "gh")), ".config/gh is out of the home");
+
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+        int code = await Opencode2Command.RunAsync(["check", "--home", _rig.Home], output, error);
+
+        Assert.Equal(0, code);
+        Assert.Contains("the v2 home and its global config pass for version 2.4.2 (V3)", output.ToString(), StringComparison.Ordinal);
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
+    public async Task Check_with_sweep_passes_on_a_home_holding_the_493_debrisAsync()
+    {
+        _ = await _rig.RunAsync();
+        WriteRuntimeJson(_rig.Home);
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".aspnet"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".claude"));
+        await File.WriteAllTextAsync(Path.Combine(_rig.Home, ".claude.json"), "{}", TestContext.Current.CancellationToken);
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".config", "incus"));
+        _ = Directory.CreateDirectory(Path.Combine(_rig.Home, ".cache", "gh"));
+        using EnvScope scope = new((ConfigDir.OverrideVariable, _rig.ConfigDirectory), (ToolScratch.Variable, Path.Combine(_rig.Base, "swept-scratch")));
+        await using StringWriter output = new();
+        await using StringWriter error = new();
+
+        // The overnight #493 outage, end to end: the debris no longer fails the check (the tolerance is the
+        // fix), the sweep command moves what it can move out — the tolerated file stays — and both forms pass.
+        string version = Opencode2Command.CheckForHost(_rig.Home);
+        Assert.Equal("2.4.2", version);
+
+        int code = await Opencode2Command.RunAsync(["check", "--home", _rig.Home, "--sweep"], output, error);
+
+        Assert.Equal(0, code);
+        Assert.Contains("the v2 home and its global config pass for version 2.4.2 (V3)", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("home/.aspnet", output.ToString(), StringComparison.Ordinal);
+        Assert.Contains("kept in the home: home/.claude.json (not a folder, left in place)", output.ToString(), StringComparison.Ordinal);
+        Assert.True(File.Exists(Path.Combine(_rig.Home, ".claude.json")));
+        Assert.Empty(error.ToString());
+    }
+
+    [Fact]
     public async Task Sweep_moves_the_old_caches_even_when_the_units_own_folders_already_exist_in_the_scratch_rootAsync()
     {
         _ = await _rig.RunAsync();

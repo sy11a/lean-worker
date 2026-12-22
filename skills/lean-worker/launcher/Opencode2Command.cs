@@ -4,7 +4,7 @@
 // (Opencode2Install); unit prints or writes the systemd user unit (UnitText), and with --sweep-timer prints the
 // daily sweep's timer and service (SweepTimerText, T6); check
 // runs the home and V3 checks without a server (the unit's ExecStartPre), --sweep moving the known tool-scratch
-// entries out of the home first (SweepForHost, #479 follow-up); orchestrator creates an orchestrator's
+// entries out of the home first (SweepForHost, the #479 follow-up; the #493 families ride the same lists); orchestrator creates an orchestrator's
 // session (OrchestratorCommand); succeed re-evaluates the succession signal under the track's succession lock
 // (SuccessionCommand, slice 1: the decision and --dry-run). None runs systemctl, starts the binary or prints the
 // password. A refusal exits 2 with the reason on stderr (orchestrator: 8 or 9 when the server checks refuse).
@@ -38,12 +38,16 @@ internal static class Opencode2Command
           check --home <dir>  checks the v2 home and its global config (V3) for the version bin/opencode links to,
                               without a server (the unit runs it before every start); refuses unless <dir> is
                               runtime.json's v2 home; exit 0 or 2. With --sweep the known tool-scratch entries
-                              (.dotnet, .nuget at the root; go, goimports, go-build, uv, uv-cache, uv-rust under
-                              .config and .cache; Microsoft, lean-worker under .cache) are moved (never deleted)
-                              into the tool-scratch root first (the hand run reads LEAN_WORKER_TOOL_SCRATCH from
-                              its own environment: export it set to the unit's pinned root, else the sweep takes
-                              the state directory's tool-scratch),
-                              then the check runs as without the flag.
+                              (.dotnet, .nuget, .aspnet and .claude at the root; .claude.json at the root, a file —
+                              named and left in place; go, goimports, go-build, uv, uv-cache, uv-rust, gh, incus
+                              under .config and .cache; Microsoft, lean-worker under .cache) are moved (never
+                              deleted) into the tool-scratch root first (the hand run reads
+                              LEAN_WORKER_TOOL_SCRATCH from its own environment: export it set to the unit's
+                              pinned root, else the sweep takes the state directory's tool-scratch), then the
+                              check runs as without the flag. The policy (#493): a tool family that writes XDG
+                              entries under a redirected HOME gets its names on the launcher's scratch lists —
+                              incus, gh, claude and aspnet DataProtection joined dotnet and the language tooling;
+                              a new family lands as a list edit, never as an outage.
           orchestrator        starts an orchestrator: after the checks of a v2 launch (exit 2, 8 or 9), creates its
                               session on the server (track: --track, else the repository's name; handoff: --handoff,
                               else <git root>/.lean-worker/handoff.md; model: --model <providerID>/<modelID>, else the
@@ -232,7 +236,9 @@ internal static class Opencode2Command
     /// (<see cref="ToolScratch.RootForHost"/>: <see cref="ToolScratch.Variable"/>, else <c>&lt;state&gt;/tool-scratch</c>),
     /// each into <c>swept/&lt;home|.config|.cache&gt;/&lt;name&gt;</c> there (so no entry meets a folder the unit creates or one
     /// of the same name from another parent) — the
-    /// home root's <see cref="PluginPins.DotnetScratch"/>, <c>.config/</c>'s <see cref="PluginPins.ToolScratchFolders"/>
+    /// home root's <see cref="PluginPins.DotnetScratch"/> and #493 root tool scratch (<see cref="PluginPins.RootToolScratchFolders"/>,
+    /// and <see cref="PluginPins.RootToolScratchFile"/>, a file: named and left in place for the check to judge),
+    /// <c>.config/</c>'s <see cref="PluginPins.ToolScratchFolders"/>
     /// and <c>.cache/</c>'s <see cref="PluginPins.CacheToolScratch"/>. Each entry is moved
     /// (never deleted) only when it is a folder and the destination does not exist yet; anything else is left in
     /// place for the check that follows to judge. Before each move the destination is resolved
@@ -252,7 +258,7 @@ internal static class Opencode2Command
         List<string> kept = [];
         (string Folder, string Origin, string[] Names)[] targets =
         [
-            (home.Root, "home", PluginPins.DotnetScratch),
+            (home.Root, "home", [.. PluginPins.DotnetScratch, .. PluginPins.RootToolScratchFolders, PluginPins.RootToolScratchFile]),
             (home.ConfigHome, ".config", PluginPins.ToolScratchFolders),
             (home.CacheHome, ".cache", PluginPins.CacheToolScratch),
         ];
