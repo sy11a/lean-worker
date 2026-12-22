@@ -221,9 +221,13 @@ public class RepoTokenTests
 
             string command = await RunLaunchWithRepoTokenAsync(sub, stubDir);
 
-            Assert.Contains(Runtimes.Quote($"Bash(git -C {expectedRoot} diff:*)"), command, StringComparison.Ordinal);
-            Assert.Contains(Runtimes.Quote($"Bash(git -C {expectedRoot} push:*)"), command, StringComparison.Ordinal);
-            Assert.DoesNotContain(RepoToken.Token, command, StringComparison.Ordinal);
+            // Element-scoped (the entry is its own argv element): a whole-text Contains would also pass if the
+            // path leaked into any other element, and a whole-text token scan would trip on a tmp path carrying
+            // the letters (the 2026-12-12 nightly's collision class).
+            string[] argv = ArgvOf(command);
+            Assert.Contains(Runtimes.Quote($"Bash(git -C {expectedRoot} diff:*)"), argv, StringComparer.Ordinal);
+            Assert.Contains(Runtimes.Quote($"Bash(git -C {expectedRoot} push:*)"), argv, StringComparer.Ordinal);
+            Assert.DoesNotContain(argv, a => a.Contains(RepoToken.Token, StringComparison.Ordinal));
         }
         finally
         {
@@ -338,7 +342,45 @@ public class RepoTokenTests
         string runDir = RunAsyncGolden.RunDirFrom(stdout);
         string command = await File.ReadAllTextAsync(Path.Combine(runDir, "command.txt"), TestContext.Current.CancellationToken);
 
-        Assert.DoesNotContain("-C", command, StringComparison.Ordinal);
-        Assert.DoesNotContain(RepoToken.Token, command, StringComparison.Ordinal);
+        // The intent: the launcher must not pass git's `-C <path>` FLAG — a flag is an argv element of its own.
+        // A whole-text `DoesNotContain("-C")` tripped on a tmp-path-bearing argv element in the 2026-12-12 nightly
+        // (the run's scratch directory name carried the letters), so the scan tests elements, not the text.
+        string[] argv = ArgvOf(command);
+        Assert.DoesNotContain("-C", argv, StringComparer.Ordinal);
+        Assert.DoesNotContain(argv, a => a.Contains(RepoToken.Token, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The command line's argv elements, split back the way <see cref="Runtimes.Quote"/> built it (a quoted run of
+    /// words is one element, quotes are never nested or escaped), so an assertion tests an element instead of a
+    /// substring anywhere in the text — a tmp path in another element once carried the letters a scan hunted for.
+    /// </summary>
+    internal static string[] ArgvOf(string commandText)
+    {
+        List<string> args = [];
+        int i = 0;
+        while (i < commandText.Length)
+        {
+            if (commandText[i] is '"')
+            {
+                int end = commandText.IndexOf('"', i + 1);
+                end = end < 0 ? commandText.Length : end + 1;
+                args.Add(commandText[i..end]);
+                i = end;
+            }
+            else
+            {
+                int end = commandText.IndexOf(' ', i);
+                end = end < 0 ? commandText.Length : end;
+                if (end > i)
+                {
+                    args.Add(commandText[i..end]);
+                }
+
+                i = end + 1;
+            }
+        }
+
+        return [.. args];
     }
 }

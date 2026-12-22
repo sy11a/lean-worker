@@ -1201,6 +1201,70 @@ The verb's one behavioral note against R9's text: none. The decision, the triple
 row persisted and read-back verified BEFORE the stage), the ride-out (no 409 was hit — both sessions were
 idle), the synthetic salt, the retirement, and the exit codes matched the built code's contract throughout.
 
+## HX-437-nightly-load-sensitivity (#437 — the 2026-12-12 nightly's two green-standalone rows)
+
+The 2026-12-12 nightly (sy11a-nightly, lean-worker row) failed 2 rows on master that are green standalone —
+`GateTrustLoopTests.A_process_that_tampers_between_round_one_and_round_two_ends_round_two_in_errorAsync(profiles.json)`
+(expected 1, actual 5, 2/2 in that nightly) and
+`RepoTokenTests.LaunchRun_launches_outside_a_git_tree_when_only_allowedTools_has_the_tokenAsync`
+(`DoesNotContain("-C")` matched a tmp-path-bearing argv element, 1/2). The standing reading — load/order
+sensitivity under the full-suite nightly, not a master defect — held: the control was 198/198 standalone.
+
+**Recurrence table** (every nightly since 2026-12-12; sources: the service journal
+(`journalctl --user -u sy11a-nightly.service`), the surviving local reports/TRX under
+`~/.cache/sy11a-nightly/{reports,logs}/lean-worker/`, and the GitHub tracking issue #111 where the older
+nights' reports were posted but are not re-readable from this session — the session's `gh` is
+unauthenticated and the local artifacts rotate):
+
+| Night (UTC) | Service | The two rows | Evidence |
+|---|---|---|---|
+| 2026-12-12 | exit 1 (1h47m) | **both RED** (tamper 2/2 expected-1-actual-5; repo-token 1/2 `-C` collision) | issue #437's premise; journal exit 1 |
+| 2026-12-13 | exit 1 (3h24m, 6h41m CPU — heaviest run on record) | row-level detail NOT recoverable (local logs rotated; the GitHub post unverifiable from this session) | journal |
+| 2026-12-14 | no run | — | no journal start line |
+| 2026-12-15..18 | exit 0 ×4 | no findings at all | journal `Finished` |
+| 2026-12-19 | invalid night | nothing ran (check/test exit 127: `dotnet-lock.sh` missing) | local report file |
+| 2026-12-20 | exit 1, but 4 OTHER rows red; **both target rows GREEN** in the TRX (10119 rows, 10115 passed) | green under full load | TRX + report |
+| 2026-12-21 | exit 1, same other rows; **both target rows GREEN** in the TRX | green under full load | TRX + report |
+
+Verdict: **no recurrence** — not on an idle night (there are no idle nights; every nightly is the full
+suite) and not under load (12-20/12-21 were full-load nights, 4h+ CPU, both rows passed). The 12-12 event
+stands as a one-time load window, not a flaring defect; the row was NOT reclassed. The nightly stays the
+detector: nothing below loosens an assertion.
+
+**What changed (tests only, no production-src change).**
+
+1. The tamper row (`GateTrustLoopTests`): the 1-vs-5 flip was a handshake race, not an assertion choice —
+   the tamperer (a managed `Task.Run` polling in 50 ms ticks) can fire late under thread starvation; round
+   2's worker had already given up at its fixed 400-iteration shell wait, the Z4 after-hash
+   (`LaunchConfig.CompareAsync`) passed clean, and the tamper landed inside the gate's read — the gate
+   errored (exit 5) where the pinned outcome is the Z4 out-of-scope end (exit 1). Two invariants close the
+   window without touching an assertion: the worker's hold now outlasts the tamperer's whole life
+   (`WorkerHoldTicks` 2400 > `TampererPollTicks` 1800, both 50 ms shells — wall floors, not ceilings; the
+   happy path is unchanged, both loops leave on their event in one tick), and the tamper write is flushed
+   to disk (`fsync`) before the marker exists, so the marker can never outrun the tamper it announces.
+   The pinned outcomes stay exact: exit 1 + `config-changed` naming profiles.json; exit 5 + gate error
+   naming global.json. No fake clock: the waits live in a real subprocess (a shell sleep loop and a real
+   launcher process), there is no `TimeProvider` seam to inject — the deterministic-shape decision is
+   "bounded handshake with ordering barrier", the final-state alternative the issue sanctions for a
+   genuinely concurrent tamper.
+2. The argv assertion (`RepoTokenTests`): `DoesNotContain("-C", command)` scanned the whole `command.txt`
+   text for a letter sequence; the intent is "the launcher must not pass git's `-C <path>` FLAG", and a
+   flag is an argv element of its own. A small tokenizer (`ArgvOf`, splitting the line back the way
+   `Runtimes.Quote` built it) makes the scan element-scoped: no element equals `-C`, no element carries the
+   literal `<repo>` token. The collision audit found the same class in the sibling row
+   (`LaunchRun_expands_repo_token_to_the_real_root...`: whole-text Contains for the expanded entries +
+   whole-text token scan — upgraded to element membership, which is also stronger: a path leaking into
+   another element no longer passes) and, OUTSIDE the class (report-only, not landed here, for the
+   decision gate): `DenyFloorTests.cs:273` and `:297` scan a whole command line for `--disallowedTools` /
+   the quoted `Bash(pwd)` entry; `DenyFloorTests.cs:62` is already element-based.
+
+**Verification (2026-12-22, this checkout, master `b2851bf`).** Build clean (0 warnings; the policy
+findings the first build raised — RCS1090/MA0051/MA0075/MA0002 — all fixed in place). Lint: the only
+finding is the pre-existing untracked `.lean-worker/inbox/accounting-r2-fix/nuget.config` residue (mtime
+2026-12-19, outside this diff). Arch: exit 0. The two touched classes: 198/198 green. Load pin: the
+tamper row 5×/5 and the repo-token row 5×/5 green while a parallel `dotnet build` (launcher + tests,
+Release, 12 iterations) ran concurrently. Full suite and acceptance: the orchestrator's.
+
 ## Measuring on a live machine
 
 A v1 opencode in use on the same machine checkpoints its database every few seconds, so the database's mtime moves

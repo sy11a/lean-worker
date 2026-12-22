@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.Versioning;
+using System.Text;
 using System.Text.Json.Nodes;
 using Xunit;
 
@@ -1722,7 +1723,11 @@ public sealed class GateTrustLoopTests : IDisposable
         // anchor: round 2's worker (not round 1's) creates `started`, the test tampers only once `started` exists, and
         // the worker leaves only when the tamper marker exists. Nothing is keyed on round 1's files, which can be on
         // disk before round 2 has snapshotted. The tamperer is the test itself, not a background process of the worker
-        // (since #116 the launcher kills the worker's whole process group when the worker exits).
+        // (since #116 the launcher kills the worker's whole process group when the worker exits). The handshake is
+        // pinned so the detected outcome is deterministic under load (the 2026-12-12 nightly's expected 1, actual 5:
+        // a thread-starved tamperer fired late, the worker had given up at its short wait, the Z4 after-hash passed
+        // clean and the tamper landed inside the gate's read): the worker's hold outlasts the tamperer's whole life
+        // (TampererPollTicks < WorkerHoldTicks) and the tamper is on disk before the marker exists.
         string counter = Path.Combine(scratch, "w");
         string started = Path.Combine(scratch, "round2-worker-started");
         Task tamperer = Task.Run(async () => await TamperOnceRoundTwoWorkerRunsAsync(() => cwd, root, target, started, tampered), TestContext.Current.CancellationToken);
@@ -1730,7 +1735,7 @@ public sealed class GateTrustLoopTests : IDisposable
             "N=$(cat '" + counter + "' 2>/dev/null || echo 0); N=$((N+1)); echo $N > '" + counter + "'\n" +
             "if [ $N != 1 ]; then\n" +
             ": > '" + started + "'\n" +
-            "  i=0; while [ ! -e '" + tampered + "' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done\n" +
+            "  i=0; while [ ! -e '" + tampered + "' ] && [ $i -lt " + WorkerHoldTicks.ToString(CultureInfo.InvariantCulture) + " ]; do sleep 0.05; i=$((i+1)); done\n" +
             "fi\n" + RunAsyncGolden.SuccessStream;
 
         (int code, string stdout) = await RunAsyncGolden.RunAsync(root, worker, _ =>
@@ -1763,14 +1768,24 @@ public sealed class GateTrustLoopTests : IDisposable
         Assert.Contains("gate:     ERROR:", stdout, StringComparison.Ordinal);
     }
 
+    // The between-rounds handshake's bounds, in 0.05s loop iterations. A sleep never returns early, so each
+    // bound is a wall-clock floor, not a ceiling: TampererPollTicks is the tamperer's whole life (it fires or
+    // gives up within it) and WorkerHoldTicks keeps round 2's worker waiting past that life, so the tamper
+    // always lands while the launcher's round 2 still has its worker alive — the Z4 after-hash then runs after
+    // a tamper that is already on disk, and the exit is the pinned one (1 for the watched profiles.json, 5 for
+    // global.json via the gate). Happy path cost is unchanged: both loops leave on their event in one tick.
+    private const int WorkerHoldTicks = 2400;
+    private const int TampererPollTicks = 1800;
+
     /// <summary>
     /// Waits for round 2's worker to start (it runs after round 2's snapshots), tampers with the trusted file and leaves
-    /// the marker the worker waits for.
+    /// the marker the worker waits for. The tamper is flushed to disk before the marker is written, so the marker's
+    /// visibility can never outrun the tamper's (the launcher's after-passes must see what the marker proves landed).
     /// </summary>
     private static async Task TamperOnceRoundTwoWorkerRunsAsync(Func<string> cwd, string root, string target, string started, string marker)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        for (int i = 0; i < 400 && !File.Exists(started); i++)
+        for (int i = 0; i < TampererPollTicks && !File.Exists(started); i++)
         {
             await Task.Delay(50, ct);
         }
@@ -1782,14 +1797,28 @@ public sealed class GateTrustLoopTests : IDisposable
 
         if (target is "global.json")
         {
-            await File.WriteAllTextAsync(Path.Combine(cwd(), "global.json"), "{}", ct);
+            await WriteToDiskAsync(Path.Combine(cwd(), "global.json"), "{}", FileMode.Create, ct);
         }
         else
         {
-            await File.AppendAllTextAsync(Path.Combine(root, "profiles.json"), " ", ct);
+            // A trailing space: profiles.json stays valid JSON (the next round can still read it) and its hash changes.
+            await WriteToDiskAsync(Path.Combine(root, "profiles.json"), " ", FileMode.Append, ct);
         }
 
         await File.WriteAllTextAsync(marker, string.Empty, ct);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="text"/> at <paramref name="path"/> and returns only after the bytes are on disk
+    /// (fsync), so a later write to another file cannot become visible first.
+    /// </summary>
+    private static async Task WriteToDiskAsync(string path, string text, FileMode mode, CancellationToken ct)
+    {
+        await using FileStream fs = new(path, mode, FileAccess.Write, FileShare.None);
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        await fs.WriteAsync(bytes, ct);
+        await fs.FlushAsync(ct);
+        fs.Flush(flushToDisk: true);
     }
 
     // ---- unreadable directories and FIFOs -------------------------------------------------------------------
