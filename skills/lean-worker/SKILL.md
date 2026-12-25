@@ -476,6 +476,29 @@ The launcher checks the end states in this order (the first that applies wins): 
 - A `tests` role with no declared paths makes `--write-scope` hard `out-of-scope` — intended, fail-closed
   (the operator's 2026-12-12 ruling of #434's M3-minor): declare the role's test paths or expect the refusal.
 
+## Repairing defects: batches, one to three rounds
+
+Repairing a batch almost always brings new defects to light, so plan a loop with an end, not single repairs:
+
+1. Collect all findings of a test round or review first. Find the causes yourself; a worker gets causes and
+   places, not symptoms.
+2. Sort each cause: repair it, or keep it as a known limitation.
+3. One task for the batch: a table with cause, place, change and test, 8 to 12 rows that share files or a
+   cause. More rows in separate files are two tasks in parallel worktrees: a long session re-reads its whole
+   context at every step. The tests go to another worker at the same time.
+4. Join, run, count the new defects. What is left goes with what is new into the next batch.
+
+- **No workarounds.** Say in the task that a row without a clean repair is left as it was and reported. A
+  special case, a flag for one situation or a second copy of a rule is not a repair: change the design or
+  accept the limitation.
+- **A known limitation** is rare, visible to the user and harmless. Write down what happens, when, why it stays
+  and what would reopen it. Lost data, a security hole, a silent wrong result and a silent hang are never one.
+- **One to three rounds are normal.** After the third, order no further repair for that component: look at the
+  design, then simplify, narrow the scope, or bring it to the user with the causes, the ways out and a
+  recommendation.
+
+These rounds are ordered by the orchestrating session; the gate rounds below are the launcher's own.
+
 ## Gate (optional): the run ends when a check passes
 
 A profile can name a gate: one command (`gate.command`) or several (`gate.commands`, a list of named entries) the
