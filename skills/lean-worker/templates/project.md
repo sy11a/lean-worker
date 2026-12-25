@@ -20,6 +20,8 @@ finish it or report why you could not. Your final message is the report the task
 ## Conventions that matter for changes
 - {rule}
 - {rule}
+- No workarounds: no special case, flag or second copy of a rule to make one test pass. Without a clean
+  repair in scope, leave it and say why; name new defects in the report instead of repairing them in passing.
 
 ## Never
 - Commit, push, or create branches.
